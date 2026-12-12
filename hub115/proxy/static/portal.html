@@ -182,7 +182,7 @@ th{color:var(--muted);font-weight:600}
   }
 
   let qrSid = "", qrTimer = null, qrConfirmed = false;
-  function stopQr(){ if(qrTimer){ clearInterval(qrTimer); qrTimer=null; } }
+  function stopQr(){ if(qrTimer){ clearTimeout(qrTimer); qrTimer=null; } }
 
   async function init(){
     try{
@@ -266,23 +266,30 @@ th{color:var(--muted);font-weight:600}
     $("#finishQrBtn").classList.add("hide");
     try{
       const r = await api("/hub/api/qr/start", {app:$("#qrApp").value});
-      qrSid = r.session_id;
-      $("#qrImg").src = "/hub/api/qr/image/" + encodeURIComponent(qrSid) + "?t=" + Date.now();
+      const sid = r.session_id;
+      qrSid = sid;
+      $("#qrImg").src = "/hub/api/qr/image/" + encodeURIComponent(sid) + "?t=" + Date.now();
       $("#qrArea").classList.remove("hide");
       $("#qrStatus").textContent = `请用手机 115 App 扫描二维码（${r.app_label}）`;
-      qrTimer = setInterval(async ()=>{
+      const pollNext = async ()=>{
+        if(qrSid !== sid) return;
         try{
-          const p = await api("/hub/api/qr/poll/" + encodeURIComponent(qrSid));
+          const p = await api("/hub/api/qr/poll/" + encodeURIComponent(sid));
+          if(qrSid !== sid) return;
           if(p.status==="scanned") $("#qrStatus").textContent = "已扫码，请在手机上点确认…";
           else if(p.status==="confirmed"){
             stopQr(); qrConfirmed = true;
             $("#qrStatus").textContent = "✅ 已确认！请输入上方 Emby 密码后点击「完成加密绑定」";
             $("#finishQrBtn").classList.remove("hide");
+            return;
           } else if(p.status==="expired" || p.status==="canceled" || p.status==="error"){
-            stopQr(); $("#qrStatus").textContent = "二维码已失效/取消，请重新生成";
+            stopQr(); $("#qrStatus").textContent = p.message || "二维码已失效/取消，请重新生成";
+            return;
           }
         }catch(e){}
-      }, 2000);
+        if(qrSid === sid && !qrConfirmed) qrTimer = setTimeout(pollNext, 1200);
+      };
+      qrTimer = setTimeout(pollNext, 1000);
     }catch(e){ toast(e.message, true); }
   };
 

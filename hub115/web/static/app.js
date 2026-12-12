@@ -1073,9 +1073,9 @@
 
     // ============================================================ 4. 账号与缓存（大号冷库 + 小号池）
     let editAccId = null, accQrSid = null, accQrTimer = null, accQrOk = false;
-    let masterRole = "work", masterQrSid = null, masterQrTimer = null, masterQrOk = false;
-    function stopAccQr() { if (accQrTimer) { clearInterval(accQrTimer); accQrTimer = null; } }
-    function stopMasterQr() { if (masterQrTimer) { clearInterval(masterQrTimer); masterQrTimer = null; } }
+    let masterRole = "work", masterQrSid = null, masterQrTimer = null, masterQrOk = false, masterSaving = false;
+    function stopAccQr() { if (accQrTimer) { clearTimeout(accQrTimer); accQrTimer = null; } }
+    function stopMasterQr() { if (masterQrTimer) { clearTimeout(masterQrTimer); masterQrTimer = null; } }
 
     function syncMasterUI(m) {
         if (!m) return;
@@ -1761,43 +1761,79 @@
             const b = ev.target.closest("button"); if (!b) return;
             setMasterRole(b.dataset.role);
         });
-        $("#mfQrBtn").onclick = async () => {
-            stopMasterQr(); masterQrOk = false;
-            try {
-                const r = await api("/api/master/qr/start", { body: { role: masterRole, app: $("#mfQrApp").value } });
-                masterQrSid = r.session_id;
-                $("#mfQrImg").src = "/api/master/qr/image/" + encodeURIComponent(masterQrSid) + "?t=" + Date.now();
-                $("#mfQrBox").style.display = "flex";
-                $("#mfQrState").textContent = `请用 115 App 扫码确认（${r.app_label}）…`;
-                masterQrTimer = setInterval(async () => {
-                    try {
-                        const p = await api("/api/master/qr/poll/" + encodeURIComponent(masterQrSid));
-                        if (p.status === "scanned") $("#mfQrState").textContent = "已扫码，请在手机点击确认…";
-                        else if (p.status === "confirmed") { stopMasterQr(); masterQrOk = true; $("#mfQrState").textContent = "✅ 手机已确认！点击右下角「验证并保存」激活主账号"; }
-                        else if (p.status !== "waiting") { stopMasterQr(); $("#mfQrState").textContent = "二维码已失效，请重新生成"; }
-                    } catch (e) {}
-                }, 2000);
-            } catch (e) { toast(e.message, "err"); }
-        };
-        $("#mfSaveBtn").onclick = async () => {
+        async function saveMasterNow(fromAuto) {
+            if (masterSaving) return;
             const rawCk = $("#mfCookie").value.trim();
-            if (!masterQrOk && !rawCk) { toast("请先扫码确认，或粘贴主账号 Cookie", "err"); return; }
+            // 若用户手动点保存而轮询刚差半拍，先即刻补查一次状态
+            if (!masterQrOk && !rawCk && masterQrSid) {
+                try {
+                    const p = await api("/api/master/qr/poll/" + encodeURIComponent(masterQrSid));
+                    if (p.status === "confirmed") masterQrOk = true;
+                    else if (p.status === "error") { toast(p.message || "扫码换取凭据失败，请重新扫码", "err"); return; }
+                } catch (e) {}
+            }
+            if (!masterQrOk && !rawCk) {
+                if (!fromAuto) toast("请先在手机 115 App 扫码并点击确认，或粘贴主账号 Cookie", "err");
+                return;
+            }
             const btn = $("#mfSaveBtn");
+            const oldHtml = btn.innerHTML;
+            masterSaving = true;
             btn.disabled = true;
+            btn.textContent = "验证并保存中…";
+            if (fromAuto) $("#mfQrState").textContent = "✅ 手机已确认！正在自动验证并签发 OpenAPI…";
             try {
                 const r = await api("/api/master/save", {
                     body: { role: masterRole, cookie: rawCk, session_id: masterQrOk ? masterQrSid : "", login_app: $("#mfQrApp").value },
                 });
-                stopMasterQr();
+                stopMasterQr(); masterQrSid = null; masterQrOk = false;
                 $("#masterModal").classList.remove("show");
                 if (r.master) syncMasterUI(r.master);
                 toast(masterRole === "auth" ? "续登母 Cookie 已保存" : `主账号 (${(r.master && r.master.uid_masked) || ""}) 已保存并激活！`, "ok");
                 if (S.page === "pool") loadPoolPage().catch(() => {});
                 else if (S.page === "sync") loadSyncPage().catch(() => {});
                 else if (S.page === "dashboard") loadDashboard().catch(() => {});
+            } catch (e) {
+                $("#mfQrState").textContent = "❌ 保存失败：" + e.message;
+                toast(e.message, "err");
+            } finally {
+                masterSaving = false;
+                btn.disabled = false;
+                btn.innerHTML = oldHtml;
+            }
+        }
+        $("#mfQrBtn").onclick = async () => {
+            stopMasterQr(); masterQrOk = false;
+            try {
+                const r = await api("/api/master/qr/start", { body: { role: masterRole, app: $("#mfQrApp").value } });
+                const sid = r.session_id;
+                masterQrSid = sid;
+                $("#mfQrImg").src = "/api/master/qr/image/" + encodeURIComponent(sid) + "?t=" + Date.now();
+                $("#mfQrBox").style.display = "flex";
+                $("#mfQrState").textContent = `请用 115 App 扫码确认（${r.app_label}）…`;
+                const pollNext = async () => {
+                    if (masterQrSid !== sid) return;
+                    try {
+                        const p = await api("/api/master/qr/poll/" + encodeURIComponent(sid));
+                        if (masterQrSid !== sid) return;
+                        if (p.status === "scanned") {
+                            $("#mfQrState").textContent = "已扫码，请在手机点击确认登录…";
+                        } else if (p.status === "confirmed") {
+                            stopMasterQr(); masterQrOk = true;
+                            saveMasterNow(true);
+                            return;
+                        } else if (p.status !== "waiting") {
+                            stopMasterQr();
+                            $("#mfQrState").textContent = p.message || "二维码已失效，请重新生成";
+                            return;
+                        }
+                    } catch (e) {}
+                    if (masterQrSid === sid && !masterQrOk) masterQrTimer = setTimeout(pollNext, 1200);
+                };
+                masterQrTimer = setTimeout(pollNext, 1000);
             } catch (e) { toast(e.message, "err"); }
-            finally { btn.disabled = false; }
         };
+        $("#mfSaveBtn").onclick = () => saveMasterNow(false);
 
         // 账号与缓存
         $("#poolTabSeg").addEventListener("click", (ev) => {
@@ -1819,18 +1855,23 @@
             stopAccQr(); accQrOk = false;
             try {
                 const r = await api("/api/pool/qr/start", { body: { app: $("#afQrApp").value } });
-                accQrSid = r.session_id;
-                $("#afQrImg").src = "/api/pool/qr/image/" + encodeURIComponent(accQrSid) + "?t=" + Date.now();
+                const sid = r.session_id;
+                accQrSid = sid;
+                $("#afQrImg").src = "/api/pool/qr/image/" + encodeURIComponent(sid) + "?t=" + Date.now();
                 $("#afQrBox").style.display = "flex";
                 $("#afQrState").textContent = `请用 115 App 扫码确认（${r.app_label}）`;
-                accQrTimer = setInterval(async () => {
+                const pollNext = async () => {
+                    if (accQrSid !== sid) return;
                     try {
-                        const p = await api("/api/pool/qr/poll/" + encodeURIComponent(accQrSid));
+                        const p = await api("/api/pool/qr/poll/" + encodeURIComponent(sid));
+                        if (accQrSid !== sid) return;
                         if (p.status === "scanned") $("#afQrState").textContent = "已扫码，请在手机点击确认…";
-                        else if (p.status === "confirmed") { stopAccQr(); accQrOk = true; $("#afQrState").textContent = "✅ 已确认！点击右下角「保存」入库"; }
-                        else if (p.status !== "waiting") { stopAccQr(); $("#afQrState").textContent = "二维码已失效，请重试"; }
+                        else if (p.status === "confirmed") { stopAccQr(); accQrOk = true; $("#afQrState").textContent = "✅ 已确认！点击右下角「保存」入库"; return; }
+                        else if (p.status !== "waiting") { stopAccQr(); $("#afQrState").textContent = p.message || "二维码已失效，请重试"; return; }
                     } catch (e) {}
-                }, 2000);
+                    if (accQrSid === sid && !accQrOk) accQrTimer = setTimeout(pollNext, 1200);
+                };
+                accQrTimer = setTimeout(pollNext, 1000);
             } catch (e) { toast(e.message, "err"); }
         };
         $("#afSaveBtn").onclick = async () => {

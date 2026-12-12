@@ -582,7 +582,7 @@ class WebApp:
         ck = str(cookie_str or "").strip()
         app_hint = str(login_app or "").strip()
         if session_id:
-            ck, app_hint = self.accounts.qr.consume_cookie(session_id, owner_scope="master")
+            ck, app_hint = self.accounts.qr.peek_cookie(session_id, owner_scope="master")
         if not ck or "UID=" not in ck or "CID=" not in ck or "SEID=" not in ck:
             raise ValueError("Cookie 格式不完整，必须包含 UID / CID / SEID")
 
@@ -625,6 +625,8 @@ class WebApp:
                     )
             assert auth_p is not None
             write_cookie_atomic(auth_p, ck)
+            if session_id:
+                self.accounts.qr.discard(session_id)
             self.log.info("[hub115-web] 已通过网页保存主账号续登母 Cookie: uid=%s app=%s -> %s", mask_uid(eff_uid), eff_app, auth_p)
             return self.master_status(live=False)
 
@@ -636,6 +638,8 @@ class WebApp:
                 except OSError:
                     pass
         write_cookie_atomic(work_p, ck)
+        if session_id:
+            self.accounts.qr.discard(session_id)
         self.log.info("[hub115-web] 已通过网页保存主账号 Cookie: uid=%s app=%s -> %s", mask_uid(eff_uid), eff_app, work_p)
         st = self.master_status(live=True)
         self.notify_proxy_reload(reset_master=True)

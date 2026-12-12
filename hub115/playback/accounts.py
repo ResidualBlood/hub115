@@ -108,7 +108,7 @@ def _row_to_account(r: sqlite3.Row) -> AccountInfo:
 
 
 class QRLoginManager:
-    """115 扫码登录会话管理（支持管理面板与用户中心共用，Cookie 全程只留在服务端内存中）。"""
+    """115 扫码登录会话管理（后台单线程长轮询 + 前端毫秒只读查询，彻底杜绝阻塞浏览器连接池与并发换码）。"""
 
     def __init__(self, *, ttl_seconds: float = 300.0):
         self.ttl_seconds = float(ttl_seconds)
@@ -121,16 +121,80 @@ class QRLoginManager:
         for sid in dead:
             self._sessions.pop(sid, None)
 
+    def _watch_session(self, sid: str, uid: str, token: dict[str, Any], app: str, deadline: float) -> None:
+        """单一后台线程执行 115 长轮询，实时更新内存状态并在确认后唯一一次换取 Cookie。"""
+        while time.time() < deadline:
+            with self._lock:
+                sess = self._sessions.get(sid)
+                if sess is None or sess["status"] in ("confirmed", "expired", "canceled", "error"):
+                    return
+            try:
+                st_resp = NativeCookieClient.login_qrcode_scan_status(token, timeout=30.0)
+            except Exception as exc:
+                # 115 长轮询偶发超时/断连属于正常等待，短暂退避继续轮询
+                if "timed out" in str(exc).lower() or "timeout" in str(exc).lower():
+                    continue
+                time.sleep(1.5)
+                continue
+
+            data = st_resp.get("data") if isinstance(st_resp, dict) else None
+            if not isinstance(data, dict):
+                time.sleep(1.0)
+                continue
+            code = int(data.get("status") or 0)
+            if code == 0:
+                continue
+            if code == 1:
+                with self._lock:
+                    if sid in self._sessions and self._sessions[sid]["status"] == "waiting":
+                        self._sessions[sid]["status"] = "scanned"
+                continue
+            if code in (-1, -2):
+                with self._lock:
+                    if sid in self._sessions:
+                        self._sessions[sid]["status"] = "expired" if code == -1 else "canceled"
+                        self._sessions[sid]["message"] = "二维码已过期，请重新生成" if code == -1 else "已在手机端取消登录"
+                return
+            if code == 2:
+                try:
+                    res = NativeCookieClient.login_qrcode_scan_result(uid, app=app, timeout=20.0)
+                    cookies = (res.get("data") or {}).get("cookie") if isinstance(res, dict) else None
+                    if not isinstance(cookies, dict) or not cookies:
+                        msg = (res.get("error") or res.get("message") or res.get("errno") or "空响应") if isinstance(res, dict) else str(res)
+                        with self._lock:
+                            if sid in self._sessions:
+                                self._sessions[sid]["status"] = "error"
+                                self._sessions[sid]["message"] = f"115 登录换取凭据失败: {msg}"
+                        return
+                    ck_str = "; ".join(f"{k}={v}" for k, v in cookies.items())
+                    with self._lock:
+                        if sid in self._sessions:
+                            self._sessions[sid]["status"] = "confirmed"
+                            self._sessions[sid]["cookie"] = ck_str
+                            self._sessions[sid]["message"] = ""
+                    return
+                except Exception as exc:
+                    with self._lock:
+                        if sid in self._sessions:
+                            self._sessions[sid]["status"] = "error"
+                            self._sessions[sid]["message"] = f"换取 115 Cookie 异常: {exc}"
+                    return
+        with self._lock:
+            if sid in self._sessions and self._sessions[sid]["status"] in ("waiting", "scanned"):
+                self._sessions[sid]["status"] = "expired"
+                self._sessions[sid]["message"] = "二维码已超时，请重新生成"
+
     def start(self, *, app: str = "alipaymini", owner_scope: str = "admin") -> dict[str, Any]:
         eff_app = str(app or "alipaymini").strip().lower()
         if eff_app not in LOGIN_APPS:
             eff_app = "alipaymini"
-        resp = NativeCookieClient.login_qrcode_token("web")
+        resp = NativeCookieClient.login_qrcode_token("web", timeout=15.0)
         data = resp.get("data") or {}
         uid = str(data.get("uid") or "").strip()
         if not uid:
             raise RuntimeError(f"获取 115 二维码失败: {resp}")
         sid = secrets.token_urlsafe(18)
+        now = time.time()
         with self._lock:
             self._prune_locked()
             self._sessions[sid] = {
@@ -139,9 +203,17 @@ class QRLoginManager:
                 "app": eff_app,
                 "owner_scope": owner_scope,
                 "status": "waiting",
+                "message": "",
                 "cookie": "",
-                "created_at": time.time(),
+                "created_at": now,
             }
+        t = threading.Thread(
+            target=self._watch_session,
+            args=(sid, uid, dict(data), eff_app, now + self.ttl_seconds),
+            name=f"qr-watch-{sid[:6]}",
+            daemon=True,
+        )
+        t.start()
         return {
             "session_id": sid,
             "uid": uid,
@@ -159,50 +231,42 @@ class QRLoginManager:
         return fetch_qrcode_image(uid, timeout=15.0)
 
     def poll(self, session_id: str, *, owner_scope: Optional[str] = None) -> dict[str, Any]:
+        """纯内存即时读取扫码状态（0 网络阻塞，毫秒返回）。"""
         with self._lock:
+            self._prune_locked()
             sess = self._sessions.get(session_id)
             if sess is None or (owner_scope is not None and sess["owner_scope"] != owner_scope):
                 return {"status": "expired", "message": "二维码已过期，请刷新重试"}
-            if sess["status"] == "confirmed" and sess["cookie"]:
-                return {"status": "confirmed", "app": sess["app"]}
-            token = dict(sess["token"])
-            uid = sess["uid"]
-            app = sess["app"]
+            return {
+                "status": str(sess["status"]),
+                "app": str(sess["app"]),
+                "message": str(sess.get("message") or ""),
+            }
 
-        st_resp = NativeCookieClient.login_qrcode_scan_status(token)
-        code = int(((st_resp.get("data") or {}).get("status")) or 0)
-        if code == 0:
-            return {"status": "waiting"}
-        if code == 1:
-            return {"status": "scanned"}
-        if code in (-1, -2):
-            with self._lock:
-                self._sessions.pop(session_id, None)
-            return {"status": "expired" if code == -1 else "canceled"}
-        if code == 2:
-            res = NativeCookieClient.login_qrcode_scan_result(uid, app=app)
-            cookies = (res.get("data") or {}).get("cookie")
-            if not isinstance(cookies, dict) or not cookies:
-                return {"status": "error", "message": f"115 登录换取凭据失败: {res.get('error') or res.get('errno')}"}
-            ck_str = "; ".join(f"{k}={v}" for k, v in cookies.items())
-            with self._lock:
-                if session_id in self._sessions:
-                    self._sessions[session_id]["status"] = "confirmed"
-                    self._sessions[session_id]["cookie"] = ck_str
-            return {"status": "confirmed", "app": app}
-        return {"status": "waiting"}
-
-    def consume_cookie(self, session_id: str, *, owner_scope: Optional[str] = None) -> tuple[str, str]:
-        """一次性取出并擦除已确认会话的 (cookie_str, app)（先验 owner_scope 再 pop 防跨用户误毁会话）。"""
+    def peek_cookie(self, session_id: str, *, owner_scope: Optional[str] = None) -> tuple[str, str]:
+        """只读取出已确认会话的 (cookie_str, app)，不立即销毁（待上层校验落盘成功后再 discard）。"""
         with self._lock:
             sess = self._sessions.get(session_id)
             if sess is None or (owner_scope is not None and sess["owner_scope"] != owner_scope):
                 raise RuntimeError("扫码会话不存在或已过期，请重新扫码")
+            if sess.get("status") == "error":
+                raise RuntimeError(str(sess.get("message") or "扫码登录失败，请重新扫码"))
             ck = str(sess.get("cookie") or "").strip()
             if not ck:
-                raise RuntimeError("尚未完成手机确认，请先扫码确认")
+                raise RuntimeError("尚未完成手机确认，请先在 115 App 点击确认登录")
+            return ck, str(sess.get("app") or "")
+
+    def discard(self, session_id: str) -> None:
+        if not session_id:
+            return
+        with self._lock:
             self._sessions.pop(session_id, None)
-        return ck, str(sess.get("app") or "")
+
+    def consume_cookie(self, session_id: str, *, owner_scope: Optional[str] = None) -> tuple[str, str]:
+        """一次性取出并擦除已确认会话的 (cookie_str, app)（先验 owner_scope 再 pop 防跨用户误毁会话）。"""
+        ck, app = self.peek_cookie(session_id, owner_scope=owner_scope)
+        self.discard(session_id)
+        return ck, app
 
 
 class AccountManager:
