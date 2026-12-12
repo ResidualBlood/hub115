@@ -1,0 +1,1163 @@
+<!doctype html>
+<!-- hub115 静态项目官网：零构建、零外部 CDN，直接双击打开或开启 GitHub Pages (/docs) 即可部署 -->
+<html lang="zh-CN" data-theme="blue" data-scheme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>hub115 · 告别 CD2，零依赖 115 STRM 与 302 播放中枢</title>
+<meta name="description" content="hub115 是一套 100% 纯 Python 标准库、零第三方依赖的 115 网盘去 CD2 中枢：本地目录树缓存秒级写 STRM、Emby 16:9 媒体库海报墙、大小号物理隔离 302 负载均衡与 ChaCha20-Poly1305 零知识自备 115 绑定。">
+<script>
+try {
+  var s = localStorage.getItem('hub115_site_scheme') || (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+  var t = localStorage.getItem('hub115_site_theme') || 'blue';
+  document.documentElement.dataset.scheme = s;
+  document.documentElement.dataset.theme = t;
+} catch (e) {}
+</script>
+<style>
+/* ==================== 6 套配色主题（明/暗双模） ==================== */
+:root {
+  --sans: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --mono: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  --radius: 22px;
+}
+
+/* Light defaults per palette */
+[data-theme="blue"]   { --bg:#F2F7FF; --bg2:#E8F1FE; --card:255 255 255; --edge:15 35 66; --shade:20 45 90; --ink:#132642; --muted:#5A6E8A; --p:#2563EB; --p2:#4F94FF; --ac:#10B981; --g1:#2563EB; --g2:#06B6D4; --dot:#2563EB; }
+[data-theme="green"]  { --bg:#F0FAF6; --bg2:#E3F6EE; --card:255 255 255; --edge:12 52 38; --shade:12 68 50; --ink:#123428; --muted:#4E7266; --p:#0D9468; --p2:#34D399; --ac:#2563EB; --g1:#059669; --g2:#06B6D4; --dot:#0D9468; }
+[data-theme="violet"] { --bg:#F7F3FF; --bg2:#EFE7FE; --card:255 255 255; --edge:44 24 88; --shade:55 30 110; --ink:#221542; --muted:#675B86; --p:#7C3AED; --p2:#A78BFA; --ac:#EC4899; --g1:#7C3AED; --g2:#EC4899; --dot:#7C3AED; }
+[data-theme="rose"]   { --bg:#FFF3F6; --bg2:#FDE7EE; --card:255 255 255; --edge:86 20 42; --shade:110 22 50; --ink:#3B1424; --muted:#7F5464; --p:#E11D48; --p2:#FB7185; --ac:#8B5CF6; --g1:#E11D48; --g2:#F97316; --dot:#E11D48; }
+[data-theme="amber"]  { --bg:#FFF9EE; --bg2:#FEF0D5; --card:255 255 255; --edge:84 48 12; --shade:106 60 12; --ink:#36220B; --muted:#7B6244; --p:#D97706; --p2:#FBBF24; --ac:#10B981; --g1:#EA580C; --g2:#F59E0B; --dot:#D97706; }
+[data-theme="slate"]  { --bg:#F4F6FA; --bg2:#E8EDF5; --card:255 255 255; --edge:15 23 42; --shade:15 23 42; --ink:#0F172A; --muted:#52617A; --p:#334155; --p2:#64748B; --ac:#06B6D4; --g1:#1E293B; --g2:#0284C7; --dot:#475569; }
+
+/* Dark overrides */
+[data-scheme="dark"]                    { --bg:#090D16; --bg2:#0E1422; --card:18 24 38; --edge:226 238 255; --shade:0 0 0; --ink:#EEF3FC; --muted:#8FA0BC; }
+[data-scheme="dark"][data-theme="blue"]   { --p:#4F94FF; --p2:#7CC2FF; --g1:#4F94FF; --g2:#34D399; }
+[data-scheme="dark"][data-theme="green"]  { --bg:#081210; --bg2:#0D1C18; --card:16 33 28; --p:#34D399; --p2:#6EE7B7; --g1:#34D399; --g2:#38BDF8; }
+[data-scheme="dark"][data-theme="violet"] { --bg:#0C0916; --bg2:#130F24; --card:24 19 42; --p:#A78BFA; --p2:#C4B5FD; --g1:#A78BFA; --g2:#F472B6; }
+[data-scheme="dark"][data-theme="rose"]   { --bg:#14090F; --bg2:#1F0E17; --card:38 18 28; --p:#FB7185; --p2:#FDA4AF; --g1:#FB7185; --g2:#FBBF24; }
+[data-scheme="dark"][data-theme="amber"]  { --bg:#130E07; --bg2:#1E160B; --card:36 27 14; --p:#FBBF24; --p2:#FDE68A; --g1:#FBBF24; --g2:#34D399; }
+[data-scheme="dark"][data-theme="slate"]  { --bg:#0B0F17; --bg2:#121824; --card:22 29 43; --p:#38BDF8; --p2:#7DD3FC; --g1:#94A3B8; --g2:#38BDF8; }
+
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+html { scroll-behavior: smooth; }
+body {
+  background: var(--bg); color: var(--ink); font: 16px/1.6 var(--sans);
+  -webkit-font-smoothing: antialiased; overflow-x: hidden; transition: background .3s, color .3s;
+}
+a { color: inherit; text-decoration: none; }
+code, pre { font-family: var(--mono); }
+button { font: inherit; color: inherit; cursor: pointer; }
+svg.ic { width: 18px; height: 18px; stroke: currentColor; fill: none; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
+
+.wrap { max-width: 1140px; margin: 0 auto; padding: 0 clamp(18px, 4vw, 32px); }
+
+/* ==================== 顶部毛玻璃导航 ==================== */
+.nav {
+  position: sticky; top: 0; z-index: 60;
+  display: flex; align-items: center; gap: 16px;
+  padding: 12px clamp(18px, 4vw, 36px);
+  background: color-mix(in srgb, var(--bg) 78%, transparent);
+  backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
+  border-bottom: 1px solid rgb(var(--edge) / .07);
+}
+.brand { display: inline-flex; align-items: center; gap: 10px; font-weight: 800; font-size: 18px; letter-spacing: -.03em; }
+.brand-mark {
+  width: 32px; height: 32px; border-radius: 10px;
+  background: linear-gradient(135deg, var(--g1), var(--g2));
+  color: #fff; display: grid; place-items: center;
+  box-shadow: 0 6px 18px -6px color-mix(in srgb, var(--p) 75%, transparent);
+}
+.brand small { font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 99px; background: color-mix(in srgb, var(--p) 14%, transparent); color: var(--p); letter-spacing: 0; }
+.nav nav { display: flex; align-items: center; gap: 6px; margin-left: 16px; }
+.nav nav a { padding: 6px 12px; border-radius: 99px; font-size: 14px; font-weight: 500; color: var(--muted); transition: .18s; }
+.nav nav a:hover { color: var(--ink); background: rgb(var(--edge) / .06); }
+.nav-r { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+.dots { display: flex; align-items: center; gap: 6px; padding: 5px 9px; border-radius: 99px; background: rgb(var(--card) / .75); box-shadow: inset 0 0 0 1px rgb(var(--edge) / .09); }
+.dots button { width: 13px; height: 13px; border-radius: 50%; border: 0; transition: transform .18s, box-shadow .18s; }
+.dots button:hover { transform: scale(1.22); }
+.dots button[aria-pressed="true"] { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--p); }
+.chip-btn {
+  height: 34px; padding: 0 11px; border-radius: 99px; border: 1px solid rgb(var(--edge) / .11);
+  background: rgb(var(--card) / .7); display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  font-size: 13px; font-weight: 600; color: var(--muted); transition: .18s;
+}
+.chip-btn:hover { color: var(--ink); border-color: color-mix(in srgb, var(--p) 50%, transparent); }
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  height: 36px; padding: 0 16px; border-radius: 99px; border: 1px solid transparent;
+  font-size: 13.5px; font-weight: 640; transition: transform .18s, box-shadow .18s, background .18s; white-space: nowrap;
+}
+.btn.primary {
+  background: linear-gradient(135deg, var(--g1), var(--p)); color: #fff;
+  box-shadow: 0 10px 24px -10px color-mix(in srgb, var(--p) 80%, transparent);
+}
+.btn.primary:hover { transform: translateY(-1px); filter: brightness(1.06); }
+.btn.ghost {
+  background: rgb(var(--card) / .75); color: var(--ink);
+  border-color: rgb(var(--edge) / .12);
+}
+.btn.ghost:hover { border-color: color-mix(in srgb, var(--p) 55%, transparent); transform: translateY(-1px); }
+.btn.big { height: 48px; padding: 0 24px; font-size: 15px; }
+
+/* ==================== Hero ==================== */
+.hero { position: relative; padding: clamp(58px, 8vw, 104px) 0 clamp(46px, 6vw, 76px); text-align: center; overflow: hidden; }
+.air {
+  position: absolute; inset: -140px -20% auto; height: 560px; pointer-events: none; z-index: 0;
+  background:
+    radial-gradient(52% 60% at 32% 32%, color-mix(in srgb, var(--g1) 24%, transparent), transparent 72%),
+    radial-gradient(48% 58% at 68% 28%, color-mix(in srgb, var(--g2) 22%, transparent), transparent 72%);
+  filter: blur(22px);
+}
+.hero .wrap { position: relative; z-index: 1; }
+.eyebrow {
+  display: inline-flex; align-items: center; gap: 8px; padding: 6px 14px; border-radius: 99px;
+  background: rgb(var(--card) / .78); border: 1px solid rgb(var(--edge) / .1);
+  font-size: 13px; font-weight: 600; color: var(--muted); margin-bottom: 24px;
+  box-shadow: 0 10px 30px -18px rgb(var(--shade) / .45);
+}
+.eyebrow i { width: 8px; height: 8px; border-radius: 50%; background: var(--ac); box-shadow: 0 0 10px var(--ac); }
+.hero h1 {
+  font-size: clamp(40px, 6.4vw, 76px); line-height: 1.07; letter-spacing: -.042em; font-weight: 820;
+  margin-bottom: 22px;
+}
+.k-grad {
+  background: linear-gradient(120deg, var(--g1), var(--g2));
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+.lede {
+  max-width: 700px; margin: 0 auto; font-size: clamp(16px, 1.8vw, 19.5px);
+  line-height: 1.65; color: var(--muted);
+}
+.cta { display: flex; align-items: center; justify-content: center; gap: 12px; flex-wrap: wrap; margin-top: 32px; }
+.fine { margin-top: 18px; font-size: 13px; color: var(--muted); }
+.manifesto {
+  max-width: 820px; margin: 28px auto 0; padding: 18px 22px; border-radius: 20px; text-align: left;
+  background: linear-gradient(135deg, color-mix(in srgb, var(--p) 11%, rgb(var(--card) / .9)), rgb(var(--card) / .84));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--p) 30%, rgb(var(--edge) / .08)), 0 18px 40px -30px color-mix(in srgb, var(--p) 55%, rgb(var(--shade) / .35));
+}
+.manifesto .mf-head {
+  display: inline-flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 760;
+  color: var(--p); letter-spacing: .2px; margin-bottom: 6px;
+}
+.manifesto .mf-head i { width: 7px; height: 7px; border-radius: 50%; background: var(--ac); box-shadow: 0 0 8px var(--ac); }
+.manifesto p { font-size: 14px; line-height: 1.72; color: var(--ink); opacity: .92; }
+
+/* 4 KPI cards */
+.stats {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px;
+  margin-top: clamp(42px, 6vw, 66px); text-align: left;
+}
+.stat {
+  padding: 20px 22px; border-radius: 22px;
+  background: rgb(var(--card) / .78);
+  box-shadow: inset 0 0 0 1px rgb(var(--edge) / .08), 0 18px 40px -28px color-mix(in srgb, var(--p) 55%, rgb(var(--shade) / .4));
+  transition: transform .22s;
+}
+.stat:hover { transform: translateY(-3px); }
+.stat b { display: block; font-size: clamp(28px, 3.2vw, 38px); line-height: 1.05; letter-spacing: -.04em; font-weight: 800; color: var(--ink); }
+.stat b small { font-size: .46em; font-weight: 700; margin-left: 3px; color: var(--p); }
+.stat span { display: block; margin-top: 6px; font-size: 13.5px; color: var(--muted); }
+
+/* ==================== 通用分带 ==================== */
+.band { padding: clamp(56px, 7vw, 96px) 0; position: relative; }
+.band.alt { background: color-mix(in srgb, var(--bg2) 65%, transparent); border-top: 1px solid rgb(var(--edge) / .05); border-bottom: 1px solid rgb(var(--edge) / .05); }
+.sec-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 18px; flex-wrap: wrap; margin-bottom: 32px; }
+.sec-head h2 { font-size: clamp(28px, 3.8vw, 44px); line-height: 1.12; letter-spacing: -.035em; font-weight: 800; }
+.sec-head p { max-width: 540px; font-size: 15.5px; color: var(--muted); margin-top: 10px; }
+
+/* Segmented pills */
+.seg {
+  display: inline-flex; flex-wrap: wrap; gap: 4px; padding: 5px; border-radius: 99px;
+  background: rgb(var(--card) / .72); box-shadow: inset 0 0 0 1px rgb(var(--edge) / .09);
+}
+.seg button {
+  border: 0; background: transparent; padding: 8px 16px; border-radius: 99px;
+  font-size: 13.5px; font-weight: 600; color: var(--muted); transition: .18s;
+}
+.seg button[aria-pressed="true"] {
+  background: linear-gradient(135deg, var(--g1), var(--p)); color: #fff;
+  box-shadow: 0 6px 16px -6px color-mix(in srgb, var(--p) 75%, transparent);
+}
+
+/* ==================== 交互式手绘界面预览窗口 ==================== */
+.stage {
+  border-radius: 26px; overflow: hidden;
+  background: #0D121E; color: #EDF2FA;
+  border: 1px solid rgb(var(--edge) / .13);
+  box-shadow: 0 36px 80px -30px color-mix(in srgb, var(--p) 40%, rgba(0,0,0,.7));
+}
+.win-bar {
+  display: flex; align-items: center; gap: 8px; padding: 12px 18px;
+  background: #121827; border-bottom: 1px solid rgba(148,163,184,.12);
+}
+.win-dot { width: 11px; height: 11px; border-radius: 50%; }
+.win-url {
+  margin-left: 12px; padding: 4px 14px; border-radius: 99px;
+  background: rgba(148,163,184,.1); color: #94A3B8; font: 12px var(--mono);
+}
+.win-tag { margin-left: auto; font-size: 11.5px; color: #34D399; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; }
+.win-tag::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: #34D399; box-shadow: 0 0 8px #34D399; }
+.win-body { padding: 22px; min-height: 410px; }
+.mock-pane { display: none; animation: fadeUp .25s ease; }
+.mock-pane.on { display: block; }
+@keyframes fadeUp { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+
+/* Mock: Dashboard */
+.m-grid2 { display: grid; grid-template-columns: 1fr 1.15fr; gap: 14px; }
+.m-card { background: #141B2B; border: 1px solid rgba(148,163,184,.12); border-radius: 16px; padding: 16px 18px; }
+.m-ring-row { display: flex; align-items: center; gap: 20px; }
+.m-ring { width: 92px; height: 92px; position: relative; display: grid; place-items: center; flex-shrink: 0; }
+.m-ring svg { width: 92px; height: 92px; transform: rotate(-90deg); }
+.m-ring .in { position: absolute; text-align: center; }
+.m-ring .in b { display: block; font-size: 20px; line-height: 1; }
+.m-ring .in span { font-size: 9.5px; color: #7E8FA9; letter-spacing: .8px; }
+.m-kv { flex: 1; display: grid; gap: 9px; font-size: 12.5px; }
+.m-kv div { display: flex; justify-content: space-between; align-items: center; }
+.m-kv em { font-style: normal; color: #94A3B8; }
+.m-kv strong { font-family: var(--mono); color: #F1F5F9; }
+.m-chart { margin-top: 14px; background: #141B2B; border: 1px solid rgba(148,163,184,.12); border-radius: 16px; padding: 16px 18px; }
+.m-chart-h { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; font-size: 13px; font-weight: 600; }
+
+/* Mock: Emby 16:9 Poster Wall */
+.m-wall { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+.m-lib { background: #141B2B; border: 1px solid rgba(148,163,184,.13); border-radius: 14px; overflow: hidden; }
+.m-poster {
+  aspect-ratio: 16/9; position: relative; padding: 10px 12px; display: flex; flex-direction: column; justify-content: space-between;
+}
+.m-poster .top { display: flex; justify-content: space-between; align-items: center; }
+.m-pill { font-size: 10.5px; font-weight: 700; padding: 2px 8px; border-radius: 99px; background: rgba(15,23,42,.72); color: #fff; border: 1px solid rgba(255,255,255,.18); }
+.m-pill.p115 { background: rgba(37,99,235,.82); }
+.m-pill.ok { background: rgba(16,185,129,.84); }
+.m-poster .ttl { font-size: 20px; font-weight: 800; color: #fff; text-shadow: 0 2px 10px rgba(0,0,0,.6); }
+.m-lib-b { padding: 10px 12px 12px; font-size: 12px; color: #94A3B8; }
+.m-lib-b .r1 { display: flex; justify-content: space-between; color: #E2E8F0; font-weight: 600; margin-bottom: 5px; }
+.m-bar { height: 4px; border-radius: 99px; background: rgba(148,163,184,.2); overflow: hidden; margin-top: 6px; }
+.m-bar i { display: block; height: 100%; background: linear-gradient(90deg, #3B82F6, #10B981); }
+
+/* Mock: Users & Vault */
+.m-tbl { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.m-tbl th { text-align: left; color: #7E8FA9; font-weight: 600; padding: 9px 10px; border-bottom: 1px solid rgba(148,163,184,.12); }
+.m-tbl td { padding: 11px 10px; border-bottom: 1px solid rgba(148,163,184,.08); }
+.m-av { width: 30px; height: 30px; border-radius: 50%; display: inline-grid; place-items: center; font-weight: 700; color: #fff; margin-right: 9px; vertical-align: middle; font-size: 12px; }
+.m-b { display: inline-block; padding: 2px 8px; border-radius: 99px; font-size: 11px; font-weight: 600; }
+.m-b.cy { background: rgba(6,182,212,.16); color: #22D3EE; }
+.m-b.vi { background: rgba(139,92,246,.18); color: #C084FC; }
+.m-b.gr { background: rgba(16,185,129,.16); color: #34D399; }
+
+/* Mock: 302 Funnel */
+.m-flow { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; align-items: stretch; }
+.m-node {
+  background: #141B2B; border: 1px solid rgba(148,163,184,.15); border-radius: 16px;
+  padding: 16px; display: flex; flex-direction: column; gap: 8px; position: relative;
+}
+.m-node.hi { border-color: color-mix(in srgb, var(--p) 65%, transparent); background: linear-gradient(180deg, color-mix(in srgb, var(--p) 14%, #141B2B), #141B2B); }
+.m-node .step { font: 700 11px var(--mono); color: var(--p2); letter-spacing: .6px; }
+.m-node b { font-size: 15px; color: #F8FAFC; }
+.m-node p { font-size: 12.5px; color: #94A3B8; line-height: 1.5; }
+.m-node .ms { margin-top: auto; font: 700 12px var(--mono); color: #34D399; padding-top: 8px; border-top: 1px solid rgba(148,163,184,.1); }
+
+/* ==================== Bento 核心特性 ==================== */
+.bento { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 15px; }
+.b-card {
+  grid-column: span 2; display: flex; flex-direction: column; gap: 10px;
+  padding: 26px 26px 28px; border-radius: 24px;
+  background: rgb(var(--card) / .82);
+  box-shadow: inset 0 0 0 1px rgb(var(--edge) / .08), 0 16px 36px -28px color-mix(in srgb, var(--p) 45%, rgb(var(--shade) / .35));
+  transition: transform .22s, box-shadow .22s;
+}
+.b-card:hover {
+  transform: translateY(-3px);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--p) 45%, transparent), 0 24px 44px -26px color-mix(in srgb, var(--p) 65%, transparent);
+}
+.b-card.wide { grid-column: span 3; }
+.b-card.spot {
+  grid-column: span 6;
+  background: linear-gradient(135deg, color-mix(in srgb, var(--p) 10%, rgb(var(--card) / .92)), rgb(var(--card) / .84));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--p) 34%, rgb(var(--edge) / .08)), 0 24px 48px -32px color-mix(in srgb, var(--p) 55%, rgb(var(--shade) / .35));
+}
+.spot-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.spot-tag {
+  display: inline-flex; align-items: center; gap: 6px; padding: 4px 11px; border-radius: 99px;
+  font: 700 11.5px var(--mono); letter-spacing: .3px; color: var(--p);
+  background: color-mix(in srgb, var(--p) 13%, transparent);
+  border: 1px solid color-mix(in srgb, var(--p) 28%, transparent);
+}
+.spot-badge {
+  font: 700 12.5px var(--mono); padding: 5px 12px; border-radius: 99px;
+  background: color-mix(in srgb, var(--ac) 14%, transparent); color: var(--ac);
+  border: 1px solid color-mix(in srgb, var(--ac) 32%, transparent);
+}
+.spot-pipe { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 8px; }
+.sp-step {
+  padding: 14px 16px; border-radius: 16px;
+  background: rgb(var(--bg) / .58); box-shadow: inset 0 0 0 1px rgb(var(--edge) / .08);
+  display: flex; flex-direction: column; gap: 5px;
+}
+.sp-step .sn { font: 700 11px var(--mono); color: var(--p); letter-spacing: .5px; }
+.sp-step b { font-size: 14px; font-weight: 720; color: var(--ink); }
+.sp-step span { font-size: 12.8px; color: var(--muted); line-height: 1.55; }
+.b-ic {
+  width: 42px; height: 42px; border-radius: 13px; display: grid; place-items: center;
+  background: color-mix(in srgb, var(--p) 13%, transparent); color: var(--p);
+  margin-bottom: 4px;
+}
+.b-card h3 { font-size: 18.5px; font-weight: 740; letter-spacing: -.02em; }
+.b-card p { font-size: 14.5px; color: var(--muted); line-height: 1.62; }
+
+/* ==================== 性能与架构对比 ==================== */
+.duo { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.panel {
+  padding: 28px 30px; border-radius: 26px; background: rgb(var(--card) / .84);
+  box-shadow: inset 0 0 0 1px rgb(var(--edge) / .08), 0 22px 48px -32px color-mix(in srgb, var(--p) 50%, rgb(var(--shade) / .35));
+}
+.panel .big-n { display: flex; align-items: baseline; gap: 10px; margin-bottom: 22px; }
+.panel .big-n b { font-size: clamp(38px, 4.5vw, 54px); line-height: 1; letter-spacing: -.045em; font-weight: 820; }
+.panel .big-n b small { font-size: .44em; font-weight: 700; color: var(--p); margin-left: 4px; }
+.panel .big-n span { font-size: 15px; color: var(--muted); }
+.bars { display: grid; gap: 12px; }
+.bar-row { display: grid; grid-template-columns: 124px 1fr 94px; gap: 12px; align-items: center; font-size: 13.5px; }
+.bar-row .nm { font-weight: 600; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bar-row.me .nm { color: var(--ink); font-weight: 750; }
+.bar-track { height: 10px; border-radius: 99px; background: rgb(var(--edge) / .08); overflow: hidden; }
+.bar-fill { height: 100%; border-radius: 99px; background: rgb(var(--edge) / .24); transition: width 1s cubic-bezier(.2,.8,.2,1); }
+.bar-row.me .bar-fill { background: linear-gradient(90deg, var(--g1), var(--g2)); }
+.bar-val { text-align: right; font: 600 12.5px var(--mono); color: var(--muted); }
+.bar-row.me .bar-val { color: var(--p); font-weight: 750; }
+
+details.cmp {
+  margin-top: 18px; border-radius: 20px; background: rgb(var(--card) / .78);
+  box-shadow: inset 0 0 0 1px rgb(var(--edge) / .08); overflow: hidden;
+}
+details.cmp summary {
+  padding: 15px 22px; font-weight: 650; font-size: 14.5px; cursor: pointer; list-style: none;
+  display: flex; align-items: center; justify-content: space-between;
+}
+details.cmp summary::-webkit-details-marker { display: none; }
+details.cmp summary::after { content: "展开对比 ▾"; font-size: 13px; color: var(--p); }
+details.cmp[open] summary::after { content: "收起 ▴"; }
+.cmp-wrap { overflow-x: auto; padding: 0 22px 20px; }
+.cmp-tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+.cmp-tbl th { text-align: left; padding: 10px 12px; color: var(--muted); border-bottom: 1px solid rgb(var(--edge) / .1); }
+.cmp-tbl td { padding: 11px 12px; border-bottom: 1px solid rgb(var(--edge) / .06); }
+.cmp-tbl tr:last-child td { border-bottom: 0; }
+.cmp-tbl td.me { font-weight: 700; color: var(--p); }
+
+/* ==================== Docker 一键部署 ==================== */
+.steps3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-bottom: 22px; }
+.st-card {
+  padding: 22px 24px; border-radius: 22px; background: rgb(var(--card) / .82);
+  box-shadow: inset 0 0 0 1px rgb(var(--edge) / .08);
+}
+.st-num { font: 800 12px var(--mono); color: var(--p); letter-spacing: .8px; margin-bottom: 6px; }
+.st-card h3 { font-size: 17px; font-weight: 720; margin-bottom: 6px; }
+.st-card p { font-size: 14px; color: var(--muted); line-height: 1.55; }
+
+.code-box {
+  border-radius: 22px; overflow: hidden; background: #0C111C; color: #E2E8F0;
+  border: 1px solid rgb(var(--edge) / .12);
+  box-shadow: 0 26px 60px -30px rgba(0,0,0,.55);
+}
+.code-head {
+  display: flex; align-items: center; gap: 6px; padding: 10px 14px;
+  background: #121928; border-bottom: 1px solid rgba(148,163,184,.12);
+}
+.code-head button.ctab {
+  border: 0; background: transparent; color: #94A3B8; padding: 6px 12px; border-radius: 9px;
+  font-size: 13px; font-weight: 600; transition: .15s;
+}
+.code-head button.ctab.on { background: rgba(79,148,255,.18); color: #93C5FD; }
+.copy-btn {
+  margin-left: auto; border: 1px solid rgba(148,163,184,.22); background: rgba(255,255,255,.05);
+  color: #E2E8F0; padding: 5px 13px; border-radius: 9px; font-size: 12.5px; font-weight: 600;
+  display: inline-flex; align-items: center; gap: 6px; transition: .15s;
+}
+.copy-btn:hover { background: var(--p); border-color: var(--p); color: #fff; }
+.code-box pre {
+  padding: 20px 22px; overflow-x: auto; font-size: 13px; line-height: 1.7;
+  color: #CBD5E1; display: none;
+}
+.code-box pre.on { display: block; }
+.code-box .cm { color: #64748B; }
+.code-box .kw { color: #60A5FA; }
+.code-box .str { color: #34D399; }
+
+.sec-note {
+  margin-top: 16px; padding: 14px 18px; border-radius: 16px;
+  background: color-mix(in srgb, var(--ac) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ac) 28%, transparent);
+  font-size: 13.5px; color: var(--ink); display: flex; align-items: center; gap: 10px;
+}
+
+/* ==================== 文档与页脚 ==================== */
+.docs-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+.doc-c {
+  padding: 22px; border-radius: 20px; background: rgb(var(--card) / .82);
+  box-shadow: inset 0 0 0 1px rgb(var(--edge) / .08); display: flex; flex-direction: column; gap: 6px;
+  transition: transform .2s, box-shadow .2s;
+}
+.doc-c:hover { transform: translateY(-2px); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--p) 50%, transparent); }
+.doc-c b { font-size: 16px; font-weight: 720; }
+.doc-c span { font-size: 13.5px; color: var(--muted); flex: 1; }
+.doc-c em { font-style: normal; font-size: 13px; font-weight: 650; color: var(--p); margin-top: 6px; }
+
+.ack-card {
+  margin-top: 18px; padding: 24px 26px; border-radius: 22px;
+  background: linear-gradient(135deg, color-mix(in srgb, var(--p) 9%, rgb(var(--card) / .9)), rgb(var(--card) / .84));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--p) 28%, rgb(var(--edge) / .08)), 0 18px 40px -30px color-mix(in srgb, var(--p) 55%, rgb(var(--shade) / .3));
+  display: flex; align-items: center; justify-content: space-between; gap: 20px; flex-wrap: wrap;
+}
+.ack-l { display: flex; align-items: flex-start; gap: 14px; flex: 1; min-width: 260px; }
+.ack-ic {
+  width: 42px; height: 42px; border-radius: 13px; flex-shrink: 0; display: grid; place-items: center;
+  background: color-mix(in srgb, var(--p) 14%, transparent); color: var(--p);
+}
+.ack-body b { display: block; font-size: 16px; font-weight: 740; color: var(--ink); margin-bottom: 4px; }
+.ack-body p { font-size: 13.8px; color: var(--muted); line-height: 1.65; }
+.ack-link {
+  display: inline-flex; align-items: center; gap: 7px; padding: 10px 16px; border-radius: 12px;
+  font-size: 13.5px; font-weight: 650; color: var(--p); flex-shrink: 0;
+  background: color-mix(in srgb, var(--p) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--p) 32%, transparent);
+  transition: transform .15s, background .15s;
+}
+.ack-link:hover { transform: translateY(-1px); background: color-mix(in srgb, var(--p) 18%, transparent); }
+
+footer {
+  padding: 46px 0 56px; text-align: center; color: var(--muted); font-size: 13.5px;
+  border-top: 1px solid rgb(var(--edge) / .07);
+}
+footer .f-brand { display: inline-flex; align-items: center; gap: 9px; font-weight: 800; font-size: 17px; color: var(--ink); margin-bottom: 8px; }
+footer nav { display: flex; justify-content: center; gap: 18px; flex-wrap: wrap; margin-top: 12px; }
+footer nav a:hover { color: var(--p); }
+
+/* ==================== 响应式 ==================== */
+@media (max-width: 960px) {
+  .nav nav, .dots { display: none; }
+  .stats, .m-flow, .docs-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .m-grid2, .duo, .steps3, .spot-pipe { grid-template-columns: 1fr; }
+  .m-wall { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .b-card, .b-card.wide, .b-card.spot { grid-column: span 6; }
+}
+@media (max-width: 560px) {
+  .stats, .m-wall, .m-flow, .docs-grid { grid-template-columns: 1fr; }
+  .bar-row { grid-template-columns: 92px 1fr 78px; }
+}
+</style>
+</head>
+<body>
+
+<header class="nav">
+  <a class="brand" href="#top">
+    <span class="brand-mark">
+      <svg class="ic" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg>
+    </span>
+    <span>hub115</span>
+    <small>v0.1</small>
+  </a>
+  <nav>
+    <a href="#tour" data-i="nTour">界面预览</a>
+    <a href="#features" data-i="nFeat">核心能力</a>
+    <a href="#perf" data-i="nPerf">性能对比</a>
+    <a href="#deploy" data-i="nDeploy">Docker 部署</a>
+    <a href="#docs" data-i="nDocs">文档</a>
+  </nav>
+  <div class="nav-r">
+    <div class="dots" id="dots" role="group" aria-label="主题色"></div>
+    <button class="chip-btn" id="langBtn" type="button">EN</button>
+    <button class="chip-btn" id="schemeBtn" type="button" aria-label="切换明暗模式">
+      <svg class="ic" id="schemeIc" viewBox="0 0 24 24"></svg>
+    </button>
+    <a class="btn primary" href="#deploy" data-i="nGet">一键部署</a>
+  </div>
+</header>
+
+<main id="top">
+  <!-- ==================== HERO ==================== -->
+  <section class="hero">
+    <div class="air"></div>
+    <div class="wrap">
+      <div class="eyebrow"><i></i><span data-i="eyebrow">100% 纯 Python 标准库 · 零第三方依赖 · 彻底去 CloudDrive2</span></div>
+      <h1>
+        <span data-i="h1a">告别 CD2。</span><br>
+        <span class="k-grad" data-i="h1b">115 全栈播放中枢。</span>
+      </h1>
+      <p class="lede" data-i="lede">
+        把 115 目录树缓存同步、去路径化 SHA-1 STRM、Emby 媒体库海报墙、大小号隔离 302 负载均衡与加密自助绑定，浓缩进一个零依赖轻量容器。
+      </p>
+      <div class="cta">
+        <a class="btn primary big" href="#deploy">
+          <svg class="ic" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>
+          <span data-i="ctaDeploy">Docker 一键部署</span>
+        </a>
+        <a class="btn ghost big" href="#tour" data-i="ctaTour">交互预览面板</a>
+        <a class="btn ghost big" href="https://github.com/blu-jeans/hub115" target="_blank" rel="noopener noreferrer" data-i="ctaSrc">GitHub 源码</a>
+      </div>
+      <p class="fine" data-i="fine">Python 3.10+ · Linux / Docker (amd64 &amp; arm64) / Windows · MIT License</p>
+
+      <div class="manifesto">
+        <div class="mf-head"><i></i><span data-i="mfTitle">永远开源免费 · MIT 协议 · 欢迎所有大佬 PR 共建</span></div>
+        <p data-i="mfBody">本工具永远开源免费，无闭源组件、无商业解锁限制，任何人都可以自由定制与二次改造；非常欢迎各位大佬贡献性能优化与功能 PR，共同把项目打磨得越来越完善。AI 时代的今天，把枯燥繁杂的底层工程交给 AI，让人的创意无限激发，把时间真正留给享受影音本身。</p>
+      </div>
+
+      <div class="stats">
+        <div class="stat">
+          <b>0<small data-i="uDeps">依赖</small></b>
+          <span data-i="s1">纯 Python 标准库，内置零依赖 api115</span>
+        </div>
+        <div class="stat">
+          <b>13<small>ms</small></b>
+          <span data-i="s2">双长连接池 + PlaybackInfo 预热，秒开跟手</span>
+        </div>
+        <div class="stat">
+          <b>38<small data-i="uWan">万+</small></b>
+          <span data-i="s3">目录树缓存 + 多进程 dir_fd 极速写 STRM</span>
+        </div>
+        <div class="stat">
+          <b>0<small data-i="uPlay">播放</small></b>
+          <span data-i="s4">大号仅存冷库，播放全走小号池 / 护盾号</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== 交互式界面预览 ==================== -->
+  <section class="band alt" id="tour">
+    <div class="wrap">
+      <div class="sec-head">
+        <div>
+          <h2 data-i="tourH">极简直观，打开即用。</h2>
+          <p data-i="tourP">零前端构建、零 CDN，单容器内置可视化控制面板、Emby 媒体库海报墙与用户中心。</p>
+        </div>
+        <div class="seg" id="mockSeg">
+          <button type="button" data-m="dash" aria-pressed="true" data-i="tDash">控制台</button>
+          <button type="button" data-m="wall" aria-pressed="false" data-i="tWall">Emby 海报墙</button>
+          <button type="button" data-m="users" aria-pressed="false" data-i="tUsers">用户与加密绑定</button>
+          <button type="button" data-m="flow" aria-pressed="false" data-i="tFlow">302 调度链</button>
+        </div>
+      </div>
+
+      <div class="stage">
+        <div class="win-bar">
+          <span class="win-dot" style="background:#EF4444"></span>
+          <span class="win-dot" style="background:#F59E0B"></span>
+          <span class="win-dot" style="background:#10B981"></span>
+          <span class="win-url" id="winUrl">http://127.0.0.1:8115/#dashboard</span>
+          <span class="win-tag" data-i="winStatus">反代 :8097 运行中</span>
+        </div>
+        <div class="win-body">
+          <!-- 1. 控制台 -->
+          <div class="mock-pane on" data-pane="dash">
+            <div class="m-grid2">
+              <div class="m-card">
+                <div class="m-ring-row">
+                  <div class="m-ring">
+                    <svg viewBox="0 0 92 92">
+                      <circle cx="46" cy="46" r="38" fill="none" stroke="rgba(148,163,184,.16)" stroke-width="8"/>
+                      <circle cx="46" cy="46" r="38" fill="none" stroke="#10B981" stroke-width="8" stroke-linecap="round" stroke-dasharray="238.8" stroke-dashoffset="224"/>
+                    </svg>
+                    <div class="in"><b>6%</b><span>SOURCE</span></div>
+                  </div>
+                  <div class="m-kv">
+                    <div><em>⚡ TRANSFER 秒传</em><strong>18 SUC · 0 FAIL · 100%</strong></div>
+                    <div><em>🔗 DIRECT 302 直链</em><strong>312 SUC · 0 FAIL · 100%</strong></div>
+                    <div><em>🛡 PROBE 全域探测</em><strong>294 HIT · 0 FAIL · 100%</strong></div>
+                  </div>
+                </div>
+              </div>
+              <div class="m-card">
+                <div class="m-ring-row">
+                  <div class="m-ring">
+                    <svg viewBox="0 0 92 92">
+                      <circle cx="46" cy="46" r="38" fill="none" stroke="rgba(148,163,184,.16)" stroke-width="7"/>
+                      <circle cx="46" cy="46" r="38" fill="none" stroke="#4F94FF" stroke-width="7" stroke-linecap="round" stroke-dasharray="238.8" stroke-dashoffset="210"/>
+                    </svg>
+                    <div class="in"><b>48</b><span>MB/RAM</span></div>
+                  </div>
+                  <div class="m-kv">
+                    <div><em>CPU 占用</em><strong>1.2%</strong></div>
+                    <div><em>在线播放流 / 30m 缓存</em><strong>3 路 · 42 条</strong></div>
+                    <div><em>索引视频 / 小号池</em><strong>384,892 · 3/3 在线</strong></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="m-chart">
+              <div class="m-chart-h">
+                <span>活跃时间线 · 24h / 7d / 30d</span>
+                <span style="font-size:12px;color:#34D399">● 直链次数 &nbsp; <span style="color:#60A5FA">● 内存占用</span></span>
+              </div>
+              <svg viewBox="0 0 820 155" style="width:100%;height:155px;display:block">
+                <defs>
+                  <linearGradient id="mg" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="#10B981" stop-opacity=".35"/>
+                    <stop offset="100%" stop-color="#10B981" stop-opacity="0"/>
+                  </linearGradient>
+                </defs>
+                <g stroke="rgba(148,163,184,.1)" stroke-dasharray="3 4">
+                  <line x1="0" y1="25" x2="820" y2="25"/><line x1="0" y1="68" x2="820" y2="68"/><line x1="0" y1="112" x2="820" y2="112"/>
+                </g>
+                <path d="M0,128 C70,124 110,96 165,78 C220,60 270,114 335,102 C400,90 450,36 515,28 C580,20 630,86 695,72 C755,58 785,42 820,38 L820,145 L0,145 Z" fill="url(#mg)"/>
+                <path d="M0,128 C70,124 110,96 165,78 C220,60 270,114 335,102 C400,90 450,36 515,28 C580,20 630,86 695,72 C755,58 785,42 820,38" fill="none" stroke="#10B981" stroke-width="2.6"/>
+                <path d="M0,104 L820,100" fill="none" stroke="#60A5FA" stroke-width="1.8" stroke-dasharray="5 5"/>
+              </svg>
+            </div>
+          </div>
+
+          <!-- 2. Emby 16:9 媒体库海报墙 -->
+          <div class="mock-pane" data-pane="wall">
+            <div class="m-wall">
+              <div class="m-lib">
+                <div class="m-poster" style="background:linear-gradient(135deg,#1E293B,#1D4ED8 70%,#0EA5E9)">
+                  <div class="top"><span class="m-pill p115">115 · 3 目录</span><span class="m-pill ok">SHA-1 100%</span></div>
+                  <div class="ttl">电影</div>
+                </div>
+                <div class="m-lib-b"><div class="r1"><span>56,463 视频</span><span>影片</span></div><div>缓存加速 · 局部强刷 · 保留 mtime</div><div class="m-bar"><i style="width:100%"></i></div></div>
+              </div>
+              <div class="m-lib">
+                <div class="m-poster" style="background:linear-gradient(135deg,#1E1B4B,#7C3AED 68%,#EC4899)">
+                  <div class="top"><span class="m-pill p115">115 · 4 目录</span><span class="m-pill ok">SHA-1 100%</span></div>
+                  <div class="ttl">海外剧</div>
+                </div>
+                <div class="m-lib-b"><div class="r1"><span>94,745 视频</span><span>电视节目</span></div><div>自动对齐 Emby 多文件夹路径</div><div class="m-bar"><i style="width:100%"></i></div></div>
+              </div>
+              <div class="m-lib">
+                <div class="m-poster" style="background:linear-gradient(135deg,#064E3B,#0D9488 70%,#10B981)">
+                  <div class="top"><span class="m-pill p115">⚡ 115 · 热区</span><span class="m-pill ok">SHA-1 100%</span></div>
+                  <div class="ttl">热门剧</div>
+                </div>
+                <div class="m-lib-b"><div class="r1"><span>312 视频</span><span>定时 30m 增量</span></div><div>新剧 1 秒拉树 · 精准通知 Emby</div><div class="m-bar"><i style="width:100%"></i></div></div>
+              </div>
+              <div class="m-lib">
+                <div class="m-poster" style="background:linear-gradient(135deg,#3B0764,#6D28D9 65%,#38BDF8)">
+                  <div class="top"><span class="m-pill p115">115 · 1 目录</span><span class="m-pill ok">SHA-1 100%</span></div>
+                  <div class="ttl">动漫</div>
+                </div>
+                <div class="m-lib-b"><div class="r1"><span>51,946 视频</span><span>电视节目</span></div><div>16 线程并行落盘 · 外挂字幕解耦</div><div class="m-bar"><i style="width:100%"></i></div></div>
+              </div>
+              <div class="m-lib">
+                <div class="m-poster" style="background:linear-gradient(135deg,#312E81,#2563EB 65%,#06B6D4)">
+                  <div class="top"><span class="m-pill p115">115 · 3 目录</span><span class="m-pill ok">SHA-1 100%</span></div>
+                  <div class="ttl">华语剧</div>
+                </div>
+                <div class="m-lib-b"><div class="r1"><span>153,496 视频</span><span>电视节目</span></div><div>洗版单库强刷 · 同步更新缓存</div><div class="m-bar"><i style="width:100%"></i></div></div>
+              </div>
+              <div class="m-lib" style="opacity:.86">
+                <div class="m-poster" style="background:linear-gradient(135deg,#1E293B,#334155 70%,#475569)">
+                  <div class="top"><span class="m-pill">本地直通</span><span class="m-pill">0 开销</span></div>
+                  <div class="ttl">本地收藏</div>
+                </div>
+                <div class="m-lib-b"><div class="r1"><span>本地硬盘库</span><span>直通播放</span></div><div>反代自动识别本地盘 · 原样回源</div><div class="m-bar"><i style="width:0%"></i></div></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 3. 用户管理与加密自备 -->
+          <div class="mock-pane" data-pane="users">
+            <table class="m-tbl">
+              <thead><tr><th>Emby 用户</th><th>播放线路</th><th>115 状态</th><th>安全密封</th><th>客户端与最近播放</th></tr></thead>
+              <tbody>
+                <tr>
+                  <td><span class="m-av" style="background:#3B82F6">A</span><b>admin</b></td>
+                  <td><span class="m-b cy">池化 pool</span></td>
+                  <td><span class="m-b gr">小号池 · 正常</span></td>
+                  <td style="color:#94A3B8">ChaCha20-Poly1305</td>
+                  <td style="color:#CBD5E1">小幻影视 · 13ms 直链缓存</td>
+                </tr>
+                <tr>
+                  <td><span class="m-av" style="background:#8B5CF6">L</span><b>alice</b></td>
+                  <td><span class="m-b vi">自备 own</span></td>
+                  <td><span class="m-b gr">****8821 · 正常</span></td>
+                  <td style="color:#34D399">🔒 用户密钥密封（管理员不可见）</td>
+                  <td style="color:#CBD5E1">SenPlayer · 全域 SHA-1 命中</td>
+                </tr>
+                <tr>
+                  <td><span class="m-av" style="background:#10B981">B</span><b>bob</b></td>
+                  <td><span class="m-b cy">池化 pool</span></td>
+                  <td><span class="m-b gr">小号池 · 正常</span></td>
+                  <td style="color:#94A3B8">模板用户一键开号</td>
+                  <td style="color:#CBD5E1">Infuse · 秒传(O2T) 302</td>
+                </tr>
+                <tr>
+                  <td><span class="m-av" style="background:#F59E0B">K</span><b>kiki</b></td>
+                  <td><span class="m-b vi">指定 assigned</span></td>
+                  <td><span class="m-b gr">worker-02 · 正常</span></td>
+                  <td style="color:#94A3B8">单日秒传上限 200 次</td>
+                  <td style="color:#CBD5E1">VidHub · 15ms 直链缓存</td>
+                </tr>
+              </tbody>
+            </table>
+            <div style="margin-top:16px;padding:13px 16px;border-radius:12px;background:rgba(139,92,246,.12);border:1px solid rgba(139,92,246,.3);font-size:12.5px;color:#DDD6FE">
+              🔐 <b>/hub/invite/&lt;token&gt; 自助绑定</b>：朋友打开一次性邀请链接，使用已有 Emby 账号登录并扫码绑定自己的 115，Cookie 经 HKDF + ChaCha20-Poly1305 用户密码加密封装，服务端数据库与管理面板全程零明文。
+            </div>
+          </div>
+
+          <!-- 4. 302 调度链 -->
+          <div class="mock-pane" data-pane="flow">
+            <div class="m-flow">
+              <div class="m-node">
+                <span class="step">STEP 01 · INTERCEPT</span>
+                <b>Emby 反代 (:8097)</b>
+                <p>精准改写 PlaybackInfo，拦截 Infuse / SenPlayer / VidHub / 小幻影视流请求；本地盘零开销直通。</p>
+                <div class="ms">全端兼容 · 0 转码</div>
+              </div>
+              <div class="m-node hi">
+                <span class="step">STEP 02 · L1 / L2</span>
+                <b>命中副本 / 全域探针</b>
+                <p>先查小号本地索引（HIT），未中则按 SHA-1 全域瞬查小号网盘已有文件（PROBE），免秒传直接出链。</p>
+                <div class="ms">13 ms ~ 80 ms</div>
+              </div>
+              <div class="m-node">
+                <span class="step">STEP 03 · L3 RAPID</span>
+                <b>纯 115 4.0 秒传</b>
+                <p>小号未命中时，零依赖 AES+ECDH+LZ4 4.0 秒传至最闲小号；可选先落中转护盾号，大号 0 异地直连。</p>
+                <div class="ms">大号彻底冷库隔离</div>
+              </div>
+              <div class="m-node hi">
+                <span class="step">STEP 04 · 302 CDN</span>
+                <b>按 UA 缓存直链</b>
+                <p>按播放器真实 User-Agent 签发并滑动缓存 30 分钟 CDN 直链，拖动进度条秒开，停止播放即时释放并发槽。</p>
+                <div class="ms">HTTP 302 → 115 CDN</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== 核心能力 Bento ==================== -->
+  <section class="band" id="features">
+    <div class="wrap">
+      <div class="sec-head">
+        <div>
+          <h2 data-i="featH">只做必要的事，但做到极致。</h2>
+          <p data-i="featP">每一层都围绕「大号安全、零惊扰、低内存、傻瓜式运维」重新设计。</p>
+        </div>
+      </div>
+      <div class="bento">
+        <article class="b-card wide">
+          <div class="b-ic"><svg class="ic" viewBox="0 0 24 24"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg></div>
+          <h3 data-i="f1t">100% 纯标准库 · 彻底告别 CD2</h3>
+          <p data-i="f1p">内置纯标准库 <code>api115</code> 底层引擎，OpenAPI 优先 + 批量通道混合调度，账号级进程锁与全局 ≤ 3.0 次/秒硬限速，零第三方 pip 依赖，轻量稳定。</p>
+        </article>
+        <article class="b-card wide">
+          <div class="b-ic"><svg class="ic" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></svg></div>
+          <h3 data-i="f2t">大号冷库隔离 · 秒开起播与护盾中转</h3>
+          <p data-i="f2p">大号 0 播放流量；播放端具备 115/Emby 双 Keep-Alive 连接池、PlaybackInfo 黄金窗口异步预热、副本优先小号池调度、无锁两段 4.0 秒传与 0 同步写库热路径，支持中转护盾号彻底隔离主账号。</p>
+        </article>
+        <article class="b-card">
+          <div class="b-ic"><svg class="ic" viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></div>
+          <h3 data-i="f3t">目录树缓存 · 极速写 STRM</h3>
+          <p data-i="f3p">拉取过的目录树自动压缩缓存，局部刷新实时同步入缓存；8 线程并行扫盘 + POSIX <code>dir_fd</code> 多进程写盘，SQLite 差量写入，0 变更秒过且外挂字幕独立解耦。</p>
+        </article>
+        <article class="b-card">
+          <div class="b-ic"><svg class="ic" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg></div>
+          <h3 data-i="f4t">无 `?` SHA-1 STRM · 零惊扰</h3>
+          <p data-i="f4p">统一输出 <code>/d/{pickcode}/{sha1}/{filename}</code>，不含目录路径与 Cookie；旧 CD2 STRM 原地升级自动保留原 <code>mtime</code>，Emby 零全库重扫。</p>
+        </article>
+        <article class="b-card">
+          <div class="b-ic"><svg class="ic" viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></div>
+          <h3 data-i="f5t">用户密钥加密 · 零明文留存</h3>
+          <p data-i="f5p">纯标准库实现 ChaCha20-Poly1305 AEAD 与 HKDF-SHA256，用户自助接入的 115 Cookie 由其个人密钥密封，管理员侧也无法查看明文。</p>
+        </article>
+        <article class="b-card spot">
+          <div class="spot-head">
+            <span class="spot-tag" data-i="f6tag">INNOVATION · 独创 MediaInfo 秒扫黑科技</span>
+            <span class="spot-badge" data-i="f6badge">35s 超时 → 1.5s 精准秒扫</span>
+          </div>
+          <h3 data-i="f6t">无索引分片 fMP4 · 内存补全极速探测通道</h3>
+          <p data-i="f6p">国内流媒体 4K WEB-DL <code>.mp4</code> 大量采用无 <code>mehd/mfra</code> 总时长索引的分片 fMP4（含 200~600 个链式分片），无论传统 CD2 还是常规 302 网关，<code>ffprobe</code> 跨网跳数百次必然撞死 Emby 35 秒超时。hub115 独创零修改内存补全通道，仅作用于 <code>:8098</code> 扫库请求，不改云盘文件、不影响播放，普通 MKV/MP4 零额外开销。</p>
+          <div class="spot-pipe">
+            <div class="sp-step">
+              <span class="sn">01 · 32 KB HEAD PEEK</span>
+              <b data-i="sp1t">智能识别分片 fMP4</b>
+              <span data-i="sp1p">仅针对 ffprobe 的 MP4 请求窥探前 32 KB；常规 MP4 自动缓存并瞬间回退标准 302，MKV 等格式 0 窥探。</span>
+            </div>
+            <div class="sp-step">
+              <span class="sn">02 · REUSE TLS · TAIL 8 MB</span>
+              <b data-i="sp2t">复用长连接直读末片时长</b>
+              <span data-i="sp2p">复用同一条 115 CDN HTTPS 长连接拉取文件尾 8 MB，解析末段 <code>moof (tfdt + trun)</code>，毫秒级还原精确总时长。</span>
+            </div>
+            <div class="sp-step">
+              <span class="sn">03 · IN-MEMORY PATCH</span>
+              <b data-i="sp3t">内存注入索引秒喂 ffprobe</b>
+              <span data-i="sp3p">在内存中补全 <code>mvhd/tkhd/mdhd/mehd</code> 并中和首片 <code>sidx</code>，以非 seekable <code>200 OK</code> 约 1.5 秒输出完整精确 MediaInfo。</span>
+            </div>
+          </div>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== 实测对比 ==================== -->
+  <section class="band alt" id="perf">
+    <div class="wrap">
+      <div class="sec-head">
+        <div>
+          <h2 data-i="perfH">轻量到底，实测说话。</h2>
+          <p data-i="perfP">基于 2 PB / 38.5 万视频实库生产环境实测数据。</p>
+        </div>
+      </div>
+      <div class="duo">
+        <div class="panel">
+          <div class="big-n"><b>~45<small>MiB</small></b><span data-i="pMemSub">三服务常驻总内存</span></div>
+          <div class="bars">
+            <div class="bar-row me"><span class="nm">hub115 全栈</span><div class="bar-track"><div class="bar-fill" style="width:12%"></div></div><span class="bar-val">~45 MiB</span></div>
+            <div class="bar-row"><span class="nm">CD2 + 302 组合</span><div class="bar-track"><div class="bar-fill" style="width:68%"></div></div><span class="bar-val">~360 MiB</span></div>
+            <div class="bar-row"><span class="nm">FUSE + 多套工具</span><div class="bar-track"><div class="bar-fill" style="width:100%"></div></div><span class="bar-val">~550+ MiB</span></div>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="big-n"><b>13<small>ms</small></b><span data-i="pLatSub">302 直链缓存命中延迟</span></div>
+          <div class="bars">
+            <div class="bar-row me"><span class="nm">L1 直链缓存</span><div class="bar-track"><div class="bar-fill" style="width:8%"></div></div><span class="bar-val">13 ms</span></div>
+            <div class="bar-row me"><span class="nm">L2 全域 SHA-1 探测</span><div class="bar-track"><div class="bar-fill" style="width:24%"></div></div><span class="bar-val">~80 ms</span></div>
+            <div class="bar-row"><span class="nm">L3 4.0 秒传出链</span><div class="bar-track"><div class="bar-fill" style="width:72%"></div></div><span class="bar-val">~1.5 s</span></div>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="big-n"><b>1.5<small>s</small></b><span data-i="pMiSub">分片 fMP4 秒扫 MediaInfo</span></div>
+          <div class="bars">
+            <div class="bar-row me"><span class="nm">普通 4K MKV</span><div class="bar-track"><div class="bar-fill" style="width:8%"></div></div><span class="bar-val">1.2 s</span></div>
+            <div class="bar-row me"><span class="nm">fMP4 极速通道</span><div class="bar-track"><div class="bar-fill" style="width:10%"></div></div><span class="bar-val">1.5 s</span></div>
+            <div class="bar-row"><span class="nm">CD2 / 常规 302</span><div class="bar-track"><div class="bar-fill" style="width:100%"></div></div><span class="bar-val">35s+ 超时</span></div>
+          </div>
+        </div>
+      </div>
+
+      <details class="cmp">
+        <summary data-i="cmpSum">查看完整方案对比表（hub115 vs 传统 CD2 方案）</summary>
+        <div class="cmp-wrap">
+          <table class="cmp-tbl">
+            <thead><tr><th>对比维度</th><th>hub115</th><th>CD2 挂载 + 扫盘生成 STRM</th><th>传统纯 302 反代</th></tr></thead>
+            <tbody>
+              <tr><td>外部依赖</td><td class="me">0 第三方库（纯 Python 标准库）</td><td>闭源二进制 + FUSE + 第三方脚本</td><td>Node / Go / Python 多依赖</td></tr>
+              <tr><td>STRM 生成方式</td><td class="me">直连 115 API + 本地缓存 16 线程秒写</td><td>遍历 FUSE 挂载（易风控/耗时久）</td><td>不负责 STRM 同步</td></tr>
+              <tr><td>网盘移名 / 改 URL</td><td class="me">去路径 SHA-1 + 保 mtime，Emby 零重扫</td><td>路径失效，Emby 全量重扫</td><td>依赖上游 STRM 格式</td></tr>
+              <tr><td>大号风控隔离</td><td class="me">大号 0 播放 + 小号池 + 中转护盾 + 用户自备</td><td>播放与扫盘共用挂载账号</td><td>部分支持小号</td></tr>
+              <tr><td>用户自备 115 加密</td><td class="me">ChaCha20-Poly1305 零知识密封</td><td>不支持</td><td>多为服务端可读存储</td></tr>
+              <tr><td>Emby 媒体库可视化</td><td class="me">原生同步 16:9 媒体库海报墙 + 单库强刷</td><td>无</td><td>无</td></tr>
+              <tr><td>分片 fMP4 扫 MediaInfo</td><td class="me">内存补全总时长索引，1.5s 秒扫</td><td>跳转数百次分片，35s 易超时</td><td>302 跳转同样超时</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </details>
+    </div>
+  </section>
+
+  <!-- ==================== Docker 一键部署 ==================== -->
+  <section class="band" id="deploy">
+    <div class="wrap">
+      <div class="sec-head">
+        <div>
+          <h2 data-i="depH">一分钟 Docker 启动。</h2>
+          <p data-i="depP">单镜像集成 Web 管理面板 (:8115)、Emby 302 播放反代 (:8097) 与 MediaInfo 网关 (:8098)。</p>
+        </div>
+      </div>
+
+      <div class="steps3">
+        <div class="st-card">
+          <div class="st-num">STEP 01</div>
+          <h3 data-i="st1t">启动容器</h3>
+          <p data-i="st1p">映射 <code>./config</code> 与 STRM 目录，执行 <code>docker compose up -d</code>，首次启动自动生成默认配置与管理员密码。</p>
+        </div>
+        <div class="st-card">
+          <div class="st-num">STEP 02</div>
+          <h3 data-i="st2t">面板配置大小号</h3>
+          <p data-i="st2p">打开 <code>http://IP:8115</code>，放入大号 Cookie 同步 STRM，在「账号与缓存」扫码添加 1 个或多个播放小号。</p>
+        </div>
+        <div class="st-card">
+          <div class="st-num">STEP 03</div>
+          <h3 data-i="st3t">客户端连接 :8097</h3>
+          <p data-i="st3p">Infuse / SenPlayer / VidHub / 小幻影视 / Emby 客户端直接连接 <code>:8097</code>（或反代域名）即可畅享小号 302 秒播。</p>
+        </div>
+      </div>
+
+      <div class="code-box">
+        <div class="code-head">
+          <button class="ctab on" type="button" data-code="compose">docker-compose.yml</button>
+          <button class="ctab" type="button" data-code="run">docker run</button>
+          <button class="ctab" type="button" data-code="python">原生 Python（无 Docker）</button>
+          <button class="copy-btn" id="copyBtn" type="button">
+            <svg class="ic" style="width:14px;height:14px" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
+            <span id="copyTxt">复制</span>
+          </button>
+        </div>
+
+<pre class="on" data-codepane="compose"><span class="kw">services</span>:
+  <span class="kw">hub115</span>:
+    <span class="kw">image</span>: <span class="str">ghcr.io/blu-jeans/hub115:latest</span>
+    <span class="kw">container_name</span>: <span class="str">hub115</span>
+    <span class="kw">restart</span>: <span class="str">unless-stopped</span>
+    <span class="kw">init</span>: <span class="kw">true</span>
+    <span class="kw">network_mode</span>: <span class="str">host</span>          <span class="cm"># 与同机 Emby (:8096) 零延迟回环直连</span>
+    <span class="kw">ulimits</span>:
+      <span class="kw">nofile</span>: { <span class="kw">soft</span>: 65536, <span class="kw">hard</span>: 65536 }
+    <span class="kw">environment</span>:
+      - <span class="str">TZ=Asia/Shanghai</span>
+      - <span class="str">EMBY_URL=http://127.0.0.1:8096</span>
+    <span class="kw">volumes</span>:
+      - <span class="str">./config:/config</span>        <span class="cm"># 配置、Cookie、密钥、SQLite 与目录树缓存</span>
+      - <span class="str">/mnt/strm:/strm</span>         <span class="cm"># STRM 输出目录（建议与 Emby 路径保持一致）</span></pre>
+
+<pre data-codepane="run"><span class="cm"># 一键拉取多架构镜像并启动（单镜像内置 Web :8115 / Proxy :8097 / Gateway :8098）</span>
+docker run -d \
+  --name hub115 \
+  --restart unless-stopped \
+  --init \
+  --network host \
+  --ulimit nofile=65536:65536 \
+  -e TZ=Asia/Shanghai \
+  -e EMBY_URL=http://127.0.0.1:8096 \
+  -v $(pwd)/config:/config \
+  -v /mnt/strm:/strm \
+  ghcr.io/blu-jeans/hub115:latest
+
+<span class="cm"># 查看首次启动生成的随机管理员密码</span>
+docker logs hub115 | grep -i password</pre>
+
+<pre data-codepane="python"><span class="cm"># 仅需 Python 3.10+，无需安装任何第三方依赖包</span>
+git clone https://github.com/blu-jeans/hub115.git
+cd hub115
+cp hub115/config.example.json hub115/config.json
+
+<span class="cm"># 1. 扫码登录主账号 Cookie（保存至 ~/.config/115_api/cookies-115.txt）</span>
+python3 -m api115 login
+
+<span class="cm"># 2. 分别启动三项核心服务（或配置为 systemd 服务）</span>
+python3 -m hub115 web                           <span class="cm"># :8115 管理面板</span>
+python3 -m hub115 proxy                         <span class="cm"># :8097 Emby 302 播放反代</span>
+python3 -m hub115 serve --allow-master-temp     <span class="cm"># :8098 本机 MediaInfo 网关</span></pre>
+      </div>
+
+      <div class="sec-note">
+        <svg class="ic" style="color:var(--ac)" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></svg>
+        <span data-i="secNote"><b>隐私与安全保障</b>：所有 115 Cookie、OpenAPI Token、Vault 密钥与数据库仅落盘在你本地挂载的 <code>./config</code> 目录，已被 <code>.gitignore</code> 与 <code>.dockerignore</code> 严格排除，永不混入代码仓或 Docker 镜像。</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== 文档入口 ==================== -->
+  <section class="band alt" id="docs">
+    <div class="wrap">
+      <div class="sec-head">
+        <div><h2 data-i="docsH">文档与源码。</h2></div>
+      </div>
+      <div class="docs-grid">
+        <a class="doc-c" href="https://github.com/blu-jeans/hub115/blob/main/README.md" target="_blank" rel="noopener noreferrer">
+          <b>项目总览 README</b>
+          <span>架构全景、Docker 快速部署、环境变量与端口说明。</span>
+          <em>阅读 →</em>
+        </a>
+        <a class="doc-c" href="https://github.com/blu-jeans/hub115/blob/main/hub115/README.md" target="_blank" rel="noopener noreferrer">
+          <b>hub115 使用手册</b>
+          <span>STRM 同步策略、目录树缓存、Emby 局部刷新与 CLI 速查。</span>
+          <em>阅读 →</em>
+        </a>
+        <a class="doc-c" href="https://github.com/blu-jeans/hub115/blob/main/api115/README.md" target="_blank" rel="noopener noreferrer">
+          <b>api115 零依赖 SDK</b>
+          <span>底层 115 协议封装、限速门控、目录树导出与 4.0 秒传接口。</span>
+          <em>阅读 →</em>
+        </a>
+        <a class="doc-c" href="https://github.com/blu-jeans/hub115/blob/main/hub115/config.example.json" target="_blank" rel="noopener noreferrer">
+          <b>配置模板</b>
+          <span>完整脱敏的 config.example.json，开箱参照修改。</span>
+          <em>查看 →</em>
+        </a>
+      </div>
+
+      <div class="ack-card" id="thanks">
+        <div class="ack-l">
+          <div class="ack-ic">
+            <svg class="ic" viewBox="0 0 24 24"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>
+          </div>
+          <div class="ack-body">
+            <b data-i="ackT">特别致谢 p115client 作者 ChenyangGao</b>
+            <p data-i="ackP">没有 p115client 对 115 协议与生态的长期开源探索与无私分享，就没有这套 115 API 与 hub115。本项目底层协议设计深受 p115client 启发，特此向作者及所有 115 开源社区贡献者致以最诚挚的敬意。</p>
+          </div>
+        </div>
+        <a class="ack-link" href="https://github.com/ChenyangGao/p115client" target="_blank" rel="noopener noreferrer">
+          <span data-i="ackBtn">访问 p115client</span> ↗
+        </a>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <div class="f-brand">
+      <span class="brand-mark" style="width:26px;height:26px;border-radius:8px"><svg class="ic" style="width:14px;height:14px" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg></span>
+      hub115
+    </div>
+    <p data-i="foot">告别 CD2，100% 纯 Python 标准库的 115 STRM 同步与 Emby 302 播放中枢。</p>
+    <nav>
+      <a href="#tour">界面预览</a>
+      <a href="#features">核心能力</a>
+      <a href="#perf">性能对比</a>
+      <a href="#deploy">Docker 部署</a>
+      <a href="#thanks">致谢 p115client</a>
+      <a href="https://github.com/blu-jeans/hub115" target="_blank" rel="noopener noreferrer">GitHub</a>
+    </nav>
+  </div>
+</footer>
+
+<script>
+(function () {
+  "use strict";
+  const THEMES = [
+    ["blue", "#2563EB"], ["green", "#0D9468"], ["violet", "#7C3AED"],
+    ["rose", "#E11D48"], ["amber", "#D97706"], ["slate", "#475569"]
+  ];
+  const dotsBox = document.getElementById("dots");
+  const curTheme = () => document.documentElement.dataset.theme || "blue";
+  const setTheme = (t) => {
+    document.documentElement.dataset.theme = t;
+    try { localStorage.setItem("hub115_site_theme", t); } catch (e) {}
+    dotsBox.querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.t === t)));
+  };
+  THEMES.forEach(([id, col]) => {
+    const b = document.createElement("button");
+    b.type = "button"; b.dataset.t = id; b.title = id; b.style.background = col;
+    b.onclick = () => setTheme(id);
+    dotsBox.appendChild(b);
+  });
+  setTheme(curTheme());
+
+  const schemeIc = document.getElementById("schemeIc");
+  const renderSchemeIcon = () => {
+    const dark = document.documentElement.dataset.scheme === "dark";
+    schemeIc.innerHTML = dark
+      ? '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>'
+      : '<path d="M20 14.5A8 8 0 0 1 9.5 4 8 8 0 1 0 20 14.5Z"/>';
+  };
+  renderSchemeIcon();
+  document.getElementById("schemeBtn").onclick = () => {
+    const next = document.documentElement.dataset.scheme === "dark" ? "light" : "dark";
+    document.documentElement.dataset.scheme = next;
+    try { localStorage.setItem("hub115_site_scheme", next); } catch (e) {}
+    renderSchemeIcon();
+  };
+
+  // Interactive Mock Tabs
+  const URLS = {
+    dash: "http://127.0.0.1:8115/#dashboard",
+    wall: "http://127.0.0.1:8115/#sync",
+    users: "http://127.0.0.1:8115/#users",
+    flow: "http://127.0.0.1:8097/emby/Videos/{id}/stream.mkv → 302 CDN"
+  };
+  document.getElementById("mockSeg").addEventListener("click", (ev) => {
+    const b = ev.target.closest("button"); if (!b) return;
+    const m = b.dataset.m;
+    document.querySelectorAll("#mockSeg button").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
+    document.querySelectorAll(".mock-pane").forEach((p) => p.classList.toggle("on", p.dataset.pane === m));
+    document.getElementById("winUrl").textContent = URLS[m] || URLS.dash;
+  });
+
+  // Code Tabs & Copy
+  let curCode = "compose";
+  document.querySelectorAll(".ctab").forEach((b) => {
+    b.onclick = () => {
+      curCode = b.dataset.code;
+      document.querySelectorAll(".ctab").forEach((x) => x.classList.toggle("on", x === b));
+      document.querySelectorAll("[data-codepane]").forEach((p) => p.classList.toggle("on", p.dataset.codepane === curCode));
+    };
+  });
+  document.getElementById("copyBtn").onclick = () => {
+    const pre = document.querySelector(`[data-codepane="${curCode}"]`);
+    if (!pre) return;
+    navigator.clipboard?.writeText(pre.innerText).then(() => {
+      const t = document.getElementById("copyTxt");
+      t.textContent = lang === "en" ? "Copied" : "已复制";
+      setTimeout(() => { t.textContent = lang === "en" ? "Copy" : "复制"; }, 1800);
+    });
+  };
+
+  // Bilingual CN / EN
+  const I18N = {
+    zh: {
+      nTour:"界面预览", nFeat:"核心能力", nPerf:"性能对比", nDeploy:"Docker 部署", nDocs:"文档", nGet:"一键部署",
+      eyebrow:"100% 纯 Python 标准库 · 零第三方依赖 · 彻底去 CloudDrive2",
+      h1a:"告别 CD2。", h1b:"115 全栈播放中枢。",
+      lede:"把 115 目录树缓存同步、去路径化 SHA-1 STRM、Emby 媒体库海报墙、大小号隔离 302 负载均衡与加密自助绑定，浓缩进一个零依赖轻量容器。",
+      ctaDeploy:"Docker 一键部署", ctaTour:"交互预览面板", ctaSrc:"GitHub 源码",
+      fine:"Python 3.10+ · Linux / Docker (amd64 & arm64) / Windows · MIT License",
+      mfTitle:"永远开源免费 · MIT 协议 · 欢迎所有大佬 PR 共建",
+      mfBody:"本工具永远开源免费，无闭源组件、无商业解锁限制，任何人都可以自由定制与二次改造；非常欢迎各位大佬贡献性能优化与功能 PR，共同把项目打磨得越来越完善。AI 时代的今天，把枯燥繁杂的底层工程交给 AI，让人的创意无限激发，把时间真正留给享受影音本身。",
+      uDeps:"依赖", s1:"纯 Python 标准库，内置零依赖 api115",
+      s2:"双长连接池 + PlaybackInfo 预热，秒开跟手", uWan:"万+", s3:"目录树缓存 + 多进程 dir_fd 极速写 STRM",
+      uPlay:"播放", s4:"大号仅存冷库，播放全走小号池 / 护盾号",
+      tourH:"极简直观，打开即用。", tourP:"零前端构建、零 CDN，单容器内置可视化控制面板、Emby 媒体库海报墙与用户中心。",
+      tDash:"控制台", tWall:"Emby 海报墙", tUsers:"用户与加密绑定", tFlow:"302 调度链", winStatus:"反代 :8097 运行中",
+      featH:"只做必要的事，但做到极致。", featP:"每一层都围绕「大号安全、零惊扰、低内存、傻瓜式运维」重新设计。",
+      f1t:"100% 纯标准库 · 彻底告别 CD2", f1p:"内置纯标准库 api115 底层引擎，OpenAPI 优先 + 批量通道混合调度，账号级进程锁与全局 ≤ 3.0 次/秒硬限速，零第三方 pip 依赖，轻量稳定。",
+      f2t:"大号冷库隔离 · 秒开起播与护盾中转", f2p:"大号 0 播放流量；播放端具备 115/Emby 双 Keep-Alive 连接池、PlaybackInfo 黄金窗口异步预热、副本优先小号池调度、无锁两段 4.0 秒传与 0 同步写库热路径，支持中转护盾号彻底隔离主账号。",
+      f3t:"目录树缓存 · 极速写 STRM", f3p:"拉取过的目录树自动压缩缓存，局部刷新实时同步入缓存；8 线程并行扫盘 + POSIX dir_fd 多进程写盘，SQLite 差量写入，0 变更秒过且外挂字幕独立解耦。",
+      f4t:"无 ? SHA-1 STRM · 零惊扰", f4p:"统一输出 /d/{pickcode}/{sha1}/{filename}，不含目录路径与 Cookie；旧 STRM 原地升级保留原 mtime，Emby 零全库重扫。",
+      f5t:"用户密钥加密 · 零明文留存", f5p:"纯标准库 ChaCha20-Poly1305 AEAD 与 HKDF-SHA256，用户自助接入的 115 Cookie 由其个人密钥密封，管理员侧也无法查看明文。",
+      f6tag:"INNOVATION · 独创 MediaInfo 秒扫黑科技", f6badge:"35s 超时 → 1.5s 精准秒扫",
+      f6t:"无索引分片 fMP4 · 内存补全极速探测通道", f6p:"国内流媒体 4K WEB-DL .mp4 大量采用无 mehd/mfra 总时长索引的分片 fMP4（含 200~600 个链式分片），无论传统 CD2 还是常规 302，ffprobe 跨网跳数百次必撞 Emby 35s 超时。hub115 独创零修改内存补全通道，仅作用于 :8098 扫库，不改云盘文件、不影响播放，普通 MKV/MP4 零开销。",
+      sp1t:"智能识别分片 fMP4", sp1p:"仅针对 ffprobe 的 MP4 请求窥探前 32 KB；常规 MP4 自动缓存并瞬间回退标准 302，MKV 等格式 0 窥探。",
+      sp2t:"复用长连接直读末片时长", sp2p:"复用同一条 115 CDN HTTPS 长连接拉取文件尾 8 MB，解析末段 moof (tfdt + trun)，毫秒级还原精确总时长。",
+      sp3t:"内存注入索引秒喂 ffprobe", sp3p:"在内存中补全 mvhd/tkhd/mdhd/mehd 并中和首片 sidx，以非 seekable 200 OK 约 1.5 秒输出完整精确 MediaInfo。",
+      perfH:"轻量到底，实测说话。", perfP:"基于 2 PB / 38.5 万视频实库生产环境实测数据。",
+      pMemSub:"三服务常驻总内存", pLatSub:"302 直链缓存命中延迟", pMiSub:"分片 fMP4 秒扫 MediaInfo", cmpSum:"查看完整方案对比表（hub115 vs 传统 CD2 方案）",
+      depH:"一分钟 Docker 启动。", depP:"单镜像集成 Web 管理面板 (:8115)、Emby 302 播放反代 (:8097) 与 MediaInfo 网关 (:8098)。",
+      st1t:"启动容器", st1p:"映射 ./config 与 STRM 目录，执行 docker compose up -d，首次启动自动生成默认配置与管理员密码。",
+      st2t:"面板配置大小号", st2p:"打开 http://IP:8115，放入大号 Cookie 同步 STRM，在「账号与缓存」扫码添加播放小号。",
+      st3t:"客户端连接 :8097", st3p:"Infuse / SenPlayer / VidHub / 小幻影视 / Emby 客户端直接连接 :8097 即可畅享小号 302 秒播。",
+      secNote:"隐私与安全保障：所有 115 Cookie、OpenAPI Token、Vault 密钥与数据库仅落盘在本地挂载的 ./config 目录，已被 .gitignore 与 .dockerignore 严格排除。",
+      docsH:"文档与源码。", ackT:"特别致谢 p115client 作者 ChenyangGao", ackP:"没有 p115client 对 115 协议与生态的长期开源探索与无私分享，就没有这套 115 API 与 hub115。本项目底层协议设计深受 p115client 启发，特此向作者及所有 115 开源社区贡献者致以最诚挚的敬意。", ackBtn:"访问 p115client", foot:"告别 CD2，100% 纯 Python 标准库的 115 STRM 同步与 Emby 302 播放中枢。"
+    },
+    en: {
+      nTour:"Tour", nFeat:"Features", nPerf:"Benchmarks", nDeploy:"Docker", nDocs:"Docs", nGet:"Deploy",
+      eyebrow:"100% Python Stdlib · Zero Dependencies · No CloudDrive2",
+      h1a:"Ditch CD2.", h1b:"All-in-One 115 Media Hub.",
+      lede:"Cached 115 tree STRM sync, pathless SHA-1 URLs, Emby 16:9 library poster wall, isolated worker-pool 302 streaming, and encrypted self-service binding — in one tiny zero-dependency container.",
+      ctaDeploy:"Deploy with Docker", ctaTour:"Explore Interface", ctaSrc:"GitHub Source",
+      fine:"Python 3.10+ · Linux / Docker (amd64 & arm64) / Windows · MIT License",
+      mfTitle:"Forever Open Source & Free · MIT License · PRs Welcome",
+      mfBody:"hub115 is forever open-source and free with zero closed binaries or paywalls. Fork, customize, and contribute performance or feature PRs freely. In the AI era, let AI handle the complex low-level plumbing so human creativity flourishes — and everyone can simply enjoy media itself.",
+      uDeps:"deps", s1:"Pure Python stdlib with built-in zero-dep api115",
+      s2:"Dual keep-alive pools + PlaybackInfo prewarm", uWan:"0k+", s3:"Cached tree + multi-process dir_fd STRM write",
+      uPlay:"master", s4:"Master cold-storage only; playback runs on workers",
+      tourH:"Clean, native, ready out of the box.", tourP:"Zero frontend build, zero CDN. Built-in admin panel, Emby library poster wall, and user self-service portal.",
+      tDash:"Dashboard", tWall:"Emby Poster Wall", tUsers:"Users & Vault", tFlow:"302 Funnel", winStatus:"Proxy :8097 Online",
+      featH:"Everything essential. Nothing bloated.", featP:"Designed around master-account safety, zero Emby rescans, tiny footprint, and effortless operation.",
+      f1t:"100% Stdlib · Ditch CD2", f1p:"Built-in pure-stdlib api115 engine with OpenAPI-first routing, strict <= 3.0 req/s rate limit, and cross-process account locking — zero pip packages.",
+      f2t:"Master Cold Storage · Fast Start & Shield Relay", f2p:"Zero playback traffic touches your master account. Dual 115/Emby keep-alive pools, PlaybackInfo async prewarm, replica-first scheduling, lock-free two-stage 4.0 rapid transfer, and 0 sync DB writes on the hot path.",
+      f3t:"Tree Cache · Ultra-Fast STRM Engine", f3p:"Pulled directory trees are cached locally and updated in place on partial refreshes. 8-thread scan + POSIX dir_fd multi-process writes with diff-only SQLite updates (0 DB writes on 0-change runs).",
+      f4t:"Pathless SHA-1 STRM · Zero Rescans", f4p:"Outputs /d/{pickcode}/{sha1}/{filename} with no paths or cookies. In-place upgrades preserve original mtime so Emby never rescans.",
+      f5t:"Zero-Knowledge ChaCha20-Poly1305 Vault", f5p:"Pure-stdlib AEAD + HKDF-SHA256 user-key sealing. Self-bound user cookies via /hub/ cannot be read in plaintext even by the server admin.",
+      f6tag:"INNOVATION · Instant fMP4 MediaInfo Fast-Probe", f6badge:"35s Timeout → 1.5s Scan",
+      f6t:"Unindexed Fragmented fMP4 · In-Memory Fast-Probe Engine", f6p:"Streaming 4K WEB-DL .mp4 files often lack mehd/mfra duration indexes across 200–600 chained fragments, causing ffprobe to hit Emby's 35s timeout over both CD2 and plain 302. hub115 patches duration headers in memory exclusively for :8098 ffprobe requests — zero cloud mutation, zero playback impact, zero overhead on MKV/normal MP4.",
+      sp1t:"Smart fMP4 Detection (32 KB)", sp1p:"Peeks only the first 32 KB for ffprobe MP4 requests; standard MP4s are cached and fall back to instant 302, while MKV skips probing entirely.",
+      sp2t:"Reused-TLS Tail Duration Parse", sp2p:"Reuses the same 115 CDN HTTPS keep-alive socket to read the tail 8 MB and compute exact duration from the final moof (tfdt + trun).",
+      sp3t:"In-Memory Index Patch & Stream", sp3p:"Patches mvhd/tkhd/mdhd/mehd and neutralizes the opening sidx box, streaming a non-seekable 200 OK so ffprobe finishes accurately in ~1.5s.",
+      perfH:"Measured on a real 2 PB library.", perfP:"Production numbers across 385,000 indexed videos and 19 mapped directories.",
+      pMemSub:"Total idle RAM (all 3 services)", pLatSub:"Cached 302 playback latency", pMiSub:"Fragmented fMP4 MediaInfo scan", cmpSum:"Full comparison (hub115 vs CD2 + scripts)",
+      depH:"Up and running in one minute.", depP:"One lightweight image ships Web UI (:8115), Emby 302 Proxy (:8097), and MediaInfo Gateway (:8098).",
+      st1t:"Start Container", st1p:"Mount ./config and your STRM folder, run docker compose up -d. Default config and admin password are created automatically.",
+      st2t:"Configure Accounts", st2p:"Open http://IP:8115, add your master Cookie for STRM sync, and scan QR codes to add playback worker accounts.",
+      st3t:"Connect Clients to :8097", st3p:"Point Infuse, SenPlayer, VidHub, RodelPlayer, or Emby apps to :8097 for instant worker-pool 302 playback.",
+      secNote:"Privacy & Safety: All 115 Cookies, OpenAPI tokens, Vault keys, and SQLite databases live strictly inside your mounted ./config volume and are excluded by .gitignore and .dockerignore.",
+      docsH:"Documentation & Source.", ackT:"Special Thanks to ChenyangGao (p115client)", ackP:"Without ChenyangGao's pioneering open-source work on p115client and the 115 protocol ecosystem, this 115 API and hub115 would not exist. Deepest gratitude to the author and the entire 115 open-source community.", ackBtn:"Visit p115client", foot:"Ditch CD2. Zero-dependency 115 STRM sync & Emby 302 playback hub in pure Python."
+    }
+  };
+  let lang = "zh";
+  const applyLang = () => {
+    const dict = I18N[lang];
+    document.querySelectorAll("[data-i]").forEach((el) => {
+      const k = el.dataset.i;
+      if (dict[k] !== undefined) el.textContent = dict[k];
+    });
+    document.getElementById("langBtn").textContent = lang === "zh" ? "EN" : "中文";
+    document.getElementById("copyTxt").textContent = lang === "zh" ? "复制" : "Copy";
+    document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+  };
+  document.getElementById("langBtn").onclick = () => { lang = lang === "zh" ? "en" : "zh"; applyLang(); };
+})();
+</script>
+</body>
+</html>

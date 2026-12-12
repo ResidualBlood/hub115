@@ -1,0 +1,181 @@
+<div align="center">
+
+# hub115
+
+**告别 CloudDrive2，100% 纯 Python 标准库的 115 STRM 同步与 Emby 302 播放中枢**
+
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](#原生-python-部署无-docker)
+[![Zero Dependencies](https://img.shields.io/badge/Dependencies-0%20pip%20packages-10B981)](#核心亮点)
+[![Docker Multi-Arch](https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?logo=docker&logoColor=white)](#一分钟-docker-开箱即用推荐)
+[![License: MIT](https://img.shields.io/badge/License-MIT%20永远开源免费-6366F1.svg)](LICENSE)
+
+[官网简介页](https://blu-jeans.github.io/hub115/) · [Docker 开箱部署](#一分钟-docker-开箱即用推荐) · [独创 fMP4 秒扫 MediaInfo](#独创特性无索引分片-fmp4-15-秒极速-mediainfo) · [hub115 详细手册](hub115/README.md) · [api115 零依赖 SDK](api115/README.md)
+
+</div>
+
+---
+
+> ### 开源宣言 · 永远免费 · 社区共建
+>
+> **本工具遵循 MIT 协议，永远开源免费**——无任何闭源组件、授权限制或收费墙，任何人都可以自由部署、二次开发与自定义改造。
+>
+> 诚挚欢迎各位开发者与影音玩家提交性能优化、客户端适配或新功能 PR，一起把这套去 CD2 的 115 媒体中枢打磨得越来越完善。**在 AI 时代的今天，把最繁琐复杂的底层协议与工程细节交给 AI 去攻克，让人的创意无限激发，把宝贵的时间真正还给光影与媒体本身。**
+
+---
+
+## 为什么选择 hub115？（彻底去 CD2 化）
+
+`hub115` 将 **115 目录树同步、去路径化 SHA-1 STRM 生成、Emby 媒体库海报墙、大号冷库隔离、小号池 302 负载均衡、零知识用户自备 115 与 MediaInfo 极速探测** 浓缩进一个 **~45 MiB 内存、零第三方依赖** 的轻量容器，**彻底摆脱 CloudDrive2 挂载、FUSE 抖动与多套拼接脚本**，装完即用。
+
+```mermaid
+flowchart LR
+    C["Infuse / SenPlayer / VidHub<br/>小幻影视 / Emby 全端"] --> P["hub115-proxy :8097<br/>Keep-Alive + PlaybackInfo 预热 + 302"]
+    P -- "API / 本地盘直通" --> E["Emby Server :8096"]
+    E -- "ffprobe 扫 MediaInfo" --> G["hub115-gateway :8098<br/>含 fMP4 1.5s 极速通道"]
+    P -- "L1 副本优先 → L2 全域 SHA-1 探测<br/>→ L3 分段无锁 4.0 秒传" --> W["115 小号池 / 中转护盾 / 用户自备 115"]
+    M["115 大号（冷库只读）"] -. "仅目录树同步 & 按需秒传源" .-> W
+    S["hub115-web :8115<br/>Emby 16:9 海报墙 / 定时同步 / 用户管理"] --> E
+```
+
+---
+
+## 核心亮点
+
+| 维度 | 工程创新与实测表现 |
+|---|---|
+| **彻底去 CD2 · 零依赖** | 内置纯 Python 3.10+ 标准库 [`api115`](api115/)，OpenAPI 优先 + 批量通道混合调度，跨进程共享限速严守全局 ≤ 3.0 次/秒，无需 `pip install` 任何第三方包，三服务常驻仅 **~45 MiB**。 |
+| **极速 STRM 生成引擎** | 本地压缩缓存目录树（局部强刷实时同步进缓存）+ **8 线程并行 `os.scandir`** + C 层路径清洗 + Linux **`dir_fd` 按目录分组 & `fork` 多进程无 GIL 写盘**（纯新建一次性降权免 `fchown`/`fchmod`/`.tmp`）+ **SQLite 差量轻量更新**（0 变更运行 = **0 行写库**）；原地升级保留 `mtime`，Emby 零全库重扫。 |
+| **独创 fMP4 1.5s 秒扫 MediaInfo** | 内置无索引分片 fMP4 内存补全加速器 + 30 分钟补丁缓存与 8s 硬超时保护，攻克 4K 国内流媒体分片 `.mp4` 在 CD2/常规 302 下必卡 35s 超时的顽疾，**~1.5 秒** 精准还原完整时长、码率与音视频轨。 |
+| **端到端极速首播** | 115 API 与上游 Emby **双端 Keep-Alive 长连接池**（单次省 50~150ms 握手）+ **`PlaybackInfo` 黄金窗口异步预热** + **副本优先四级池调度**（13ms 直出胜过 1.5s 秒传）+ **热路径 0 同步 SQLite 写库** + 分段无锁 4.0 秒传 + 坏号自动指数冷却隔离。 |
+| **大号冷库隔离 & 零知识自备 (`/hub/`)** | 大号 0 播放流量；支持小号池、中转护盾号与一次性邀请链接让好友自助绑定自己的 115。自备 Cookie 经纯标准库 **ChaCha20-Poly1305 + HKDF-SHA256** 用户密码密封，管理员侧无法查看明文。 |
+| **开箱即用 · 全端兼容** | 零前端构建的原生管理面板，自动同步 **Emby 16:9 媒体库海报墙**（自动识别本地盘「本地直通」）；支持模板用户一键开号、头像同步、播放历史与 UA 封禁；实测兼容 **Infuse、SenPlayer、VidHub、小幻影视、Emby 全端、mpv**。 |
+
+---
+
+## 独创特性：无索引分片 fMP4 1.5 秒极速 MediaInfo
+
+大量国内流媒体 4K WEB-DL `.mp4`（`ftypiso5` + 小 `moov(mvex)`）被切分为 **200~600 个链式 `moof+mdat` 分片** 且缺少 `mehd/mfra` 总时长索引。传统 CD2 挂载或常规 302 网关下，Emby 的 `ffprobe` 为了计算总时长会跨网络串行跳转数百次，几乎必撞 35 秒超时上限导致扫库失败。
+
+`hub115` 在 [`hub115/gateway/fmp4.py`](hub115/gateway/fmp4.py) 中实现了纯标准库的**零修改内存补全通道**：
+
+```text
+ffprobe (:8098)
+  ├─ 1. 仅对 Lavf/ffprobe 的 MP4 请求窥探前 32 KB（MKV 零窥探；常规 MP4 24h 缓存直出 302）
+  ├─ 2. 识别出含 mvex 的分片 fMP4 → 复用同一条 115 CDN 长连接读取文件尾 8 MB（全局 8s 硬 deadline）
+  ├─ 3. 解析末段 moof (tfdt + trun) 毫秒级还原精确总时长，内存补全 mvhd/tkhd/mdhd/mehd 并中和首片 sidx
+  └─ 4. 以非 seekable HTTP 200 OK 顺序喂给 ffprobe → ~1.5 秒输出完整精确 MediaInfo（零改动云端文件、零影响播放）
+```
+
+| 实测样例（3.35 GB 4K HEVC fMP4） | 传统 CD2 / 常规 302 | `hub115` fMP4 极速通道 |
+|---|---|---|
+| 扫描耗时 | 35s+ 超时失败 | **`1.50 ~ 1.54 秒`** 一次成功 |
+| 时长 / 码率准确度 | 提取失败 / 缺失 | **微秒级精确时长 + 真实码率**（如 `3818.68s / 7.02 Mbps`） |
+| 对 115 源文件与播放影响 | — | **0 修改云端文件，0 影响 `:8097` 播放，普通 MKV/MP4 零开销** |
+
+---
+
+## 一分钟 Docker 开箱即用（推荐）
+
+单镜像内置三项服务（`Web :8115` / `Proxy :8097` / `Gateway :8098`），自动支持 `linux/amd64` 与 `linux/arm64`。
+
+### 1. 创建 `docker-compose.yml`
+
+```yaml
+services:
+  hub115:
+    image: ghcr.io/blu-jeans/hub115:latest
+    container_name: hub115
+    init: true
+    restart: unless-stopped
+    network_mode: host              # 与同机 Emby (:8096) 零延迟回环直连
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    environment:
+      - TZ=Asia/Shanghai
+      - EMBY_URL=http://127.0.0.1:8096
+    volumes:
+      - ./config:/config            # 配置、Cookie、密钥、SQLite 与目录树缓存
+      - /mnt/strm:/strm             # STRM 输出目录（建议与 Emby 内路径一致）
+```
+
+> 若使用 `bridge` 网络，注释 `network_mode: host`，映射 `8115:8115`、`8097:8097`、`127.0.0.1:8098:8098`，并将 `EMBY_URL` 改为 Emby 可达地址即可。
+
+### 2. 三步上手
+
+```bash
+# 1. 启动容器并查看首次自动生成的随机管理员密码
+docker compose up -d && docker logs hub115
+
+# 2. 扫码登录主账号 Cookie（放入后自动拉起 :8098 网关，无需重启容器）
+docker exec -it hub115 python3 -m api115 login
+```
+
+3. 打开 `http://<你的IP>:8115`：在「系统设置」填入 Emby API Key，在「账号与缓存」扫码添加 1 个或多个播放小号；客户端连接 **`:8097`**（或你的反代域名）即可直接秒播。
+
+### 端口与环境变量
+
+| 端口 | 服务 | 说明 |
+|---|---|---|
+| **`8115`** | `hub115-web` | Web 管理面板（控制台、Emby 海报墙、用户管理、小号池、日志与设置） |
+| **`8097`** | `hub115-proxy` | Emby 302 播放反代 & `/hub/` 用户自助绑定中心（对外暴露此端口） |
+| **`8098`** | `hub115-gateway` | 供同机 Emby `ffprobe` 扫描 MediaInfo 使用（仅建议本机/内网访问） |
+
+| 环境变量 | 默认值 | 说明 |
+|---|---|---|
+| `TZ` | `Asia/Shanghai` | 容器时区 |
+| `EMBY_URL` | `http://127.0.0.1:8096` | 上游 Emby 地址（首次生成 `config.json` 时写入） |
+| `GATEWAY_HOST` | `127.0.0.1` | MediaInfo 网关监听地址（bridge 网络可设为 `0.0.0.0`） |
+| `ENABLE_WEB` / `ENABLE_PROXY` / `ENABLE_GATEWAY` | `true` | 按需单独启停某项服务（支持拆分多容器部署） |
+
+---
+
+## 原生 Python 部署（无 Docker）
+
+仅需 **Python ≥ 3.10**（Linux / Windows 均可），无需虚拟环境、无需安装任何 pip 包：
+
+```bash
+git clone https://github.com/blu-jeans/hub115.git
+cd hub115
+cp hub115/config.example.json hub115/config.json
+
+# 1. 扫码登录主账号 Cookie（默认写入 ~/.config/115_api/cookies-115.txt）
+python3 -m api115 login
+
+# 2. 启动服务（生产环境建议配 systemd 并设 LimitNOFILE=65536）
+python3 -m hub115 web                           # :8115 管理面板
+python3 -m hub115 proxy                         # :8097 Emby 302 播放反代
+python3 -m hub115 serve --allow-master-temp     # :8098 MediaInfo 网关
+```
+
+---
+
+## 仓库结构
+
+```text
+hub115/
+├── api115/                  # 零依赖 115 底层统一 SDK（Keep-Alive 池、跨进程限速、目录树、分段无锁 4.0 秒传）
+├── hub115/                  # STRM 同步 + Emby 302 反代 + 加密金库 + Web 面板
+│   ├── core/                # 配置、SQLite WAL 差量索引、dir_fd/多进程写盘、C 层高速路径编码
+│   ├── sync/                # 目录树持久化缓存、并行 scandir、差量规划、外挂字幕、Emby 局部刷新
+│   ├── gateway/             # MediaInfo 302 网关（有界连接池、fMP4 1.5s 极速探测加速）
+│   ├── playback/            # 副本优先四级池调度、全域 SHA-1 探测、4.0 秒传、异步批量写库、滑动直链缓存
+│   ├── proxy/               # Emby Keep-Alive 全流式反代、PlaybackInfo 改写与预热、WebSocket 隧道、/hub/
+│   ├── vault/               # 纯标准库 ChaCha20-Poly1305 AEAD + HKDF-SHA256 零知识用户密钥密封
+│   └── web/                 # 零构建原生 Web 面板、定时任务调度、Emby 16:9 媒体库海报墙
+├── docker/entrypoint.py     # 单容器多进程看护入口（指数退避重启 + 僵尸回收）
+├── docs/index.html          # 零构建静态项目官网（GitHub Pages /docs）
+├── .github/workflows/       # 多架构 Docker 自动构建并发布至 GHCR
+├── Dockerfile               # 轻量多架构镜像定义
+├── docker-compose.yml       # 一键编排模板
+└── LICENSE                  # MIT License
+```
+
+---
+
+## 致谢与参与贡献
+
+- **特别致谢 [`p115client`](https://github.com/ChenyangGao/p115client) 作者 [ChenyangGao](https://github.com/ChenyangGao)**：没有 `p115client` 对 115 网盘协议与接口生态的长期开源探索与无私分享，就没有这套纯标准库 `api115` 与 `hub115`。谨向作者及所有 115 开源社区贡献者致以最诚挚的敬意！
+- **欢迎参与共建**：无论你擅长底层协议优化、磁盘/SQLite 性能压榨、客户端兼容适配还是前端交互体验，都欢迎随时提 Issue 与 PR。
+- **隐私与安全**：所有敏感文件（`config.json`、`*cookie*`、`*open-token*`、`secrets/`、`*.key`、`*.db`、`logs/`、`tree_cache/`）均已被 [`.gitignore`](.gitignore) 与 [`.dockerignore`](.dockerignore) 强制排除，仅存于你本地挂载目录。本项目仅供个人网盘媒体库自动化整理与自托管播放使用，请遵守相关服务条款合法合规使用。

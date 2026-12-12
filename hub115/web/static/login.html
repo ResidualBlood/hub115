@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>登录 - hub115</title>
+    <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/static/app.css?v=20261212a">
+    <script>document.documentElement.setAttribute("data-theme", localStorage.getItem("hub115_theme") || "dark");</script>
+</head>
+<body>
+<div class="login-wrap">
+    <form class="card login-card" id="loginForm" autocomplete="on">
+        <div class="brand">
+            <div class="brand-logo"><svg class="ic" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg></div>
+            <div>
+                <div class="brand-name">hub115</div>
+                <div class="brand-sub">STRM 同步与播放中枢</div>
+            </div>
+        </div>
+        <div class="field">
+            <label for="pwd">管理员密码</label>
+            <input class="input" type="password" id="pwd" autocomplete="current-password" autofocus required>
+        </div>
+        <button class="btn btn-primary" type="submit" style="width:100%;margin-top:16px;padding:10px">登 录</button>
+        <p class="hint" id="msg" style="margin-top:12px;min-height:18px;text-align:center"></p>
+        <p class="hint" style="text-align:center;margin-top:6px">忘记密码：在服务器执行 <code>python3 -m hub115 web --reset-password</code></p>
+    </form>
+</div>
+<script>
+    document.getElementById("loginForm").addEventListener("submit", async function (e) {
+        e.preventDefault();
+        var msg = document.getElementById("msg");
+        msg.style.color = "";
+        msg.textContent = "登录中…";
+        try {
+            var r = await fetch("/api/auth/login", {
+                method: "POST",
+                headers: {"Content-Type": "application/json"},
+                body: JSON.stringify({password: document.getElementById("pwd").value})
+            });
+            var d = await r.json().catch(function () { return {}; });
+            if (r.ok && d.ok) { location.href = "/"; return; }
+            msg.style.color = "var(--danger)";
+            msg.textContent = d.error || ("登录失败 (" + r.status + ")");
+        } catch (err) {
+            msg.style.color = "var(--danger)";
+            msg.textContent = "网络错误: " + err;
+        }
+    });
+</script>
+</body>
+</html>

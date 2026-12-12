@@ -1,0 +1,781 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>hub115</title>
+    <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/static/app.css?v=20261212p11">
+    <script>
+        (function () {
+            var t = localStorage.getItem("hub115_theme") || "dark";
+            document.documentElement.setAttribute("data-theme", t);
+        })();
+    </script>
+</head>
+<body>
+<!-- ================= 极简侧边栏（6 项） ================= -->
+<aside class="sidebar">
+    <div class="brand">
+        <div class="brand-logo"><i data-ic="chevron"></i></div>
+        <div>
+            <div class="brand-name">hub115</div>
+            <div class="brand-sub">115 STRM · 302 中枢</div>
+        </div>
+    </div>
+    <ul class="nav" id="nav">
+        <li data-page="dashboard" class="active"><i data-ic="grid"></i><span>控制台</span></li>
+        <li data-page="sync"><i data-ic="folders"></i><span>STRM 同步</span><span class="nav-dot" id="syncNavDot"></span></li>
+        <li data-page="users"><i data-ic="users"></i><span>用户管理</span></li>
+        <li data-page="pool"><i data-ic="server"></i><span>账号与缓存</span></li>
+        <li data-page="logs"><i data-ic="file"></i><span>系统日志</span></li>
+        <li data-page="settings"><i data-ic="settings"></i><span>系统设置</span></li>
+    </ul>
+    <div class="side-foot">
+        <button class="side-btn" id="themeBtn"><i data-ic="sun"></i><span>切换主题</span></button>
+        <button class="side-btn" id="logoutBtn"><i data-ic="logout"></i><span>退出登录</span></button>
+        <div class="side-status">
+            <span id="verText">v0.1.0</span>
+            <span id="onlineText"><span class="dot"></span>运行正常</span>
+        </div>
+    </div>
+</aside>
+
+<!-- ================= 主内容 ================= -->
+<main class="main">
+    <header class="topbar">
+        <button class="icon-btn" id="menuBtn" title="收起侧栏"><i data-ic="menu"></i></button>
+        <h1 id="pageTitle">控制台</h1>
+        <div class="spacer"></div>
+        <button class="pill-run" id="taskPill"><i data-ic="refresh" class="spin"></i><span id="taskPillText">同步运行中</span></button>
+        <div class="seg" id="dashRangeSeg">
+            <button class="on" data-v="24h">24h</button>
+            <button data-v="7d">7d</button>
+            <button data-v="30d">30d</button>
+        </div>
+        <button class="btn btn-warn btn-sm" id="reloadProxyBtn" style="display:none" title="通知 Emby 反代热重载配置"><i data-ic="refresh"></i>重载反代</button>
+        <button class="icon-btn" id="refreshBtn" title="刷新"><i data-ic="refresh"></i></button>
+    </header>
+
+    <!-- ======== 1. 控制台（NextEmby 风格可视化总览） ======== -->
+    <section class="page active" id="page-dashboard">
+        <div class="hero-row">
+            <div class="card">
+                <div class="ring-panel">
+                    <div class="ring-wrap">
+                        <svg viewBox="0 0 116 116">
+                            <circle class="ring-bg" cx="58" cy="58" r="48"></circle>
+                            <circle class="ring-fg" id="srcRing" cx="58" cy="58" r="48" stroke-dasharray="301.6" stroke-dashoffset="301.6"></circle>
+                        </svg>
+                        <div class="ring-in">
+                            <div class="v" id="srcPct">0%</div>
+                            <div class="k">SOURCE</div>
+                        </div>
+                    </div>
+                    <div class="stat-lines" id="dashMetrics"></div>
+                </div>
+                <div class="dash-strip" id="dashStrip"></div>
+            </div>
+
+            <div class="card">
+                <div class="sys-panel">
+                    <div class="sys-rings">
+                        <div class="ring-sm">
+                            <svg viewBox="0 0 78 78">
+                                <circle class="ring-bg" cx="39" cy="39" r="32"></circle>
+                                <circle class="ring-fg" id="cpuRing" cx="39" cy="39" r="32" stroke-dasharray="201.1" stroke-dashoffset="201.1"></circle>
+                            </svg>
+                            <div class="ring-in"><div class="v" id="cpuVal">0%</div><div class="k">CPU</div></div>
+                        </div>
+                        <div class="ring-sm">
+                            <svg viewBox="0 0 78 78">
+                                <circle class="ring-bg" cx="39" cy="39" r="32"></circle>
+                                <circle class="ring-fg" id="memRing" cx="39" cy="39" r="32" stroke-dasharray="201.1" stroke-dashoffset="201.1"></circle>
+                            </svg>
+                            <div class="ring-in"><div class="v" id="memVal">0</div><div class="k">MB/RAM</div></div>
+                        </div>
+                    </div>
+                    <div class="sys-kv" id="sysKv"></div>
+                </div>
+                <div class="dash-strip" id="proxyStrip"></div>
+            </div>
+        </div>
+
+        <div class="card mt">
+            <div class="card-h">
+                <h3><span class="h-ic blue"><i data-ic="trend"></i></span>活跃时间线</h3>
+                <div class="right">
+                    <div class="legend">
+                        <span><i style="background:#10b981"></i>直链次数</span>
+                        <span><i style="background:#60a5fa"></i>内存占用</span>
+                    </div>
+                </div>
+            </div>
+            <div class="chart" id="dashChart"></div>
+        </div>
+
+        <div class="card mt">
+            <div class="card-h">
+                <h3><span class="h-ic violet"><i data-ic="shield"></i></span>UA 统计分析</h3>
+                <div class="right">
+                    <div class="seg" id="uaModeSeg">
+                        <button class="on" data-v="play">播放</button>
+                        <button data-v="direct">直链</button>
+                    </div>
+                    <button class="btn btn-ghost btn-sm" id="addUaBanBtn"><i data-ic="plus"></i>手动封禁 UA</button>
+                </div>
+            </div>
+            <div class="ua-list" id="uaList"></div>
+            <div class="ban-chips" id="uaBanChips" style="display:none"></div>
+        </div>
+    </section>
+
+    <!-- ======== 2. STRM 同步（映射 + 一键同步 + 实时终端 + 历史） ======== -->
+    <section class="page" id="page-sync">
+        <div class="card" style="margin-bottom:14px">
+            <div class="sync-bar">
+                <button class="btn btn-primary" data-run="group" data-group="daily" title="强制拉取日常热区最新云端变更（约 1 秒）并更新缓存"><i data-ic="zap"></i>强刷日常热区</button>
+                <button class="btn btn-ghost" data-run="all" title="默认优先读本地目录树缓存秒级写 STRM；勾选右侧「强制拉取云端」则重拉全部目录"><i data-ic="play"></i>全库同步</button>
+                <label class="pill" title="关闭：优先复用已缓存的本地目录树，0 请求秒级生成/升级 STRM；勾选：强制重新从 115 拉取云端目录树并刷新缓存"><input type="checkbox" id="forceRefreshChk"><span>强制拉取云端</span></label>
+                <button class="btn btn-ghost" id="mapAddBtn"><i data-ic="plus"></i>添加映射</button>
+                <button class="btn btn-soft-danger" id="conStopBtn" style="display:none"><i data-ic="stop"></i>终止任务</button>
+                <div style="margin-left:auto" class="seg" id="syncViewSeg">
+                    <button class="on" data-v="maps">媒体库</button>
+                    <button data-v="console">实时输出</button>
+                    <button data-v="history">同步历史</button>
+                </div>
+            </div>
+            <div class="dash-strip" style="justify-content:space-between">
+                <div id="syncPolicyBar" style="display:flex;align-items:center;gap:12px;flex-wrap:wrap"></div>
+                <div style="display:flex;align-items:center;gap:10px">
+                    <button class="btn btn-ghost btn-xs" id="toggleOnceOptsBtn" type="button">本次临时选项 ▾</button>
+                    <button class="btn btn-ghost btn-xs" id="gotoSyncSetBtn" type="button">修改默认规则</button>
+                </div>
+            </div>
+            <div class="sync-opts" id="runOpts" style="display:none">
+                <span class="hint" style="line-height:28px">仅影响下次手动点击（不改全局设置）：</span>
+                <label class="pill"><input type="checkbox" data-opt="dry"><span>本次只读预览</span></label>
+                <label class="pill warn" title="即使全局未开，本次也把旧路径 STRM 原地升级为 SHA-1"><input type="checkbox" data-opt="adopt"><span>本次强制接管旧 STRM</span></label>
+                <label class="pill danger"><input type="checkbox" data-opt="force"><span>本次突破删除熔断</span></label>
+            </div>
+        </div>
+
+        <div id="syncMapsPane">
+            <div class="toolbar">
+                <div class="seg" id="syncModeSeg">
+                    <button class="on" data-v="emby">Emby 媒体库</button>
+                    <button data-v="dirs">全部目录</button>
+                </div>
+                <div class="seg" id="libFilterSeg">
+                    <button class="on" data-v="all">全部</button>
+                    <button data-v="hub115">115 同步</button>
+                    <button data-v="local">本地直通</button>
+                </div>
+                <div class="seg" id="mapGroupSeg" style="display:none"></div>
+                <div class="right"><span class="hint" id="syncTotals"></span></div>
+            </div>
+            <div id="libWallWrap"></div>
+            <div id="allDirsWrap" style="display:none">
+                <div class="batch-bar" id="batchBar">
+                    <span>已选 <b id="batchCount">0</b> 个映射</span>
+                    <button class="btn btn-primary btn-sm" id="batchRunBtn"><i data-ic="play"></i>同步所选</button>
+                    <button class="btn btn-ghost btn-sm" id="batchPreviewBtn"><i data-ic="eye"></i>预览所选</button>
+                    <button class="btn btn-ghost btn-sm" id="batchClearBtn" style="margin-left:auto">取消</button>
+                </div>
+                <div class="map-grid" id="mapGrid"></div>
+            </div>
+        </div>
+
+        <div id="syncConsolePane" style="display:none">
+            <div class="card">
+                <div class="card-h">
+                    <h3><span class="h-ic blue"><i data-ic="terminal"></i></span><span id="conTitle">实时输出</span></h3>
+                    <span class="sub" id="conMeta">暂无运行任务</span>
+                    <div class="right">
+                        <button class="btn btn-ghost btn-xs" id="conLiveBtn" style="display:none">返回实时</button>
+                        <button class="btn btn-ghost btn-xs" id="conScrollBtn">自动滚动: 开</button>
+                        <button class="btn btn-ghost btn-xs" id="conClearBtn">清屏</button>
+                    </div>
+                </div>
+                <div class="console-box" id="conBody">等待任务启动…</div>
+            </div>
+        </div>
+
+        <div id="syncHistoryPane" style="display:none">
+            <div class="card">
+                <div class="card-h"><h3><span class="h-ic cyan"><i data-ic="history"></i></span>最近同步历史</h3></div>
+                <div class="table-wrap" id="syncHistTable"></div>
+            </div>
+        </div>
+    </section>
+
+    <!-- ======== 3. 用户管理（NextEmby 风格） ======== -->
+    <section class="page" id="page-users">
+        <div class="toolbar">
+            <div class="seg" id="userTabSeg">
+                <button class="on" data-v="users">Emby 用户</button>
+                <button data-v="invites">自备 115 邀请码</button>
+            </div>
+            <div class="right">
+                <input class="input" id="userSearch" placeholder="搜索用户名 / UID / 备注…" style="width:210px;height:34px;font-size:12.5px;padding:6px 11px">
+                <button class="btn btn-ghost btn-sm" id="syncEmbyUsersBtn"><i data-ic="refresh"></i>同步 Emby 用户</button>
+                <button class="btn btn-violet btn-sm" id="createInviteBtn"><i data-ic="key"></i>生成邀请</button>
+                <button class="btn btn-primary btn-sm" id="addUserBtn"><i data-ic="plus"></i>添加用户</button>
+            </div>
+        </div>
+        <div id="usersTabBody">
+            <div class="u-meta-bar" id="usersMetaBar"></div>
+            <div class="card" style="padding:12px 14px">
+                <div class="table-wrap" id="usersTable"></div>
+            </div>
+        </div>
+        <div id="invitesTabBody" style="display:none">
+            <div class="card">
+                <div class="card-h">
+                    <h3><span class="h-ic violet"><i data-ic="key"></i></span>邀请链接列表</h3>
+                    <span class="sub">用户打开 <code>/hub/invite/&lt;token&gt;</code> 即可绑定自有 115（密码学用户密封，管理员不可见 Cookie）</span>
+                </div>
+                <div class="table-wrap" id="invitesTable"></div>
+            </div>
+        </div>
+        <input type="file" id="avatarFileInput" accept="image/jpeg,image/png,image/webp,image/gif" style="display:none">
+    </section>
+
+    <!-- ======== 4. 账号与缓存（合并小号池 / 活跃会话 / 30m 直链缓存 / 防穿透） ======== -->
+    <section class="page" id="page-pool">
+        <div class="toolbar">
+            <div class="seg" id="poolTabSeg">
+                <button class="on" data-v="accounts">小号与中转池</button>
+                <button data-v="sessions">实时播放会话 <span id="sessCntTag"></span></button>
+                <button data-v="cache">直链缓存 (30m) <span id="cacheCntTag"></span></button>
+                <button data-v="neg">防穿透锁定 <span id="negCntTag"></span></button>
+            </div>
+            <div class="right">
+                <button class="btn btn-primary btn-sm" id="addAccBtn"><i data-ic="plus"></i>添加小号 / 中转号</button>
+                <button class="btn btn-ghost btn-sm" id="clearCacheAllBtn" style="display:none">清空全部缓存</button>
+                <button class="btn btn-ghost btn-sm" id="clearNegAllBtn" style="display:none">清空全部锁定</button>
+            </div>
+        </div>
+
+        <div id="poolAccountsPane">
+            <div class="card" style="padding:12px 14px">
+                <div class="table-wrap" id="poolWorkers"></div>
+            </div>
+        </div>
+        <div id="poolSessionsPane" style="display:none">
+            <div class="card" style="padding:12px 14px">
+                <div class="table-wrap" id="proxySessions"></div>
+            </div>
+        </div>
+        <div id="poolCachePane" style="display:none">
+            <div class="card" style="padding:12px 14px">
+                <div class="table-wrap" id="proxyLinkCache"></div>
+            </div>
+        </div>
+        <div id="poolNegPane" style="display:none">
+            <div class="card" style="padding:12px 14px">
+                <div class="table-wrap" id="proxyNegCache"></div>
+            </div>
+        </div>
+    </section>
+
+    <!-- ======== 5. 系统日志 ======== -->
+    <section class="page" id="page-logs">
+        <div class="toolbar">
+            <div class="seg" id="logSeg">
+                <button class="on" data-v="all">全部</button>
+                <button data-v="play">播放</button>
+                <button data-v="mediainfo">MediaInfo</button>
+                <button data-v="sync">同步</button>
+                <button data-v="web">面板</button>
+                <button data-v="error">异常</button>
+            </div>
+            <input class="input" id="logSearch" placeholder="搜索关键字…" style="width:220px;height:34px;font-size:12.5px;padding:6px 11px">
+            <div class="right">
+                <label class="check"><input type="checkbox" id="logAuto" checked>自动刷新</label>
+                <button class="btn btn-ghost btn-sm" id="logRefreshBtn"><i data-ic="refresh"></i>刷新</button>
+                <button class="btn btn-soft-danger btn-sm" id="logClearBtn"><i data-ic="trash"></i>清空</button>
+            </div>
+        </div>
+        <div class="card" style="padding:8px 12px">
+            <div class="log-list" id="logList"></div>
+        </div>
+    </section>
+
+    <!-- ======== 6. 系统设置（NextEmby 傻瓜式单列大卡片） ======== -->
+    <section class="page" id="page-settings">
+        <div class="set-stack" id="settingsForm">
+            <!-- 卡片 1：Emby 与播放反代 -->
+            <div class="card">
+                <div class="card-h">
+                    <h3><span class="h-ic blue"><i data-ic="tv"></i></span>Emby 与 302 播放反代</h3>
+                    <div class="right">
+                        <label class="check"><input type="checkbox" data-k="proxy.portal_enabled">开放 <code>/hub/</code> 用户自助绑定</label>
+                    </div>
+                </div>
+                <div class="set-grid">
+                    <div class="field"><label>Emby 服务端地址</label><input class="input" data-k="proxy.emby_url" placeholder="http://127.0.0.1:8096"></div>
+                    <div class="field"><label>Emby API Key（用于同步用户与修改头像）</label><input class="input" type="password" data-k="proxy.emby_api_key" placeholder="留空保持不变" autocomplete="new-password"></div>
+                    <div class="field"><label>反代监听端口（客户端连接此端口）</label><input class="input" type="number" data-k="proxy.port" placeholder="8097"></div>
+                    <div class="field"><label>对外访问地址（用于生成邀请链接）</label><input class="input" data-k="proxy.external_emby_url" placeholder="例如 https://emby.example.com"></div>
+                    <div class="field full"><label>用户中心公告（可选）</label><input class="input" data-k="proxy.notice" placeholder="显示在 /hub/ 页面顶部的提示文字"></div>
+                </div>
+                <div class="set-foot"><button class="btn btn-primary btn-block" data-saveset>保存配置</button></div>
+            </div>
+
+            <!-- 卡片 2：播放与调度策略（傻瓜式下拉） -->
+            <div class="card">
+                <div class="card-h">
+                    <h3><span class="h-ic amber"><i data-ic="shield"></i></span>播放与调度策略</h3>
+                    <div class="right">
+                        <label class="check"><input type="checkbox" data-k="proxy.require_relay">强制经中转护盾号（大号隔离）</label>
+                    </div>
+                </div>
+                <div class="set-grid">
+                    <div class="field full"><label>默认开号模板用户（新建 Emby 用户自动继承其媒体库权限与设置，自动剔除管理员权限）</label>
+                        <select class="input" id="setTplUser" data-k="proxy.template_emby_user_id">
+                            <option value="">不指定（使用 Emby 默认权限）</option>
+                        </select>
+                    </div>
+                    <div class="field"><label>新用户默认播放线路</label>
+                        <select class="input" data-k="proxy.default_user_mode">
+                            <option value="pool">负载均衡小号池 (推荐)</option>
+                            <option value="own">仅限用户自备 115</option>
+                            <option value="local">本地回源 Emby</option>
+                            <option value="deny">禁止播放（需手动开通）</option>
+                        </select>
+                    </div>
+                    <div class="field"><label>小号默认最大并发</label>
+                        <select class="input" data-k="proxy.account_max_concurrent" data-type="num">
+                            <option value="3">3 路</option>
+                            <option value="5">5 路（推荐）</option>
+                            <option value="8">8 路</option>
+                            <option value="10">10 路</option>
+                            <option value="20">20 路</option>
+                        </select>
+                    </div>
+                    <div class="field"><label>用户单日秒传上限</label>
+                        <select class="input" data-k="proxy.daily_transfer_limit" data-type="num">
+                            <option value="0">不限制</option>
+                            <option value="50">50 次 / 天</option>
+                            <option value="100">100 次 / 天</option>
+                            <option value="200">200 次 / 天（推荐）</option>
+                            <option value="500">500 次 / 天</option>
+                        </select>
+                    </div>
+                    <div class="field"><label>每分钟防扫库秒传上限</label>
+                        <select class="input" data-k="proxy.per_minute_transfer_limit" data-type="num">
+                            <option value="3">3 次 / 分钟</option>
+                            <option value="6">6 次 / 分钟（推荐）</option>
+                            <option value="12">12 次 / 分钟</option>
+                            <option value="30">30 次 / 分钟</option>
+                        </select>
+                    </div>
+                    <div class="field"><label>直链缓存时长</label>
+                        <select class="input" data-k="proxy.link_cache_ttl" data-type="num">
+                            <option value="900">15 分钟</option>
+                            <option value="1800">30 分钟（推荐）</option>
+                            <option value="3600">60 分钟</option>
+                        </select>
+                    </div>
+                    <div class="field"><label>默认秒存目录与配额 (GB)</label>
+                        <div class="input-group">
+                            <input class="input" data-k="proxy.default_cache_dir" placeholder="/最近接收">
+                            <input class="input" type="number" data-k="proxy.default_cache_quota_gb" style="max-width:110px" placeholder="5120">
+                        </div>
+                    </div>
+                </div>
+                <div class="set-toggles">
+                    <label class="check"><input type="checkbox" data-k="proxy.allow_transcode_strm">默认允许 STRM 服务端转码（推荐关闭以省 CPU）</label>
+                </div>
+                <div class="set-foot"><button class="btn btn-primary btn-block" data-saveset>保存策略</button></div>
+            </div>
+
+            <!-- 卡片 3：STRM 同步设置（基础项直观 + 高级参数折叠） -->
+            <div class="card">
+                <div class="card-h">
+                    <h3><span class="h-ic cyan"><i data-ic="link"></i></span>STRM 同步与字幕</h3>
+                </div>
+                <div class="set-grid">
+                    <div class="field full"><label>STRM 写入网关地址（<code>base_url</code>）</label><input class="input" data-k="base_url" placeholder="http://127.0.0.1:8098"></div>
+                    <div class="field"><label>外挂字幕匹配规则</label>
+                        <select class="input" data-k="subtitles.match">
+                            <option value="stem_prefix">仅同名前缀字幕（推荐）</option>
+                            <option value="same_dir">同目录全部字幕</option>
+                        </select>
+                    </div>
+                    <div class="field"><label>单字幕体积上限 (MB)</label><input class="input" type="number" data-k="subtitles.max_size_mb"></div>
+                </div>
+                <div class="set-toggles">
+                    <label class="check"><input type="checkbox" data-k="subtitles.enabled">同步外挂字幕</label>
+                    <label class="check"><input type="checkbox" data-k="safety.preserve_mtime_on_rewrite">改写保留原 mtime（防 Emby 重扫）</label>
+                    <label class="check"><input type="checkbox" data-k="safety.prune_orphan_strm">自动清理孤儿 STRM 与空目录</label>
+                    <label class="check"><input type="checkbox" data-k="safety.adopt_existing_strm">全局接管旧 STRM 为 SHA-1</label>
+                    <label class="check"><input type="checkbox" data-k="emby.enabled">同步后局部通知 Emby 刷新</label>
+                </div>
+                <details class="adv-box">
+                    <summary>展开高级同步与底层网关参数（通常保持默认即可）</summary>
+                    <div class="adv-body">
+                        <div class="set-grid">
+                            <div class="field"><label>删除熔断比例 (0~1)</label><input class="input" type="number" step="0.01" data-k="safety.max_delete_ratio"></div>
+                            <div class="field"><label>删除熔断个数</label><input class="input" type="number" data-k="safety.max_delete_count"></div>
+                            <div class="field"><label>单次最大 API 调用数</label><input class="input" type="number" data-k="safety.max_api_calls"></div>
+                            <div class="field"><label>单次最多下载字幕数</label><input class="input" type="number" data-k="subtitles.max_downloads_per_run"></div>
+                            <div class="field"><label>Emby 刷新地址</label><input class="input" data-k="emby.url"></div>
+                            <div class="field"><label>Emby 刷新 API Key</label><input class="input" type="password" data-k="emby.api_key" placeholder="留空保持不变" autocomplete="new-password"></div>
+                            <div class="field"><label>文件属主 (owner)</label><input class="input" data-k="safety.owner" placeholder="如 emby:emby"></div>
+                            <div class="field"><label>文件 / 目录权限</label>
+                                <div class="input-group">
+                                    <input class="input" data-k="safety.file_mode" placeholder="0666">
+                                    <input class="input" data-k="safety.dir_mode" placeholder="2777">
+                                </div>
+                            </div>
+                            <div class="field"><label>本机 MediaInfo 网关端口</label><input class="input" type="number" data-k="gateway.port"></div>
+                            <div class="field"><label>防穿透负缓存 (秒)</label><input class="input" type="number" data-k="proxy.negative_cache_ttl"></div>
+                            <div class="field full"><label>视频扩展名（逗号分隔）</label><input class="input mono" data-k="filters.video_exts" data-type="list"></div>
+                            <div class="field full"><label>排除目录名（逗号分隔）</label><input class="input mono" data-k="filters.exclude_dir_names" data-type="list"></div>
+                            <div class="field full"><label>排除正则（每行一条）</label><textarea class="input" rows="2" data-k="filters.exclude_regex" data-type="lines"></textarea></div>
+                        </div>
+                    </div>
+                </details>
+                <div class="set-foot"><button class="btn btn-primary btn-block" data-saveset>保存同步设置</button></div>
+            </div>
+
+            <!-- 卡片 4：定时同步计划 -->
+            <div class="card">
+                <div class="card-h">
+                    <h3><span class="h-ic green"><i data-ic="clock"></i></span>定时自动同步</h3>
+                    <div class="right">
+                        <button class="btn btn-ghost btn-sm" id="schedAddBtn"><i data-ic="plus"></i>新增计划</button>
+                    </div>
+                </div>
+                <div id="schedList"></div>
+                <div class="set-foot"><button class="btn btn-primary btn-block" id="schedSaveBtn">保存定时计划</button></div>
+            </div>
+
+            <!-- 卡片 5：管理员密码 -->
+            <div class="card">
+                <div class="card-h">
+                    <h3><span class="h-ic violet"><i data-ic="key"></i></span>管理员账号安全</h3>
+                    <span class="sub" id="envSummary"></span>
+                </div>
+                <div class="set-grid">
+                    <div class="field"><label>当前密码</label><input class="input" type="password" id="pwdOld" autocomplete="current-password"></div>
+                    <div class="field"><label>新密码（至少 8 位）</label><input class="input" type="password" id="pwdNew" autocomplete="new-password"></div>
+                    <div class="field full"><label>确认新密码</label><input class="input" type="password" id="pwdNew2" autocomplete="new-password"></div>
+                </div>
+                <div class="set-foot"><button class="btn btn-primary btn-block" id="pwdBtn">修改管理员密码</button></div>
+            </div>
+        </div>
+    </section>
+</main>
+
+<!-- ================= Emby 媒体库详情弹窗 ================= -->
+<div class="modal" id="libDetailModal">
+    <div class="modal-box" style="max-width:740px">
+        <div class="modal-h"><h3 id="ldModalTitle">媒体库管理</h3><button class="icon-btn x" data-close><i data-ic="x"></i></button></div>
+        <div class="modal-b" id="ldBody"></div>
+        <div class="modal-f">
+            <button class="btn btn-ghost" id="ldAddMapBtn" type="button" style="margin-right:auto"><i data-ic="plus"></i>添加子目录映射</button>
+            <button class="btn btn-ghost" data-close>关闭</button>
+        </div>
+    </div>
+</div>
+
+<!-- ================= 映射编辑弹窗 ================= -->
+<div class="modal" id="mapModal">
+    <div class="modal-box">
+        <div class="modal-h"><h3 id="mapModalTitle">新增映射</h3><button class="icon-btn x" data-close><i data-ic="x"></i></button></div>
+        <div class="modal-b">
+            <div class="set-grid">
+                <div class="field"><label>唯一名称（英文/数字）</label><input class="input" id="mfName" placeholder="如 hot / movies_rss"></div>
+                <div class="field"><label>显示名称</label><input class="input" id="mfLabel" placeholder="如 近期热门"></div>
+                <div class="field"><label>分组</label>
+                    <select class="input" id="mfGroup">
+                        <option value="">自动推断</option>
+                        <option value="daily">日常热区 (daily)</option>
+                        <option value="movies">电影 (movies)</option>
+                        <option value="series">剧集 (series)</option>
+                        <option value="others">其他 (others)</option>
+                    </select>
+                </div>
+                <div class="field"><label>拉树过滤</label>
+                    <select class="input" id="mfType">
+                        <option value="0">全量（含字幕）</option>
+                        <option value="4">仅视频（大目录提速）</option>
+                    </select>
+                </div>
+                <div class="field full"><label>115 云端目录（路径或 CID）</label><input class="input" id="mfCloud" placeholder="/Media/电影 或 CID"></div>
+                <div class="field full"><label>本地 STRM 根目录</label>
+                    <div class="input-group"><input class="input" id="mfLocal" placeholder="/mnt/strm/movies"><button class="btn btn-ghost btn-sm" id="mfBrowseBtn" type="button">浏览</button></div>
+                </div>
+                <div class="field full"><label>Emby 容器路径（留空同本地路径）</label><input class="input" id="mfEmby" placeholder="/mnt/strm/movies"></div>
+                <div class="field"><label>字幕同步</label><select class="input" id="mfSubs"><option value="">继承全局</option><option value="true">开启</option><option value="false">关闭</option></select></div>
+                <div class="field"><label>接管旧 STRM</label><select class="input" id="mfAdopt"><option value="">继承全局</option><option value="true">接管升级 SHA-1</option><option value="false">仅补缺</option></select></div>
+                <label class="check"><input type="checkbox" id="mfEnabled" checked>启用此映射</label>
+            </div>
+        </div>
+        <div class="modal-f">
+            <button class="btn btn-soft-danger" id="mfDeleteBtn" style="margin-right:auto;display:none"><i data-ic="trash"></i>删除</button>
+            <button class="btn btn-ghost" data-close>取消</button>
+            <button class="btn btn-primary" id="mfSaveBtn"><i data-ic="check"></i>保存</button>
+        </div>
+    </div>
+</div>
+
+<!-- ================= 目录浏览弹窗 ================= -->
+<div class="modal" id="dirModal">
+    <div class="modal-box" style="max-width:520px">
+        <div class="modal-h"><h3>选择本机目录</h3><button class="icon-btn x" data-close><i data-ic="x"></i></button></div>
+        <div class="modal-b">
+            <div class="input-group"><input class="input mono" id="dirCur"><button class="btn btn-ghost btn-sm" id="dirGoBtn">跳转</button></div>
+            <div class="dir-list" id="dirList"></div>
+        </div>
+        <div class="modal-f"><button class="btn btn-ghost" data-close>取消</button><button class="btn btn-primary" id="dirPickBtn">选定此目录</button></div>
+    </div>
+</div>
+
+<!-- ================= 添加/编辑小号或中转号弹窗 ================= -->
+<div class="modal" id="accModal">
+    <div class="modal-box" style="max-width:560px">
+        <div class="modal-h"><h3 id="accModalTitle">添加播放小号 / 中转号</h3><button class="icon-btn x" data-close><i data-ic="x"></i></button></div>
+        <div class="modal-b">
+            <div class="set-grid">
+                <div class="field"><label>角色</label>
+                    <select class="input" id="afKind">
+                        <option value="pool">播放小号 (pool)</option>
+                        <option value="relay">中转护盾号 (relay)</option>
+                    </select>
+                </div>
+                <div class="field"><label>备注名称</label><input class="input" id="afName" placeholder="如 小号-01"></div>
+                <div class="field"><label>秒存目录</label><input class="input" id="afDir" placeholder="/最近接收"></div>
+                <div class="field"><label>缓存配额 (GB)</label><input class="input" id="afQuota" type="number" min="1" value="5120"></div>
+                <div class="field"><label>最大并发流</label><input class="input" id="afConc" type="number" min="1" value="5"></div>
+                <div class="field"><label>权重 / 限速</label>
+                    <div class="input-group">
+                        <input class="input" id="afWeight" type="number" min="1" value="100" title="权重">
+                        <input class="input" id="afRate" type="number" step="0.1" min="0.5" max="3" value="2.5" title="限速 次/秒">
+                    </div>
+                </div>
+                <label class="check"><input type="checkbox" id="afEnabled" checked>启用此账号</label>
+                <div class="field full" style="border-top:1px solid var(--border);padding-top:12px">
+                    <label>扫码登录 115（Cookie 加密入库）</label>
+                    <div class="input-group">
+                        <select class="input" id="afQrApp" style="max-width:190px">
+                            <option value="alipaymini">支付宝小程序（推荐）</option>
+                            <option value="wechatmini">微信小程序</option>
+                            <option value="tv">电视端</option>
+                            <option value="web">网页端</option>
+                            <option value="android">安卓端</option>
+                        </select>
+                        <button class="btn btn-violet btn-sm" id="afQrBtn" type="button">生成二维码</button>
+                    </div>
+                    <div id="afQrBox" style="display:none;margin-top:10px;gap:14px;align-items:center">
+                        <img id="afQrImg" style="width:140px;height:140px;border-radius:10px;background:#fff;padding:6px" alt="115二维码">
+                        <div class="hint" id="afQrState">请用 115 App 扫码确认…</div>
+                    </div>
+                </div>
+                <div class="field full"><label>或粘贴 Cookie（编辑不换号可留空）</label><textarea class="input" id="afCookie" rows="2" placeholder="UID=...; CID=...; SEID=...; KID=..."></textarea></div>
+            </div>
+        </div>
+        <div class="modal-f">
+            <button class="btn btn-soft-danger" id="afDelBtn" style="margin-right:auto;display:none"><i data-ic="trash"></i>删除</button>
+            <button class="btn btn-ghost" data-close>取消</button>
+            <button class="btn btn-primary" id="afSaveBtn"><i data-ic="check"></i>保存</button>
+        </div>
+    </div>
+</div>
+
+<!-- ================= 用户编辑弹窗（含头像修改） ================= -->
+<div class="modal" id="userModal">
+    <div class="modal-box" style="max-width:540px">
+        <div class="modal-h"><h3 id="userModalTitle">编辑用户</h3><button class="icon-btn x" data-close><i data-ic="x"></i></button></div>
+        <div class="modal-b">
+            <div class="u-av-box">
+                <div class="u-av-lg" id="ufAvatarWrap" title="点击更换 Emby 头像">
+                    <img id="ufAvatarImg" alt="">
+                    <div class="u-av-mask"><i data-ic="camera"></i></div>
+                </div>
+                <div style="flex:1;min-width:0">
+                    <div style="font-weight:600;font-size:14.5px" id="ufAvatarName">-</div>
+                    <div class="mono hint" style="font-size:11.5px;margin-top:2px" id="ufAvatarUid">-</div>
+                    <div style="display:flex;gap:8px;margin-top:8px">
+                        <button class="btn btn-ghost btn-xs" id="ufAvatarPickBtn" type="button"><i data-ic="camera"></i>更换 Emby 头像</button>
+                        <button class="btn btn-soft-danger btn-xs" id="ufAvatarDelBtn" type="button">清除头像</button>
+                    </div>
+                </div>
+            </div>
+            <div class="set-grid">
+                <div class="field"><label>播放线路</label>
+                    <select class="input" id="ufMode">
+                        <option value="pool">负载均衡池 (pool)</option>
+                        <option value="assigned">指定固定小号 (assigned)</option>
+                        <option value="own">用户自备 115 (own)</option>
+                        <option value="local">Emby 本地直通 (local)</option>
+                        <option value="master">大号直连 (master)</option>
+                        <option value="deny">禁止播放 (deny)</option>
+                    </select>
+                </div>
+                <div class="field" id="ufAccField"><label>指定池小号</label><select class="input" id="ufAcc"></select></div>
+                <div class="field"><label>最大同时播放流</label><input class="input" id="ufStreams" type="number" min="1" value="3"></div>
+                <div class="field"><label>单日秒传上限（0=不限）</label><input class="input" id="ufDaily" type="number" min="0" value="200"></div>
+                <div class="field full"><label>到期时间（留空永不过期）</label>
+                    <input class="input" id="ufExp" placeholder="留空永不过期">
+                    <div class="u-exp-quick">
+                        <button class="btn btn-ghost" type="button" data-expq="0">永不过期</button>
+                        <button class="btn btn-ghost" type="button" data-expq="30">+30 天</button>
+                        <button class="btn btn-ghost" type="button" data-expq="90">+90 天</button>
+                        <button class="btn btn-ghost" type="button" data-expq="365">+1 年</button>
+                    </div>
+                </div>
+                <div class="field full"><label>备注</label><input class="input" id="ufNote"></div>
+                <label class="check"><input type="checkbox" id="ufEnabled" checked>启用播放</label>
+                <label class="check"><input type="checkbox" id="ufTrans">允许 STRM 转码</label>
+            </div>
+            <details class="adv-box" style="margin-top:12px">
+                <summary>重置该用户的 Emby 登录密码</summary>
+                <div class="adv-body">
+                    <div class="input-group">
+                        <input class="input" id="ufNewPwd" placeholder="输入新密码（留空清空密码）">
+                        <button class="btn btn-ghost btn-sm" id="ufRandPwdBtn" type="button">随机</button>
+                        <button class="btn btn-warn btn-sm" id="ufResetPwdBtn" type="button">重置密码</button>
+                    </div>
+                </div>
+            </details>
+        </div>
+        <div class="modal-f">
+            <button class="btn btn-soft-danger" id="ufDelBtn" type="button" style="margin-right:auto"><i data-ic="trash"></i>删除</button>
+            <button class="btn btn-ghost" id="ufOpenDetailBtn" type="button"><i data-ic="history"></i>记录</button>
+            <button class="btn btn-ghost" data-close>取消</button>
+            <button class="btn btn-primary" id="ufSaveBtn"><i data-ic="check"></i>保存</button>
+        </div>
+    </div>
+</div>
+
+<!-- ================= 添加 Emby 用户弹窗（支持模板继承） ================= -->
+<div class="modal" id="createUserModal">
+    <div class="modal-box" style="max-width:560px">
+        <div class="modal-h"><h3>添加 Emby 用户</h3><button class="icon-btn x" data-close><i data-ic="x"></i></button></div>
+        <div class="modal-b">
+            <div class="set-grid">
+                <div class="field"><label>用户名（必填）</label><input class="input" id="cuName" placeholder="例如 alice"></div>
+                <div class="field"><label>初始登录密码（留空则无密码）</label>
+                    <div class="input-group">
+                        <input class="input mono" id="cuPwd" placeholder="可点右侧随机生成">
+                        <button class="btn btn-ghost btn-sm" id="cuRandPwdBtn" type="button">随机</button>
+                    </div>
+                </div>
+                <div class="field full"><label>继承模板用户（自动复制其媒体库访问权限、字幕与播放偏好）</label>
+                    <select class="input" id="cuTpl"></select>
+                </div>
+                <div class="field"><label>播放线路</label>
+                    <select class="input" id="cuMode">
+                        <option value="pool">负载均衡池 (pool)</option>
+                        <option value="assigned">指定固定小号 (assigned)</option>
+                        <option value="own">用户自备 115 (own)</option>
+                        <option value="local">Emby 本地直通 (local)</option>
+                        <option value="master">大号直连 (master)</option>
+                    </select>
+                </div>
+                <div class="field" id="cuAccField" style="display:none"><label>指定池小号</label><select class="input" id="cuAcc"></select></div>
+                <div class="field"><label>最大同时播放流</label><input class="input" id="cuStreams" type="number" min="1" value="3"></div>
+                <div class="field"><label>单日秒传上限（0=不限）</label><input class="input" id="cuDaily" type="number" min="0" value="200"></div>
+                <div class="field full"><label>到期时间（留空永不过期）</label>
+                    <input class="input" id="cuExp" placeholder="留空永不过期">
+                    <div class="u-exp-quick">
+                        <button class="btn btn-ghost" type="button" data-cuexpq="0">永不过期</button>
+                        <button class="btn btn-ghost" type="button" data-cuexpq="30">+30 天</button>
+                        <button class="btn btn-ghost" type="button" data-cuexpq="90">+90 天</button>
+                        <button class="btn btn-ghost" type="button" data-cuexpq="365">+1 年</button>
+                    </div>
+                </div>
+                <div class="field full"><label>备注（可选）</label><input class="input" id="cuNote" placeholder="例如 朋友昵称"></div>
+                <label class="check" id="cuInvWrap" style="display:none;grid-column:1/-1"><input type="checkbox" id="cuGenInv" checked>创建后顺带生成限定该用户的自备 115 邀请链接</label>
+            </div>
+            <div id="cuResult" style="display:none;margin-top:14px;padding:12px 14px;background:var(--panel-2);border:1px solid var(--success);border-radius:10px">
+                <div class="hint" style="color:var(--success);margin-bottom:6px;font-weight:600">用户已在 Emby 创建成功，可直接一键复制发给对方：</div>
+                <textarea class="input" id="cuResultText" rows="4" readonly></textarea>
+                <div style="margin-top:8px;text-align:right"><button class="btn btn-primary btn-sm" id="cuCopyBtn" type="button">一键复制开号信息</button></div>
+            </div>
+        </div>
+        <div class="modal-f">
+            <button class="btn btn-ghost" data-close>关闭</button>
+            <button class="btn btn-primary" id="cuSubmitBtn"><i data-ic="plus"></i>立即创建</button>
+        </div>
+    </div>
+</div>
+
+<!-- ================= 用户详情（播放记录 & IP 统计）弹窗 ================= -->
+<div class="modal" id="userDetailModal">
+    <div class="modal-box" style="max-width:560px">
+        <div class="modal-h" style="gap:10px">
+            <img id="udAvatar" style="width:30px;height:30px;border-radius:50%;object-fit:cover;border:1px solid var(--border-strong)" alt="">
+            <h3 id="udTitle" style="font-size:15px">播放记录</h3>
+            <span id="udBadge"></span>
+            <button class="icon-btn" id="udClearBtn" title="清空播放记录" style="margin-left:auto"><i data-ic="trash"></i></button>
+            <button class="icon-btn" data-close><i data-ic="x"></i></button>
+        </div>
+        <div class="modal-b" style="padding-top:14px">
+            <div class="u-seg-full" id="udTabSeg">
+                <button class="on" data-v="history">播放记录</button>
+                <button data-v="ips">访问 IP 与客户端</button>
+            </div>
+            <div id="udHistoryPane">
+                <div class="hist-list" id="udHistoryList"></div>
+                <div style="text-align:center;margin-top:12px" id="udMoreWrap" hidden>
+                    <button class="btn btn-ghost btn-sm" id="udMoreBtn" type="button"><i data-ic="download"></i>查看更多历史记录</button>
+                </div>
+            </div>
+            <div id="udIpsPane" style="display:none"><div id="udIpList"></div></div>
+        </div>
+        <div class="modal-f"><span class="hint" id="udSummary" style="margin-right:auto"></span><button class="btn btn-ghost" data-close>关闭</button></div>
+    </div>
+</div>
+
+<!-- ================= 生成邀请弹窗 ================= -->
+<div class="modal" id="invModal">
+    <div class="modal-box" style="max-width:480px">
+        <div class="modal-h"><h3>生成自备 115 邀请链接</h3><button class="icon-btn x" data-close><i data-ic="x"></i></button></div>
+        <div class="modal-b">
+            <div class="set-grid">
+                <div class="field"><label>可用次数（0=不限）</label><input class="input" id="ifUses" type="number" min="0" value="1"></div>
+                <div class="field"><label>有效期（小时，0=永久）</label><input class="input" id="ifHours" type="number" min="0" value="72"></div>
+                <div class="field full"><label>限定指定用户（可选）</label><select class="input" id="ifBind"></select></div>
+                <div class="field full"><label>备注</label><input class="input" id="ifNote" placeholder="如 发给朋友"></div>
+            </div>
+            <div id="ifResult" style="display:none;margin-top:12px;padding:12px;background:var(--panel-2);border:1px solid var(--success);border-radius:10px">
+                <div class="hint" style="color:var(--success);margin-bottom:6px">邀请链接已生成（仅本次完整显示，请立即复制）：</div>
+                <div class="input-group"><input class="input mono" id="ifUrlOut" readonly><button class="btn btn-primary btn-sm" id="ifCopyBtn" type="button">复制</button></div>
+            </div>
+        </div>
+        <div class="modal-f"><button class="btn btn-ghost" data-close>关闭</button><button class="btn btn-violet" id="ifGenBtn"><i data-ic="key"></i>生成链接</button></div>
+    </div>
+</div>
+
+<!-- ================= 手动添加 UA 封禁弹窗 ================= -->
+<div class="modal" id="uaBanModal">
+    <div class="modal-box" style="max-width:440px">
+        <div class="modal-h"><h3>添加 UA 封禁规则</h3><button class="icon-btn x" data-close><i data-ic="x"></i></button></div>
+        <div class="modal-b">
+            <div class="set-grid">
+                <div class="field full"><label>客户端名或 UA 关键词（不区分大小写）</label><input class="input" id="ubPattern" placeholder="如 SenPlayer / PotPlayer / curl"></div>
+                <div class="field full"><label>拦截提示（可选）</label><input class="input" id="ubReason" placeholder="例如 禁止使用该客户端播放"></div>
+            </div>
+        </div>
+        <div class="modal-f"><button class="btn btn-ghost" data-close>取消</button><button class="btn btn-danger" id="ubSaveBtn">确认封禁</button></div>
+    </div>
+</div>
+
+<!-- ================= 通用确认弹窗 ================= -->
+<div class="modal" id="confirmModal">
+    <div class="modal-box" style="max-width:440px">
+        <div class="modal-h"><h3 id="cfTitle">确认</h3></div>
+        <div class="modal-b" id="cfBody" style="line-height:1.7;color:var(--text-2)"></div>
+        <div class="modal-f"><button class="btn btn-ghost" id="cfNo">取消</button><button class="btn btn-primary" id="cfYes">确定</button></div>
+    </div>
+</div>
+
+<div class="toasts" id="toasts"></div>
+<script src="/static/app.js?v=20261212p11"></script>
+</body>
+</html>

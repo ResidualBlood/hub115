@@ -1,0 +1,11 @@
+# 敏感配置与运行产物（绝不入库）
+config.json
+data/
+logs/
+secrets/
+*.key
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
+.hub115-*.tmp

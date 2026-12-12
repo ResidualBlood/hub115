@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "api115"
+version = "2.0.0"
+description = "100% 纯 Python 标准库、零第三方依赖的通用 115 网盘 API 封装总库（官方 OpenAPI 优先 + 3 处高倍效 Cookie 批量接口，严格 <=3 次/秒，彻底告别 CD2）"
+readme = "api115/README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+qr = ["qrcode>=7.4"]
+
+[project.scripts]
+api115 = "api115.__main__:main"
+hub115 = "hub115.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["api115*", "hub115*"]

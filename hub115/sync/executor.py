@@ -1,0 +1,961 @@
+# -*- coding: utf-8 -*-
+"""
+hub115 同步计划执行器（按物理依赖顺序落地磁盘、单事务提交 Phase A 元数据、剪枝空目录并收集 Emby 变更）。
+
+严格执行顺序：
+  1. DELETE      （先释放旧槽位；失败时登记 failed_vacate_keys 阻断所有依赖该槽位的后续写入/移动）
+  2. MOVE_DIR    （由浅入深整目录 rename）
+  3. MOVE        （拓扑顺序 + 循环互换两阶段暂存 rename；失败绝不释放源键防链式静默覆盖）
+  4. REWRITE / CREATE（写前比对，内容字节完全相同则零写入保 mtime）
+  5. 单事务提交 Phase A（master_dirs + master_files 删除/置空/upsert 统一原子提交，绝无跨批 UNIQUE 冲突）
+  6. SUB_FETCH   （逐个经 api115.read_small_file 拉取字幕，单文件失败隔离；每 50 条及 finally 落库）
+  7. 逐级空目录剪枝（永不删非空目录、永不删 mapping 根目录）
+"""
+
+from __future__ import annotations
+
+import multiprocessing
+import os
+import sqlite3
+import stat as stat_mod
+import time
+from collections import Counter, defaultdict
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Optional
+
+from api115 import BatchFatalError, BudgetExceededError, P115ApiClient
+
+from ..core.config import HubConfig
+from ..core.db import (
+    apply_dir_changes,
+    apply_file_changes,
+    touch_last_seen_files,
+    utc_now_iso,
+)
+from ..core.fsutil import (
+    FilePerms,
+    atomic_write_bytes,
+    delete_file_safe,
+    ensure_dir,
+    fast_rewrite_bytes,
+    prune_empty_dirs,
+    read_bytes_safe,
+    resolve_file_perms,
+    safe_rename,
+    stat_safe,
+    write_dir_batch_posix,
+)
+from ..core.naming import local_key
+from .emby import collapse_emby_updates, map_rel_dir_to_emby, nearest_existing_rel_dir
+from .planner import Op, OpKind, SyncPlan
+from .remote import RemoteFile
+from .subtitles import fetch_subtitle
+
+LogFn = Callable[[str], None]
+
+
+@dataclass
+class ExecResult:
+    mapping_name: str
+    dry_run: bool
+    stats: Counter = field(default_factory=Counter)
+    emby_updates: list[tuple[str, str]] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    tripped: list[str] = field(default_factory=list)
+    pruned_dirs: int = 0
+    pending_sub_ops: list[Op] = field(default_factory=list)
+    failed_vacate_keys: set[str] = field(default_factory=set)
+    failed_move_dir_dsts: list[str] = field(default_factory=list)
+
+
+def _fork_write_shard(
+    args: tuple[
+        str,
+        list[tuple[str, list[tuple[int, str, bytes, bool, Optional[tuple[int, int, int, int, int]]]]]],
+        Optional[int],
+        Optional[int],
+        Optional[int],
+        Optional[int],
+        bool,
+        bool,
+    ],
+) -> list[tuple[int, int, int, Optional[str]]]:
+    root_s, groups, uid, gid, fmode, dmode, preserve_mtime, drop_privs = args
+    return write_dir_batch_posix(
+        root_s,
+        groups,
+        uid=uid,
+        gid=gid,
+        file_mode=fmode,
+        dir_mode=dmode,
+        preserve_mtime=preserve_mtime,
+        drop_privs=drop_privs,
+    )
+
+
+def _split_dir_groups(
+    groups: list[tuple[str, list[Any]]],
+    n_shards: int,
+) -> list[list[tuple[str, list[Any]]]]:
+    """按文件数均衡切分目录组（保持同一目录完整落入同一分片，杜绝跨进程目录 inode 锁争用）。"""
+    k = max(1, min(int(n_shards), len(groups)))
+    if k <= 1:
+        return [groups] if groups else []
+    ordered = sorted(groups, key=lambda g: len(g[1]), reverse=True)
+    buckets: list[list[tuple[str, list[Any]]]] = [[] for _ in range(k)]
+    loads = [0] * k
+    for g in ordered:
+        best = min(range(k), key=loads.__getitem__)
+        buckets[best].append(g)
+        loads[best] += len(g[1])
+    return [b for b in buckets if b]
+
+
+def _is_pure_inplace_meta_match(op: Op, mapping_id: int) -> bool:
+    """判断本条写入是否属于纯原地覆写（fid 已入库且路径/pickcode/sha1/size/name/rel_path/mtime 全未变）。"""
+    prev = op.prev_row
+    rf = op.remote_file
+    if prev is None or rf is None or not op.dst_rel:
+        return False
+    return (
+        prev.fid == rf.fid
+        and prev.mapping_id == mapping_id
+        and prev.parent_cid == rf.pid
+        and prev.pickcode == rf.pickcode
+        and prev.sha1 == rf.sha1
+        and prev.size == rf.size
+        and prev.name == rf.name
+        and prev.ext == rf.ext
+        and prev.rel_path == rf.rel_path
+        and prev.mtime == rf.mtime
+        and prev.file_type == rf.kind
+        and prev.local_rel == op.dst_rel
+        and prev.local_key == local_key(op.dst_rel)
+    )
+
+
+def _rel_to_path(root: Path, rel_path: str) -> Path:
+    parts = [p for p in str(rel_path or "").replace("\\", "/").strip("/").split("/") if p]
+    return root.joinpath(*parts) if parts else root
+
+
+def _parent_rel(rel_path: str) -> str:
+    s = str(rel_path or "").replace("\\", "/").strip("/")
+    return s.rsplit("/", 1)[0] if "/" in s else ""
+
+
+def _build_upsert_dict(
+    rf: RemoteFile,
+    *,
+    mapping_id: int,
+    run_id: int,
+    first_seen_run: int,
+    local_rel: Optional[str],
+    local_size: Optional[int],
+    local_mtime_ns: Optional[int],
+    state: str,
+    state_detail: Optional[str],
+    attempts: int,
+    now: str,
+) -> dict[str, Any]:
+    return {
+        "fid": rf.fid,
+        "mapping_id": mapping_id,
+        "parent_cid": rf.pid,
+        "pickcode": rf.pickcode,
+        "sha1": rf.sha1,
+        "size": rf.size,
+        "name": rf.name,
+        "ext": rf.ext,
+        "rel_path": rf.rel_path,
+        "mtime": rf.mtime,
+        "file_type": rf.kind,
+        "local_rel": local_rel,
+        "local_key": local_key(local_rel) if local_rel else None,
+        "local_size": local_size,
+        "local_mtime_ns": local_mtime_ns,
+        "state": state,
+        "state_detail": state_detail,
+        "attempts": attempts,
+        "first_seen_run": first_seen_run,
+        "last_seen_run": run_id,
+        "updated_at": now,
+    }
+
+
+def _execute_moves_safely(
+    move_ops: list[Op],
+    local_root: Path,
+    *,
+    failed_fids: set[str],
+    failed_vacate_keys: set[str],
+    errors: list[str],
+    prune_dirs: list[Path],
+    emby_raw: list[tuple[str, str]],
+    perms: Optional[FilePerms] = None,
+) -> dict[str, Op]:
+    """
+    执行文件级 MOVE 操作：
+      - 先按拓扑顺序直接 1 次 rename（目标不被其他待移文件源占用）；
+      - 若任一前置槽位释放失败（failed_vacate_keys），直接阻断依赖该目标的移动并连带标记自身源键未释放；
+      - 存在循环互换（如 A <-> B）时，先将环内所有文件暂存至临时名，再统一落位至最终目标。
+    """
+    succeeded: dict[str, Op] = {}
+    remaining: list[Op] = [op for op in move_ops if op.fid and op.src_rel and op.dst_rel]
+
+    # 阶段 1：拓扑直接移动（处理单文件与非循环链）
+    while remaining:
+        src_keys = {local_key(op.src_rel) for op in remaining if op.src_rel}
+        progressed = False
+        next_rem: list[Op] = []
+        for op in remaining:
+            assert op.fid and op.src_rel and op.dst_rel
+            sk = local_key(op.src_rel)
+            dk = local_key(op.dst_rel)
+            # 若目标槽位被前置失败操作阻塞，立即阻断并保留自身源键为未释放
+            if dk != sk and dk in failed_vacate_keys:
+                failed_fids.add(op.fid)
+                failed_vacate_keys.add(sk)
+                errors.append(f"MOVE 阻断（目标槽位未释放）{op.src_rel} -> {op.dst_rel}")
+                progressed = True
+                continue
+            # 目标未占用其他待移源，或为仅大小写自改名（sk == dk）
+            if dk not in src_keys or dk == sk:
+                src_p = _rel_to_path(local_root, op.src_rel)
+                dst_p = _rel_to_path(local_root, op.dst_rel)
+                try:
+                    safe_rename(src_p, dst_p, tag=op.fid, replace_existing=op.replace_existing, perms=perms)
+                    succeeded[op.fid] = op
+                    prune_dirs.append(src_p.parent)
+                    emby_raw.append((_parent_rel(op.src_rel), "Deleted"))
+                    emby_raw.append((_parent_rel(op.dst_rel), "Created"))
+                    src_keys.discard(sk)
+                except OSError as exc:
+                    # 失败绝不 discard(sk)，加入 failed_vacate_keys 阻断链式覆盖
+                    failed_fids.add(op.fid)
+                    failed_vacate_keys.add(sk)
+                    errors.append(f"MOVE 失败 {op.src_rel} -> {op.dst_rel}: {exc}")
+                progressed = True
+            else:
+                next_rem.append(op)
+        remaining = next_rem
+        if not progressed:
+            break
+
+    # 阶段 2：循环互换两阶段暂存
+    if remaining:
+        staged: list[tuple[Op, Path]] = []
+        pid = os.getpid()
+        for idx, op in enumerate(remaining):
+            assert op.fid and op.src_rel and op.dst_rel
+            sk = local_key(op.src_rel)
+            dk = local_key(op.dst_rel)
+            if dk != sk and dk in failed_vacate_keys:
+                failed_fids.add(op.fid)
+                failed_vacate_keys.add(sk)
+                errors.append(f"MOVE(环阻断) {op.src_rel} -> {op.dst_rel}")
+                continue
+            src_p = _rel_to_path(local_root, op.src_rel)
+            tmp_p = src_p.parent / f".hub115-mv-{op.fid[-8:]}-{pid}-{idx}.tmp"
+            try:
+                safe_rename(src_p, tmp_p, tag=op.fid, replace_existing=True)
+                staged.append((op, tmp_p))
+            except OSError as exc:
+                failed_fids.add(op.fid)
+                failed_vacate_keys.add(sk)
+                errors.append(f"MOVE(暂存) 失败 {op.src_rel}: {exc}")
+
+        for op, tmp_p in staged:
+            assert op.fid and op.src_rel and op.dst_rel
+            sk = local_key(op.src_rel)
+            dk = local_key(op.dst_rel)
+            if dk != sk and dk in failed_vacate_keys:
+                failed_fids.add(op.fid)
+                failed_vacate_keys.add(sk)
+                errors.append(f"MOVE(落位阻断，已尝试回退) {op.src_rel} -> {op.dst_rel}")
+                try:
+                    safe_rename(tmp_p, _rel_to_path(local_root, op.src_rel), tag=op.fid, replace_existing=False)
+                except OSError:
+                    pass
+                continue
+            dst_p = _rel_to_path(local_root, op.dst_rel)
+            try:
+                safe_rename(tmp_p, dst_p, tag=op.fid, replace_existing=op.replace_existing, perms=perms)
+                succeeded[op.fid] = op
+                prune_dirs.append(_rel_to_path(local_root, op.src_rel).parent)
+                emby_raw.append((_parent_rel(op.src_rel), "Deleted"))
+                emby_raw.append((_parent_rel(op.dst_rel), "Created"))
+            except OSError as exc:
+                failed_fids.add(op.fid)
+                failed_vacate_keys.add(sk)
+                errors.append(f"MOVE(落位) 失败 {op.src_rel} -> {op.dst_rel}: {exc}")
+                try:
+                    safe_rename(tmp_p, _rel_to_path(local_root, op.src_rel), tag=op.fid, replace_existing=False)
+                except OSError:
+                    pass
+
+    return succeeded
+
+
+def execute_plan(
+    plan: SyncPlan,
+    *,
+    mapping_id: int,
+    run_id: int,
+    conn: Optional[sqlite3.Connection],
+    api: Optional[P115ApiClient],
+    cfg: HubConfig,
+    dry_run: bool,
+    logger: Optional[LogFn] = None,
+    defer_subtitles: bool = False,
+) -> ExecResult:
+    """执行（或预览）单个 mapping 的 SyncPlan。dry_run=True 时保证零本地 STRM/字幕/DB 写入。"""
+    mcfg = plan.mapping
+    res = ExecResult(
+        mapping_name=mcfg.name,
+        dry_run=dry_run,
+        stats=Counter(plan.stats),
+        warnings=list(plan.warnings),
+        tripped=list(plan.tripped),
+    )
+
+    if dry_run:
+        if plan.emby_preview_rel_dirs:
+            mapped: list[tuple[str, str]] = []
+            emby_root_clean = ""
+            sep = "/"
+            for rdir, ut in plan.emby_preview_rel_dirs:
+                ep, emby_root_clean, sep = map_rel_dir_to_emby(rdir, mcfg.local_root, mcfg.emby_root)
+                mapped.append((ep, ut))
+            res.emby_updates = collapse_emby_updates(
+                mapped, emby_root_clean, sep=sep, threshold=cfg.emby.collapse_threshold
+            )
+        return res
+
+    assert conn is not None
+    perms = resolve_file_perms(
+        owner=cfg.safety.owner,
+        file_mode=cfg.safety.file_mode,
+        dir_mode=cfg.safety.dir_mode,
+        inherit_from=mcfg.local_root,
+    )
+    ensure_dir(mcfg.local_root, perms=perms)
+    now = utc_now_iso()
+
+    delete_ops = [op for op in plan.ops if op.kind == OpKind.DELETE]
+    move_dir_ops = [op for op in plan.ops if op.kind == OpKind.MOVE_DIR]
+    move_ops = [op for op in plan.ops if op.kind == OpKind.MOVE]
+    write_ops = [op for op in plan.ops if op.kind in (OpKind.REWRITE, OpKind.CREATE)]
+    sub_fetch_ops = [op for op in plan.ops if op.kind == OpKind.SUB_FETCH]
+
+    prune_candidates: list[Path] = []
+    emby_raw_rel: list[tuple[str, str]] = []
+    failed_fids: set[str] = set()
+    failed_vacate_keys: set[str] = set()
+    failed_move_dir_dsts: list[str] = []
+
+    # ---- Step 1: DELETE（delete_db_row=True 的 gone 文件 + 改名更新前的旧字幕清理）
+    deleted_fids_ok: list[str] = []
+    disk_delete_db_fids = {op.fid for op in delete_ops if op.fid and op.delete_db_row}
+    for fid in plan.file_deletes:
+        if fid not in disk_delete_db_fids:
+            deleted_fids_ok.append(fid)
+
+    # 先执行旧目录位置上的 DELETE（delete_db_row=True 或未入库孤儿 fid=None），
+    # 替换旧字幕/旧移动 legacy 的 DELETE（基于 post_probe 且 fid 非空）放在 MOVE_DIR 之后
+    pre_movedir_deletes = [op for op in delete_ops if op.delete_db_row or op.fid is None]
+    post_movedir_deletes = [op for op in delete_ops if not op.delete_db_row and op.fid is not None]
+
+    def _delete_companion_mediainfo(strm_path: Path) -> None:
+        if not cfg.safety.prune_orphan_mediainfo:
+            return
+        if not strm_path.name.lower().endswith(".strm"):
+            return
+        mi_path = strm_path.with_name(strm_path.name[:-5] + "-mediainfo.json")
+        if stat_safe(mi_path) is not None:
+            try:
+                if delete_file_safe(mi_path):
+                    res.stats["mediainfo_deleted"] += 1
+            except OSError:
+                pass
+
+    for op in pre_movedir_deletes:
+        assert op.src_rel
+        p = _rel_to_path(mcfg.local_root, op.src_rel)
+        try:
+            delete_file_safe(p)
+            if op.file_type == "video":
+                _delete_companion_mediainfo(p)
+            if op.delete_db_row and op.fid:
+                deleted_fids_ok.append(op.fid)
+            prune_candidates.append(p.parent)
+            emby_raw_rel.append((_parent_rel(op.src_rel), "Modified"))
+        except OSError as exc:
+            failed_vacate_keys.add(local_key(op.src_rel))
+            res.errors.append(f"DELETE 失败 {op.src_rel}: {exc}")
+
+    # ---- Step 2: MOVE_DIR（浅到深）
+    for op in move_dir_ops:
+        assert op.src_rel and op.dst_rel
+        src_p = _rel_to_path(mcfg.local_root, op.src_rel)
+        dst_p = _rel_to_path(mcfg.local_root, op.dst_rel)
+        try:
+            safe_rename(src_p, dst_p, tag=op.cid or "dir", replace_existing=False, perms=perms)
+            prune_candidates.append(src_p.parent)
+            emby_raw_rel.append((_parent_rel(op.src_rel), "Deleted"))
+            emby_raw_rel.append((op.dst_rel, "Created"))
+        except OSError as exc:
+            res.errors.append(f"MOVE_DIR 失败 {op.src_rel} -> {op.dst_rel}: {exc}")
+            failed_move_dir_dsts.append(op.dst_rel)
+
+    def _blocked_by_failed_movedir(rel: Optional[str]) -> bool:
+        if not rel or not failed_move_dir_dsts:
+            return False
+        rk = local_key(rel)
+        return any(rk == local_key(fd) or rk.startswith(local_key(fd) + "/") for fd in failed_move_dir_dsts)
+
+    for op in post_movedir_deletes:
+        assert op.src_rel
+        if _blocked_by_failed_movedir(op.src_rel):
+            continue
+        p = _rel_to_path(mcfg.local_root, op.src_rel)
+        try:
+            delete_file_safe(p)
+            if op.file_type == "video":
+                _delete_companion_mediainfo(p)
+            prune_candidates.append(p.parent)
+            emby_raw_rel.append((_parent_rel(op.src_rel), "Modified"))
+        except OSError as exc:
+            failed_vacate_keys.add(local_key(op.src_rel))
+            res.errors.append(f"DELETE(旧文件清理) 失败 {op.src_rel}: {exc}")
+
+    # ---- Step 3: MOVE（拓扑 + 环暂存 + 失败槽位阻断）
+    runnable_moves = []
+    for op in move_ops:
+        if _blocked_by_failed_movedir(op.src_rel) or _blocked_by_failed_movedir(op.dst_rel):
+            if op.fid:
+                failed_fids.add(op.fid)
+            if op.src_rel:
+                failed_vacate_keys.add(local_key(op.src_rel))
+            continue
+        runnable_moves.append(op)
+
+    moved_ok = _execute_moves_safely(
+        runnable_moves,
+        mcfg.local_root,
+        failed_fids=failed_fids,
+        failed_vacate_keys=failed_vacate_keys,
+        errors=res.errors,
+        prune_dirs=prune_candidates,
+        emby_raw=emby_raw_rel,
+        perms=perms,
+    )
+
+    pending_file_upserts: dict[str, dict[str, Any]] = {}
+
+    write_fids = {op.fid for op in write_ops if op.fid}
+    for fid, op in moved_ok.items():
+        if fid in write_fids or op.remote_file is None or not op.dst_rel:
+            continue
+        dst_p = _rel_to_path(mcfg.local_root, op.dst_rel)
+        st = stat_safe(dst_p)
+        if st is None:
+            failed_fids.add(fid)
+            res.errors.append(f"MOVE 后无法 stat 目标文件: {op.dst_rel}")
+            continue
+        first_seen = op.prev_row.first_seen_run if op.prev_row is not None else run_id
+        pending_file_upserts[fid] = _build_upsert_dict(
+            op.remote_file,
+            mapping_id=mapping_id,
+            run_id=run_id,
+            first_seen_run=first_seen,
+            local_rel=op.dst_rel,
+            local_size=st.st_size,
+            local_mtime_ns=st.st_mtime_ns,
+            state="synced",
+            state_detail=None,
+            attempts=0,
+            now=now,
+        )
+
+    # ---- Step 4: REWRITE / CREATE（POSIX 按目录 dir_fd + 多进程 fork 分片绕开 GIL + 零冗余 stat/fstat/fchown）
+    t_wr0 = time.monotonic()
+    runnable_ops: list[Op] = []
+    missing_parent_rels: set[str] = set()
+    known_dirs = plan.known_disk_dirs
+    for op in write_ops:
+        assert op.fid and op.dst_rel and op.content is not None and op.remote_file is not None
+        if op.fid in failed_fids or _blocked_by_failed_movedir(op.dst_rel):
+            continue
+        if local_key(op.dst_rel) in failed_vacate_keys:
+            failed_fids.add(op.fid)
+            res.errors.append(f"{op.kind.value.upper()} 阻断（目标槽位未释放）: {op.dst_rel}")
+            continue
+        runnable_ops.append(op)
+        if op.kind == OpKind.CREATE or op.reason == "url_changed_after_move":
+            p_rel = _parent_rel(op.dst_rel)
+            if p_rel and p_rel not in known_dirs:
+                missing_parent_rels.add(p_rel)
+
+    # 仅预创建磁盘上尚未存在的父目录（跳过 RealDiskProbe 已见过的全部现存目录）
+    for p_rel in sorted(missing_parent_rels, key=lambda s: s.count("/")):
+        try:
+            ensure_dir(_rel_to_path(mcfg.local_root, p_rel), perms=perms)
+        except OSError:
+            pass
+
+    use_fsync = bool(cfg.safety.fsync)
+    preserve_mtime = bool(cfg.safety.preserve_mtime_on_rewrite)
+    pending_inplace_updates: list[dict[str, Any]] = []
+    moved_file_fids: list[str] = [fid for fid in moved_ok]
+
+    # 快速结果项统一格式: (op, size, mtime_ns, need_emby, err_msg)
+    write_outcomes: list[tuple[Op, int, int, bool, Optional[str]]] = []
+
+    if os.name == "posix" and not use_fsync and len(runnable_ops) >= 64:
+        root_str = str(mcfg.local_root).rstrip("/")
+        by_dir: dict[str, list[tuple[int, str, bytes, bool, Optional[tuple[int, int, int, int, int]]]]] = defaultdict(list)
+        all_pure_create = True
+        for idx, op in enumerate(runnable_ops):
+            assert op.dst_rel and op.content is not None
+            rel_s = op.dst_rel.replace("\\", "/").strip("/")
+            if "/" in rel_s:
+                rel_dir, fname = rel_s.rsplit("/", 1)
+            else:
+                rel_dir, fname = "", rel_s
+            is_create = (op.kind == OpKind.CREATE)
+            if not is_create:
+                all_pure_create = False
+            pst = op.prev_stat
+            ost_tuple: Optional[tuple[int, int, int, int, int]] = (
+                (pst.st_uid, pst.st_gid, pst.st_mode, pst.st_atime_ns, pst.st_mtime_ns)
+                if (pst is not None and stat_mod.S_ISREG(pst.st_mode))
+                else None
+            )
+            by_dir[rel_dir].append((idx, fname, op.content, is_create, ost_tuple))
+
+        dir_groups = list(by_dir.items())
+        raw_results: list[tuple[int, int, int, Optional[str]]] = []
+
+        if len(runnable_ops) >= 2000 and len(dir_groups) >= 2:
+            n_procs = min(12, max(4, (os.cpu_count() or 4) // 2), len(dir_groups))
+            shards = _split_dir_groups(dir_groups, n_procs)
+            shard_args = [
+                (
+                    root_str,
+                    sh,
+                    perms.uid,
+                    perms.gid,
+                    perms.file_mode,
+                    perms.dir_mode,
+                    preserve_mtime,
+                    all_pure_create,
+                )
+                for sh in shards
+            ]
+            try:
+                ctx = multiprocessing.get_context("fork")
+                with ctx.Pool(processes=len(shard_args)) as pool:
+                    for part_res in pool.map(_fork_write_shard, shard_args):
+                        raw_results.extend(part_res)
+            except Exception:
+                # 若运行环境不允许 fork，无缝回退到多线程 dir_fd 批量写
+                with ThreadPoolExecutor(max_workers=min(12, len(shard_args))) as ex:
+                    for part_res in ex.map(
+                        lambda sh: write_dir_batch_posix(
+                            root_str,
+                            sh,
+                            uid=perms.uid,
+                            gid=perms.gid,
+                            file_mode=perms.file_mode,
+                            dir_mode=perms.dir_mode,
+                            preserve_mtime=preserve_mtime,
+                            drop_privs=False,
+                        ),
+                        shards,
+                    ):
+                        raw_results.extend(part_res)
+        else:
+            n_thr = min(8, max(2, len(dir_groups)))
+            shards = _split_dir_groups(dir_groups, n_thr)
+            with ThreadPoolExecutor(max_workers=len(shards)) as ex:
+                for part_res in ex.map(
+                    lambda sh: write_dir_batch_posix(
+                        root_str,
+                        sh,
+                        uid=perms.uid,
+                        gid=perms.gid,
+                        file_mode=perms.file_mode,
+                        dir_mode=perms.dir_mode,
+                        preserve_mtime=preserve_mtime,
+                        drop_privs=False,
+                    ),
+                    shards,
+                ):
+                    raw_results.extend(part_res)
+
+        for idx, fsize, fmtime_ns, err_msg in raw_results:
+            op = runnable_ops[idx]
+            preserved_ok = (op.kind == OpKind.REWRITE and preserve_mtime and op.prev_stat is not None)
+            need_emby = not (preserved_ok and op.reason in ("upgrade_legacy_strm", "adopt_existing_strm"))
+            write_outcomes.append((op, fsize, fmtime_ns, need_emby, err_msg))
+    else:
+        def _exec_write_one(op: Op) -> tuple[Op, int, int, bool, Optional[str]]:
+            assert op.fid and op.dst_rel and op.content is not None
+            dst_p = _rel_to_path(mcfg.local_root, op.dst_rel)
+            content = op.content
+            try:
+                old_st = op.prev_stat if op.prev_stat is not None else stat_safe(dst_p)
+                if old_st is not None and stat_mod.S_ISREG(old_st.st_mode) and old_st.st_size == len(content):
+                    existing = read_bytes_safe(dst_p, max_bytes=len(content) + 1)
+                    if existing == content:
+                        return op, old_st.st_size, old_st.st_mtime_ns, False, None
+                preserve_ns: Optional[tuple[int, int]] = None
+                if op.kind == OpKind.REWRITE and preserve_mtime and old_st is not None:
+                    preserve_ns = (old_st.st_atime_ns, old_st.st_mtime_ns)
+                if (
+                    op.kind == OpKind.REWRITE
+                    and old_st is not None
+                    and stat_mod.S_ISREG(old_st.st_mode)
+                    and not use_fsync
+                ):
+                    st = fast_rewrite_bytes(
+                        dst_p,
+                        content,
+                        tag=op.fid,
+                        old_stat=old_st,
+                        perms=perms,
+                        preserve_times_ns=preserve_ns,
+                    )
+                else:
+                    st = atomic_write_bytes(
+                        dst_p,
+                        content,
+                        tag=op.fid,
+                        fsync=use_fsync,
+                        perms=perms,
+                        preserve_times_ns=preserve_ns,
+                        skip_mkdir=(op.kind == OpKind.REWRITE and old_st is not None),
+                    )
+                need_emby = not (
+                    preserve_ns is not None
+                    and op.reason in ("upgrade_legacy_strm", "adopt_existing_strm")
+                )
+                return op, st.st_size, st.st_mtime_ns, need_emby, None
+            except OSError as exc:
+                return op, 0, 0, False, f"{op.kind.value.upper()} 失败 {op.dst_rel}: {exc}"
+
+        if len(runnable_ops) >= 32:
+            workers = min(16, max(4, (os.cpu_count() or 4) * 2))
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                write_outcomes = list(ex.map(_exec_write_one, runnable_ops))
+        else:
+            write_outcomes = [_exec_write_one(op) for op in runnable_ops]
+
+    for op, fsize, fmtime_ns, need_emby, err_msg in write_outcomes:
+        assert op.fid and op.dst_rel and op.remote_file is not None
+        if err_msg is not None:
+            failed_fids.add(op.fid)
+            res.errors.append(err_msg)
+            continue
+        if need_emby:
+            utype = "Created" if op.kind == OpKind.CREATE else "Modified"
+            emby_raw_rel.append((_parent_rel(op.dst_rel), utype))
+        if op.kind == OpKind.REWRITE and _is_pure_inplace_meta_match(op, mapping_id):
+            # 纯原地覆写：走轻量 UPDATE，完全不重建 uq_files_local/uq_files_pc/idx_files_sha1/idx_files_parent
+            pending_inplace_updates.append(
+                {
+                    "fid": op.fid,
+                    "local_size": fsize,
+                    "local_mtime_ns": fmtime_ns,
+                    "state": "synced",
+                    "state_detail": None,
+                    "attempts": 0,
+                    "last_seen_run": run_id,
+                    "updated_at": now,
+                }
+            )
+            continue
+        first_seen = op.prev_row.first_seen_run if op.prev_row is not None else run_id
+        if op.prev_row is not None and op.prev_row.local_key != local_key(op.dst_rel):
+            moved_file_fids.append(op.fid)
+        pending_file_upserts[op.fid] = _build_upsert_dict(
+            op.remote_file,
+            mapping_id=mapping_id,
+            run_id=run_id,
+            first_seen_run=first_seen,
+            local_rel=op.dst_rel,
+            local_size=fsize,
+            local_mtime_ns=fmtime_ns,
+            state="synced",
+            state_detail=None,
+            attempts=0,
+            now=now,
+        )
+    if logger and len(runnable_ops) >= 100:
+        logger(
+            f"[hub115] {mcfg.name} STRM 落盘完成 ({time.monotonic() - t_wr0:.2f}s): "
+            f"写入 {len(runnable_ops)} 个"
+        )
+
+    # 合并纯元数据同步行
+    inplace_fids = {r["fid"] for r in pending_inplace_updates}
+    for meta in plan.metadata_sync_rows:
+        fid = str(meta["fid"])
+        if fid in pending_file_upserts or fid in inplace_fids or fid in failed_fids:
+            continue
+        if _blocked_by_failed_movedir(meta.get("local_rel")):
+            continue
+        if meta.get("prev_first_seen_run") is not None:
+            moved_file_fids.append(fid)
+        first_seen = meta["prev_first_seen_run"] if meta["prev_first_seen_run"] is not None else run_id
+        pending_file_upserts[fid] = {
+            "fid": fid,
+            "mapping_id": mapping_id,
+            "parent_cid": meta["parent_cid"],
+            "pickcode": meta["pickcode"],
+            "sha1": meta["sha1"],
+            "size": meta["size"],
+            "name": meta["name"],
+            "ext": meta["ext"],
+            "rel_path": meta["rel_path"],
+            "mtime": meta["mtime"],
+            "file_type": meta["file_type"],
+            "local_rel": meta["local_rel"],
+            "local_key": meta["local_key"],
+            "local_size": meta["local_size"],
+            "local_mtime_ns": meta["local_mtime_ns"],
+            "state": meta["state"],
+            "state_detail": meta["state_detail"],
+            "attempts": meta["attempts"],
+            "first_seen_run": first_seen,
+            "last_seen_run": run_id,
+            "updated_at": now,
+        }
+
+    # sha1 配对旧 fid 仅在对应 new_fid 未失败时才从 DB 删除（防 MOVE/REWRITE 失败丢记录）
+    for new_fid, old_fid in plan.paired_fid_map.items():
+        if new_fid not in failed_fids:
+            deleted_fids_ok.append(old_fid)
+
+    # ---- Step 5: 单事务原子提交 Phase A（差量更新，零冗余索引重建）
+    dir_upserts_db = [
+        {
+            "cid": d["cid"],
+            "mapping_id": mapping_id,
+            "parent_cid": d["parent_cid"],
+            "name": d["name"],
+            "rel_path": d["rel_path"],
+            "local_rel": d["local_rel"],
+            "local_key": d["local_key"],
+            "last_seen_run": run_id,
+        }
+        for d in plan.dir_upserts
+        if not _blocked_by_failed_movedir(d["local_rel"])
+    ]
+    kept_dir_cids = {d["cid"] for d in dir_upserts_db}
+    moved_dir_cids = [c for c in plan.dir_moved_cids if c in kept_dir_cids]
+    apply_dir_changes(
+        conn,
+        mapping_id=mapping_id,
+        deletes=plan.dir_deletes if not failed_move_dir_dsts else [],
+        upserts=dir_upserts_db,
+        moved_cids=moved_dir_cids,
+    )
+
+    apply_file_changes(
+        conn,
+        mapping_id=mapping_id,
+        deletes=deleted_fids_ok,
+        upserts=list(pending_file_upserts.values()),
+        inplace_updates=pending_inplace_updates,
+        moved_fids=[fid for fid in moved_file_fids if fid in pending_file_upserts],
+    )
+
+    if plan.noop_touch_fids:
+        touch_last_seen_files(conn, plan.noop_touch_fids, run_id)
+
+    # ---- Step 6: SUB_FETCH（支持延后至全库 STRM 落盘后再统一走网盘限速拉取）
+    res.failed_vacate_keys = failed_vacate_keys
+    res.failed_move_dir_dsts = failed_move_dir_dsts
+    if defer_subtitles:
+        res.pending_sub_ops = list(sub_fetch_ops)
+    elif sub_fetch_ops:
+        assert api is not None
+        sub_emby = execute_subtitles(
+            sub_fetch_ops,
+            mapping_cfg=mcfg,
+            mapping_id=mapping_id,
+            run_id=run_id,
+            conn=conn,
+            api=api,
+            cfg=cfg,
+            res=res,
+            perms=perms,
+            logger=logger,
+        )
+        emby_raw_rel.extend(sub_emby)
+
+    # ---- Step 7: 空目录逐级剪枝（合并本轮受影响目录 + 扫描顺带发现的历史纯空叶目录）
+    for empty_rel in plan.empty_dir_candidates:
+        prune_candidates.append(_rel_to_path(mcfg.local_root, empty_rel))
+    if prune_candidates:
+        res.pruned_dirs = prune_empty_dirs(prune_candidates, mcfg.local_root)
+        res.stats["pruned_dirs"] = res.pruned_dirs
+
+    # ---- Step 8: 汇总并折叠本 mapping 需刷新 Emby 的局部目录
+    if emby_raw_rel:
+        res.emby_updates = _collapse_rel_emby(emby_raw_rel, mcfg, cfg)
+
+    return res
+
+
+def _collapse_rel_emby(
+    emby_raw_rel: list[tuple[str, str]],
+    mcfg: Any,
+    cfg: HubConfig,
+) -> list[tuple[str, str]]:
+    mapped_emby: list[tuple[str, str]] = []
+    emby_root_clean = ""
+    sep = "/"
+    for rdir, ut in emby_raw_rel:
+        eff_rdir = nearest_existing_rel_dir(rdir, mcfg.local_root)
+        ep, emby_root_clean, sep = map_rel_dir_to_emby(eff_rdir, mcfg.local_root, mcfg.emby_root)
+        mapped_emby.append((ep, ut))
+    return collapse_emby_updates(
+        mapped_emby,
+        emby_root_clean,
+        sep=sep,
+        threshold=cfg.emby.collapse_threshold,
+    )
+
+
+def execute_subtitles(
+    sub_fetch_ops: list[Op],
+    *,
+    mapping_cfg: Any,
+    mapping_id: int,
+    run_id: int,
+    conn: sqlite3.Connection,
+    api: P115ApiClient,
+    cfg: HubConfig,
+    res: ExecResult,
+    perms: Optional[FilePerms] = None,
+    logger: Optional[LogFn] = None,
+) -> list[tuple[str, str]]:
+    """逐个经 api115.read_small_file 拉取外挂字幕（与 STRM 落盘彻底解耦，绝不阻塞全库 STRM 写入）。"""
+    if not sub_fetch_ops:
+        return []
+    if perms is None:
+        perms = resolve_file_perms(
+            owner=cfg.safety.owner,
+            file_mode=cfg.safety.file_mode,
+            dir_mode=cfg.safety.dir_mode,
+            inherit_from=mapping_cfg.local_root,
+        )
+    failed_move_dir_dsts = res.failed_move_dir_dsts
+    failed_vacate_keys = res.failed_vacate_keys
+
+    def _blocked_md(rel: Optional[str]) -> bool:
+        if not rel or not failed_move_dir_dsts:
+            return False
+        rk = local_key(rel)
+        return any(rk == local_key(fd) or rk.startswith(local_key(fd) + "/") for fd in failed_move_dir_dsts)
+
+    sub_ok_cnt = 0
+    sub_err_cnt = 0
+    sub_batch: list[dict[str, Any]] = []
+    emby_raw_rel: list[tuple[str, str]] = []
+    total_n = len(sub_fetch_ops)
+    if logger and total_n >= 10:
+        logger(f"[hub115-sub] {mapping_cfg.name} 开始补齐外挂字幕 (共 {total_n} 个)...")
+
+    def _flush_sub_batch() -> None:
+        if sub_batch:
+            apply_file_changes(conn, mapping_id=mapping_id, deletes=[], upserts=sub_batch)
+            sub_batch.clear()
+
+    try:
+        for idx, op in enumerate(sub_fetch_ops, 1):
+            assert op.fid and op.dst_rel and op.remote_file is not None
+            if _blocked_md(op.dst_rel):
+                continue
+            if local_key(op.dst_rel) in failed_vacate_keys:
+                sub_err_cnt += 1
+                res.errors.append(f"SUB_FETCH 阻断（目标槽位未释放）: {op.dst_rel}")
+                continue
+            rf = op.remote_file
+            dst_p = _rel_to_path(mapping_cfg.local_root, op.dst_rel)
+            ok_sub, st, detail = fetch_subtitle(api, rf, dst_p, fsync=cfg.safety.fsync, perms=perms)
+            first_seen = op.prev_row.first_seen_run if op.prev_row is not None else run_id
+            prev_att = op.prev_row.attempts if op.prev_row is not None else 0
+            ts_now = utc_now_iso()
+            if ok_sub and st is not None:
+                sub_ok_cnt += 1
+                emby_raw_rel.append((_parent_rel(op.dst_rel), "Created"))
+                sub_batch.append(
+                    _build_upsert_dict(
+                        rf,
+                        mapping_id=mapping_id,
+                        run_id=run_id,
+                        first_seen_run=first_seen,
+                        local_rel=op.dst_rel,
+                        local_size=st.st_size,
+                        local_mtime_ns=st.st_mtime_ns,
+                        state="synced",
+                        state_detail=None if detail == "ok" else detail,
+                        attempts=0,
+                        now=ts_now,
+                    )
+                )
+            else:
+                sub_err_cnt += 1
+                new_att = prev_att + 1
+                if new_att <= 5 and logger:
+                    logger(f"[hub115-sub] 字幕拉取失败（已隔离跳过）{op.dst_rel}: {detail}")
+                res.errors.append(f"SUB_FETCH 失败 {op.dst_rel}: {detail}")
+                sub_batch.append(
+                    _build_upsert_dict(
+                        rf,
+                        mapping_id=mapping_id,
+                        run_id=run_id,
+                        first_seen_run=first_seen,
+                        local_rel=op.prev_row.local_rel if (op.prev_row and op.prev_row.local_rel == op.dst_rel) else None,
+                        local_size=op.prev_row.local_size if (op.prev_row and op.prev_row.local_rel == op.dst_rel) else None,
+                        local_mtime_ns=op.prev_row.local_mtime_ns if (op.prev_row and op.prev_row.local_rel == op.dst_rel) else None,
+                        state="error",
+                        state_detail=detail[:240],
+                        attempts=new_att,
+                        now=ts_now,
+                    )
+                )
+            if len(sub_batch) >= 50:
+                _flush_sub_batch()
+                if logger and total_n >= 50:
+                    logger(f"[hub115-sub] {mapping_cfg.name} 外挂字幕进度: {idx}/{total_n} (成功 {sub_ok_cnt} / 失败 {sub_err_cnt})")
+    except (BudgetExceededError, BatchFatalError, KeyboardInterrupt):
+        _flush_sub_batch()
+        raise
+    finally:
+        _flush_sub_batch()
+
+    res.stats["sub_ok"] += sub_ok_cnt
+    res.stats["sub_error"] += sub_err_cnt
+    if emby_raw_rel:
+        res.emby_updates = _collapse_rel_emby(
+            list(emby_raw_rel),
+            mapping_cfg,
+            cfg,
+        ) if not res.emby_updates else list(res.emby_updates) + _collapse_rel_emby(emby_raw_rel, mapping_cfg, cfg)
+    return emby_raw_rel
+
+
+__all__ = [
+    "ExecResult",
+    "execute_plan",
+    "execute_subtitles",
+]

@@ -1,0 +1,150 @@
+{
+  "base_url": "http://127.0.0.1:8098",
+  "db_path": "data/hub115.db",
+  "log_dir": "logs",
+  "account": {
+    "cookie_path": "",
+    "auth_cookie_path": null,
+    "open_token_path": "",
+    "rate": 3.0,
+    "lock_wait_seconds": 0
+  },
+  "filters": {
+    "video_exts": [
+      ".mkv",
+      ".mp4",
+      ".ts",
+      ".m2ts",
+      ".iso",
+      ".avi",
+      ".mov",
+      ".wmv",
+      ".flv",
+      ".webm",
+      ".rmvb",
+      ".m4v",
+      ".mpg",
+      ".mpeg",
+      ".vob"
+    ],
+    "min_video_size_mb": 0,
+    "exclude_dir_names": [
+      "@eaDir",
+      "#recycle",
+      ".deletedByTMM"
+    ],
+    "exclude_regex": [
+      "(?i)(^|[ ._-])sample([ ._-]|$)"
+    ]
+  },
+  "subtitles": {
+    "enabled": true,
+    "exts": [
+      ".srt",
+      ".ass",
+      ".ssa",
+      ".vtt",
+      ".sup",
+      ".idx",
+      ".sub"
+    ],
+    "match": "stem_prefix",
+    "max_size_mb": 20,
+    "max_downloads_per_run": 2000
+  },
+  "safety": {
+    "max_delete_ratio": 0.10,
+    "max_delete_count": 500,
+    "max_api_calls": 20000,
+    "adopt_existing_strm": true,
+    "prune_orphan_strm": true,
+    "prune_orphan_mediainfo": true,
+    "preserve_mtime_on_rewrite": true,
+    "fsync": false,
+    "owner": "",
+    "file_mode": "",
+    "dir_mode": ""
+  },
+  "mappings": [
+    {
+      "name": "movies",
+      "label": "电影",
+      "group": "movies",
+      "cloud": "/Media/电影",
+      "local_root": "/strm/movies",
+      "emby_root": "/mnt/strm/movies"
+    },
+    {
+      "name": "tv",
+      "label": "剧集",
+      "group": "series",
+      "enabled": true,
+      "cloud": "/Media/剧集",
+      "local_root": "/strm/series",
+      "emby_root": "/mnt/strm/series"
+    }
+  ],
+  "emby": {
+    "enabled": false,
+    "url": "http://127.0.0.1:8096",
+    "api_key": "",
+    "timeout": 10,
+    "batch_size": 50,
+    "collapse_threshold": 20
+  },
+  "gateway": {
+    "host": "127.0.0.1",
+    "port": 8098,
+    "link_cache_ttl": 900,
+    "link_cache_max": 10000,
+    "rate": 2.5,
+    "allow_master_temp_mode": true
+  },
+  "proxy": {
+    "host": "0.0.0.0",
+    "port": 8097,
+    "emby_url": "http://127.0.0.1:8096",
+    "emby_api_key": "",
+    "external_emby_url": "",
+    "vault_key_path": "secrets/vault.key",
+    "rate": 2.5,
+    "require_relay": false,
+    "default_user_mode": "pool",
+    "link_cache_ttl": 1800,
+    "link_cache_max": 20000,
+    "negative_cache_ttl": 1800,
+    "negative_cache_max": 10000,
+    "account_max_concurrent": 5,
+    "session_idle_timeout": 1800,
+    "daily_transfer_limit": 200,
+    "per_minute_transfer_limit": 6,
+    "default_cache_dir": "/最近接收",
+    "default_cache_quota_gb": 5120,
+    "default_relay_quota_gb": 500,
+    "portal_enabled": true,
+    "allow_transcode_strm": false,
+    "template_emby_user_id": "",
+    "notice": ""
+  },
+  "web": {
+    "host": "0.0.0.0",
+    "port": 8115,
+    "session_hours": 168,
+    "gateway_url": "",
+    "schedules": [
+      {
+        "name": "热区增量",
+        "cron": "*/30 * * * *",
+        "groups": ["daily"],
+        "enabled": false,
+        "subs": true,
+        "emby": true
+      },
+      {
+        "name": "全库巡检",
+        "cron": "0 4 * * *",
+        "enabled": false
+      }
+    ]
+  }
+}

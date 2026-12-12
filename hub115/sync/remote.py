@@ -1,0 +1,675 @@
+# -*- coding: utf-8 -*-
+"""
+115 远端会话管理、目录树加载与完整性评估（唯一 115 出口：api115）。
+
+关键保障：
+  - 先从 Cookie 预解析 UID 并持有 P115AccountLock，再调用 create_client()，避免构造期联网突破限速；
+  - 所有 mapping 串行复用同一把账号锁与同一个 P115Gate（硬钳制 <= 3.0 次/秒）；
+  - 绝不信任 P115TreeSnapshot.files[].path，统一从 snap.dirs 的 pid 链向上重建到 scan_cid，
+    避免文件名含 '/' 错层与 dir_map 缺失静默落到根目录；
+  - 输出 RemoteTree.complete 与 unresolved_fids，为防误删熔断提供精确依据。
+"""
+
+from __future__ import annotations
+
+import gzip
+import json
+import os
+import re
+import sqlite3
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal, Optional
+
+from api115 import (
+    P115AccountLock,
+    P115ApiClient,
+    P115Gate,
+    P115TreeLoader,
+    create_client,
+    default_cookie_path,
+    parse_115_target,
+    parse_cookie_meta,
+)
+from api115.utils import extract_file_ext
+
+from ..core.config import ConfigError, HubConfig, MappingCfg
+from ..core.db import DirRow, FileRow, MappingRow
+from ..core.naming import normalize_sha1, split_stem_ext
+
+LogFn = Callable[[str], None]
+_SAFE_CACHE_NAME_RE = re.compile(r"[^0-9A-Za-z._-]+")
+
+
+class AccountLockBusyError(RuntimeError):
+    """同账号进程锁被其他实例占用且等待超时（CLI 映射为退出码 75）。"""
+
+
+class MappingAbortError(RuntimeError):
+    """单个 mapping 触发安全中止（如根目录被删除或 cloud_cid 变更），禁止删除并跳过本 mapping。"""
+
+
+@dataclass(frozen=True, slots=True)
+class RemoteFile:
+    fid: str
+    pid: str
+    name: str
+    size: int
+    sha1: str
+    pickcode: str
+    mtime: int
+    dir_parts: tuple[str, ...]
+    ext: str
+    kind: Literal["video", "subtitle"]
+
+    @property
+    def rel_path(self) -> str:
+        return "/".join((*self.dir_parts, self.name)) if self.dir_parts else self.name
+
+
+@dataclass
+class RemoteTree:
+    mapping: MappingCfg
+    scan_cid: str
+    scan_path: str
+    # cid -> (parent_cid, raw_name, dir_parts_relative_to_mapping_root)
+    dirs: dict[str, tuple[str, str, tuple[str, ...]]] = field(default_factory=dict)
+    # 扫描根下全部有效后代目录 cid（排除过滤前），用于跨 mapping 重叠校验
+    all_descendant_cids: set[str] = field(default_factory=set)
+    # 过滤后的视频与字幕文件（fid -> RemoteFile）
+    files: dict[str, RemoteFile] = field(default_factory=dict)
+    # pid 链无法追溯到 scan_cid 的孤儿文件 fid（必须冻结，不增不移不删）
+    unresolved_fids: set[str] = field(default_factory=set)
+    reported_count: int = 0
+    listed_count: int = 0
+    complete: bool = True
+    incomplete_reasons: list[str] = field(default_factory=list)
+
+
+def _peek_cookie_uid(cookie_path: str) -> str:
+    p = Path(cookie_path).expanduser() if str(cookie_path or "").strip() else default_cookie_path()
+    if p.is_file():
+        try:
+            uid, _, _ = parse_cookie_meta(p.read_text(encoding="utf-8").strip())
+            if uid:
+                return uid
+        except OSError:
+            pass
+    return "default"
+
+
+def _acquire_lock_with_wait(uid: str, wait_seconds: float, logger: Optional[LogFn] = None) -> P115AccountLock:
+    deadline = time.monotonic() + max(0.0, float(wait_seconds or 0.0))
+    warned = False
+    while True:
+        lock = P115AccountLock(uid, enabled=True)
+        try:
+            lock.__enter__()
+            return lock
+        except RuntimeError as exc:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AccountLockBusyError(str(exc)) from exc
+            if not warned and logger:
+                logger(f"[hub115] 115 账号锁 (uid={uid}) 被占用，等待最多 {wait_seconds:.0f}s...")
+                warned = True
+            time.sleep(min(2.0, remaining))
+
+
+class SyncSession:
+    """持有同账号进程锁 + 统一 P115ApiClient/P115Gate 的会话上下文。"""
+
+    def __init__(
+        self,
+        cfg: HubConfig,
+        *,
+        enable_call_log: bool = False,
+        logger: Optional[LogFn] = None,
+    ):
+        self.cfg = cfg
+        self.enable_call_log = bool(enable_call_log)
+        self.logger = logger
+        self._lock: Optional[P115AccountLock] = None
+        self.api: Optional[P115ApiClient] = None
+        self.gate: Optional[P115Gate] = None
+
+    def __enter__(self) -> "SyncSession":
+        uid = _peek_cookie_uid(self.cfg.account.cookie_path)
+        self._lock = _acquire_lock_with_wait(uid, self.cfg.account.lock_wait_seconds, self.logger)
+        call_log = str(self.cfg.log_dir / "api_calls.jsonl") if self.enable_call_log else ""
+        try:
+            self.api, self.gate = create_client(
+                cookie_path=self.cfg.account.cookie_path,
+                auth_cookie_path=self.cfg.account.auth_cookie_path,
+                open_token_path=self.cfg.account.open_token_path,
+                open_app_id=self.cfg.account.open_app_id,
+                cookie_only=self.cfg.account.cookie_only,
+                rate=self.cfg.account.rate,
+                max_calls=self.cfg.safety.max_api_calls,
+                call_log_path=call_log,
+                logger=self.logger,
+            )
+        except Exception:
+            self._cleanup()
+            raise
+        return self
+
+    def _cleanup(self) -> None:
+        if self.gate is not None:
+            try:
+                self.gate.close()
+            except Exception:
+                pass
+            self.gate = None
+        if self._lock is not None:
+            try:
+                self._lock.__exit__(None, None, None)
+            except Exception:
+                pass
+            self._lock = None
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self._cleanup()
+        return False
+
+
+def resolve_mapping_cid(api: P115ApiClient, mapping_cfg: MappingCfg) -> tuple[str, str]:
+    """解析 mapping.cloud 为 (cid, hint_cloud_path)。"""
+    cid, cpath = parse_115_target(mapping_cfg.cloud, min_cid_digits=1, allow_slash_path=True)
+    if cid:
+        return cid, ""
+    if cpath:
+        resolved = api.resolve_path_to_cid(cpath)
+        return str(resolved).strip(), cpath.strip("/")
+    raise ConfigError(f"无法解析 mapping '{mapping_cfg.name}' 的 cloud 目标: {mapping_cfg.cloud!r}")
+
+
+def _matches_any_regex(text: str, patterns: Sequence[Any]) -> bool:
+    return any(p.search(text) for p in patterns)
+
+
+def _sub_matches_video_stems(sub_stem_cf: str, video_stems_cf: set[str]) -> bool:
+    if sub_stem_cf in video_stems_cf:
+        return True
+    for vs in video_stems_cf:
+        if not vs:
+            continue
+        if sub_stem_cf.startswith(vs) and len(sub_stem_cf) > len(vs):
+            if sub_stem_cf[len(vs)] in (".", "_", "-", " ", "[", "("):
+                return True
+    return False
+
+
+def load_remote_tree(
+    api: P115ApiClient,
+    mapping_cfg: MappingCfg,
+    cfg: HubConfig,
+    *,
+    expected_cid: str = "",
+    include_subtitles: Optional[bool] = None,
+    type_filter: Optional[int] = None,
+    logger: Optional[LogFn] = None,
+) -> RemoteTree:
+    """
+    通过 api115.P115TreeLoader 拉取单个 mapping 的远端目录树并构建 RemoteTree：
+      - 若 expected_cid 非空且解析出的 cid 与其不符，抛出 MappingAbortError（防止同名替换目录误清库）；
+      - 若根目录不存在或被删除（FileNotFoundError），抛出 MappingAbortError；
+      - 严格通过 pid 链重建相对目录段，孤儿 pid 放入 unresolved_fids 冻结。
+    """
+    try:
+        scan_cid, _ = resolve_mapping_cid(api, mapping_cfg)
+    except FileNotFoundError as exc:
+        raise MappingAbortError(f"mapping '{mapping_cfg.name}' 云端根目录不存在: {exc}") from exc
+
+    if expected_cid and str(expected_cid).strip() != scan_cid:
+        raise MappingAbortError(
+            f"mapping '{mapping_cfg.name}' 解析出的 cloud_cid ({scan_cid}) 与数据库锁定值 ({expected_cid}) 不一致，"
+            f"疑似云端根目录被替换或改名，已中止以防误删全库。"
+        )
+
+    eff_type_filter = mapping_cfg.files_type_filter if type_filter is None else int(type_filter)
+    loader = P115TreeLoader(api, logger=logger)
+    try:
+        snap = loader.load_snapshot(
+            scan_cid=scan_cid,
+            out_cid=scan_cid,
+            load_out_index=False,
+            type_filter=eff_type_filter,
+        )
+    except FileNotFoundError as exc:
+        raise MappingAbortError(f"mapping '{mapping_cfg.name}' 扫描根目录 (cid={scan_cid}) 已被删除或不可访问: {exc}") from exc
+
+    # 1. 从 snap.dirs 重建 cid -> (pid, name)，并严格校验可沿 pid 链回溯到 scan_cid
+    raw_dir_map: dict[str, tuple[str, str]] = {}
+    for d in snap.dirs:
+        dcid = str(d.get("cid") or "").strip()
+        dpid = str(d.get("pid") or "").strip()
+        dname = str(d.get("name") or "")
+        if dcid and dname:
+            raw_dir_map[dcid] = (dpid, dname)
+
+    resolved_parts: dict[str, Optional[tuple[str, ...]]] = {scan_cid: ()}
+
+    def _trace_to_root(cid: str) -> Optional[tuple[str, ...]]:
+        if cid in resolved_parts:
+            return resolved_parts[cid]
+        chain: list[tuple[str, str]] = []
+        visiting: set[str] = set()
+        cur = cid
+        while cur != scan_cid:
+            if cur in resolved_parts:
+                base = resolved_parts[cur]
+                if base is None:
+                    for c_node, _ in chain:
+                        resolved_parts[c_node] = None
+                    return None
+                acc = base
+                for c_node, nm in reversed(chain):
+                    acc = (*acc, nm)
+                    resolved_parts[c_node] = acc
+                return resolved_parts[cid]
+            if cur == "0" or cur in visiting or len(chain) >= 128 or cur not in raw_dir_map:
+                for c_node, _ in chain:
+                    resolved_parts[c_node] = None
+                return None
+            visiting.add(cur)
+            pid_c, nm_c = raw_dir_map[cur]
+            chain.append((cur, nm_c))
+            cur = pid_c
+        acc = ()
+        for c_node, nm in reversed(chain):
+            acc = (*acc, nm)
+            resolved_parts[c_node] = acc
+        return resolved_parts[cid]
+
+    all_descendant_cids: set[str] = set()
+    included_dirs: dict[str, tuple[str, str, tuple[str, ...]]] = {}
+    excluded_dir_cids: set[str] = set()
+
+    exclude_names = cfg.filters.exclude_dir_names
+    exclude_regex = cfg.filters.exclude_regex
+
+    for dcid, (dpid, dname) in raw_dir_map.items():
+        if dcid == scan_cid:
+            continue
+        parts = _trace_to_root(dcid)
+        if parts is None:
+            continue
+        all_descendant_cids.add(dcid)
+        if any(seg.strip().casefold() in exclude_names or _matches_any_regex(seg, exclude_regex) for seg in parts):
+            excluded_dir_cids.add(dcid)
+        else:
+            included_dirs[dcid] = (dpid, dname, parts)
+
+    # 2. 遍历 snap.files，分类 video / subtitle 并识别 unresolved_fids
+    listed_count = len(snap.files)
+    reported_count = int(getattr(snap, "files_reported_count", 0) or 0)
+    video_exts = cfg.filters.video_exts
+    min_video_bytes = cfg.filters.min_video_size_bytes
+    subs_on = cfg.subtitles.enabled if include_subtitles is None else bool(include_subtitles)
+    sub_exts = cfg.subtitles.exts
+
+    unresolved_fids: set[str] = set()
+    videos: dict[str, RemoteFile] = {}
+    video_stems_by_pid: dict[str, set[str]] = {}
+    candidate_subs: list[RemoteFile] = []
+
+    for f in snap.files:
+        fid = str(f.get("fid") or "").strip()
+        if not fid:
+            continue
+        fpid = str(f.get("pid") or "").strip()
+        if not fpid:
+            unresolved_fids.add(fid)
+            continue
+        if fpid in excluded_dir_cids:
+            continue
+        if fpid == scan_cid:
+            dir_parts: tuple[str, ...] = ()
+        elif fpid in included_dirs:
+            dir_parts = included_dirs[fpid][2]
+        else:
+            unresolved_fids.add(fid)
+            continue
+
+        fname = str(f.get("name") or "")
+        if not fname:
+            continue
+        if _matches_any_regex(fname, exclude_regex):
+            continue
+
+        ext = extract_file_ext(fname).lower()
+        size = max(0, int(f.get("size") or 0))
+        sha1 = normalize_sha1(str(f.get("sha1") or ""))
+        pickcode = str(f.get("pickcode") or "").strip()
+        mtime = int(f.get("mtime") or 0)
+
+        if ext in video_exts:
+            if size < min_video_bytes:
+                continue
+            rf = RemoteFile(
+                fid=fid,
+                pid=fpid,
+                name=fname,
+                size=size,
+                sha1=sha1,
+                pickcode=pickcode,
+                mtime=mtime,
+                dir_parts=dir_parts,
+                ext=ext,
+                kind="video",
+            )
+            videos[fid] = rf
+            v_stem, _ = split_stem_ext(fname)
+            video_stems_by_pid.setdefault(fpid, set()).add(v_stem.casefold())
+        elif subs_on and ext in sub_exts:
+            candidate_subs.append(
+                RemoteFile(
+                    fid=fid,
+                    pid=fpid,
+                    name=fname,
+                    size=size,
+                    sha1=sha1,
+                    pickcode=pickcode,
+                    mtime=mtime,
+                    dir_parts=dir_parts,
+                    ext=ext,
+                    kind="subtitle",
+                )
+            )
+
+    # 3. 按同目录视频匹配规则筛出目标字幕
+    files: dict[str, RemoteFile] = dict(videos)
+    if subs_on and candidate_subs:
+        match_mode = cfg.subtitles.match
+        for sub in candidate_subs:
+            v_stems = video_stems_by_pid.get(sub.pid)
+            if not v_stems:
+                continue
+            if match_mode == "same_dir":
+                files[sub.fid] = sub
+            else:
+                s_stem, _ = split_stem_ext(sub.name)
+                if _sub_matches_video_stems(s_stem.casefold(), v_stems):
+                    files[sub.fid] = sub
+
+    # 4. 完整性评估
+    incomplete_reasons: list[str] = []
+    if reported_count > 0 and listed_count != reported_count:
+        incomplete_reasons.append(f"列举文件数与接口返回不一致 ({listed_count} != {reported_count})")
+    unresolved_limit = max(50, int(listed_count * 0.01))
+    if len(unresolved_fids) > unresolved_limit:
+        incomplete_reasons.append(f"无法溯源到根目录的孤儿文件过多 ({len(unresolved_fids)} > {unresolved_limit})")
+
+    return RemoteTree(
+        mapping=mapping_cfg,
+        scan_cid=scan_cid,
+        scan_path=snap.scan_path,
+        dirs=included_dirs,
+        all_descendant_cids=all_descendant_cids,
+        files=files,
+        unresolved_fids=unresolved_fids,
+        reported_count=reported_count,
+        listed_count=listed_count,
+        complete=not bool(incomplete_reasons),
+        incomplete_reasons=incomplete_reasons,
+    )
+
+
+# ---------------------------------------------------------------- 本地目录树持久化缓存（参考 gd_strm_sync）
+
+def tree_cache_path(cfg: HubConfig, mapping_name: str) -> Path:
+    safe = _SAFE_CACHE_NAME_RE.sub("_", str(mapping_name or "default").strip()) or "default"
+    return cfg.db_path.parent / "tree_cache" / f"{safe}.json.gz"
+
+
+def tree_cache_mtime(cfg: HubConfig, mapping_name: str) -> Optional[float]:
+    p = tree_cache_path(cfg, mapping_name)
+    try:
+        return p.stat().st_mtime
+    except OSError:
+        return None
+
+
+def save_tree_cache(cfg: HubConfig, tree: RemoteTree, *, logger: Optional[LogFn] = None) -> bool:
+    """将完整拉取的远端目录树原子持久化到 data/tree_cache/<mapping>.json.gz，供后续 0 请求秒级复用。"""
+    if not tree.complete:
+        return False
+    p = tree_cache_path(cfg, tree.mapping.name)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "v": 1,
+            "mapping": tree.mapping.name,
+            "scan_cid": tree.scan_cid,
+            "scan_path": tree.scan_path,
+            "fetched_at": int(time.time()),
+            "reported_count": tree.reported_count,
+            "listed_count": tree.listed_count,
+            "dirs": [[cid, pid, name, list(parts)] for cid, (pid, name, parts) in tree.dirs.items()],
+            "all_descendant_cids": list(tree.all_descendant_cids),
+            "files": [
+                [rf.fid, rf.pid, rf.name, rf.size, rf.sha1, rf.pickcode, rf.mtime, list(rf.dir_parts), rf.ext, rf.kind]
+                for rf in tree.files.values()
+            ],
+            "unresolved_fids": list(tree.unresolved_fids),
+        }
+        tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+        with gzip.open(tmp, "wt", encoding="utf-8", compresslevel=3) as gz:
+            json.dump(payload, gz, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp, p)
+        return True
+    except OSError as exc:
+        if logger:
+            logger(f"[hub115-cache] 写入目录树缓存失败 ({tree.mapping.name}): {exc}")
+        return False
+
+
+def load_tree_cache(
+    cfg: HubConfig,
+    mapping_cfg: MappingCfg,
+    *,
+    expected_cid: str = "",
+    include_subtitles: Optional[bool] = None,
+    logger: Optional[LogFn] = None,
+) -> Optional[tuple[RemoteTree, int]]:
+    """读取 data/tree_cache/<mapping>.json.gz；命中返回 (RemoteTree, fetched_at_ts)，未命中或损坏返回 None。"""
+    p = tree_cache_path(cfg, mapping_cfg.name)
+    if not p.is_file():
+        return None
+    try:
+        with gzip.open(p, "rt", encoding="utf-8") as gz:
+            raw = json.load(gz)
+        if not isinstance(raw, dict) or raw.get("v") != 1:
+            return None
+        scan_cid = str(raw.get("scan_cid") or "").strip()
+        if not scan_cid:
+            return None
+        if expected_cid and str(expected_cid).strip() != scan_cid:
+            return None
+        subs_on = cfg.subtitles.enabled if include_subtitles is None else bool(include_subtitles)
+        dirs: dict[str, tuple[str, str, tuple[str, ...]]] = {}
+        for item in raw.get("dirs") or []:
+            if isinstance(item, list) and len(item) == 4:
+                dirs[str(item[0])] = (str(item[1]), str(item[2]), tuple(str(x) for x in item[3]))
+        all_desc = {str(x) for x in (raw.get("all_descendant_cids") or [])}
+        files: dict[str, RemoteFile] = {}
+        for f in raw.get("files") or []:
+            if not isinstance(f, list) or len(f) != 10:
+                continue
+            kind = "subtitle" if f[9] == "subtitle" else "video"
+            if kind == "subtitle" and not subs_on:
+                continue
+            fid = str(f[0])
+            files[fid] = RemoteFile(
+                fid=fid,
+                pid=str(f[1]),
+                name=str(f[2]),
+                size=int(f[3]),
+                sha1=str(f[4]),
+                pickcode=str(f[5]),
+                mtime=int(f[6]),
+                dir_parts=tuple(str(x) for x in f[7]),
+                ext=str(f[8]),
+                kind=kind,
+            )
+        unresolved = {str(x) for x in (raw.get("unresolved_fids") or [])}
+        fetched_at = int(raw.get("fetched_at") or 0)
+        tree = RemoteTree(
+            mapping=mapping_cfg,
+            scan_cid=scan_cid,
+            scan_path=str(raw.get("scan_path") or ""),
+            dirs=dirs,
+            all_descendant_cids=all_desc or set(dirs.keys()),
+            files=files,
+            unresolved_fids=unresolved,
+            reported_count=int(raw.get("reported_count") or len(files)),
+            listed_count=int(raw.get("listed_count") or len(files)),
+            complete=True,
+            incomplete_reasons=[],
+        )
+        return tree, fetched_at
+    except Exception as exc:
+        if logger:
+            logger(f"[hub115-cache] 读取缓存失败 ({mapping_cfg.name})，将回退重新拉取: {exc}")
+        return None
+
+
+def build_tree_from_db(
+    mapping_cfg: MappingCfg,
+    db_m: Optional[MappingRow],
+    db_dirs: Mapping[str, DirRow],
+    db_files: Mapping[str, FileRow],
+    cfg: HubConfig,
+    *,
+    include_subtitles: Optional[bool] = None,
+) -> Optional[RemoteTree]:
+    """
+    当本地尚无 tree_cache 文件、但 SQLite 已有完整目录/文件索引时，直接从 SQLite 零请求重建 RemoteTree。
+    适合历史已建库目录直接秒级升级/重写 STRM，彻底免去重新拉取云端目录树。
+    """
+    if db_m is None or not db_m.cloud_cid or not db_files:
+        return None
+    scan_cid = str(db_m.cloud_cid).strip()
+    subs_on = cfg.subtitles.enabled if include_subtitles is None else bool(include_subtitles)
+
+    raw_dir_map: dict[str, tuple[str, str]] = {
+        cid: (d.parent_cid, d.name) for cid, d in db_dirs.items() if cid and d.name
+    }
+    resolved_parts: dict[str, Optional[tuple[str, ...]]] = {scan_cid: ()}
+
+    def _trace(cid: str) -> Optional[tuple[str, ...]]:
+        if cid in resolved_parts:
+            return resolved_parts[cid]
+        chain: list[tuple[str, str]] = []
+        visiting: set[str] = set()
+        cur = cid
+        while cur != scan_cid:
+            if cur in resolved_parts:
+                base = resolved_parts[cur]
+                if base is None:
+                    for cn, _ in chain:
+                        resolved_parts[cn] = None
+                    return None
+                acc = base
+                for cn, nm in reversed(chain):
+                    acc = (*acc, nm)
+                    resolved_parts[cn] = acc
+                return resolved_parts[cid]
+            if cur == "0" or cur in visiting or len(chain) >= 128 or cur not in raw_dir_map:
+                for cn, _ in chain:
+                    resolved_parts[cn] = None
+                return None
+            visiting.add(cur)
+            pid_c, nm_c = raw_dir_map[cur]
+            chain.append((cur, nm_c))
+            cur = pid_c
+        acc = ()
+        for cn, nm in reversed(chain):
+            acc = (*acc, nm)
+            resolved_parts[cn] = acc
+        return resolved_parts[cid]
+
+    dirs: dict[str, tuple[str, str, tuple[str, ...]]] = {}
+    for cid, d in db_dirs.items():
+        if cid == scan_cid:
+            continue
+        parts = _trace(cid)
+        if parts is None:
+            parts = tuple(p for p in str(d.rel_path or "").strip("/").split("/") if p)
+        dirs[cid] = (d.parent_cid, d.name, parts)
+
+    files: dict[str, RemoteFile] = {}
+    for fid, r in db_files.items():
+        kind: Literal["video", "subtitle"] = "subtitle" if r.file_type == "subtitle" else "video"
+        if kind == "subtitle" and not subs_on:
+            continue
+        if r.parent_cid == scan_cid:
+            dparts: tuple[str, ...] = ()
+        elif r.parent_cid in dirs:
+            dparts = dirs[r.parent_cid][2]
+        else:
+            rp = str(r.rel_path or "").strip("/")
+            dparts = tuple(p for p in rp.rsplit("/", 1)[0].split("/") if p) if "/" in rp else ()
+        files[fid] = RemoteFile(
+            fid=fid,
+            pid=r.parent_cid,
+            name=r.name,
+            size=r.size,
+            sha1=r.sha1,
+            pickcode=r.pickcode,
+            mtime=r.mtime,
+            dir_parts=dparts,
+            ext=r.ext,
+            kind=kind,
+        )
+
+    return RemoteTree(
+        mapping=mapping_cfg,
+        scan_cid=scan_cid,
+        scan_path=db_m.cloud_path,
+        dirs=dirs,
+        all_descendant_cids=set(dirs.keys()),
+        files=files,
+        unresolved_fids=set(),
+        reported_count=len(files),
+        listed_count=len(files),
+        complete=True,
+        incomplete_reasons=[],
+    )
+
+
+def validate_remote_overlaps(trees: Sequence[RemoteTree]) -> None:
+    """校验多个 mapping 在 115 云端是否存在根重叠或父子嵌套，发现即抛出 ConfigError（exit 2）。"""
+    for i in range(len(trees)):
+        a = trees[i]
+        for j in range(i + 1, len(trees)):
+            b = trees[j]
+            if (
+                a.scan_cid == b.scan_cid
+                or a.scan_cid in b.all_descendant_cids
+                or b.scan_cid in a.all_descendant_cids
+            ):
+                raise ConfigError(
+                    f"mappings 云端目录存在重叠或嵌套: "
+                    f"{a.mapping.name}(cid={a.scan_cid}) <-> {b.mapping.name}(cid={b.scan_cid})"
+                )
+
+
+__all__ = [
+    "AccountLockBusyError",
+    "MappingAbortError",
+    "RemoteFile",
+    "RemoteTree",
+    "SyncSession",
+    "resolve_mapping_cid",
+    "load_remote_tree",
+    "tree_cache_path",
+    "tree_cache_mtime",
+    "save_tree_cache",
+    "load_tree_cache",
+    "build_tree_from_db",
+    "validate_remote_overlaps",
+]

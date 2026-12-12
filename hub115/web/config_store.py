@@ -1,0 +1,252 @@
+# -*- coding: utf-8 -*-
+"""
+管理面板配置读写（直接编辑 config.json，保留未知字段）：
+  - 写入前先在同目录生成临时文件并用 load_config() 完整强校验，通过后才原子替换；
+  - 保留原文件属主与 0600 权限；
+  - 对外输出时屏蔽 Emby API Key 等敏感字段。
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import threading
+from pathlib import Path
+from typing import Any, Optional
+
+from ..core.config import ConfigError, HubConfig, load_config
+
+_SECTION_KEYS: dict[str, tuple[str, ...]] = {
+    "safety": (
+        "max_delete_ratio",
+        "max_delete_count",
+        "max_api_calls",
+        "adopt_existing_strm",
+        "prune_orphan_strm",
+        "prune_orphan_mediainfo",
+        "preserve_mtime_on_rewrite",
+        "fsync",
+        "owner",
+        "file_mode",
+        "dir_mode",
+    ),
+    "subtitles": ("enabled", "exts", "match", "max_size_mb", "max_downloads_per_run"),
+    "filters": ("video_exts", "min_video_size_mb", "exclude_dir_names", "exclude_regex"),
+    "emby": ("enabled", "url", "api_key", "timeout", "batch_size", "collapse_threshold"),
+    "gateway": ("host", "port", "link_cache_ttl", "link_cache_max", "rate", "allow_master_temp_mode"),
+    "proxy": (
+        "host",
+        "port",
+        "emby_url",
+        "emby_api_key",
+        "match_base_urls",
+        "default_user_mode",
+        "require_relay",
+        "link_cache_ttl",
+        "link_cache_max",
+        "negative_cache_ttl",
+        "account_max_concurrent",
+        "daily_transfer_limit",
+        "per_minute_transfer_limit",
+        "allow_transcode_strm",
+        "portal_enabled",
+        "external_emby_url",
+        "notice",
+        "rate",
+        "default_cache_dir",
+        "default_cache_quota_gb",
+        "proxy_url",
+        "template_emby_user_id",
+    ),
+    "web": ("host", "port", "session_hours", "gateway_url", "schedules"),
+}
+
+_MAPPING_KEYS: tuple[str, ...] = (
+    "name",
+    "label",
+    "group",
+    "enabled",
+    "cloud",
+    "local_root",
+    "emby_root",
+    "subtitles",
+    "files_type_filter",
+    "adopt_existing_strm",
+)
+
+SECRET_PLACEHOLDER = "********"
+
+
+class ConfigStore:
+    def __init__(self, config_path: Path):
+        self.path = Path(config_path)
+        self._lock = threading.Lock()
+
+    # ------------------------------------------------------------ 读取
+    def read_raw(self) -> dict[str, Any]:
+        raw = json.loads(self.path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ConfigError("配置文件顶层必须为 JSON 对象")
+        return raw
+
+    def public_settings(self) -> dict[str, Any]:
+        raw = self.read_raw()
+        out: dict[str, Any] = {"base_url": raw.get("base_url", ""), "db_path": raw.get("db_path", ""), "log_dir": raw.get("log_dir", "")}
+        for sec in _SECTION_KEYS:
+            out[sec] = copy.deepcopy(raw.get(sec) or {})
+        emby = out["emby"]
+        emby["api_key_set"] = bool(str(emby.get("api_key") or "").strip())
+        emby["api_key"] = SECRET_PLACEHOLDER if emby["api_key_set"] else ""
+        acc = raw.get("account") or {}
+        out["account"] = {
+            "cookie_path": acc.get("cookie_path", ""),
+            "open_token_path": acc.get("open_token_path", ""),
+            "rate": acc.get("rate", 3.0),
+            "lock_wait_seconds": acc.get("lock_wait_seconds", 0),
+        }
+        return out
+
+    # ------------------------------------------------------------ 写入
+    def _commit(self, raw: dict[str, Any]) -> HubConfig:
+        tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.{threading.get_ident() % 10000}.edit.tmp")
+        payload = (json.dumps(raw, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        try:
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, payload)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            try:
+                st = os.stat(self.path)
+                if hasattr(os, "chown"):
+                    try:
+                        os.chown(str(tmp), st.st_uid, st.st_gid)
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+            cfg = load_config(tmp)
+            os.replace(tmp, self.path)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        self._version = getattr(self, "_version", 0) + 1
+        # 重新以正式路径加载，确保 config_path 指向真实文件
+        return load_config(self.path)
+
+    def save_settings(self, patch: dict[str, Any]) -> HubConfig:
+        with self._lock:
+            raw = self.read_raw()
+            if "base_url" in patch:
+                raw["base_url"] = str(patch.get("base_url") or "").strip()
+            for sec, keys in _SECTION_KEYS.items():
+                sp = patch.get(sec)
+                if not isinstance(sp, dict):
+                    continue
+                cur = raw.get(sec)
+                if not isinstance(cur, dict):
+                    cur = {}
+                for k in keys:
+                    if k not in sp:
+                        continue
+                    val = sp[k]
+                    if sec in ("emby", "proxy") and k == "api_key" or (sec == "proxy" and k == "emby_api_key"):
+                        s = str(val or "").strip()
+                        if not s or s == SECRET_PLACEHOLDER:
+                            continue
+                        val = s
+                    cur[k] = val
+                raw[sec] = cur
+            return self._commit(raw)
+
+    def save_schedules(self, schedules: list[dict[str, Any]]) -> HubConfig:
+        with self._lock:
+            raw = self.read_raw()
+            web = raw.get("web") if isinstance(raw.get("web"), dict) else {}
+            web["schedules"] = schedules
+            raw["web"] = web
+            return self._commit(raw)
+
+    def upsert_mapping(self, original_name: Optional[str], data: dict[str, Any]) -> HubConfig:
+        with self._lock:
+            raw = self.read_raw()
+            maps = raw.get("mappings")
+            if not isinstance(maps, list):
+                maps = []
+            new_item: dict[str, Any] = {}
+            idx_found = -1
+            if original_name:
+                for i, it in enumerate(maps):
+                    if isinstance(it, dict) and str(it.get("name")) == original_name:
+                        idx_found = i
+                        new_item = dict(it)
+                        break
+                if idx_found < 0:
+                    raise ConfigError(f"未找到要编辑的 mapping: {original_name!r}")
+            for k in _MAPPING_KEYS:
+                if k in data:
+                    new_item[k] = data[k]
+            name = str(new_item.get("name") or "").strip()
+            if original_name and name != original_name:
+                raise ConfigError("mapping 名称与索引库绑定，创建后不可修改（如需改名请新建后删除旧映射）")
+            for opt in ("label", "group", "emby_root"):
+                if opt in new_item and not str(new_item.get(opt) or "").strip():
+                    new_item.pop(opt, None)
+            for tri in ("subtitles", "adopt_existing_strm"):
+                if tri in new_item and new_item[tri] is None:
+                    new_item.pop(tri, None)
+            if not new_item.get("files_type_filter"):
+                new_item.pop("files_type_filter", None)
+            if new_item.get("enabled", True) is True:
+                new_item.pop("enabled", None)
+            if idx_found >= 0:
+                maps[idx_found] = new_item
+            else:
+                if any(isinstance(it, dict) and str(it.get("name")) == name for it in maps):
+                    raise ConfigError(f"mapping 名称已存在: {name!r}")
+                maps.append(new_item)
+            raw["mappings"] = maps
+            return self._commit(raw)
+
+    def delete_mapping(self, name: str) -> HubConfig:
+        with self._lock:
+            raw = self.read_raw()
+            maps = [it for it in (raw.get("mappings") or []) if not (isinstance(it, dict) and str(it.get("name")) == name)]
+            if len(maps) == len(raw.get("mappings") or []):
+                raise ConfigError(f"未找到 mapping: {name!r}")
+            raw["mappings"] = maps
+            return self._commit(raw)
+
+    def toggle_mapping(self, name: str, enabled: bool) -> HubConfig:
+        with self._lock:
+            raw = self.read_raw()
+            found = False
+            for it in raw.get("mappings") or []:
+                if isinstance(it, dict) and str(it.get("name")) == name:
+                    found = True
+                    if enabled:
+                        it.pop("enabled", None)
+                    else:
+                        it["enabled"] = False
+            if not found:
+                raise ConfigError(f"未找到 mapping: {name!r}")
+            return self._commit(raw)
+
+    def reorder_mappings(self, names: list[str]) -> HubConfig:
+        with self._lock:
+            raw = self.read_raw()
+            maps = [it for it in (raw.get("mappings") or []) if isinstance(it, dict)]
+            order = {n: i for i, n in enumerate(names)}
+            base = len(order)
+            indexed = list(enumerate(maps))
+            indexed.sort(key=lambda p: order.get(str(p[1].get("name")), base + p[0]))
+            raw["mappings"] = [it for _, it in indexed]
+            return self._commit(raw)
+
+
+__all__ = ["ConfigStore", "SECRET_PLACEHOLDER"]

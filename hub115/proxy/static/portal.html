@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>hub115 用户中心</title>
+<style>
+:root{--bg:#0a0c11;--panel:#12151c;--panel2:#171b24;--border:#222836;--text:#e7eaf0;--muted:#8a94a8;--primary:#3b82f6;--ok:#22c55e;--warn:#f59e0b;--err:#ef4444;--violet:#8b5cf6}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:radial-gradient(circle at 15% 10%,rgba(59,130,246,.14),transparent 40%),radial-gradient(circle at 85% 90%,rgba(139,92,246,.12),transparent 40%),var(--bg);color:var(--text);min-height:100vh;padding:20px;line-height:1.55;font-size:14px}
+.wrap{max-width:860px;margin:0 auto}
+.top{display:flex;align-items:center;gap:12px;margin-bottom:18px}
+.logo{width:34px;height:34px;border-radius:10px;background:linear-gradient(135deg,var(--primary),var(--violet));display:grid;place-items:center;font-weight:800;font-size:16px}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:20px;margin-bottom:16px}
+h1{font-size:18px} h3{font-size:15px;margin-bottom:12px;display:flex;align-items:center;gap:8px}
+.muted{color:var(--muted);font-size:12.5px}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.field{display:flex;flex-direction:column;gap:5px;margin-bottom:12px}
+.field label{font-size:12px;color:var(--muted);font-weight:600}
+input,select,textarea{width:100%;background:#0d1016;border:1px solid var(--border);border-radius:9px;color:var(--text);padding:9px 11px;font:inherit;font-size:13px;outline:none}
+input:focus,select:focus,textarea:focus{border-color:var(--primary)}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:9px 15px;border-radius:9px;border:1px solid transparent;font:inherit;font-size:13px;font-weight:600;cursor:pointer;color:#fff;background:var(--primary)}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+.btn-ghost{background:var(--panel2);border-color:var(--border);color:var(--text)}
+.btn-danger{background:rgba(239,68,68,.15);color:var(--err);border-color:rgba(239,68,68,.35)}
+.btn-sm{padding:6px 11px;font-size:12px}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.badge{display:inline-flex;align-items:center;padding:2px 8px;border-radius:6px;font-size:11.5px;font-weight:700}
+.b-ok{background:rgba(34,197,94,.15);color:var(--ok)}
+.b-warn{background:rgba(245,158,11,.15);color:var(--warn)}
+.b-err{background:rgba(239,68,68,.15);color:var(--err)}
+.b-blue{background:rgba(59,130,246,.15);color:var(--primary)}
+.banner{padding:12px 14px;border-radius:11px;border:1px solid rgba(139,92,246,.45);background:rgba(139,92,246,.1);font-size:13px;margin-bottom:14px}
+.qr-box{display:flex;gap:18px;align-items:center;flex-wrap:wrap;background:var(--panel2);border:1px solid var(--border);border-radius:12px;padding:16px;margin:12px 0}
+.qr-img{width:172px;height:172px;border-radius:10px;background:#fff;padding:6px;object-fit:contain}
+.kv{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:10px 0}
+.kv div{background:var(--panel2);border-radius:10px;padding:10px 12px}
+.kv b{display:block;font-size:15px} .kv small{color:var(--muted);font-size:11.5px}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+th,td{text-align:left;padding:8px 8px;border-bottom:1px solid var(--border)}
+th{color:var(--muted);font-weight:600}
+.hide{display:none!important}
+.toast{position:fixed;right:18px;top:18px;background:#1d2230;border:1px solid #303a4e;padding:11px 14px;border-radius:10px;z-index:99;max-width:360px}
+@media(max-width:700px){.grid,.kv{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <div class="logo">&gt;</div>
+    <div><h1>hub115 个人中心</h1><div class="muted">绑定自有 115 独立 302 播放 · 端到端用户密封加密</div></div>
+    <div style="margin-left:auto" id="topRight"></div>
+  </div>
+
+  <div id="noticeBox" class="banner hide"></div>
+
+  <!-- 登录卡片 -->
+  <div id="loginCard" class="card" style="max-width:440px;margin:28px auto">
+    <h3>使用已有 Emby 账号登录</h3>
+    <div id="inviteBanner" class="banner hide"></div>
+    <p class="muted" style="margin-bottom:14px">直接输入您现有的 Emby 用户名与密码即可自动关联，无需单独注册。</p>
+    <form id="loginForm">
+      <div class="field"><label>Emby 用户名</label><input id="lUser" autocomplete="username" required></div>
+      <div class="field"><label>Emby 密码</label><input id="lPass" type="password" autocomplete="current-password" required></div>
+      <button class="btn" type="submit" style="width:100%;margin-top:4px">登 录</button>
+      <p id="lMsg" class="muted" style="margin-top:10px;min-height:18px"></p>
+    </form>
+  </div>
+
+  <!-- 个人主面板 -->
+  <div id="mainView" class="hide">
+    <div class="card">
+      <h3>账号概览 <span id="uMode" class="badge b-blue"></span></h3>
+      <div class="kv" id="uStats"></div>
+      <div id="embyAddrRow" class="row hide" style="margin-top:8px">
+        <span class="muted">Emby 连接地址：</span><code id="embyAddr" style="color:#93c5fd"></code>
+        <button class="btn btn-ghost btn-sm" id="copyAddrBtn" type="button">复制地址</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>自有 115 网盘绑定 <span id="bBadge"></span></h3>
+      <div class="banner">
+        <b>隐私保护承诺：</b>您的 115 Cookie 经 <b>服务器主密钥 + 您的 Emby 密码 / 设备令牌</b> 双重加密封存。
+        管理面板、日志与数据库均无法查看您的明文 Cookie；点击「解除绑定」将立即销毁密钥，不可恢复。
+      </div>
+
+      <div id="boundSummary" class="hide">
+        <div class="kv" id="bStats"></div>
+        <div class="grid" style="margin-top:12px">
+          <div class="field"><label>秒存文件夹路径</label><input id="pDir"></div>
+          <div class="field"><label>秒存容量上限（GB，超出后仅清理最旧秒存文件）</label><input id="pQuota" type="number" min="10"></div>
+        </div>
+        <div class="row">
+          <button class="btn btn-sm" id="savePrefsBtn" type="button">保存秒存策略</button>
+          <button class="btn btn-ghost btn-sm" id="scanDirBtn" type="button">扫描秒存目录</button>
+          <button class="btn btn-ghost btn-sm" id="showRebindBtn" type="button">重新扫码 / 更换 115</button>
+          <button class="btn btn-danger btn-sm" id="unbindBtn" type="button" style="margin-left:auto">解除绑定并销毁密钥</button>
+        </div>
+      </div>
+
+      <div id="bindBox" class="hide" style="margin-top:14px">
+        <div class="grid">
+          <div class="field"><label>扫码登录端（推荐支付宝小程序，不挤掉手机 115 App）</label>
+            <select id="qrApp">
+              <option value="alipaymini">支付宝小程序（推荐）</option>
+              <option value="wechatmini">微信小程序</option>
+              <option value="tv">安卓电视端</option>
+              <option value="qandroid">115 管理端</option>
+            </select>
+          </div>
+          <div class="field"><label>秒存文件夹（播放秒传的文件将存放在此目录）</label><input id="bDir" value="/hub115_cache"></div>
+          <div class="field"><label>秒存容量上限（GB）</label><input id="bQuota" type="number" min="10" value="500"></div>
+          <div class="field"><label>确认您的 Emby 密码（用于本地加密密封您的 Cookie）</label><input id="bPass" type="password" autocomplete="current-password" placeholder="请输入您的 Emby 登录密码"></div>
+        </div>
+        <div class="row">
+          <button class="btn" id="startQrBtn" type="button">生成 115 登录二维码</button>
+          <button class="btn btn-ghost btn-sm" id="togglePasteBtn" type="button">改用手动粘贴 Cookie</button>
+        </div>
+        <div id="qrArea" class="qr-box hide">
+          <img id="qrImg" class="qr-img" alt="115 登录二维码">
+          <div>
+            <div style="font-weight:700;margin-bottom:6px" id="qrStatus">请打开手机 115 App 扫描二维码</div>
+            <div class="muted" style="margin-bottom:10px">扫码确认后点击下方「完成加密绑定」即可生效。</div>
+            <button class="btn hide" id="finishQrBtn" type="button">完成加密绑定</button>
+          </div>
+        </div>
+        <div id="pasteArea" class="hide" style="margin-top:12px">
+          <div class="field"><label>手动粘贴 115 Cookie（含 UID / CID / SEID，提交后立即加密不留明文）</label><textarea id="bCookie" rows="2"></textarea></div>
+          <button class="btn" id="finishPasteBtn" type="button">提交并加密绑定</button>
+        </div>
+      </div>
+      <p id="noInviteTip" class="muted hide">您当前模式不需要自备 115；如需绑定自己的 115，请联系管理员获取邀请链接。</p>
+    </div>
+
+    <div class="card">
+      <h3>当前活跃会话</h3>
+      <div id="sessBox"></div>
+    </div>
+
+    <div class="card">
+      <h3>最近播放记录</h3>
+      <div id="recBox"></div>
+    </div>
+  </div>
+</div>
+<div id="toast" class="toast hide"></div>
+<script>
+(function(){
+  const $ = s => document.querySelector(s);
+  const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  const fmtB = b => { let v = Number(b||0), u=["B","KB","MB","GB","TB"], i=0; while(v>=1024&&i<u.length-1){v/=1024;i++;} return (i?v.toFixed(2):v)+" "+u[i]; };
+  const fmtT = t => t ? new Date(t*1000).toLocaleString("zh-CN",{hour12:false}) : "-";
+  let toastT = null;
+  const toast = (m, err) => { const el=$("#toast"); el.textContent=m; el.style.borderColor=err?"var(--err)":"var(--ok)"; el.classList.remove("hide"); clearTimeout(toastT); toastT=setTimeout(()=>el.classList.add("hide"),4500); };
+  const pathMatch = location.pathname.match(/^\/hub\/invite\/([^/?#]+)/);
+  const inviteToken = pathMatch ? decodeURIComponent(pathMatch[1]) : (new URLSearchParams(location.search).get("invite") || "");
+
+  async function api(url, body){
+    const opt = { credentials:"same-origin", headers:{"X-Hub115":"1"} };
+    if(body !== undefined){ opt.method="POST"; opt.headers["Content-Type"]="application/json"; opt.body=JSON.stringify(body); }
+    const r = await fetch(url, opt);
+    const d = await r.json().catch(()=>({}));
+    if(!r.ok || d.ok===false) throw new Error(d.error || ("HTTP "+r.status));
+    return d;
+  }
+
+  let qrSid = "", qrTimer = null, qrConfirmed = false;
+  function stopQr(){ if(qrTimer){ clearInterval(qrTimer); qrTimer=null; } }
+
+  async function init(){
+    try{
+      const info = await api("/hub/api/info" + (inviteToken ? "?invite="+encodeURIComponent(inviteToken) : ""));
+      if(info.notice){ $("#noticeBox").textContent = "系统公告：" + info.notice; $("#noticeBox").classList.remove("hide"); }
+      if(inviteToken){
+        const ib = $("#inviteBanner"); ib.classList.remove("hide");
+        if(info.invite_error){ ib.style.borderColor="var(--err)"; ib.textContent="邀请链接不可用：" + info.invite_error; }
+        else { ib.textContent = "邀请有效" + (info.invite.bind_emby_name ? "（指定账号：" + info.invite.bind_emby_name + "）" : "") + "：登录后即可扫码绑定您的自有 115。"; }
+      }
+      if(info.logged_in){ await loadMe(); }
+    }catch(e){ toast(e.message, true); }
+  }
+
+  const MODES = {own:"自有 115 独享", assigned:"指定小号播放", pool:"负载均衡池", master:"源盘直连", local:"本地回源", deny:"未授权"};
+  async function loadMe(){
+    const d = await api("/hub/api/me");
+    $("#loginCard").classList.add("hide");
+    $("#mainView").classList.remove("hide");
+    $("#topRight").innerHTML = `<span class="muted" style="margin-right:10px">${esc(d.user.name)}</span><button class="btn btn-ghost btn-sm" id="logoutBtn">退出</button>`;
+    $("#logoutBtn").onclick = async () => { await api("/hub/api/logout",{}); location.href="/hub/"; };
+    $("#uMode").textContent = MODES[d.user.mode] || d.user.mode;
+    $("#uStats").innerHTML = `<div><b>${esc(d.user.name)}</b><small>Emby 账号</small></div>
+      <div><b>${d.user.today_transfers} / ${d.user.daily_transfer_limit || "不限"}</b><small>24h 秒存次数</small></div>
+      <div><b>${d.user.max_streams} 路</b><small>最大同时播放流</small></div>`;
+    if(d.external_emby_url){
+      $("#embyAddr").textContent = d.external_emby_url;
+      $("#embyAddrRow").classList.remove("hide");
+      $("#copyAddrBtn").onclick = () => { navigator.clipboard?.writeText(d.external_emby_url); toast("已复制 Emby 地址"); };
+    }
+    $("#bDir").value = d.default_cache_dir || "/hub115_cache";
+    $("#bQuota").value = d.default_cache_quota_gb || 500;
+    if(d.bound){
+      const b = d.bound;
+      $("#bBadge").innerHTML = b.state==="active" ? '<span class="badge b-ok">正常</span>' : `<span class="badge b-err">${esc(b.state)}</span>`;
+      $("#boundSummary").classList.remove("hide");
+      $("#bindBox").classList.add("hide");
+      $("#noInviteTip").classList.add("hide");
+      $("#bStats").innerHTML = `<div><b>${esc(b.uid_masked)}</b><small>115 UID (${esc(b.login_app||"Cookie")})</small></div>
+        <div><b>${b.space_total ? fmtB(b.space_used)+" / "+fmtB(b.space_total) : "-"}</b><small>网盘空间</small></div>
+        <div><b>${b.cached_files} 个 · ${fmtB(b.cached_bytes)}</b><small>已秒存文件</small></div>`;
+      $("#pDir").value = b.cache_dir_path;
+      $("#pQuota").value = Math.max(10, Math.round(b.cache_quota_bytes / (1024**3)));
+    } else if(d.can_bind){
+      $("#bBadge").innerHTML = '<span class="badge b-warn">待绑定</span>';
+      $("#boundSummary").classList.add("hide");
+      $("#bindBox").classList.remove("hide");
+      $("#noInviteTip").classList.add("hide");
+    } else {
+      $("#bBadge").innerHTML = '<span class="badge">未绑定</span>';
+      $("#boundSummary").classList.add("hide");
+      $("#bindBox").classList.add("hide");
+      $("#noInviteTip").classList.remove("hide");
+    }
+    $("#sessBox").innerHTML = d.sessions.length ? `<table><thead><tr><th>影片</th><th>客户端</th><th>IP</th><th>操作</th></tr></thead><tbody>${
+      d.sessions.map(s=>`<tr><td>${esc(s.file_name)}</td><td>${esc(s.client_type)}</td><td>${esc(s.ip)}</td><td><button class="btn btn-danger btn-sm" data-kill="${esc(s.session_key)}">熔断</button></td></tr>`).join("")
+    }</tbody></table>` : `<div class="muted">当前无正在播放的会话</div>`;
+    $("#recBox").innerHTML = d.recent.length ? `<table><thead><tr><th>时间</th><th>方式</th><th>影片</th><th>客户端</th><th>结果</th></tr></thead><tbody>${
+      d.recent.map(r=>`<tr><td>${fmtT(r.ts)}</td><td><span class="badge b-blue">${esc(r.tier||"-")}</span></td><td>${esc(r.name)}</td><td>${esc(r.client_type)}</td><td>${r.status===302?'<span class="badge b-ok">成功</span>':`<span class="badge b-err">${r.status} ${esc(r.detail)}</span>`}</td></tr>`).join("")
+    }</tbody></table>` : `<div class="muted">暂无播放记录</div>`;
+  }
+
+  $("#loginForm").onsubmit = async e => {
+    e.preventDefault();
+    $("#lMsg").textContent = "登录校验中…";
+    try{
+      await api("/hub/api/login",{username:$("#lUser").value.trim(), password:$("#lPass").value, invite_token:inviteToken});
+      $("#lMsg").textContent = "";
+      await loadMe();
+    }catch(err){ $("#lMsg").style.color="var(--err)"; $("#lMsg").textContent=err.message; }
+  };
+
+  $("#showRebindBtn").onclick = () => { $("#bindBox").classList.toggle("hide"); };
+  $("#togglePasteBtn").onclick = () => { $("#pasteArea").classList.toggle("hide"); };
+
+  $("#startQrBtn").onclick = async () => {
+    stopQr(); qrConfirmed = false;
+    $("#finishQrBtn").classList.add("hide");
+    try{
+      const r = await api("/hub/api/qr/start", {app:$("#qrApp").value});
+      qrSid = r.session_id;
+      $("#qrImg").src = "/hub/api/qr/image/" + encodeURIComponent(qrSid) + "?t=" + Date.now();
+      $("#qrArea").classList.remove("hide");
+      $("#qrStatus").textContent = `请用手机 115 App 扫描二维码（${r.app_label}）`;
+      qrTimer = setInterval(async ()=>{
+        try{
+          const p = await api("/hub/api/qr/poll/" + encodeURIComponent(qrSid));
+          if(p.status==="scanned") $("#qrStatus").textContent = "已扫码，请在手机上点确认…";
+          else if(p.status==="confirmed"){
+            stopQr(); qrConfirmed = true;
+            $("#qrStatus").textContent = "✅ 已确认！请输入上方 Emby 密码后点击「完成加密绑定」";
+            $("#finishQrBtn").classList.remove("hide");
+          } else if(p.status==="expired" || p.status==="canceled" || p.status==="error"){
+            stopQr(); $("#qrStatus").textContent = "二维码已失效/取消，请重新生成";
+          }
+        }catch(e){}
+      }, 2000);
+    }catch(e){ toast(e.message, true); }
+  };
+
+  async function doBind(useQr){
+    const pw = $("#bPass").value;
+    if(!pw){ toast("请填写您的 Emby 密码（用于加密密封 Cookie）", true); $("#bPass").focus(); return; }
+    const payload = {
+      password: pw,
+      invite_token: inviteToken,
+      cache_dir_path: $("#bDir").value.trim() || "/hub115_cache",
+      cache_quota_gb: Number($("#bQuota").value || 500),
+    };
+    if(useQr){ if(!qrConfirmed || !qrSid){ toast("请先完成扫码确认", true); return; } payload.session_id = qrSid; }
+    else { payload.cookie = $("#bCookie").value.trim(); if(!payload.cookie){ toast("请粘贴 115 Cookie", true); return; } }
+    try{
+      await api("/hub/api/bind", payload);
+      $("#bPass").value = ""; $("#bCookie").value = ""; qrSid = ""; qrConfirmed = false;
+      $("#qrArea").classList.add("hide");
+      toast("绑定成功！Cookie 已加密密封，之后播放将走您的自有 115");
+      await loadMe();
+    }catch(e){ toast(e.message, true); }
+  }
+  $("#finishQrBtn").onclick = () => doBind(true);
+  $("#finishPasteBtn").onclick = () => doBind(false);
+
+  $("#savePrefsBtn").onclick = async () => {
+    try{ await api("/hub/api/prefs",{cache_dir_path:$("#pDir").value.trim(), cache_quota_gb:Number($("#pQuota").value)}); toast("秒存策略已保存"); await loadMe(); }
+    catch(e){ toast(e.message, true); }
+  };
+  $("#scanDirBtn").onclick = async () => {
+    try{ toast("正在扫描您的秒存目录…"); const r = await api("/hub/api/scan",{}); toast(`扫描完成：导入 ${r.imported} 个已有文件`); await loadMe(); }
+    catch(e){ toast(e.message, true); }
+  };
+  $("#unbindBtn").onclick = async () => {
+    if(!confirm("确定解除自有 115 绑定并立即销毁加密密钥？（不可恢复，不会删除您网盘里的文件）")) return;
+    try{ await api("/hub/api/unbind",{}); toast("已解绑并销毁密钥"); await loadMe(); }
+    catch(e){ toast(e.message, true); }
+  };
+  document.addEventListener("click", async e => {
+    const b = e.target.closest("[data-kill]");
+    if(!b) return;
+    try{ await api("/hub/api/sessions/kill",{session_key:b.dataset.kill}); toast("已熔断该会话"); await loadMe(); }
+    catch(err){ toast(err.message, true); }
+  });
+  init();
+})();
+</script>
+</body>
+</html>

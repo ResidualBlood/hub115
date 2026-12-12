@@ -1,0 +1,86 @@
+# -*- coding: utf-8 -*-
+"""hub115 公共底座层（Phase 1 同步与 Phase 2 播放网关共享）。"""
+
+from __future__ import annotations
+
+from .config import (
+    AccountCfg,
+    ConfigError,
+    EmbyCfg,
+    FilterCfg,
+    GatewayCfg,
+    HubConfig,
+    MappingCfg,
+    SafetyCfg,
+    SubtitleCfg,
+    load_config,
+    resolve_config_path,
+)
+from .contracts import (
+    DirectLink,
+    DirectLinkResolverProtocol,
+    MasterFileRef,
+    ParsedStrmPath,
+    TransferStrategyProtocol,
+    WorkerFileRef,
+    WorkerPoolProtocol,
+)
+from .db import (
+    SCHEMA_VERSION,
+    DirRow,
+    FileRow,
+    MappingRow,
+    connect,
+    ensure_schema,
+    transaction,
+)
+from .naming import (
+    allocate_dir_paths,
+    allocate_file_paths,
+    build_strm_url,
+    encode_strm_bytes,
+    is_valid_file_pickcode,
+    local_key,
+    normalize_sha1,
+    parse_strm_request_path,
+    safe_segment,
+    split_stem_ext,
+)
+
+__all__ = [
+    "AccountCfg",
+    "ConfigError",
+    "EmbyCfg",
+    "FilterCfg",
+    "GatewayCfg",
+    "HubConfig",
+    "MappingCfg",
+    "SafetyCfg",
+    "SubtitleCfg",
+    "load_config",
+    "resolve_config_path",
+    "DirectLink",
+    "DirectLinkResolverProtocol",
+    "MasterFileRef",
+    "ParsedStrmPath",
+    "TransferStrategyProtocol",
+    "WorkerFileRef",
+    "WorkerPoolProtocol",
+    "SCHEMA_VERSION",
+    "DirRow",
+    "FileRow",
+    "MappingRow",
+    "connect",
+    "ensure_schema",
+    "transaction",
+    "allocate_dir_paths",
+    "allocate_file_paths",
+    "build_strm_url",
+    "encode_strm_bytes",
+    "is_valid_file_pickcode",
+    "local_key",
+    "normalize_sha1",
+    "parse_strm_request_path",
+    "safe_segment",
+    "split_stem_ext",
+]

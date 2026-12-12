@@ -1,0 +1,490 @@
+# -*- coding: utf-8 -*-
+"""
+hub115 极简命令行入口：
+  python3 -m hub115 [-c CONFIG] sync   [--apply] [-m NAME ...] [--no-emby] [--no-subs] [--force-delete] [-v]
+  python3 -m hub115 [-c CONFIG] status [-m NAME ...] [--json]
+  python3 -m hub115 [-c CONFIG] serve  [--host H] [--port P] [--allow-master-temp]
+  python3 -m hub115 [-c CONFIG] proxy  [--host H] [--port P]
+  python3 -m hub115 [-c CONFIG] web    [--host H] [--port P] [--reset-password]
+
+退出码约定（多状态并存按严重度：5 > 3 > 4 > 0）：
+  0  成功（含 dry-run 存在待执行变更）
+  1  未预期异常
+  2  配置 / 参数错误或 mapping 重叠
+  3  熔断触发（列举不完整、删除超阈值或根目录中止）
+  4  部分失败（单文件写盘或字幕拉取错误）
+  5  115 鉴权致命错误（BatchFatalError）或 API 调用预算耗尽（BudgetExceededError）
+  75 账号进程锁被占用且等待超时（供 cron 安静重试）
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import logging.handlers
+import os
+import sys
+from pathlib import Path
+from typing import Any, Optional
+
+from . import __version__
+from .core.config import ConfigError, HubConfig, load_config
+from .core.db import connect, get_status_summary
+from .gateway import serve_gateway
+from .sync import AccountLockBusyError, MappingReport, SyncRunReport, run_sync
+from .sync.planner import OpKind
+
+
+def _fmt_size(n: int) -> str:
+    v = float(max(0, int(n)))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if v < 1024.0 or unit == "TB":
+            return f"{v:.1f}{unit}" if unit != "B" else f"{int(v)}B"
+        v /= 1024.0
+    return f"{n}B"
+
+
+def _setup_logger(
+    cfg: HubConfig,
+    *,
+    enable_file: bool,
+    verbose: bool,
+    file_name: str = "hub115.log",
+) -> logging.Logger:
+    log = logging.getLogger("hub115")
+    log.setLevel(logging.DEBUG if verbose else logging.INFO)
+    log.propagate = False
+    for h in list(log.handlers):
+        try:
+            h.close()
+        except Exception:
+            pass
+        log.removeHandler(h)
+
+    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+    sh = logging.StreamHandler(sys.stderr)
+    sh.setLevel(logging.DEBUG if verbose else logging.INFO)
+    sh.setFormatter(fmt)
+    log.addHandler(sh)
+
+    if enable_file:
+        cfg.log_dir.mkdir(parents=True, exist_ok=True)
+        fh = logging.handlers.RotatingFileHandler(
+            cfg.log_dir / file_name,
+            maxBytes=5 * 1024 * 1024,
+            backupCount=5,
+            encoding="utf-8",
+        )
+        fh.setLevel(logging.DEBUG if verbose else logging.INFO)
+        fh.setFormatter(fmt)
+        log.addHandler(fh)
+    return log
+
+
+def _render_sync_report(report: SyncRunReport, *, verbose: bool) -> None:
+    mode_tag = "DRY-RUN" if report.dry_run else "APPLY"
+    run_lbl = "—" if report.run_id is None else str(report.run_id)
+    names_lbl = ",".join(m.name for m in report.mappings) or "-"
+    print(f"\n[hub115] {mode_tag}  run={run_lbl}  mappings={names_lbl}   {report.api_summary}")
+
+    if report.fatal_error:
+        print(f"! 致命中止 (exit=5): {report.fatal_error}")
+
+    header = (
+        f"{'mapping':<15} {'listed/count':<15} {'comp':<5} "
+        f"{'create':>6} {'legacy':>7} {'mv_dir':>6} {'move':>6} {'rewrt':>6} {'delete':>8} "
+        f"{'noop':>7} {'defer':>5} {'subs(+/=/!)':>13}"
+    )
+    print(header)
+    print("-" * len(header))
+
+    sample_limit = None if verbose else 20
+
+    for mr in report.mappings:
+        if mr.aborted:
+            print(f"{mr.name:<15} {'ABORTED':<15} {'NO':<5} {mr.abort_reason}")
+            continue
+        assert mr.plan is not None and mr.result is not None
+        p = mr.plan
+        st = mr.result.stats
+        cnt_lbl = f"{p.listed_count}/{p.reported_count if p.reported_count > 0 else '?'}"
+        comp_lbl = "yes" if p.complete else "NO"
+        del_lbl = f"(held:{st['delete_held']})" if p.delete_held else str(st["delete"])
+        sub_plus = st["sub_fetch"] if report.dry_run else st["sub_ok"]
+        sub_eq = st["sub_noop"]
+        sub_err = (st["sub_conflict"] + st["sub_skip"]) if report.dry_run else (st["sub_error"] + st["sub_conflict"])
+        subs_lbl = f"{sub_plus}/{sub_eq}/{sub_err}"
+        print(
+            f"{mr.name:<15} {cnt_lbl:<15} {comp_lbl:<5} "
+            f"{st['create']:>6} {st['legacy']:>7} {st['move_dir']:>6} {st['move']:>6} {st['rewrite']:>6} {del_lbl:>8} "
+            f"{st['noop']:>7} {st['defer']:>5} {subs_lbl:>13}"
+        )
+
+    # 详情、熔断、告警与错误
+    for mr in report.mappings:
+        if mr.aborted:
+            print(f"! {mr.name}: {mr.abort_reason}")
+            continue
+        assert mr.plan is not None and mr.result is not None
+        for t in mr.result.tripped:
+            print(f"! {mr.name} [熔断]: {t}")
+        for w in mr.result.warnings[: (None if verbose else 20)]:
+            print(f"! {w}")
+        if not verbose and len(mr.result.warnings) > 20:
+            print(f"  ... 其余 {len(mr.result.warnings) - 20} 条告警已省略（加 -v 查看全部）")
+        for e in mr.result.errors[: (None if verbose else 20)]:
+            print(f"x {mr.name} [错误]: {e}")
+        if not verbose and len(mr.result.errors) > 20:
+            print(f"  ... 其余 {len(mr.result.errors) - 20} 条错误已省略（加 -v 查看全部）")
+
+        # 操作样例展示（dry-run 默认展示每类前 20 条，-v 展示全部）
+        if report.dry_run or verbose:
+            _print_op_samples(mr, sample_limit=sample_limit)
+
+    if report.emby_status == "dry_run_preview" and report.emby_preview_paths:
+        n_emb = len(report.emby_preview_paths)
+        print(f"[emby 预览] 预计精准刷新 {n_emb} 个目录：")
+        for ep, ut in report.emby_preview_paths[: (None if verbose else 10)]:
+            print(f"  - [{ut}] {ep}")
+        if not verbose and n_emb > 10:
+            print(f"  ... 其余 {n_emb - 10} 个目录已省略")
+    elif report.emby_status != "disabled":
+        print(f"[emby] status={report.emby_status} sent={report.emby_sent}")
+
+    if report.dry_run:
+        print("-> 当前为只读预览（未写盘、未改库），确认无误后加 --apply 落盘。")
+
+
+def _print_op_samples(mr: MappingReport, *, sample_limit: Optional[int]) -> None:
+    assert mr.plan is not None
+    by_kind: dict[OpKind, list[str]] = {}
+    for op in mr.plan.ops:
+        if op.kind in (OpKind.MOVE_DIR, OpKind.MOVE):
+            desc = f"{op.src_rel} -> {op.dst_rel} ({op.reason})"
+        elif op.kind == OpKind.DELETE:
+            desc = f"{op.src_rel} ({op.reason})"
+        elif op.kind in (OpKind.CREATE, OpKind.REWRITE) and op.content:
+            url_preview = op.content.decode("ascii", errors="replace").strip()
+            desc = f"{op.dst_rel}  ==>  {url_preview}"
+        else:
+            desc = f"{op.dst_rel or op.fid} ({op.reason})"
+        by_kind.setdefault(op.kind, []).append(desc)
+
+    for kind in (
+        OpKind.DELETE,
+        OpKind.MOVE_DIR,
+        OpKind.MOVE,
+        OpKind.REWRITE,
+        OpKind.CREATE,
+        OpKind.SUB_FETCH,
+        OpKind.SUB_ADOPT,
+        OpKind.CONFLICT,
+        OpKind.DEFER,
+        OpKind.SKIP,
+    ):
+        items = by_kind.get(kind)
+        if not items:
+            continue
+        shown = items if sample_limit is None else items[:sample_limit]
+        print(f"  [{mr.name}:{kind.value}] 共 {len(items)} 项:")
+        for line in shown:
+            print(f"    - {line}")
+        if sample_limit is not None and len(items) > sample_limit:
+            print(f"    ... 其余 {len(items) - sample_limit} 项已省略（加 -v 查看全部）")
+
+
+def _cmd_sync(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    log = _setup_logger(cfg, enable_file=bool(args.apply), verbose=bool(args.verbose))
+    for w in cfg.warnings:
+        log.warning(w)
+
+    report = run_sync(
+        cfg,
+        apply=bool(args.apply),
+        mapping_names=args.mapping or None,
+        no_emby=bool(args.no_emby),
+        no_subs=bool(args.no_subs),
+        adopt_strm=bool(args.adopt_strm),
+        force_delete=bool(args.force_delete),
+        force_refresh=bool(args.force_refresh),
+        logger=log.info,
+    )
+    _render_sync_report(report, verbose=bool(args.verbose))
+    if args.json_report:
+        _write_json_report(Path(args.json_report), report)
+    return int(report.exit_code)
+
+
+def build_report_dict(report: SyncRunReport) -> dict[str, Any]:
+    """将 SyncRunReport 转换为可 JSON 序列化的精简摘要（供管理面板任务历史使用）。"""
+    totals: dict[str, int] = {}
+    maps_out: list[dict[str, Any]] = []
+    for mr in report.mappings:
+        item: dict[str, Any] = {"name": mr.name, "aborted": mr.aborted, "abort_reason": mr.abort_reason}
+        if mr.plan is not None and mr.result is not None:
+            stats = {k: int(v) for k, v in mr.result.stats.items() if isinstance(v, int)}
+            for k, v in stats.items():
+                totals[k] = totals.get(k, 0) + v
+            item.update(
+                {
+                    "listed": mr.plan.listed_count,
+                    "reported": mr.plan.reported_count,
+                    "complete": bool(mr.plan.complete),
+                    "delete_held": bool(mr.plan.delete_held),
+                    "stats": stats,
+                    "tripped": list(mr.result.tripped),
+                    "errors": len(mr.result.errors),
+                    "warnings": len(mr.result.warnings),
+                    "error_samples": list(mr.result.errors[:10]),
+                }
+            )
+            totals["listed"] = totals.get("listed", 0) + int(mr.plan.listed_count)
+        maps_out.append(item)
+    return {
+        "dry_run": report.dry_run,
+        "run_id": report.run_id,
+        "api_calls": report.api_calls,
+        "api_summary": report.api_summary,
+        "exit_code": report.exit_code,
+        "fatal_error": report.fatal_error,
+        "emby_status": report.emby_status,
+        "emby_sent": report.emby_sent,
+        "totals": totals,
+        "mappings": maps_out,
+    }
+
+
+def _write_json_report(path: Path, report: SyncRunReport) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(build_report_dict(report), ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as exc:
+        print(f"[hub115] 写入 JSON 报告失败: {exc}", file=sys.stderr)
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    if not cfg.db_path.is_file():
+        payload = {
+            "version": __version__,
+            "db_path": str(cfg.db_path),
+            "db_exists": False,
+            "message": "索引数据库尚未初始化，请先运行 python3 -m hub115 sync --apply",
+        }
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"[hub115 status] {payload['message']} ({cfg.db_path})")
+        return 0
+
+    conn = connect(cfg.db_path, readonly=True)
+    try:
+        summary = get_status_summary(conn, mapping_names=args.mapping or None)
+    finally:
+        conn.close()
+
+    summary["version"] = __version__
+    summary["db_path"] = str(cfg.db_path)
+    summary["base_url"] = cfg.base_url
+
+    if args.json:
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return 0
+
+    print(f"[hub115 v{__version__}] DB={cfg.db_path} (schema v{summary['schema_version']})  base_url={cfg.base_url}")
+    if not summary["mappings"]:
+        print("  尚无已同步的 mapping 记录。")
+    else:
+        for m in summary["mappings"]:
+            v = m["videos"]
+            s = m["subtitles"]
+            print(
+                f"  - {m['name']} (cid={m['cloud_cid']} | /{m['cloud_path']}) -> {m['local_root']}\n"
+                f"      目录 {m['dirs']:,} | 视频 {v['total']:,} ({_fmt_size(v['bytes'])}, {v['by_state']}) | "
+                f"字幕 {s['total']:,} ({_fmt_size(s['bytes'])}, {s['by_state']}) | 上次成功: {m['last_ok_at'] or '—'}"
+            )
+    if summary["recent_runs"]:
+        print("  最近同步记录:")
+        for r in summary["recent_runs"]:
+            err_s = f" err={r['error']}" if r.get("error") else ""
+            print(
+                f"    #{r['id']} [{r['status']}] {r['started_at']} -> {r['finished_at'] or 'running'} "
+                f"api={r['api_calls']} mappings={r['mappings']}{err_s}"
+            )
+    p2 = summary["phase2_pool"]
+    print(
+        f"  Phase 2 预留池: worker_accounts={p2['worker_accounts']} | "
+        f"worker_files={p2['worker_files']} | cleanup_pending={p2['cleanup_pending_jobs']}"
+    )
+    return 0
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    log = _setup_logger(cfg, enable_file=True, verbose=bool(args.verbose), file_name="gateway.log")
+    for w in cfg.warnings:
+        log.warning(w)
+    return serve_gateway(
+        cfg,
+        host=args.host or None,
+        port=args.port or None,
+        allow_master_temp=bool(args.allow_master_temp),
+        logger=log.info,
+    )
+
+
+def _cmd_proxy(args: argparse.Namespace) -> int:
+    from .proxy import serve_proxy
+
+    cfg = load_config(args.config)
+    log = _setup_logger(cfg, enable_file=True, verbose=bool(args.verbose), file_name="proxy.log")
+    for w in cfg.warnings:
+        log.warning(w)
+    return serve_proxy(cfg, host=args.host or None, port=args.port or None, logger=log)
+
+
+def _cmd_web(args: argparse.Namespace) -> int:
+    from .web import reset_admin_password, serve_web
+
+    cfg = load_config(args.config)
+    if args.reset_password:
+        new_pwd = reset_admin_password(cfg)
+        print(f"[hub115-web] 管理员密码已重置为: {new_pwd}")
+        print("[hub115-web] 登录后请尽快在「系统设置」中修改。（已登录会话全部失效）")
+        return 0
+    log = _setup_logger(cfg, enable_file=True, verbose=bool(args.verbose), file_name="web.log")
+    for w in cfg.warnings:
+        log.warning(w)
+    return serve_web(cfg, host=args.host or None, port=args.port or None, logger=log)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="python3 -m hub115",
+        description=f"hub115 v{__version__} — 去 CD2 的 115 STRM 同步与播放中枢（基于 api115，纯 Python 标准库）",
+    )
+    ap.add_argument(
+        "-c",
+        "--config",
+        default="",
+        help="配置文件路径（默认读取 $HUB115_CONFIG 或 hub115/config.json）",
+    )
+    sub = ap.add_subparsers(dest="cmd")
+
+    p_sync = sub.add_parser("sync", help="执行目录树拉取与本地差量 STRM/字幕同步（默认只读 dry-run）")
+    p_sync.add_argument("--apply", action="store_true", help="真正写盘与更新 SQLite 索引（默认仅只读预览）")
+    p_sync.add_argument("-m", "--mapping", action="append", default=[], help="仅同步指定 mapping 名称（可重复传入）")
+    p_sync.add_argument("--no-emby", action="store_true", help="本次跳过 Emby 局部刷新")
+    p_sync.add_argument("--no-subs", action="store_true", help="本次跳过外挂字幕同步（保留已同步字幕不删除）")
+    p_sync.add_argument("--adopt-strm", action="store_true", help="本次强制接管/升级已有旧 STRM 为最新 SHA-1 格式（默认保留原 mtime 防 Emby 重扫）")
+    p_sync.add_argument("--force-delete", action="store_true", help="覆盖删除比例/数量熔断（列举不完整时依然禁止删除）")
+    p_sync.add_argument("-f", "--force-refresh", action="store_true", help="强制从 115 云端重新拉取目录树并更新本地缓存（默认优先复用缓存极速写 STRM）")
+    p_sync.add_argument("-v", "--verbose", action="store_true", help="打印全部变更明细与调试日志")
+    p_sync.add_argument("--json-report", default="", help="同步结束后将精简 JSON 摘要写入指定文件（供管理面板使用）")
+    p_sync.set_defaults(func=_cmd_sync)
+
+    p_st = sub.add_parser("status", help="只读查看本地 SQLite 索引统计与最近运行记录（不联网、不加锁）")
+    p_st.add_argument("-m", "--mapping", action="append", default=[], help="仅查看指定 mapping 名称（可重复传入）")
+    p_st.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+    p_st.set_defaults(func=_cmd_status)
+
+    p_srv = sub.add_parser("serve", help="启动轻量 302 直链网关（支持 Emby ffprobe 扫 MediaInfo 与播放器 302）")
+    p_srv.add_argument("--host", default="", help="覆盖配置中的监听地址（默认 127.0.0.1）")
+    p_srv.add_argument("--port", type=int, default=0, help="覆盖配置中的监听端口（默认 8098）")
+    p_srv.add_argument(
+        "--allow-master-temp",
+        action="store_true",
+        help="允许使用大号 Cookie 临时服务本机 302（供 Emby MediaInfo 扫描验证）",
+    )
+    p_srv.add_argument("-v", "--verbose", action="store_true", help="打印详细请求日志")
+    p_srv.set_defaults(func=_cmd_serve)
+
+    p_px = sub.add_parser("proxy", help="启动 Phase 2 Emby 反向代理、小号 302 播放路由与 /hub/ 用户中心")
+    p_px.add_argument("--host", default="", help="覆盖配置中的监听地址（默认 0.0.0.0）")
+    p_px.add_argument("--port", type=int, default=0, help="覆盖配置中的监听端口（默认 8116）")
+    p_px.add_argument("-v", "--verbose", action="store_true", help="打印详细请求日志")
+    p_px.set_defaults(func=_cmd_proxy)
+
+    p_web = sub.add_parser("web", help="启动 Web 管理面板（同步控制、映射管理、定时计划、日志与播放网关监控）")
+    p_web.add_argument("--host", default="", help="覆盖配置中的监听地址（默认 0.0.0.0）")
+    p_web.add_argument("--port", type=int, default=0, help="覆盖配置中的监听端口（默认 8115）")
+    p_web.add_argument("--reset-password", action="store_true", help="重置管理员密码为随机密码并打印后退出")
+    p_web.add_argument("-v", "--verbose", action="store_true", help="打印详细请求日志")
+    p_web.set_defaults(func=_cmd_web)
+
+    return ap
+
+
+_SUBCOMMANDS = frozenset({"sync", "status", "serve", "proxy", "web"})
+
+
+def _configure_stdio_safe() -> None:
+    """Windows 非 UTF-8 控制台下防止打印特殊云端文件名或 Emoji 抛 UnicodeEncodeError。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(errors="replace")
+            except Exception:
+                pass
+
+
+def _inject_default_subcommand(raw_argv: list[str]) -> list[str]:
+    """未显式写子命令时自动补 sync，完整兼容 -c PATH / -cPATH / --config=PATH / -h / status。"""
+    if not raw_argv:
+        return ["sync"]
+    i = 0
+    prefix: list[str] = []
+    while i < len(raw_argv):
+        tok = raw_argv[i]
+        if tok in ("-h", "--help"):
+            return raw_argv
+        if tok in ("-c", "--config"):
+            prefix.append(tok)
+            if i + 1 < len(raw_argv):
+                prefix.append(raw_argv[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+        if tok.startswith("--config=") or (tok.startswith("-c") and len(tok) > 2):
+            prefix.append(tok)
+            i += 1
+            continue
+        if tok in _SUBCOMMANDS:
+            return raw_argv
+        return [*prefix, "sync", *raw_argv[i:]]
+    return [*prefix, "sync"]
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    _configure_stdio_safe()
+    ap = build_parser()
+    raw_argv = _inject_default_subcommand(list(sys.argv[1:] if argv is None else argv))
+
+    args = ap.parse_args(raw_argv)
+    if not getattr(args, "func", None):
+        ap.print_help()
+        return 2
+
+    try:
+        return int(args.func(args))
+    except KeyboardInterrupt:
+        print("\n[hub115] 已中断", file=sys.stderr)
+        return 130
+    except ConfigError as exc:
+        print(f"[hub115 配置错误] {exc}", file=sys.stderr)
+        return 2
+    except AccountLockBusyError as exc:
+        print(f"[hub115 账号锁忙碌] {exc}", file=sys.stderr)
+        return 75
+    except Exception as exc:
+        print(f"[hub115 异常] {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+
+
+__all__ = ["build_parser", "build_report_dict", "main"]

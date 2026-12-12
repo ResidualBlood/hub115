@@ -1,0 +1,31 @@
+services:
+  hub115:
+    image: ghcr.io/blu-jeans/hub115:latest
+    # 本地源码自行构建时，请注释上方 image 并取消下方 build 注释
+    # build: .
+    container_name: hub115
+    init: true
+    restart: unless-stopped
+    # 推荐使用 host 网络，与同机 Emby (127.0.0.1:8096) 零延迟回环通信；
+    # 若使用 bridge 网络，请注释 network_mode 并取消下方 ports 与 EMBY_URL 注释
+    network_mode: host
+    # ports:
+    #   - "8115:8115"          # Web 管理面板
+    #   - "8097:8097"          # Emby 302 播放反代 & /hub/ 用户自助中心
+    #   - "127.0.0.1:8098:8098" # MediaInfo 扫描专用网关（仅建议本机/内网访问）
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    environment:
+      - TZ=Asia/Shanghai
+      - EMBY_URL=http://127.0.0.1:8096
+      # - GATEWAY_HOST=127.0.0.1
+      # - ENABLE_WEB=true
+      # - ENABLE_PROXY=true
+      # - ENABLE_GATEWAY=true
+    volumes:
+      # 配置、SQLite 索引、目录树缓存、日志、加密密钥及大号 cookies-115.txt 均持久化于此
+      - ./config:/config
+      # STRM 输出根目录（请确保与 Emby 容器内挂载路径一致，以便零惊扰局部刷新）
+      - /mnt/strm:/strm
