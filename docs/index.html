@@ -1065,14 +1065,29 @@ python3 -m hub115 serve --allow-master-temp     <span class="cm"># :8098 本机 
       document.querySelectorAll("[data-codepane]").forEach((p) => p.classList.toggle("on", p.dataset.codepane === curCode));
     };
   });
-  document.getElementById("copyBtn").onclick = () => {
+  document.getElementById("copyBtn").onclick = async () => {
     const pre = document.querySelector(`[data-codepane="${curCode}"]`);
     if (!pre) return;
-    navigator.clipboard?.writeText(pre.innerText).then(() => {
+    const txt = pre.innerText;
+    let ok = false;
+    if (navigator.clipboard && window.isSecureContext) {
+      try { await navigator.clipboard.writeText(txt); ok = true; } catch (_) {}
+    }
+    if (!ok) {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = txt; ta.setAttribute("readonly", "");
+        ta.style.cssText = "position:fixed;top:-9999px;left:-9999px;opacity:0;font-size:16px";
+        document.body.appendChild(ta); ta.focus(); ta.select(); ta.setSelectionRange(0, txt.length);
+        ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+      } catch (_) {}
+    }
+    if (ok) {
       const t = document.getElementById("copyTxt");
       t.textContent = lang === "en" ? "Copied" : "已复制";
       setTimeout(() => { t.textContent = lang === "en" ? "Copy" : "复制"; }, 1800);
-    });
+    }
   };
 
   // Bilingual CN / EN

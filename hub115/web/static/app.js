@@ -8,6 +8,49 @@
     const ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
     const esc = (s) => String(s === null || s === undefined ? "" : s).replace(/[&<>"']/g, (c) => ESC[c]);
 
+    async function copyText(text, sourceEl) {
+        const val = String(text ?? "");
+        if (!val) return false;
+        if (navigator.clipboard && window.isSecureContext) {
+            try {
+                await navigator.clipboard.writeText(val);
+                return true;
+            } catch (_) {}
+        }
+        // 非 HTTPS（如局域网 IP 访问）或权限受限时，使用选中 + execCommand 兜底
+        try {
+            if (sourceEl && typeof sourceEl.select === "function") {
+                sourceEl.focus();
+                sourceEl.select();
+                if (typeof sourceEl.setSelectionRange === "function") {
+                    sourceEl.setSelectionRange(0, val.length);
+                }
+                if (document.execCommand("copy")) return true;
+            }
+        } catch (_) {}
+        try {
+            const ta = document.createElement("textarea");
+            ta.value = val;
+            ta.setAttribute("readonly", "");
+            ta.style.cssText = "position:fixed;top:-9999px;left:-9999px;opacity:0;font-size:16px";
+            const host = (sourceEl && sourceEl.parentElement) || document.body;
+            host.appendChild(ta);
+            ta.focus();
+            ta.select();
+            ta.setSelectionRange(0, val.length);
+            const ok = document.execCommand("copy");
+            host.removeChild(ta);
+            if (ok) return true;
+        } catch (_) {}
+        try {
+            if (sourceEl && typeof sourceEl.select === "function") {
+                sourceEl.focus();
+                sourceEl.select();
+            }
+        } catch (_) {}
+        return false;
+    }
+
     const ICONS = {
         chevron: '<path d="m9 18 6-6-6-6"/>',
         grid: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/>',
@@ -1488,7 +1531,11 @@
                 $("#cuSubmitBtn").disabled = false;
             }
         };
-        $("#cuCopyBtn").onclick = () => { navigator.clipboard?.writeText($("#cuResultText").value); toast("已复制开号信息", "ok"); };
+        $("#cuCopyBtn").onclick = async () => {
+            const el = $("#cuResultText");
+            const ok = await copyText(el.value, el);
+            toast(ok ? "已复制开号信息" : "当前 HTTP 环境受浏览器限制，已全选内容请按 Ctrl+C 复制", ok ? "ok" : "warn");
+        };
         $("#ufMode").onchange = () => { $("#ufAccField").style.display = $("#ufMode").value === "assigned" ? "" : "none"; };
         $("#ufSaveBtn").onclick = async () => {
             if (!editUserId) return;
@@ -1534,7 +1581,11 @@
                 loadUsersPage();
             } catch (e) { toast(e.message, "err"); }
         };
-        $("#ifCopyBtn").onclick = () => { navigator.clipboard?.writeText($("#ifUrlOut").value); toast("已复制", "ok"); };
+        $("#ifCopyBtn").onclick = async () => {
+            const el = $("#ifUrlOut");
+            const ok = await copyText(el.value, el);
+            toast(ok ? "已复制邀请链接" : "当前 HTTP 环境受浏览器限制，已全选内容请按 Ctrl+C 复制", ok ? "ok" : "warn");
+        };
 
         // 账号与缓存
         $("#poolTabSeg").addEventListener("click", (ev) => {

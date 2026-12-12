@@ -153,6 +153,22 @@ th{color:var(--muted);font-weight:600}
   const fmtT = t => t ? new Date(t*1000).toLocaleString("zh-CN",{hour12:false}) : "-";
   let toastT = null;
   const toast = (m, err) => { const el=$("#toast"); el.textContent=m; el.style.borderColor=err?"var(--err)":"var(--ok)"; el.classList.remove("hide"); clearTimeout(toastT); toastT=setTimeout(()=>el.classList.add("hide"),4500); };
+  async function copyText(val) {
+    const s = String(val ?? "");
+    if (!s) return false;
+    if (navigator.clipboard && window.isSecureContext) {
+      try { await navigator.clipboard.writeText(s); return true; } catch (_) {}
+    }
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = s; ta.setAttribute("readonly", "");
+      ta.style.cssText = "position:fixed;top:-9999px;left:-9999px;opacity:0;font-size:16px";
+      document.body.appendChild(ta); ta.focus(); ta.select(); ta.setSelectionRange(0, s.length);
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return !!ok;
+    } catch (_) { return false; }
+  }
   const pathMatch = location.pathname.match(/^\/hub\/invite\/([^/?#]+)/);
   const inviteToken = pathMatch ? decodeURIComponent(pathMatch[1]) : (new URLSearchParams(location.search).get("invite") || "");
 
@@ -195,7 +211,10 @@ th{color:var(--muted);font-weight:600}
     if(d.external_emby_url){
       $("#embyAddr").textContent = d.external_emby_url;
       $("#embyAddrRow").classList.remove("hide");
-      $("#copyAddrBtn").onclick = () => { navigator.clipboard?.writeText(d.external_emby_url); toast("已复制 Emby 地址"); };
+      $("#copyAddrBtn").onclick = async () => {
+        const ok = await copyText(d.external_emby_url);
+        toast(ok ? "已复制 Emby 地址" : "浏览器限制自动复制，请手动选择复制", !ok);
+      };
     }
     $("#bDir").value = d.default_cache_dir || "/hub115_cache";
     $("#bQuota").value = d.default_cache_quota_gb || 500;
