@@ -865,8 +865,8 @@ footer nav a:hover { color: var(--p); }
         </div>
         <div class="st-card">
           <div class="st-num">STEP 02</div>
-          <h3 data-i="st2t">面板配置大小号</h3>
-          <p data-i="st2p">打开 <code>http://IP:8115</code>，放入大号 Cookie 同步 STRM，在「账号与缓存」扫码添加 1 个或多个播放小号。</p>
+          <h3 data-i="st2t">网页扫码配置大小号</h3>
+          <p data-i="st2p">打开 <code>http://IP:8115</code>，直接在网页扫码登录大号（自动签发 OpenAPI 并拉起网关），再在「账号与缓存」扫码添加播放小号，全程零命令行。</p>
         </div>
         <div class="st-card">
           <div class="st-num">STEP 03</div>
@@ -1121,7 +1121,7 @@ python3 -m hub115 serve --allow-master-temp     <span class="cm"># :8098 本机 
       pMemSub:"三服务常驻总内存", pLatSub:"302 直链缓存命中延迟", pMiSub:"分片 fMP4 秒扫 MediaInfo", cmpSum:"查看完整方案对比表（hub115 vs 传统 CD2 方案）",
       depH:"一分钟 Docker 启动。", depP:"单镜像集成 Web 管理面板 (:8115)、Emby 302 播放反代 (:8097) 与 MediaInfo 网关 (:8098)。",
       st1t:"启动容器", st1p:"映射 ./config 与 STRM 目录，执行 docker compose up -d，首次启动自动生成默认配置与管理员密码。",
-      st2t:"面板配置大小号", st2p:"打开 http://IP:8115，放入大号 Cookie 同步 STRM，在「账号与缓存」扫码添加播放小号。",
+      st2t:"网页扫码配置大小号", st2p:"打开 http://IP:8115，直接在网页扫码登录大号（自动签发 OpenAPI 并拉起网关），再在「账号与缓存」扫码添加播放小号，全程零命令行。",
       st3t:"客户端连接 :8097", st3p:"Infuse / SenPlayer / VidHub / 小幻影视 / Emby 客户端直接连接 :8097 即可畅享小号 302 秒播。",
       secNote:"隐私与安全保障：所有 115 Cookie、OpenAPI Token、Vault 密钥与数据库仅落盘在本地挂载的 ./config 目录，已被 .gitignore 与 .dockerignore 严格排除。",
       docsH:"文档与源码。", ackT:"特别致谢 p115client 作者 ChenyangGao", ackP:"没有 p115client 对 115 协议与生态的长期开源探索与无私分享，就没有这套 115 API 与 hub115。本项目底层协议设计深受 p115client 启发，特此向作者及所有 115 开源社区贡献者致以最诚挚的敬意。", ackBtn:"访问 p115client", foot:"告别 CD2，100% 纯 Python 标准库的 115 STRM 同步与 Emby 302 播放中枢。"
@@ -1155,7 +1155,7 @@ python3 -m hub115 serve --allow-master-temp     <span class="cm"># :8098 本机 
       pMemSub:"Total idle RAM (all 3 services)", pLatSub:"Cached 302 playback latency", pMiSub:"Fragmented fMP4 MediaInfo scan", cmpSum:"Full comparison (hub115 vs CD2 + scripts)",
       depH:"Up and running in one minute.", depP:"One lightweight image ships Web UI (:8115), Emby 302 Proxy (:8097), and MediaInfo Gateway (:8098).",
       st1t:"Start Container", st1p:"Mount ./config and your STRM folder, run docker compose up -d. Default config and admin password are created automatically.",
-      st2t:"Configure Accounts", st2p:"Open http://IP:8115, add your master Cookie for STRM sync, and scan QR codes to add playback worker accounts.",
+      st2t:"QR-Login Master & Workers in Web UI", st2p:"Open http://IP:8115, scan QR to bind your master account (auto-mints OpenAPI & starts gateway), then scan QR to add playback workers — zero CLI needed.",
       st3t:"Connect Clients to :8097", st3p:"Point Infuse, SenPlayer, VidHub, RodelPlayer, or Emby apps to :8097 for instant worker-pool 302 playback.",
       secNote:"Privacy & Safety: All 115 Cookies, OpenAPI tokens, Vault keys, and SQLite databases live strictly inside your mounted ./config volume and are excluded by .gitignore and .dockerignore.",
       docsH:"Documentation & Source.", ackT:"Special Thanks to ChenyangGao (p115client)", ackP:"Without ChenyangGao's pioneering open-source work on p115client and the 115 protocol ecosystem, this 115 API and hub115 would not exist. Deepest gratitude to the author and the entire 115 open-source community.", ackBtn:"Visit p115client", foot:"Ditch CD2. Zero-dependency 115 STRM sync & Emby 302 playback hub in pure Python."

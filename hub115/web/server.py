@@ -33,11 +33,24 @@ from logging import Logger
 from pathlib import Path
 from typing import Any, Optional
 
+from api115 import (
+    NativeCookieClient,
+    P115Gate,
+    default_auth_cookie_path,
+    default_cookie_path,
+    default_open_token_path,
+    load_or_mint_open_client,
+    parse_cookie_meta,
+    read_open_token_file,
+    write_cookie_atomic,
+)
+from api115.client import P115ApiClient
+
 from .. import __version__
 from ..core.config import MAPPING_GROUPS, ConfigError, HubConfig, load_config
 from ..core.cronexpr import CronError, parse_cron
 from ..core.db import connect, get_status_summary, transaction, utc_now_iso
-from ..playback.accounts import AccountManager
+from ..playback.accounts import AccountManager, mask_uid
 from ..proxy.emby import EmbyBridge
 from ..sync.remote import tree_cache_mtime
 from ..vault import Vault
@@ -316,7 +329,208 @@ class WebApp:
             "history": self.tasks.history(15),
             "sync_runs": (summary or {}).get("sync_runs", []),
             "phase2_pool": (summary or {}).get("phase2_pool", {}),
+            "master": self.master_status(live=False),
         }
+
+    # -------------------------------------------------------- 主账号（大号冷库）状态与网页扫码绑定
+    def _master_paths(self) -> tuple[Path, Optional[Path], Path]:
+        acc = self.cfg.account
+        work_p = Path(acc.cookie_path).expanduser() if str(acc.cookie_path or "").strip() else default_cookie_path()
+        auth_cfg = acc.auth_cookie_path
+        if auth_cfg is False or auth_cfg == "":
+            auth_p: Optional[Path] = None
+        elif isinstance(auth_cfg, str) and auth_cfg.strip():
+            auth_p = Path(auth_cfg).expanduser()
+        else:
+            det = default_auth_cookie_path()
+            auth_p = det if det is not None else (work_p.parent / "cookies-115-auth.txt")
+        open_p = default_open_token_path(work_p, str(acc.open_token_path or ""))
+        return work_p, auth_p, open_p
+
+    @staticmethod
+    def _inspect_cookie_file(path: Optional[Path]) -> dict[str, Any]:
+        if path is None or not path.is_file():
+            return {"configured": False, "path": str(path) if path else "", "uid_masked": "", "ssoent": "", "app": "", "updated_at": 0}
+        try:
+            raw = path.read_text(encoding="utf-8", errors="ignore").strip()
+            if not raw or "UID=" not in raw or "CID=" not in raw or "SEID=" not in raw:
+                return {"configured": False, "path": str(path), "uid_masked": "", "ssoent": "", "app": "", "updated_at": 0}
+            uid, ssoent, app_name = parse_cookie_meta(raw)
+            mtime = int(path.stat().st_mtime)
+            return {
+                "configured": True,
+                "path": str(path),
+                "uid": uid or "",
+                "uid_masked": mask_uid(uid) if uid else "****",
+                "ssoent": ssoent or "",
+                "app": app_name or ssoent or "cookie",
+                "updated_at": mtime,
+            }
+        except OSError:
+            return {"configured": False, "path": str(path), "uid_masked": "", "ssoent": "", "app": "", "updated_at": 0}
+
+    def master_status(self, *, live: bool = False) -> dict[str, Any]:
+        """返回大号（冷库主账号）配置摘要（永不输出明文 Cookie / Token）；live=True 时联网验活、刷空间并签发 OpenAPI。"""
+        work_p, auth_p, open_p = self._master_paths()
+        w = self._inspect_cookie_file(work_p)
+        a = self._inspect_cookie_file(auth_p) if auth_p is not None else {"configured": False, "disabled": True, "path": "", "uid_masked": "", "ssoent": "", "app": "", "updated_at": 0}
+        tok = read_open_token_file(open_p)
+        open_ready = bool(tok and (tok.get("access_token") or tok.get("refresh_token")))
+        open_updated = int(tok.get("updated_at") or 0) if isinstance(tok, dict) else 0
+
+        cached_sp = getattr(self, "_master_space_cache", None) or {}
+        out: dict[str, Any] = {
+            "configured": bool(w["configured"]),
+            "cookie_path": str(work_p),
+            "uid_masked": w["uid_masked"],
+            "ssoent": w["ssoent"],
+            "app": w["app"],
+            "updated_at": w["updated_at"],
+            "open_ready": open_ready,
+            "open_updated_at": open_updated,
+            "auth_disabled": auth_p is None,
+            "auth_configured": bool(a.get("configured")),
+            "auth_uid_masked": a.get("uid_masked") or "",
+            "auth_ssoent": a.get("ssoent") or "",
+            "auth_app": a.get("app") or "",
+            "space_total": int(cached_sp.get("total") or 0),
+            "space_used": int(cached_sp.get("used") or 0),
+            "live_checked": False,
+            "live_ok": None,
+            "live_error": "",
+            "open_status": "",
+        }
+        if not live:
+            return out
+        if not w["configured"]:
+            out["live_checked"] = True
+            out["live_ok"] = False
+            out["live_error"] = "尚未配置主账号 Cookie"
+            return out
+
+        gate = P115Gate(rate=min(2.5, max(0.5, float(self.cfg.account.rate or 2.5))), logger=lambda m: self.log.info("%s", m))
+        try:
+            ck_str = work_p.read_text(encoding="utf-8").strip()
+            cc = NativeCookieClient(ck_str, timeout=15.0)
+            uid_int, _uk = cc.verify_cookie_live()
+            out["uid_masked"] = mask_uid(uid_int)
+            out["live_checked"] = True
+            out["live_ok"] = True
+            if not self.cfg.account.cookie_only:
+                oc, ost = load_or_mint_open_client(
+                    cc,
+                    open_p,
+                    app_id=self.cfg.account.open_app_id,
+                    gate=gate,
+                    logger=lambda m: self.log.info("%s", m),
+                )
+                out["open_status"] = ost
+                out["open_ready"] = oc is not None
+                tok2 = read_open_token_file(open_p)
+                if isinstance(tok2, dict):
+                    out["open_updated_at"] = int(tok2.get("updated_at") or 0)
+            # 顺带拉取网盘空间并缓存在内存中
+            try:
+                api = P115ApiClient(
+                    cookie_path=work_p,
+                    auth_cookie_path=False,
+                    open_token_path=open_p,
+                    open_app_id=self.cfg.account.open_app_id,
+                    cookie_only=self.cfg.account.cookie_only,
+                    gate=gate,
+                    timeout=12.0,
+                    logger=lambda m: self.log.info("%s", m),
+                )
+                sp = api.get_space_info()
+                total = int(sp.get("total") or 0)
+                used = int(sp.get("used") or 0)
+                if total > 0:
+                    self._master_space_cache = {"total": total, "used": used, "at": time.time()}
+                    out["space_total"] = total
+                    out["space_used"] = used
+            except Exception as exc:
+                self.log.info("[hub115-web] 查询主账号空间失败（忽略）: %s", exc)
+        except Exception as exc:
+            out["live_checked"] = True
+            out["live_ok"] = False
+            out["live_error"] = str(exc)
+        finally:
+            gate.close()
+        return out
+
+    def save_master_cookie(
+        self,
+        *,
+        role: str = "work",
+        cookie_str: str = "",
+        session_id: str = "",
+        login_app: str = "",
+    ) -> dict[str, Any]:
+        """校验并原子写入主账号工作 Cookie 或续登母 Cookie（0600 权限），自动签发 OpenAPI 并通知反代热刷新。"""
+        r_norm = str(role or "work").strip().lower()
+        if r_norm not in ("work", "auth"):
+            raise ValueError(f"非法角色: {role!r}（仅支持 work / auth）")
+        ck = str(cookie_str or "").strip()
+        app_hint = str(login_app or "").strip()
+        if session_id:
+            ck, app_hint = self.accounts.qr.consume_cookie(session_id, owner_scope="master")
+        if not ck or "UID=" not in ck or "CID=" not in ck or "SEID=" not in ck:
+            raise ValueError("Cookie 格式不完整，必须包含 UID / CID / SEID")
+
+        work_p, auth_p, open_p = self._master_paths()
+        if r_norm == "auth" and auth_p is None:
+            raise ValueError("当前配置已显式禁用续登母 Cookie（account.auth_cookie_path=false）")
+
+        cc = NativeCookieClient(ck, timeout=15.0)
+        uid_int, _uk = cc.verify_cookie_live()
+        uid_s = str(uid_int)
+        meta_uid, ssoent, parsed_app = parse_cookie_meta(ck)
+        eff_uid = uid_s or (meta_uid or "")
+        eff_app = parsed_app or app_hint or ssoent or "cookie"
+
+        # 1. 防止大小号混用：若该 115 UID 已在小号池/中转号中存在，拒绝设为大号
+        uid_hash = self.vault.hash_lookup(eff_uid)
+        conn = connect(self.cfg.db_path, readonly=True) if self.cfg.db_path.is_file() else None
+        if conn is not None:
+            try:
+                dup = conn.execute(
+                    "SELECT id, name, kind FROM accounts WHERE uid_hash = ? LIMIT 1",
+                    (uid_hash,),
+                ).fetchone()
+                if dup is not None:
+                    raise ValueError(
+                        f"安全拦截：该 115 账号（{mask_uid(eff_uid)}）已作为「{dup['name']}」({dup['kind']}) 存在，"
+                        "请将冷库大号与播放小号分开登录，避免互相触发风控"
+                    )
+            finally:
+                conn.close()
+
+        prev_work = self._inspect_cookie_file(work_p)
+        if r_norm == "auth":
+            if prev_work.get("configured"):
+                if prev_work.get("uid") and eff_uid and prev_work["uid"] != eff_uid:
+                    raise ValueError("续登母 Cookie 必须与当前主账号属于同一个 115 账号（UID 不一致）")
+                if prev_work.get("ssoent") and ssoent and prev_work["ssoent"].upper() == ssoent.upper():
+                    raise ValueError(
+                        f"续登母 Cookie 与主账号工作端使用了相同设备端（{eff_app}），会被 115 互踢！请选择其他设备端扫码（如 iPad / 鸿蒙）"
+                    )
+            assert auth_p is not None
+            write_cookie_atomic(auth_p, ck)
+            self.log.info("[hub115-web] 已通过网页保存主账号续登母 Cookie: uid=%s app=%s -> %s", mask_uid(eff_uid), eff_app, auth_p)
+            return self.master_status(live=False)
+
+        # role == "work"：若切换了不同的主账号 UID，先移除旧 OpenAPI token 再重新免扫码签发
+        if prev_work.get("configured") and prev_work.get("uid") and eff_uid and prev_work["uid"] != eff_uid:
+            try:
+                open_p.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._master_space_cache = {}
+        write_cookie_atomic(work_p, ck)
+        self.log.info("[hub115-web] 已通过网页保存主账号 Cookie: uid=%s app=%s -> %s", mask_uid(eff_uid), eff_app, work_p)
+        st = self.master_status(live=True)
+        self.notify_proxy_reload(reset_master=True)
+        return st
 
     def _all_groups(self) -> list[str]:
         seen = list(MAPPING_GROUPS)
@@ -452,10 +666,12 @@ class WebApp:
         except Exception as exc:
             return None, f"{type(exc).__name__}: {exc}"
 
-    def notify_proxy_reload(self, *, evict_account_id: Optional[int] = None) -> None:
+    def notify_proxy_reload(self, *, evict_account_id: Optional[int] = None, reset_master: bool = False) -> None:
         payload: dict[str, Any] = {}
         if evict_account_id is not None:
             payload["evict_account_id"] = int(evict_account_id)
+        if reset_master:
+            payload["reset_master"] = True
         try:
             self.proxy_req("/_internal/reload", method="POST", body=payload)
         except Exception:
@@ -1039,6 +1255,7 @@ class WebApp:
                 "acc_total": acc_total,
                 "users": user_total,
             },
+            "master": self.master_status(live=False),
         }
 
     def list_invites(self) -> list[dict[str, Any]]:
@@ -1561,11 +1778,24 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 self._json(200, info)
             elif path == "/api/proxy/status":
                 self._json(200, app.proxy_dashboard())
+            elif path == "/api/master/status":
+                self._json(200, {"ok": True, "master": app.master_status(live=bool(qs.get("live")))})
+            elif path.startswith("/api/master/qr/image/"):
+                qsid = path.rsplit("/", 1)[-1]
+                try:
+                    png = app.accounts.qr.fetch_qr_png(qsid, owner_scope="master")
+                    self._send_bytes(200, png, "image/png")
+                except Exception as exc:
+                    self._err(404, str(exc))
+            elif path.startswith("/api/master/qr/poll/"):
+                qsid = path.rsplit("/", 1)[-1]
+                self._json(200, {"ok": True, **app.accounts.qr.poll(qsid, owner_scope="master")})
             elif path == "/api/pool/accounts":
                 self._json(
                     200,
                     {
                         "ok": True,
+                        "master": app.master_status(live=False),
                         "accounts": app.accounts.public_account_list(kinds=("pool", "relay")),
                         "require_relay": app.cfg.proxy.require_relay,
                         "default_cache_dir": app.cfg.proxy.default_cache_dir,
@@ -1688,6 +1918,21 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 self._json(200, {"ok": True, "schedules": schedule_next_runs(cfg), "warnings": list(cfg.warnings)})
             elif path == "/api/logs/clear":
                 self._json(200, {"ok": True, "cleared": clear_logs(app.cfg.log_dir)})
+            elif path == "/api/master/qr/start":
+                role = str(body.get("role") or "work").strip().lower()
+                default_app = "qipad" if role == "auth" else "wechatmini"
+                res = app.accounts.qr.start(app=str(body.get("app") or default_app), owner_scope="master")
+                self._json(200, {"ok": True, **res})
+            elif path == "/api/master/save":
+                st = app.save_master_cookie(
+                    role=str(body.get("role") or "work"),
+                    cookie_str=str(body.get("cookie") or ""),
+                    session_id=str(body.get("session_id") or "").strip(),
+                    login_app=str(body.get("login_app") or "").strip(),
+                )
+                self._json(200, {"ok": True, "master": st})
+            elif path == "/api/master/verify":
+                self._json(200, {"ok": True, "master": app.master_status(live=True)})
             elif path == "/api/pool/qr/start":
                 res = app.accounts.qr.start(app=str(body.get("app") or "alipaymini"), owner_scope="admin")
                 self._json(200, {"ok": True, **res})

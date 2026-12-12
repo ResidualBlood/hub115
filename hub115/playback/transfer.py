@@ -138,9 +138,8 @@ class RapidTransferEngine:
             self._master_gate = gate
             return api
 
-    def close(self) -> None:
-        self._stop_evt.set()
-        self.flush_touches()
+    def reset_master_client(self) -> None:
+        """主账号 Cookie 更换后释放旧客户端缓存，下次按需重新加载最新 Cookie 与 OpenAPI 令牌。"""
         with self._master_lock:
             if self._master_gate is not None:
                 try:
@@ -149,6 +148,12 @@ class RapidTransferEngine:
                     pass
                 self._master_gate = None
             self._master_api = None
+        self._range_link_cache.invalidate()
+
+    def close(self) -> None:
+        self._stop_evt.set()
+        self.flush_touches()
+        self.reset_master_client()
 
     # ---------------------------------------------------------------- 副本表读写
     def lookup_account_file(self, account_id: int, sha1: str) -> Optional[tuple[str, str]]:

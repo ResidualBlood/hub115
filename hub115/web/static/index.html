@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>hub115</title>
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-    <link rel="stylesheet" href="/static/app.css?v=20261212p11">
+    <link rel="stylesheet" href="/static/app.css?v=20261212p13">
     <script>
         (function () {
             var t = localStorage.getItem("hub115_theme") || "dark";
@@ -59,6 +59,7 @@
 
     <!-- ======== 1. 控制台（NextEmby 风格可视化总览） ======== -->
     <section class="page active" id="page-dashboard">
+        <div class="setup-banner" id="dashMasterBanner" style="display:none"></div>
         <div class="hero-row">
             <div class="card">
                 <div class="ring-panel">
@@ -132,6 +133,7 @@
 
     <!-- ======== 2. STRM 同步（映射 + 一键同步 + 实时终端 + 历史） ======== -->
     <section class="page" id="page-sync">
+        <div class="setup-banner" id="syncMasterBanner" style="display:none"></div>
         <div class="card" style="margin-bottom:14px">
             <div class="sync-bar">
                 <button class="btn btn-primary" data-run="group" data-group="daily" title="强制拉取日常热区最新云端变更（约 1 秒）并更新缓存"><i data-ic="zap"></i>强刷日常热区</button>
@@ -258,6 +260,7 @@
         </div>
 
         <div id="poolAccountsPane">
+            <div id="masterAccountCard" style="margin-bottom:14px"></div>
             <div class="card" style="padding:12px 14px">
                 <div class="table-wrap" id="poolWorkers"></div>
             </div>
@@ -535,6 +538,52 @@
     </div>
 </div>
 
+<!-- ================= 主账号（大号冷库）登录弹窗 ================= -->
+<div class="modal" id="masterModal">
+    <div class="modal-box" style="max-width:540px">
+        <div class="modal-h"><h3 id="masterModalTitle">登录 115 主账号（大号冷库）</h3><button class="icon-btn x" data-close><i data-ic="x"></i></button></div>
+        <div class="modal-b">
+            <div class="u-seg-full" id="masterRoleSeg">
+                <button class="on" type="button" data-role="work">主账号工作 Cookie（必需）</button>
+                <button type="button" data-role="auth">双 Cookie 续登母端（可选）</button>
+            </div>
+            <div class="hint" id="masterRoleHint" style="margin-bottom:12px;line-height:1.6">
+                大号仅用于同步云端目录树、生成 STRM 与扫描 MediaInfo，不承担对外播放流量；保存后自动免扫码签发官方 OpenAPI 令牌，Docker 容器将自动拉起 MediaInfo 网关。
+            </div>
+            <div class="set-grid">
+                <div class="field full">
+                    <label>方式一：115 App 扫码登录（推荐，0600 权限本地落盘）</label>
+                    <div class="input-group">
+                        <select class="input" id="mfQrApp" style="max-width:210px">
+                            <option value="wechatmini">微信小程序（主号推荐）</option>
+                            <option value="qipad">115 Pad / qipad（续登母端推荐）</option>
+                            <option value="alipaymini">支付宝小程序</option>
+                            <option value="harmony">鸿蒙端</option>
+                            <option value="tv">电视端</option>
+                            <option value="web">网页端</option>
+                            <option value="android">安卓端</option>
+                        </select>
+                        <button class="btn btn-primary btn-sm" id="mfQrBtn" type="button">生成二维码</button>
+                    </div>
+                    <div id="mfQrBox" style="display:none;margin-top:12px;gap:14px;align-items:center">
+                        <img id="mfQrImg" style="width:146px;height:146px;border-radius:10px;background:#fff;padding:6px" alt="115主账号二维码">
+                        <div class="hint" id="mfQrState" style="line-height:1.6">请用 115 App 扫码确认…</div>
+                    </div>
+                </div>
+                <div class="field full" style="border-top:1px solid var(--border);padding-top:12px">
+                    <label>方式二：或直接粘贴主账号 Cookie</label>
+                    <textarea class="input" id="mfCookie" rows="2" placeholder="UID=...; CID=...; SEID=...; KID=..."></textarea>
+                    <div class="hint" style="margin-top:4px" id="mfPathHint"></div>
+                </div>
+            </div>
+        </div>
+        <div class="modal-f">
+            <button class="btn btn-ghost" data-close>取消</button>
+            <button class="btn btn-primary" id="mfSaveBtn"><i data-ic="check"></i>验证并保存</button>
+        </div>
+    </div>
+</div>
+
 <!-- ================= 添加/编辑小号或中转号弹窗 ================= -->
 <div class="modal" id="accModal">
     <div class="modal-box" style="max-width:560px">
@@ -776,6 +825,6 @@
 </div>
 
 <div class="toasts" id="toasts"></div>
-<script src="/static/app.js?v=20261212p12"></script>
+<script src="/static/app.js?v=20261212p13"></script>
 </body>
 </html>

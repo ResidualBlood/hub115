@@ -493,6 +493,8 @@ def _make_handler(rt: ProxyRuntime) -> type[http.server.BaseHTTPRequestHandler]:
                 rt.reload_config()
                 if data.get("evict_account_id"):
                     rt.accounts.evict_client(int(data["evict_account_id"]))
+                if data.get("reset_master"):
+                    rt.transfer.reset_master_client()
                 self._send_json(200, {"ok": True})
             else:
                 self._send_json(404, {"ok": False, "error": "unknown internal api"})

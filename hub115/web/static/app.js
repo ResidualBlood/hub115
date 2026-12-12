@@ -170,7 +170,13 @@
             m.classList.add("show");
         });
     }
-    function closeModal(el) { const m = el.closest(".modal"); if (m) m.classList.remove("show"); }
+    function closeModal(el) {
+        const m = el.closest(".modal");
+        if (!m) return;
+        if (m.id === "masterModal") stopMasterQr();
+        if (m.id === "accModal") stopAccQr();
+        m.classList.remove("show");
+    }
 
     // ============================================================ 全局状态
     const S = {
@@ -197,6 +203,7 @@
         poolTab: "accounts",
         poolData: null,
         proxyData: null,
+        master: null,
         logKind: "all",
         logTimer: null,
         settings: null,
@@ -235,6 +242,7 @@
     async function loadDashboard() {
         const d = await api("/api/dashboard/stats?range=" + encodeURIComponent(S.dashRange));
         S.dash = d;
+        if (d.master) syncMasterUI(d.master);
         const pct = Math.max(0, Math.min(100, Number(d.source_pct || 0)));
         $("#srcPct").textContent = pct + "%";
         const circL = 301.6;
@@ -406,6 +414,7 @@
         ]);
         S.ov = ov;
         S.embyLibs = libs;
+        if (ov.master) syncMasterUI(ov.master);
         $("#verText").textContent = "v" + (ov.version || "0.1.0");
         S.taskHistory = st.history || [];
         updateTask(st.current, true);
@@ -708,6 +717,15 @@
 
     async function startRun(body, opt) {
         opt = opt || {};
+        if (S.master && !S.master.configured) {
+            const goLogin = await confirmDlg(
+                "尚未登录 115 主账号",
+                "同步 STRM 需要先登录 <b>115 主账号（大号冷库）</b> 以读取云端目录树。<br><br>是否现在打开网页扫码登录？（扫码后将自动签发 OpenAPI 令牌，无需命令行）",
+                { ok: "立即扫码登录", cancel: "稍后" }
+            );
+            if (goLogin) openMasterModal("work");
+            return;
+        }
         let running = S.task && S.task.status === "running" ? S.task : null;
         if (!running) {
             try {
@@ -1053,14 +1071,124 @@
         } catch (e) { toast(e.message, "err"); }
     }
 
-    // ============================================================ 4. 账号与缓存
+    // ============================================================ 4. 账号与缓存（大号冷库 + 小号池）
     let editAccId = null, accQrSid = null, accQrTimer = null, accQrOk = false;
+    let masterRole = "work", masterQrSid = null, masterQrTimer = null, masterQrOk = false;
     function stopAccQr() { if (accQrTimer) { clearInterval(accQrTimer); accQrTimer = null; } }
+    function stopMasterQr() { if (masterQrTimer) { clearInterval(masterQrTimer); masterQrTimer = null; } }
+
+    function syncMasterUI(m) {
+        if (!m) return;
+        S.master = m;
+        const needSetup = !m.configured;
+        const bannerHtml = needSetup
+            ? `<div class="sb-ic">${ic("key")}</div>
+               <div class="sb-body">
+                   <b>第一步：尚未登录 115 主账号（大号冷库）</b>
+                   <span>大号仅用于同步云端目录树、生成 STRM 与扫描 MediaInfo（不承担播放流量）。扫码保存后自动签发 OpenAPI 令牌并拉起网关，全程免命令行。</span>
+               </div>
+               <div class="sb-acts">
+                   <button class="btn btn-primary btn-sm" type="button" data-openmaster="work">${ic("key")}扫码登录主账号</button>
+                   <button class="btn btn-ghost btn-sm" type="button" data-gotopool="1">前往账号与缓存</button>
+               </div>`
+            : "";
+        ["#dashMasterBanner", "#syncMasterBanner"].forEach((sel) => {
+            const el = $(sel);
+            if (!el) return;
+            el.innerHTML = bannerHtml;
+            el.style.display = needSetup ? "flex" : "none";
+        });
+        renderMasterCard();
+    }
+
+    function renderMasterCard() {
+        const box = $("#masterAccountCard");
+        if (!box) return;
+        const m = S.master;
+        if (!m) { box.innerHTML = ""; return; }
+        if (!m.configured) {
+            box.innerHTML = `<div class="master-card unconfigured">
+                <div class="master-l">
+                    <div class="master-ic">${ic("key")}</div>
+                    <div>
+                        <div class="master-ttl">115 主账号（大号冷库） <span class="badge b-amber">未登录</span></div>
+                        <div class="master-meta">
+                            <span>用于目录树同步、STRM 生成与 MediaInfo 扫描（0 播放流量）</span>
+                            <span class="hint">落盘路径: <code>${esc(m.cookie_path || "")}</code></span>
+                        </div>
+                    </div>
+                </div>
+                <div class="master-acts">
+                    <button class="btn btn-primary btn-sm" type="button" data-openmaster="work">${ic("key")}扫码登录主账号</button>
+                </div>
+            </div>`;
+            return;
+        }
+        const openBadge = m.open_ready
+            ? '<span class="badge b-green">OpenAPI 已签发</span>'
+            : '<span class="badge b-amber">OpenAPI 待签发</span>';
+        const authBadge = m.auth_disabled
+            ? '<span class="badge b-gray">续登母端已禁用</span>'
+            : m.auth_configured
+                ? `<span class="badge b-cyan">续登母端 · ${esc(m.auth_app || "已配置")}</span>`
+                : '<span class="badge b-gray">未配续登母端</span>';
+        const liveBadge = m.live_checked
+            ? (m.live_ok ? '<span class="badge b-green">在线正常</span>' : `<span class="badge b-red" title="${esc(m.live_error || "")}">验活失败</span>`)
+            : '<span class="badge b-blue">已配置</span>';
+        const spTxt = m.space_total > 0 ? `<span>网盘空间 <b>${fmtBytes(m.space_used)} / ${fmtBytes(m.space_total)}</b></span>` : "";
+        box.innerHTML = `<div class="master-card">
+            <div class="master-l">
+                <div class="master-ic">${ic("shield")}</div>
+                <div>
+                    <div class="master-ttl">
+                        115 主账号（大号冷库） ${liveBadge} ${openBadge} ${authBadge}
+                    </div>
+                    <div class="master-meta">
+                        <span>UID <b class="mono">${esc(m.uid_masked || "****")}</b></span>
+                        <span>设备端 <b>${esc(m.app || "-")}</b></span>
+                        ${spTxt}
+                        <span class="hint" title="${esc(m.cookie_path || "")}">Cookie 文件已受保护 (0600)</span>
+                    </div>
+                </div>
+            </div>
+            <div class="master-acts">
+                <button class="btn btn-ghost btn-xs" type="button" id="masterVerifyBtn">${ic("refresh")}验证 &amp; 刷空间</button>
+                ${m.auth_disabled ? "" : `<button class="btn btn-ghost btn-xs" type="button" data-openmaster="auth">${m.auth_configured ? "更换续登母端" : "配置续登母端"}</button>`}
+                <button class="btn btn-primary btn-xs" type="button" data-openmaster="work">${ic("key")}扫码重登 / 换号</button>
+            </div>
+        </div>`;
+    }
+
+    function setMasterRole(role) {
+        masterRole = role === "auth" ? "auth" : "work";
+        stopMasterQr(); masterQrSid = null; masterQrOk = false;
+        $$("#masterRoleSeg button").forEach((b) => b.classList.toggle("on", b.dataset.role === masterRole));
+        $("#mfQrBox").style.display = "none";
+        $("#mfCookie").value = "";
+        const m = S.master || {};
+        if (masterRole === "auth") {
+            $("#masterModalTitle").textContent = "配置主账号双 Cookie 续登母端（可选）";
+            $("#masterRoleHint").textContent = "母端绑定另一个闲置设备端（例如 qipad / 鸿蒙），工作端失效时自动无感重签。注意：必须使用同一个 115 大号扫码，且设备端绝不能与当前工作端（" + (m.app || "wechatmini") + "）相同！";
+            $("#mfQrApp").value = (m.app === "qipad") ? "harmony" : "qipad";
+            $("#mfPathHint").textContent = "保存后自动与主账号工作 Cookie 配合实现无人值守续登。";
+        } else {
+            $("#masterModalTitle").textContent = m.configured ? "更换 / 重登 115 主账号（大号冷库）" : "登录 115 主账号（大号冷库）";
+            $("#masterRoleHint").textContent = "大号仅用于同步云端目录树、生成 STRM 与扫描 MediaInfo，不承担对外播放流量；保存后自动免扫码签发官方 OpenAPI 令牌，Docker 容器将自动拉起 MediaInfo 网关。";
+            $("#mfQrApp").value = "wechatmini";
+            $("#mfPathHint").textContent = m.cookie_path ? ("保存路径: " + m.cookie_path) : "";
+        }
+    }
+
+    function openMasterModal(role) {
+        setMasterRole(role || "work");
+        $("#masterModal").classList.add("show");
+    }
 
     async function loadPoolPage() {
         const [p, px] = await Promise.all([api("/api/pool/accounts"), api("/api/proxy/status")]);
         S.poolData = p;
         S.proxyData = px;
+        if (p.master) syncMasterUI(p.master);
         renderPoolPage();
     }
 
@@ -1585,6 +1713,67 @@
             const el = $("#ifUrlOut");
             const ok = await copyText(el.value, el);
             toast(ok ? "已复制邀请链接" : "当前 HTTP 环境受浏览器限制，已全选内容请按 Ctrl+C 复制", ok ? "ok" : "warn");
+        };
+
+        // 主账号（大号冷库）扫码与保存
+        document.addEventListener("click", async (ev) => {
+            const om = ev.target.closest("[data-openmaster]");
+            if (om) { openMasterModal(om.dataset.openmaster); return; }
+            const gp = ev.target.closest("[data-gotopool]");
+            if (gp) { go("pool"); return; }
+            if (ev.target.closest("#masterVerifyBtn")) {
+                const btn = $("#masterVerifyBtn");
+                if (btn) btn.disabled = true;
+                toast("正在联网校验主账号并刷新 OpenAPI / 网盘空间…", "info");
+                try {
+                    const r = await api("/api/master/verify", { body: {} });
+                    if (r.master) syncMasterUI(r.master);
+                    if (r.master && r.master.live_ok) toast(`主账号在线正常（${r.master.uid_masked}，OpenAPI: ${r.master.open_ready ? "已就绪" : "Cookie 模式"}）`, "ok");
+                    else toast("主账号验活失败：" + ((r.master && r.master.live_error) || "Cookie 可能已过期，请扫码重登"), "err");
+                } catch (e) { toast(e.message, "err"); }
+                finally { if (btn) btn.disabled = false; }
+            }
+        });
+        $("#masterRoleSeg").addEventListener("click", (ev) => {
+            const b = ev.target.closest("button"); if (!b) return;
+            setMasterRole(b.dataset.role);
+        });
+        $("#mfQrBtn").onclick = async () => {
+            stopMasterQr(); masterQrOk = false;
+            try {
+                const r = await api("/api/master/qr/start", { body: { role: masterRole, app: $("#mfQrApp").value } });
+                masterQrSid = r.session_id;
+                $("#mfQrImg").src = "/api/master/qr/image/" + encodeURIComponent(masterQrSid) + "?t=" + Date.now();
+                $("#mfQrBox").style.display = "flex";
+                $("#mfQrState").textContent = `请用 115 App 扫码确认（${r.app_label}）…`;
+                masterQrTimer = setInterval(async () => {
+                    try {
+                        const p = await api("/api/master/qr/poll/" + encodeURIComponent(masterQrSid));
+                        if (p.status === "scanned") $("#mfQrState").textContent = "已扫码，请在手机点击确认…";
+                        else if (p.status === "confirmed") { stopMasterQr(); masterQrOk = true; $("#mfQrState").textContent = "✅ 手机已确认！点击右下角「验证并保存」激活主账号"; }
+                        else if (p.status !== "waiting") { stopMasterQr(); $("#mfQrState").textContent = "二维码已失效，请重新生成"; }
+                    } catch (e) {}
+                }, 2000);
+            } catch (e) { toast(e.message, "err"); }
+        };
+        $("#mfSaveBtn").onclick = async () => {
+            const rawCk = $("#mfCookie").value.trim();
+            if (!masterQrOk && !rawCk) { toast("请先扫码确认，或粘贴主账号 Cookie", "err"); return; }
+            const btn = $("#mfSaveBtn");
+            btn.disabled = true;
+            try {
+                const r = await api("/api/master/save", {
+                    body: { role: masterRole, cookie: rawCk, session_id: masterQrOk ? masterQrSid : "", login_app: $("#mfQrApp").value },
+                });
+                stopMasterQr();
+                $("#masterModal").classList.remove("show");
+                if (r.master) syncMasterUI(r.master);
+                toast(masterRole === "auth" ? "续登母 Cookie 已保存" : `主账号 (${(r.master && r.master.uid_masked) || ""}) 已保存并激活！`, "ok");
+                if (S.page === "pool") loadPoolPage().catch(() => {});
+                else if (S.page === "sync") loadSyncPage().catch(() => {});
+                else if (S.page === "dashboard") loadDashboard().catch(() => {});
+            } catch (e) { toast(e.message, "err"); }
+            finally { btn.disabled = false; }
         };
 
         // 账号与缓存
