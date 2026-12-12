@@ -369,8 +369,55 @@ class WebApp:
         except OSError:
             return {"configured": False, "path": str(path), "uid_masked": "", "ssoent": "", "app": "", "updated_at": 0}
 
+    def _master_profile_path(self) -> Path:
+        return self.cfg.db_path.parent / "master_profile.json"
+
+    def _load_master_profile(self, expected_uid: str = "") -> dict[str, Any]:
+        p = self._master_profile_path()
+        if not p.is_file():
+            return {}
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(d, dict):
+                return {}
+            if expected_uid and d.get("uid") and str(d["uid"]) != str(expected_uid):
+                return {}
+            return d
+        except Exception:
+            return {}
+
+    def _save_master_profile(self, prof: dict[str, Any]) -> None:
+        p = self._master_profile_path()
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_suffix(".tmp")
+            tmp.write_text(json.dumps(prof, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, p)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _parse_vip_info(vip_info: Any) -> tuple[str, int, str, bool]:
+        if not isinstance(vip_info, dict):
+            return "", 0, "", False
+        level = str(vip_info.get("level_name") or vip_info.get("name") or "").strip()
+        try:
+            exp = int(vip_info.get("expire") or 0)
+        except (TypeError, ValueError):
+            exp = 0
+        now_ts = int(time.time())
+        if exp >= 4102444800 or ("长期" in level) or ("永久" in level):
+            return level or "长期VIP", exp, "永久有效", True
+        if exp > now_ts:
+            dt = datetime.fromtimestamp(exp, tz=timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
+            return level or "VIP", exp, f"{dt} 到期", True
+        if exp > 0:
+            dt = datetime.fromtimestamp(exp, tz=timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
+            return level or "VIP", exp, f"已过期 ({dt})", False
+        return level or "普通用户", 0, "非 VIP", False
+
     def master_status(self, *, live: bool = False) -> dict[str, Any]:
-        """返回大号（冷库主账号）配置摘要（永不输出明文 Cookie / Token）；live=True 时联网验活、刷空间并签发 OpenAPI。"""
+        """返回大号（冷库主账号）配置摘要（永不输出明文 Cookie / Token）；live=True 时联网验活、查 VIP/空间并签发 OpenAPI。"""
         work_p, auth_p, open_p = self._master_paths()
         w = self._inspect_cookie_file(work_p)
         a = self._inspect_cookie_file(auth_p) if auth_p is not None else {"configured": False, "disabled": True, "path": "", "uid_masked": "", "ssoent": "", "app": "", "updated_at": 0}
@@ -378,7 +425,10 @@ class WebApp:
         open_ready = bool(tok and (tok.get("access_token") or tok.get("refresh_token")))
         open_updated = int(tok.get("updated_at") or 0) if isinstance(tok, dict) else 0
 
-        cached_sp = getattr(self, "_master_space_cache", None) or {}
+        prof = self._load_master_profile(expected_uid=str(w.get("uid") or ""))
+        sp_total = int(prof.get("space_total") or 0)
+        sp_used = int(prof.get("space_used") or 0)
+        sp_remain = int(prof.get("space_remain") if prof.get("space_remain") is not None else max(0, sp_total - sp_used))
         out: dict[str, Any] = {
             "configured": bool(w["configured"]),
             "cookie_path": str(work_p),
@@ -393,8 +443,15 @@ class WebApp:
             "auth_uid_masked": a.get("uid_masked") or "",
             "auth_ssoent": a.get("ssoent") or "",
             "auth_app": a.get("app") or "",
-            "space_total": int(cached_sp.get("total") or 0),
-            "space_used": int(cached_sp.get("used") or 0),
+            "user_name": str(prof.get("user_name") or ""),
+            "vip_level": str(prof.get("vip_level") or ""),
+            "vip_expire": int(prof.get("vip_expire") or 0),
+            "vip_expire_text": str(prof.get("vip_expire_text") or ""),
+            "vip_active": bool(prof.get("vip_active")),
+            "space_total": sp_total,
+            "space_used": sp_used,
+            "space_remain": sp_remain,
+            "profile_at": int(prof.get("checked_at") or 0),
             "live_checked": False,
             "live_ok": None,
             "live_error": "",
@@ -408,12 +465,13 @@ class WebApp:
             out["live_error"] = "尚未配置主账号 Cookie"
             return out
 
-        gate = P115Gate(rate=min(2.5, max(0.5, float(self.cfg.account.rate or 2.5))), logger=lambda m: self.log.info("%s", m))
+        gate = P115Gate(rate=min(2.5, max(0.5, float(self.cfg.account.rate or 2.5))))
         try:
             ck_str = work_p.read_text(encoding="utf-8").strip()
             cc = NativeCookieClient(ck_str, timeout=15.0)
             uid_int, _uk = cc.verify_cookie_live()
-            out["uid_masked"] = mask_uid(uid_int)
+            uid_s = str(uid_int)
+            out["uid_masked"] = mask_uid(uid_s)
             out["live_checked"] = True
             out["live_ok"] = True
             if not self.cfg.account.cookie_only:
@@ -429,7 +487,7 @@ class WebApp:
                 tok2 = read_open_token_file(open_p)
                 if isinstance(tok2, dict):
                     out["open_updated_at"] = int(tok2.get("updated_at") or 0)
-            # 顺带拉取网盘空间并缓存在内存中
+            # 拉取昵称、VIP 到期时间与网盘总/已用/剩余空间并持久化缓存（无任何敏感信息）
             try:
                 api = P115ApiClient(
                     cookie_path=work_p,
@@ -441,15 +499,66 @@ class WebApp:
                     timeout=12.0,
                     logger=lambda m: self.log.info("%s", m),
                 )
-                sp = api.get_space_info()
-                total = int(sp.get("total") or 0)
-                used = int(sp.get("used") or 0)
-                if total > 0:
-                    self._master_space_cache = {"total": total, "used": used, "at": time.time()}
-                    out["space_total"] = total
-                    out["space_used"] = used
+                user_name = out["user_name"]
+                vip_level = out["vip_level"]
+                vip_expire = out["vip_expire"]
+                vip_expire_text = out["vip_expire_text"]
+                vip_active = out["vip_active"]
+                total = out["space_total"]
+                used = out["space_used"]
+                remain = out["space_remain"]
+
+                if api.has_open:
+                    uinfo = api.get_user_info()
+                    ud = uinfo.get("data") if isinstance(uinfo, dict) and isinstance(uinfo.get("data"), dict) else {}
+                    if ud.get("user_name"):
+                        user_name = str(ud["user_name"]).strip()
+                    if isinstance(ud.get("vip_info"), dict):
+                        vip_level, vip_expire, vip_expire_text, vip_active = self._parse_vip_info(ud["vip_info"])
+                    rt_sp = ud.get("rt_space_info") if isinstance(ud.get("rt_space_info"), dict) else {}
+                    if isinstance(rt_sp.get("all_total"), dict):
+                        total = int(rt_sp["all_total"].get("size") or 0)
+                    if isinstance(rt_sp.get("all_use"), dict):
+                        used = int(rt_sp["all_use"].get("size") or 0)
+                    if isinstance(rt_sp.get("all_remain"), dict):
+                        remain = int(rt_sp["all_remain"].get("size") or max(0, total - used))
+                    elif total > 0:
+                        remain = max(0, total - used)
+                if total <= 0:
+                    sp = api.get_space_info()
+                    total = int(sp.get("total") or 0)
+                    used = int(sp.get("used") or 0)
+                    remain = int(sp.get("remain") if sp.get("remain") is not None else max(0, total - used))
+
+                now_ts = int(time.time())
+                prof_new = {
+                    "uid": uid_s,
+                    "user_name": user_name,
+                    "vip_level": vip_level,
+                    "vip_expire": vip_expire,
+                    "vip_expire_text": vip_expire_text,
+                    "vip_active": vip_active,
+                    "space_total": total,
+                    "space_used": used,
+                    "space_remain": remain,
+                    "checked_at": now_ts,
+                }
+                self._save_master_profile(prof_new)
+                out.update(
+                    {
+                        "user_name": user_name,
+                        "vip_level": vip_level,
+                        "vip_expire": vip_expire,
+                        "vip_expire_text": vip_expire_text,
+                        "vip_active": vip_active,
+                        "space_total": total,
+                        "space_used": used,
+                        "space_remain": remain,
+                        "profile_at": now_ts,
+                    }
+                )
             except Exception as exc:
-                self.log.info("[hub115-web] 查询主账号空间失败（忽略）: %s", exc)
+                self.log.info("[hub115-web] 查询主账号空间/VIP信息失败（忽略）: %s", exc)
         except Exception as exc:
             out["live_checked"] = True
             out["live_ok"] = False
@@ -521,11 +630,11 @@ class WebApp:
 
         # role == "work"：若切换了不同的主账号 UID，先移除旧 OpenAPI token 再重新免扫码签发
         if prev_work.get("configured") and prev_work.get("uid") and eff_uid and prev_work["uid"] != eff_uid:
-            try:
-                open_p.unlink(missing_ok=True)
-            except OSError:
-                pass
-            self._master_space_cache = {}
+            for old_f in (open_p, self._master_profile_path()):
+                try:
+                    old_f.unlink(missing_ok=True)
+                except OSError:
+                    pass
         write_cookie_atomic(work_p, ck)
         self.log.info("[hub115-web] 已通过网页保存主账号 Cookie: uid=%s app=%s -> %s", mask_uid(eff_uid), eff_app, work_p)
         st = self.master_status(live=True)

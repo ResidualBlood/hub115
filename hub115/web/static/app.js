@@ -1135,19 +1135,36 @@
         const liveBadge = m.live_checked
             ? (m.live_ok ? '<span class="badge b-green">在线正常</span>' : `<span class="badge b-red" title="${esc(m.live_error || "")}">验活失败</span>`)
             : '<span class="badge b-blue">已配置</span>';
-        const spTxt = m.space_total > 0 ? `<span>网盘空间 <b>${fmtBytes(m.space_used)} / ${fmtBytes(m.space_total)}</b></span>` : "";
+        const vipBadge = m.vip_level || m.vip_expire_text
+            ? `<span class="badge ${m.vip_active ? "b-gold" : "b-gray"}">${esc(m.vip_level || "会员")}${m.vip_expire_text ? " · " + esc(m.vip_expire_text) : ""}</span>`
+            : "";
+        const nameTag = m.user_name ? `<span>昵称 <b>${esc(m.user_name)}</b></span>` : "";
+        let spaceHtml = "";
+        if (m.space_total > 0) {
+            const rem = m.space_remain !== undefined ? m.space_remain : Math.max(0, m.space_total - m.space_used);
+            const pct = Math.max(0, Math.min(100, (m.space_used * 100) / m.space_total));
+            const lowCls = pct >= 90 ? " low" : "";
+            spaceHtml = `<div class="master-space">
+                <div class="master-space-row">
+                    <span>已用 <b>${fmtBytes(m.space_used)}</b> <span class="hint">(${pct.toFixed(1)}%)</span></span>
+                    <span class="sp-rem${lowCls}">剩余可用 <b>${fmtBytes(rem)}</b></span>
+                    <span>总空间 <b>${fmtBytes(m.space_total)}</b></span>
+                </div>
+                <div class="master-space-bar"><i style="width:${pct.toFixed(2)}%"></i></div>
+            </div>`;
+        }
         box.innerHTML = `<div class="master-card">
             <div class="master-l">
                 <div class="master-ic">${ic("shield")}</div>
                 <div>
                     <div class="master-ttl">
-                        115 主账号（大号冷库） ${liveBadge} ${openBadge} ${authBadge}
+                        115 主账号（大号冷库） ${liveBadge} ${vipBadge} ${openBadge} ${authBadge}
                     </div>
                     <div class="master-meta">
+                        ${nameTag}
                         <span>UID <b class="mono">${esc(m.uid_masked || "****")}</b></span>
                         <span>设备端 <b>${esc(m.app || "-")}</b></span>
-                        ${spTxt}
-                        <span class="hint" title="${esc(m.cookie_path || "")}">Cookie 文件已受保护 (0600)</span>
+                        <span class="hint" title="${esc(m.cookie_path || "")}">Cookie 受保护 (0600)</span>
                     </div>
                 </div>
             </div>
@@ -1156,6 +1173,7 @@
                 ${m.auth_disabled ? "" : `<button class="btn btn-ghost btn-xs" type="button" data-openmaster="auth">${m.auth_configured ? "更换续登母端" : "配置续登母端"}</button>`}
                 <button class="btn btn-primary btn-xs" type="button" data-openmaster="work">${ic("key")}扫码重登 / 换号</button>
             </div>
+            ${spaceHtml}
         </div>`;
     }
 
@@ -1184,12 +1202,17 @@
         $("#masterModal").classList.add("show");
     }
 
+    let masterAutoProbed = false;
     async function loadPoolPage() {
         const [p, px] = await Promise.all([api("/api/pool/accounts"), api("/api/proxy/status")]);
         S.poolData = p;
         S.proxyData = px;
         if (p.master) syncMasterUI(p.master);
         renderPoolPage();
+        if (p.master && p.master.configured && !p.master.profile_at && !masterAutoProbed) {
+            masterAutoProbed = true;
+            api("/api/master/verify", { body: {} }).then((r) => { if (r && r.master) syncMasterUI(r.master); }).catch(() => {});
+        }
     }
 
     function renderPoolPage() {
