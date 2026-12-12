@@ -753,8 +753,8 @@ footer nav a:hover { color: var(--p); }
         </article>
         <article class="b-card">
           <div class="b-ic"><svg class="ic" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg></div>
-          <h3 data-i="f4t">无 `?` SHA-1 STRM · 零惊扰</h3>
-          <p data-i="f4p">统一输出 <code>/d/{pickcode}/{sha1}/{filename}</code>，不含目录路径与 Cookie；旧 CD2 STRM 原地升级自动保留原 <code>mtime</code>，Emby 零全库重扫。</p>
+          <h3 data-i="f4t">Emby 精准局部扫描 · 零重扫</h3>
+          <p data-i="f4p">永不扫全库：仅针对变更目录提交 <code>/Library/Media/Updated</code>，内置空目录祖先回退、同父目录超阈值折叠合并与分批限速提交；旧 STRM 原地升级精确保留原 <code>mtime</code>，Emby 零全库重扫。</p>
         </article>
         <article class="b-card">
           <div class="b-ic"><svg class="ic" viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></div>
@@ -835,6 +835,7 @@ footer nav a:hover { color: var(--p); }
               <tr><td>外部依赖</td><td class="me">0 第三方库（纯 Python 标准库）</td><td>闭源二进制 + FUSE + 第三方脚本</td><td>Node / Go / Python 多依赖</td></tr>
               <tr><td>STRM 生成方式</td><td class="me">直连 115 API + 本地缓存 16 线程秒写</td><td>遍历 FUSE 挂载（易风控/耗时久）</td><td>不负责 STRM 同步</td></tr>
               <tr><td>网盘移名 / 改 URL</td><td class="me">去路径 SHA-1 + 保 mtime，Emby 零重扫</td><td>路径失效，Emby 全量重扫</td><td>依赖上游 STRM 格式</td></tr>
+              <tr><td>Emby 入库局部扫描</td><td class="me">精准局部刷新 + 父目录折叠合并 + 祖先回退，永不扫全库</td><td>常需扫全库，大库耗时极久</td><td>不负责入库刷新</td></tr>
               <tr><td>大号风控隔离</td><td class="me">大号 0 播放 + 小号池 + 中转护盾 + 用户自备</td><td>播放与扫盘共用挂载账号</td><td>部分支持小号</td></tr>
               <tr><td>用户自备 115 加密</td><td class="me">ChaCha20-Poly1305 零知识密封</td><td>不支持</td><td>多为服务端可读存储</td></tr>
               <tr><td>Emby 媒体库可视化</td><td class="me">原生同步 16:9 媒体库海报墙 + 单库强刷</td><td>无</td><td>无</td></tr>
@@ -1094,7 +1095,7 @@ python3 -m hub115 serve --allow-master-temp     <span class="cm"># :8098 本机 
       f1t:"100% 纯标准库 · 彻底告别 CD2", f1p:"内置纯标准库 api115 底层引擎，OpenAPI 优先 + 批量通道混合调度，账号级进程锁与全局 ≤ 3.0 次/秒硬限速，零第三方 pip 依赖，轻量稳定。",
       f2t:"大号冷库隔离 · 秒开起播与护盾中转", f2p:"大号 0 播放流量；播放端具备 115/Emby 双 Keep-Alive 连接池、PlaybackInfo 黄金窗口异步预热、副本优先小号池调度、无锁两段 4.0 秒传与 0 同步写库热路径，支持中转护盾号彻底隔离主账号。",
       f3t:"目录树缓存 · 极速写 STRM", f3p:"拉取过的目录树自动压缩缓存，局部刷新实时同步入缓存；8 线程并行扫盘 + POSIX dir_fd 多进程写盘，SQLite 差量写入，0 变更秒过且外挂字幕独立解耦。",
-      f4t:"无 ? SHA-1 STRM · 零惊扰", f4p:"统一输出 /d/{pickcode}/{sha1}/{filename}，不含目录路径与 Cookie；旧 STRM 原地升级保留原 mtime，Emby 零全库重扫。",
+      f4t:"Emby 精准局部扫描 · 零重扫", f4p:"永不扫全库：仅针对变更目录提交 /Library/Media/Updated，内置空目录祖先回退、同父目录超阈值折叠合并与分批限速提交；旧 STRM 原地升级保留原 mtime，Emby 零全库重扫。",
       f5t:"用户密钥加密 · 零明文留存", f5p:"纯标准库 ChaCha20-Poly1305 AEAD 与 HKDF-SHA256，用户自助接入的 115 Cookie 由其个人密钥密封，管理员侧也无法查看明文。",
       f6tag:"INNOVATION · 独创 MediaInfo 秒扫黑科技", f6badge:"35s 超时 → 1.5s 精准秒扫",
       f6t:"无索引分片 fMP4 · 内存补全极速探测通道", f6p:"国内流媒体 4K WEB-DL .mp4 大量采用无 mehd/mfra 总时长索引的分片 fMP4（含 200~600 个链式分片），无论传统 CD2 还是常规 302，ffprobe 跨网跳数百次必撞 Emby 35s 超时。hub115 独创零修改内存补全通道，仅作用于 :8098 扫库，不改云盘文件、不影响播放，普通 MKV/MP4 零开销。",
@@ -1128,7 +1129,7 @@ python3 -m hub115 serve --allow-master-temp     <span class="cm"># :8098 本机 
       f1t:"100% Stdlib · Ditch CD2", f1p:"Built-in pure-stdlib api115 engine with OpenAPI-first routing, strict <= 3.0 req/s rate limit, and cross-process account locking — zero pip packages.",
       f2t:"Master Cold Storage · Fast Start & Shield Relay", f2p:"Zero playback traffic touches your master account. Dual 115/Emby keep-alive pools, PlaybackInfo async prewarm, replica-first scheduling, lock-free two-stage 4.0 rapid transfer, and 0 sync DB writes on the hot path.",
       f3t:"Tree Cache · Ultra-Fast STRM Engine", f3p:"Pulled directory trees are cached locally and updated in place on partial refreshes. 8-thread scan + POSIX dir_fd multi-process writes with diff-only SQLite updates (0 DB writes on 0-change runs).",
-      f4t:"Pathless SHA-1 STRM · Zero Rescans", f4p:"Outputs /d/{pickcode}/{sha1}/{filename} with no paths or cookies. In-place upgrades preserve original mtime so Emby never rescans.",
+      f4t:"Precision Emby Partial Scan · Zero Rescans", f4p:"Never scans the full library: posts only changed folders to /Library/Media/Updated with empty-dir ancestor fallback, parent-folder threshold collapsing, and batched throttling; in-place STRM upgrades preserve mtime for zero Emby rescans.",
       f5t:"Zero-Knowledge ChaCha20-Poly1305 Vault", f5p:"Pure-stdlib AEAD + HKDF-SHA256 user-key sealing. Self-bound user cookies via /hub/ cannot be read in plaintext even by the server admin.",
       f6tag:"INNOVATION · Instant fMP4 MediaInfo Fast-Probe", f6badge:"35s Timeout → 1.5s Scan",
       f6t:"Unindexed Fragmented fMP4 · In-Memory Fast-Probe Engine", f6p:"Streaming 4K WEB-DL .mp4 files often lack mehd/mfra duration indexes across 200–600 chained fragments, causing ffprobe to hit Emby's 35s timeout over both CD2 and plain 302. hub115 patches duration headers in memory exclusively for :8098 ffprobe requests — zero cloud mutation, zero playback impact, zero overhead on MKV/normal MP4.",

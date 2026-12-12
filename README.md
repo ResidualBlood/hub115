@@ -9,7 +9,7 @@
 [![Docker Multi-Arch](https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?logo=docker&logoColor=white)](#一分钟-docker-开箱即用推荐)
 [![License: MIT](https://img.shields.io/badge/License-MIT%20永远开源免费-6366F1.svg)](LICENSE)
 
-[官网简介页](https://blu-jeans.github.io/hub115/) · [Docker 开箱部署](#一分钟-docker-开箱即用推荐) · [独创 fMP4 秒扫 MediaInfo](#独创特性无索引分片-fmp4-15-秒极速-mediainfo) · [hub115 详细手册](hub115/README.md) · [api115 零依赖 SDK](api115/README.md)
+[官网简介页](https://blu-jeans.github.io/hub115/) · [Docker 开箱部署](#一分钟-docker-开箱即用推荐) · [Emby 精准局部扫描](#emby-精准局部扫描与零重扫策略) · [独创 fMP4 秒扫 MediaInfo](#独创特性无索引分片-fmp4-15-秒极速-mediainfo) · [hub115 详细手册](hub115/README.md) · [api115 零依赖 SDK](api115/README.md)
 
 </div>
 
@@ -44,7 +44,8 @@ flowchart LR
 | 维度 | 工程创新与实测表现 |
 |---|---|
 | **彻底去 CD2 · 零依赖** | 内置纯 Python 3.10+ 标准库 [`api115`](api115/)，OpenAPI 优先 + 批量通道混合调度，跨进程共享限速严守全局 ≤ 3.0 次/秒，无需 `pip install` 任何第三方包，三服务常驻仅 **~45 MiB**。 |
-| **极速 STRM 生成引擎** | 本地压缩缓存目录树（局部强刷实时同步进缓存）+ **8 线程并行 `os.scandir`** + C 层路径清洗 + Linux **`dir_fd` 按目录分组 & `fork` 多进程无 GIL 写盘**（纯新建一次性降权免 `fchown`/`fchmod`/`.tmp`）+ **SQLite 差量轻量更新**（0 变更运行 = **0 行写库**）；原地升级保留 `mtime`，Emby 零全库重扫。 |
+| **极速 STRM 生成引擎** | 本地压缩缓存目录树（局部强刷实时同步进缓存）+ **8 线程并行 `os.scandir`** + C 层路径清洗 + Linux **`dir_fd` 按目录分组 & `fork` 多进程无 GIL 写盘**（纯新建一次性降权免 `fchown`/`fchmod`/`.tmp`）+ **SQLite 差量轻量更新**（0 变更运行 = **0 行写库**）。 |
+| **Emby 精准局部扫描** | **永不触发全库扫描**：仅对真实变更目录调用 Emby `POST /Library/Media/Updated`（兼容 Jellyfin），内置**空目录祖先回退、同父目录超阈值自动折叠（不越 mapping 根）、分批平滑提交**与**原地升级纳秒级保留 `mtime` 零重扫**，配合海报墙单库强刷新剧秒级入库。 |
 | **独创 fMP4 1.5s 秒扫 MediaInfo** | 内置无索引分片 fMP4 内存补全加速器 + 30 分钟补丁缓存与 8s 硬超时保护，攻克 4K 国内流媒体分片 `.mp4` 在 CD2/常规 302 下必卡 35s 超时的顽疾，**~1.5 秒** 精准还原完整时长、码率与音视频轨。 |
 | **端到端极速首播** | 115 API 与上游 Emby **双端 Keep-Alive 长连接池**（单次省 50~150ms 握手）+ **`PlaybackInfo` 黄金窗口异步预热** + **副本优先四级池调度**（13ms 直出胜过 1.5s 秒传）+ **热路径 0 同步 SQLite 写库** + 分段无锁 4.0 秒传 + 坏号自动指数冷却隔离。 |
 | **大号冷库隔离 & 零知识自备 (`/hub/`)** | 大号 0 播放流量；支持小号池、中转护盾号与一次性邀请链接让好友自助绑定自己的 115。自备 Cookie 经纯标准库 **ChaCha20-Poly1305 + HKDF-SHA256** 用户密码密封，管理员侧无法查看明文。 |
@@ -71,6 +72,20 @@ ffprobe (:8098)
 | 扫描耗时 | 35s+ 超时失败 | **`1.50 ~ 1.54 秒`** 一次成功 |
 | 时长 / 码率准确度 | 提取失败 / 缺失 | **微秒级精确时长 + 真实码率**（如 `3818.68s / 7.02 Mbps`） |
 | 对 115 源文件与播放影响 | — | **0 修改云端文件，0 影响 `:8097` 播放，普通 MKV/MP4 零开销** |
+
+---
+
+## Emby 精准局部扫描与零重扫策略
+
+针对几十万文件级别的超大媒体库，全库扫描动辄数十分钟且极易拖慢 Emby 数据库。`hub115` 在 [`hub115/sync/emby.py`](hub115/sync/emby.py) 中实现了零惊扰的**精准局部刷新引擎**（兼容 Emby / Jellyfin）：
+
+```text
+STRM 差量落盘（仅记录实际新增 / 迁移 / 删除目录）
+  ├─ 1. 保留 mtime 零重扫：旧 STRM 原地升级为 SHA-1 格式时还原原始纳秒级 mtime 且不推送刷新，Emby 零全库重扫
+  ├─ 2. 路径换算 + 祖先回退：按 local_root → emby_root 自动转换路径；删片后被剪枝的空目录自动回退至最近现存父目录
+  ├─ 3. 智能折叠去重：按优先级去重，同父目录变更子目录 > 20 个时由深到浅向上折叠（止于 mapping 根，绝不越界扫全库）
+  └─ 4. 分批平滑提交：每批 50 条（批间 1s）POST /Library/Media/Updated，热区新剧秒级入库，单次告警不阻断主流程
+```
 
 ---
 
