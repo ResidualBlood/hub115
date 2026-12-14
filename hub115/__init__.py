@@ -13,6 +13,6 @@ hub115 — 基于 api115 的去 CD2 115 STRM 同步与播放中枢。
 
 from __future__ import annotations
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 __all__ = ["__version__"]

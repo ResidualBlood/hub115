@@ -1980,7 +1980,7 @@
                 if (!fromAuto) toast("请先在手机 115 App 扫码并点击确认，或粘贴主账号 Cookie", "err");
                 return;
             }
-            const btn = $("#mfSaveBtn");
+            const btn = $("#masterSaveBtn");
             const oldHtml = btn.innerHTML;
             masterSaving = true;
             btn.disabled = true;
@@ -2037,7 +2037,7 @@
                 masterQrTimer = setTimeout(pollNext, 1000);
             } catch (e) { toast(e.message, "err"); }
         };
-        $("#mfSaveBtn").onclick = () => saveMasterNow(false);
+        $("#masterSaveBtn").onclick = () => saveMasterNow(false);
 
         // 账号与缓存
         $("#poolTabSeg").addEventListener("click", (ev) => {
