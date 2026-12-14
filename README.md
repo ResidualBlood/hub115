@@ -9,7 +9,7 @@
 [![Docker Multi-Arch](https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?logo=docker&logoColor=white)](#一分钟-docker-开箱即用推荐)
 [![License: MIT](https://img.shields.io/badge/License-MIT%20永远开源免费-6366F1.svg)](LICENSE)
 
-[官网简介页](https://blu-jeans.github.io/hub115/) · [Docker 开箱部署](#一分钟-docker-开箱即用推荐) · [115 生活事件实时增量](#115-生活事件实时增量与全量兜底) · [Emby 精准局部扫描](#emby-精准局部扫描与零重扫策略) · [独创 fMP4 秒扫 MediaInfo](#独创特性无索引分片-fmp4-15-秒极速-mediainfo) · [hub115 详细手册](hub115/README.md) · [api115 零依赖 SDK](api115/README.md)
+[官网简介页](https://blu-jeans.github.io/hub115/) · [版本更新日志](CHANGELOG.md) · [Docker 开箱部署](#一分钟-docker-开箱即用推荐) · [115 生活事件实时增量](#115-生活事件实时增量与全量兜底) · [Emby 精准局部扫描](#emby-精准局部扫描与零重扫策略) · [独创 fMP4 秒扫 MediaInfo](#独创特性无索引分片-fmp4-15-秒极速-mediainfo) · [hub115 详细手册](hub115/README.md) · [api115 零依赖 SDK](api115/README.md)
 
 </div>
 

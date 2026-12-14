@@ -1,0 +1,101 @@
+name: Publish GitHub Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要发布的版本标签（例如 v0.2.0）"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        shell: python3 {0}
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          import os, pathlib, re, subprocess
+
+          tag = (os.environ.get("INPUT_TAG") or os.environ.get("REF_NAME") or "").strip()
+          if not tag:
+              raise SystemExit("Missing tag name")
+          ver = tag.lstrip("v")
+          repo = os.environ["REPO"]
+
+          cl = pathlib.Path("CHANGELOG.md")
+          section = ""
+          title_suffix = ""
+          if cl.is_file():
+              text = cl.read_text(encoding="utf-8")
+              pat = re.compile(rf"^## \[{re.escape(tag)}\][^\n]*\n(.*?)(?=^## \[|\Z)", re.M | re.S)
+              m = pat.search(text)
+              if m:
+                  section = m.group(1).strip()
+                  m_h = re.search(r"^###\s+(.+)$", section, re.M)
+                  if m_h:
+                      title_suffix = " — " + m_h.group(1).strip()
+
+          # Find previous v* tag for compare link
+          tags = subprocess.check_output(
+              ["git", "tag", "-l", "v*", "--sort=-v:refname"], text=True
+          ).splitlines()
+          prev_tag = ""
+          if tag in tags:
+              idx = tags.index(tag)
+              if idx + 1 < len(tags):
+                  prev_tag = tags[idx + 1]
+
+          parts = []
+          if section:
+              parts.append(section)
+          parts.append(
+              f"### Docker 镜像（amd64 & arm64）\n\n"
+              f"```bash\n"
+              f"docker pull ghcr.io/{repo.lower()}:{ver}\n"
+              f"docker pull ghcr.io/{repo.lower()}:latest\n"
+              f"```"
+          )
+          if prev_tag:
+              parts.append(f"**Full Changelog**: https://github.com/{repo}/compare/{prev_tag}...{tag}")
+
+          body_path = pathlib.Path("/tmp/release_notes.md")
+          body_path.write_text("\n\n---\n\n".join(parts) + "\n", encoding="utf-8")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"tag={tag}\n")
+              out.write(f"title={tag}{title_suffix}\n")
+              out.write(f"has_section={'true' if section else 'false'}\n")
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.notes.outputs.tag }}
+          TITLE: ${{ steps.notes.outputs.title }}
+          HAS_SECTION: ${{ steps.notes.outputs.has_section }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$TITLE" --notes-file /tmp/release_notes.md
+          else
+            if [ "$HAS_SECTION" = "true" ]; then
+              gh release create "$TAG" --title "$TITLE" --notes-file /tmp/release_notes.md
+            else
+              gh release create "$TAG" --title "$TITLE" --generate-notes
+            fi
+          fi
