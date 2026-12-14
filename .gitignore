@@ -8,6 +8,7 @@ build/
 venv/
 .pytest_cache/
 .ai_outputs/
+GEMINI.md
 .env
 .env.*
 !.env.example

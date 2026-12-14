@@ -9,7 +9,7 @@
 [![Docker Multi-Arch](https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?logo=docker&logoColor=white)](#一分钟-docker-开箱即用推荐)
 [![License: MIT](https://img.shields.io/badge/License-MIT%20永远开源免费-6366F1.svg)](LICENSE)
 
-[官网简介页](https://blu-jeans.github.io/hub115/) · [Docker 开箱部署](#一分钟-docker-开箱即用推荐) · [Emby 精准局部扫描](#emby-精准局部扫描与零重扫策略) · [独创 fMP4 秒扫 MediaInfo](#独创特性无索引分片-fmp4-15-秒极速-mediainfo) · [hub115 详细手册](hub115/README.md) · [api115 零依赖 SDK](api115/README.md)
+[官网简介页](https://blu-jeans.github.io/hub115/) · [Docker 开箱部署](#一分钟-docker-开箱即用推荐) · [115 生活事件实时增量](#115-生活事件实时增量与全量兜底) · [Emby 精准局部扫描](#emby-精准局部扫描与零重扫策略) · [独创 fMP4 秒扫 MediaInfo](#独创特性无索引分片-fmp4-15-秒极速-mediainfo) · [hub115 详细手册](hub115/README.md) · [api115 零依赖 SDK](api115/README.md)
 
 </div>
 
@@ -44,6 +44,7 @@ flowchart LR
 | 维度 | 工程创新与实测表现 |
 |---|---|
 | **彻底去 CD2 · 零依赖** | 内置纯 Python 3.10+ 标准库 [`api115`](api115/)，OpenAPI 优先 + 批量通道混合调度，跨进程共享限速严守全局 ≤ 3.0 次/秒，无需 `pip install` 任何第三方包，三服务常驻仅 **~45 MiB**。 |
+| **115 生活事件实时增量 + 全量兜底** | 纯标准库接入 115 生活事件（App / Web / 自动双通道），**严格只监控已启用的 Emby 映射目录**（外部目录事件自动剔除并 24h 负缓存），文件上传/改名/移动/删除分钟级增量落盘与持久化去抖通知 Emby，配合夜间定时全量对账兜底与防误删熔断，**零影响 302 播放延迟**。 |
 | **极速 STRM 生成引擎** | 本地压缩缓存目录树（局部强刷实时同步进缓存）+ **8 线程并行 `os.scandir`** + C 层路径清洗 + Linux **`dir_fd` 按目录分组 & `fork` 多进程无 GIL 写盘**（纯新建一次性降权免 `fchown`/`fchmod`/`.tmp`）+ **SQLite 差量轻量更新**（0 变更运行 = **0 行写库**）。 |
 | **Emby 精准局部扫描** | **永不触发全库扫描**：仅对真实变更目录调用 Emby `POST /Library/Media/Updated`（兼容 Jellyfin），内置**空目录祖先回退、同父目录超阈值自动折叠（不越 mapping 根）、分批平滑提交**与**原地升级纳秒级保留 `mtime` 零重扫**，配合海报墙单库强刷新剧秒级入库。 |
 | **独创 fMP4 1.5s 秒扫 MediaInfo** | 内置无索引分片 fMP4 内存补全加速器 + 30 分钟补丁缓存与 8s 硬超时保护，攻克 4K 国内流媒体分片 `.mp4` 在 CD2/常规 302 下必卡 35s 超时的顽疾，**~1.5 秒** 精准还原完整时长、码率与音视频轨。 |
@@ -72,6 +73,23 @@ ffprobe (:8098)
 | 扫描耗时 | 35s+ 超时失败 | **`1.50 ~ 1.54 秒`** 一次成功 |
 | 时长 / 码率准确度 | 提取失败 / 缺失 | **微秒级精确时长 + 真实码率**（如 `3818.68s / 7.02 Mbps`） |
 | 对 115 源文件与播放影响 | — | **0 修改云端文件，0 影响 `:8097` 播放，普通 MKV/MP4 零开销** |
+
+---
+
+## 115 生活事件实时增量与全量兜底
+
+彻底告别高频手动强刷或每半小时扫热区：`hub115` 内置纯标准库 115 生活事件增量引擎（[`api115/life.py`](api115/life.py) + [`hub115/sync/life.py`](hub115/sync/life.py)），与现有 SQLite 索引、目录树缓存与夜间定时全量组成单真源闭环：
+
+```text
+115 云端变动（上传/秒传/转存/复制/改名/移动/删除）
+  ├─ 1. 严格白名单监控：仅监控已启用（enabled=True）的 Emby 映射目录；其他目录事件极速剔除（0 MB 内存、不入库、24h 未知父负缓存）
+  ├─ 2. 精准目录/文件识别：基于 file_category + pick_code 前缀（f=目录 / a~e=文件），外部移入/转存/复制目录自动补拉子树；库内或跨库移动本地零请求 rename，连同 -mediainfo.json / 字幕一起迁移
+  ├─ 3. 零影响 302 播放：固定 rate=3.0 进跨进程限速器（槽位仅占 0.33s），App(>=5s)/Web(>=2s) 冷却在锁外执行；三把跨进程锁严格有序 A→W，全量运行时自动让行
+  ├─ 4. 持久化 Emby 去抖刷新：新增/删除 STRM 精确到文件级 Created/Deleted，安静去抖（默认 60s）与大目录（>1000 STRM）防全扫守卫，重启不丢队列
+  └─ 5. 零重拉平滑接入 + 夜间全量兜底：已有几十万库一键开启自动锚定游标不重拉；配合每晚 1 次定时全量兜底修复 115 协议盲区（回收站还原、部分 OpenAPI 漏事件、洪峰降级）
+```
+
+> 在 Web 面板 **「STRM 同步」** 顶部卡片即可一键开关、切换轮询间隔（`30s / 1m / 2m / 5m`）与通道（`App / Web / 自动`），并查看「最近事件」弹窗（仅展示命中已启用 Emby 目录的中文语义变动）与一键处理删除熔断。建议在 **「系统设置 → 定时同步计划」** 保留每晚 1 次全量对账（如 `30 4 * * *`）。
 
 ---
 
@@ -141,6 +159,7 @@ docker compose up -d && docker logs hub115
 | `EMBY_URL` | `http://127.0.0.1:8096` | 上游 Emby 地址（首次生成 `config.json` 时写入） |
 | `GATEWAY_HOST` | `127.0.0.1` | MediaInfo 网关监听地址（bridge 网络可设为 `0.0.0.0`） |
 | `ENABLE_WEB` / `ENABLE_PROXY` / `ENABLE_GATEWAY` | `true` | 按需单独启停某项服务（支持拆分多容器部署） |
+| `ENABLE_LIFE` | `false` | 仅在 `ENABLE_WEB=false`（无面板部署）时设为 `true` 以启用独立 `hub115 life run` 守护（有面板时由 `hub115-web` 内置调度） |
 
 ---
 
@@ -170,8 +189,8 @@ python3 -m hub115 serve --allow-master-temp     # :8098 MediaInfo 网关
 hub115/
 ├── api115/                  # 零依赖 115 底层统一 SDK（Keep-Alive 池、跨进程限速、目录树、分段无锁 4.0 秒传）
 ├── hub115/                  # STRM 同步 + Emby 302 反代 + 加密金库 + Web 面板
-│   ├── core/                # 配置、SQLite WAL 差量索引、dir_fd/多进程写盘、C 层高速路径编码
-│   ├── sync/                # 目录树持久化缓存、并行 scandir、差量规划、外挂字幕、Emby 局部刷新
+│   ├── core/                # 配置、SQLite WAL v3 差量索引、三把跨进程锁 (A/W/L)、dir_fd/多进程写盘、C 层高速路径编码
+│   ├── sync/                # 目录树持久化缓存 v2、115 生活事件实时增量引擎、Scoped 差量规划、外挂字幕、Emby 去抖局部刷新
 │   ├── gateway/             # MediaInfo 302 网关（有界连接池、fMP4 1.5s 极速探测加速）
 │   ├── playback/            # 副本优先四级池调度、全域 SHA-1 探测、4.0 秒传、异步批量写库、滑动直链缓存
 │   ├── proxy/               # Emby Keep-Alive 全流式反代、PlaybackInfo 改写与预热、WebSocket 隧道、/hub/

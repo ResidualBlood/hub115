@@ -1,23 +1,24 @@
 # -*- coding: utf-8 -*-
 """
-hub115 Phase 1 同步子系统编排入口（run_sync）。
+hub115 同步子系统编排入口（run_sync / apply_trees_locked / catch_up_single_tree）。
 
-负责串联：
-  1. SQLite 打开（dry-run 下只读或内存库，零本地 STRM/字幕/DB 业务写入；apply 下 WAL 读写）
-  2. 账号锁 + P115ApiClient/P115Gate 会话（所有选定 mapping 共享同一限速与锁）
-  3. 拉取各 mapping 远端目录树 -> 校验跨 mapping 云端不重叠
-  4. 先对全部选定 mapping 统一快照 DB 状态并生成 SyncPlan（消除跨 mapping 迁移同 fid 的顺序依赖）
-  5. 逐 mapping 执行（按 mapping 隔离 sqlite3.Error / OSError，互不拖垮）
-  6. 释放 115 账号锁后执行可选 Emby 精准局部刷新
-  7. 计算确定性退出码（优先级：5 > 3 > 4 > 0）
+锁与一致性铁律（全局严格顺序 A -> W，绝不死锁）：
+  - A（账号锁）  : SyncSession（仅在确实需要联网拉树或下载外挂字幕时持有）；
+  - W（本地写锁）: hub_write_lock（保护 tree_cache 读取/前滚 -> plan -> STRM 落盘 -> DB 提交 -> tree_cache 写穿）；
+  - 缓存加速模式：全本地操作在 W 锁内完成，严格串行于生活事件增量，绝不回滚增量改动；
+  - 强制拉取模式：先持 A 拉取远端快照（暂不覆盖旧 tree_cache），释放 A 后持 W 做前滚/规划/落盘，
+    仅当未触发删除熔断（或显式 force_delete）时才落盘替换 tree_cache v2；
+  - 字幕阶段：释放 W 后若存在待拉字幕，按 A -> W 顺序限速下载并入队 Emby；
+  - Emby 刷新：释放 A 与 W 后通过持久化 EmbyQueue 精准提交。
 """
 
 from __future__ import annotations
 
 import sqlite3
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -25,26 +26,35 @@ from api115 import BatchFatalError, BudgetExceededError
 
 from ..core.config import ConfigError, HubConfig, MappingCfg
 from ..core.db import (
+    MappingRow,
     connect,
     create_sync_run,
     ensure_mapping_row,
     finish_sync_run,
+    life_get_state,
+    life_load_replay,
+    life_set_state,
     load_mapping_dirs,
     load_mapping_files,
     load_mapping_row,
+    mapping_set_life_cursor,
+    mapping_set_life_flag,
     mark_mapping_synced,
+    pull_enqueue,
 )
-from .emby import notify_emby
+from ..core.locks import AccountLockBusyError, WriteLockBusyError, hub_write_lock
+from .emby import EmbyQueue
 from .executor import ExecResult, execute_plan, execute_subtitles
-from .planner import RealDiskProbe, SyncPlan, plan_mapping
+from .lifeapply import SNAPSHOT_SKEW_SECONDS, PullRequest, TreeIndex, row_to_life_event
+from .planner import PlanScope, RealDiskProbe, SyncPlan, plan_mapping
 from .remote import (
-    AccountLockBusyError,
     MappingAbortError,
     RemoteTree,
     SyncSession,
     build_tree_from_db,
     load_remote_tree,
     load_tree_cache,
+    peek_tree_cache_meta,
     save_tree_cache,
     validate_remote_overlaps,
 )
@@ -90,6 +100,265 @@ def _select_mappings(cfg: HubConfig, names: Optional[Sequence[str]]) -> list[Map
     return out
 
 
+def _effective_subs(cfg: HubConfig, mcfg: MappingCfg, no_subs: bool) -> bool:
+    if no_subs:
+        return False
+    if mcfg.subtitles is not None:
+        return bool(mcfg.subtitles)
+    return cfg.subtitles.enabled
+
+
+def _effective_adopt(cfg: HubConfig, mcfg: MappingCfg, adopt_strm: bool) -> bool:
+    if adopt_strm:
+        return True
+    if mcfg.adopt_existing_strm is not None:
+        return bool(mcfg.adopt_existing_strm)
+    return cfg.safety.adopt_existing_strm
+
+
+def catch_up_single_tree(
+    conn: sqlite3.Connection,
+    tree: RemoteTree,
+    cfg: HubConfig,
+    target_applied_id: int,
+) -> tuple[Optional[PlanScope], list[PullRequest]]:
+    """
+    不变量 I1：将单棵 RemoteTree 从自身 life_cursor 前滚重放至 target_applied_id。
+    单棵独立重放避免已领先 mapping 重复应用事件，并保证跨 mapping 失败回放退化为外部移入补拉。
+    返回 (plan_scope_or_none, new_pull_requests)。
+    """
+    target = int(target_applied_id or 0)
+    cur = int(tree.life_cursor or 0)
+    if target <= cur:
+        return None, []
+
+    rows: list[dict[str, Any]]
+    if cur == 0 and int(tree.snapshot_at or 0) > 0:
+        min_ts = max(0, int(tree.snapshot_at) - SNAPSHOT_SKEW_SECONDS)
+        try:
+            raw = conn.execute(
+                "SELECT * FROM life_events WHERE id <= ? AND update_time >= ? "
+                "AND state IN ('applied', 'new') ORDER BY id ASC",
+                (target, min_ts),
+            ).fetchall()
+            rows = [dict(r) for r in raw]
+        except sqlite3.OperationalError:
+            rows = []
+    else:
+        rows = life_load_replay(conn, cur, target)
+
+    pulls: list[PullRequest] = []
+    scope: Optional[PlanScope] = None
+    if rows:
+        idx = TreeIndex({tree.mapping.name: tree}, cfg)
+        for r in rows:
+            out = idx.apply_event(row_to_life_event(r))
+            if out.pulls:
+                pulls.extend(out.pulls)
+        scope = idx.collect_scopes().get(tree.mapping.name)
+    tree.life_cursor = target
+    return scope, pulls
+
+
+def apply_trees_locked(
+    cfg: HubConfig,
+    conn: sqlite3.Connection,
+    selected: Sequence[MappingCfg],
+    loaded_trees: Mapping[str, RemoteTree],
+    *,
+    scopes: Optional[Mapping[str, PlanScope]] = None,
+    aborted_map: Optional[Mapping[str, str]] = None,
+    db_snapshots: Optional[Mapping[str, tuple[Optional[MappingRow], dict[str, Any], dict[str, Any]]]] = None,
+    dry_run: bool = False,
+    no_subs: bool = False,
+    no_emby: bool = False,
+    adopt_strm: bool = False,
+    force_delete: bool = False,
+    trigger: str = "sync",
+    logger: Optional[LogFn] = None,
+) -> tuple[
+    Optional[int],
+    list[MappingReport],
+    list[tuple[MappingCfg, int, SyncPlan, ExecResult, int]],
+    list[tuple[str, str]],
+    bool,
+    bool,
+]:
+    """
+    在已持有 W 锁（或 dry-run 只读）的前提下，统一完成：
+      1. 统一 DB 快照 -> 本地磁盘探测（scoped 跳过全盘 scandir） -> 全部 mapping 生成 SyncPlan；
+      2. 创建 sync_runs 记录；
+      3. 逐 mapping 隔离执行 STRM 落盘与 SQLite 提交（字幕延迟至 Phase 4B / Stage S）；
+      4. 将本批精细变更项写入持久化 EmbyQueue（不发网络）。
+    返回 (run_id, reports, pending_sub_tasks, all_emby_updates, has_tripped, has_partial_err)。
+    """
+    aborted = dict(aborted_map or {})
+    active_mappings = [mcfg for mcfg in selected if mcfg.name not in aborted and mcfg.name in loaded_trees]
+    snaps: dict[str, tuple[Optional[MappingRow], dict[str, Any], dict[str, Any]]] = dict(db_snapshots or {})
+    for mcfg in active_mappings:
+        if mcfg.name not in snaps:
+            db_m = load_mapping_row(conn, mcfg.name)
+            if db_m is not None:
+                snaps[mcfg.name] = (db_m, load_mapping_dirs(conn, db_m.id), load_mapping_files(conn, db_m.id))
+            else:
+                snaps[mcfg.name] = (None, {}, {})
+
+    is_scoped = scopes is not None
+    t_plan0 = time.monotonic()
+    if logger and active_mappings and not is_scoped:
+        logger(f"[hub115] 开始本地并行扫描与对比规划 ({len(active_mappings)} 个映射)...")
+
+    probes: dict[str, RealDiskProbe] = {mcfg.name: RealDiskProbe(mcfg.local_root) for mcfg in active_mappings}
+    if not is_scoped:
+        if len(probes) >= 2:
+            with ThreadPoolExecutor(max_workers=min(8, len(probes))) as ex:
+                list(ex.map(lambda p: p.list_strm_and_empty_dirs(), probes.values()))
+        elif len(probes) == 1:
+            next(iter(probes.values())).list_strm_and_empty_dirs()
+
+    planned_items: list[tuple[MappingCfg, RemoteTree, SyncPlan, Optional[int]]] = []
+    sub_budget_rem: Optional[int] = (
+        cfg.subtitles.max_downloads_per_run if cfg.subtitles.max_downloads_per_run > 0 else None
+    )
+    has_tripped = bool(aborted)
+    has_partial_err = False
+
+    for mcfg in active_mappings:
+        tree = loaded_trees[mcfg.name]
+        db_m, db_dirs, db_files = snaps[mcfg.name]
+        existing_mid: Optional[int] = db_m.id if db_m is not None else None
+        plan = plan_mapping(
+            mcfg,
+            db_dirs,
+            db_files,
+            tree,
+            probes[mcfg.name],
+            cfg,
+            include_subtitles=_effective_subs(cfg, mcfg, no_subs),
+            adopt_existing_strm=_effective_adopt(cfg, mcfg, adopt_strm),
+            force_delete=force_delete,
+            sub_download_budget=sub_budget_rem,
+            scope=scopes.get(mcfg.name) if scopes is not None else None,
+        )
+        if sub_budget_rem is not None:
+            sub_budget_rem = max(0, sub_budget_rem - plan.sub_budget_used)
+        if plan.tripped:
+            has_tripped = True
+        planned_items.append((mcfg, tree, plan, existing_mid))
+
+    if logger and planned_items and not is_scoped:
+        tot_w = sum(p.stats["create"] + p.stats["rewrite"] for _, _, p, _ in planned_items)
+        tot_s = sum(p.stats["sub_fetch"] for _, _, p, _ in planned_items)
+        logger(
+            f"[hub115] 本地规划完成 ({time.monotonic() - t_plan0:.2f}s): "
+            f"待写 STRM {tot_w:,} 个 / 待拉取外挂字幕 {tot_s:,} 个"
+        )
+
+    run_id: Optional[int] = None
+    if not dry_run and selected:
+        run_id = create_sync_run(conn, [m.name for m in selected], trigger=trigger)
+
+    emby_q = EmbyQueue(
+        cfg.emby,
+        delay_seconds=cfg.life.emby_delay,
+        max_items=cfg.life.emby_max_items,
+        logger=logger,
+    )
+    planned_by_name = {m.name: (m, t, p, mid) for m, t, p, mid in planned_items}
+    reports: list[MappingReport] = []
+    pending_sub_tasks: list[tuple[MappingCfg, int, SyncPlan, ExecResult, int]] = []
+    all_emby_updates: list[tuple[str, str]] = []
+
+    for mcfg in selected:
+        if mcfg.name in aborted:
+            reports.append(MappingReport(name=mcfg.name, aborted=True, abort_reason=aborted[mcfg.name]))
+            continue
+        if mcfg.name not in planned_by_name:
+            continue
+
+        _, tree, plan, existing_mid = planned_by_name[mcfg.name]
+        try:
+            mapping_id = existing_mid or 0
+            if not dry_run:
+                ensured = ensure_mapping_row(
+                    conn,
+                    name=mcfg.name,
+                    cloud_cid=tree.scan_cid,
+                    cloud_path=tree.scan_path,
+                    local_root=str(mcfg.local_root),
+                    emby_root=mcfg.emby_root,
+                )
+                mapping_id = ensured.id
+
+            exec_res = execute_plan(
+                plan,
+                mapping_id=mapping_id,
+                run_id=run_id or 0,
+                conn=None if dry_run else conn,
+                api=None,
+                cfg=cfg,
+                dry_run=dry_run,
+                logger=logger,
+                defer_subtitles=not dry_run,
+            )
+        except (sqlite3.Error, OSError) as exc:
+            has_partial_err = True
+            err_msg = f"执行异常（已隔离，不影响其他 mapping）: {type(exc).__name__}: {exc}"
+            if logger:
+                logger(f"[hub115] {mcfg.name} {err_msg}")
+            exec_res = ExecResult(
+                mapping_name=mcfg.name,
+                dry_run=dry_run,
+                stats=plan.stats.copy(),
+                errors=[err_msg],
+                warnings=list(plan.warnings),
+                tripped=list(plan.tripped),
+            )
+            reports.append(MappingReport(name=mcfg.name, plan=plan, result=exec_res))
+            continue
+
+        if not dry_run and not no_emby and cfg.emby.enabled and exec_res.emby_items:
+            emby_q.enqueue_rel_items(
+                conn,
+                exec_res.emby_items,
+                mapping_id=mapping_id,
+                local_root=mcfg.local_root,
+                emby_root=mcfg.emby_root,
+            )
+
+        if exec_res.pending_sub_ops and not dry_run:
+            pending_sub_tasks.append((mcfg, mapping_id, plan, exec_res, len(exec_res.emby_items)))
+        else:
+            if exec_res.errors:
+                has_partial_err = True
+            if not dry_run and run_id is not None:
+                mark_mapping_synced(
+                    conn,
+                    mapping_id,
+                    run_id,
+                    ok=(not plan.tripped and not exec_res.errors),
+                )
+            all_emby_updates.extend(exec_res.emby_updates)
+        reports.append(MappingReport(name=mcfg.name, plan=plan, result=exec_res))
+
+    return run_id, reports, pending_sub_tasks, all_emby_updates, has_tripped, has_partial_err
+
+
+def _mapping_has_local_baseline(conn: sqlite3.Connection, cfg: HubConfig, mcfg: MappingCfg) -> bool:
+    """只读快速判断某 mapping 是否已有本地缓存或 SQLite 历史索引（无需持 W 或 A）。"""
+    db_m = load_mapping_row(conn, mcfg.name)
+    expected_cid = db_m.cloud_cid if db_m is not None else ""
+    meta = peek_tree_cache_meta(cfg, mcfg.name)
+    if meta is not None and meta.get("scan_cid"):
+        if not expected_cid or meta["scan_cid"] == expected_cid:
+            return True
+    if db_m is not None and db_m.cloud_cid:
+        row = conn.execute("SELECT 1 FROM master_files WHERE mapping_id = ? LIMIT 1", (db_m.id,)).fetchone()
+        if row is not None:
+            return True
+    return False
+
+
 def run_sync(
     cfg: HubConfig,
     *,
@@ -100,30 +369,18 @@ def run_sync(
     adopt_strm: bool = False,
     force_delete: bool = False,
     force_refresh: bool = False,
+    trigger: str = "sync",
     logger: Optional[LogFn] = None,
 ) -> SyncRunReport:
     """
     执行一次完整的（dry-run 或 apply）STRM 与字幕同步：
-      - force_refresh=False（默认，缓存加速）：优先命中本地目录树缓存（tree_cache/*.json.gz 或 SQLite 已有索引），
-        0 次 115 API 请求秒级完成 STRM 写盘；仅对从未缓存过的新映射自动联网拉取并写入缓存；
-      - force_refresh=True（强制拉取云端）：强制通过 115 接口重拉所选映射目录树，并立即回写本地缓存供后续局部/全库复用。
+      - force_refresh=False（默认，缓存加速）：持 W 锁读取本地 tree_cache v2（或 DB 回退）并前滚未应用的
+        生活事件日志，0 次 115 API 请求秒级完成 STRM 写盘，绝不回滚实时增量改动；
+      - force_refresh=True（强制拉取云端）：先持 A 拉取所选映射最新目录树，释放 A 后持 W 做前滚/规划/落盘，
+        仅当规划未触发删除熔断（或带 force_delete）时原子替换 tree_cache v2。
     """
     dry_run = not bool(apply)
     selected = _select_mappings(cfg, mapping_names)
-
-    def _effective_subs(mcfg: MappingCfg) -> bool:
-        if no_subs:
-            return False
-        if mcfg.subtitles is not None:
-            return bool(mcfg.subtitles)
-        return cfg.subtitles.enabled
-
-    def _effective_adopt(mcfg: MappingCfg) -> bool:
-        if adopt_strm:
-            return True
-        if mcfg.adopt_existing_strm is not None:
-            return bool(mcfg.adopt_existing_strm)
-        return cfg.safety.adopt_existing_strm
 
     # 1. 打开 SQLite（dry-run 只读或内存库，绝不修改业务数据）
     if dry_run:
@@ -144,45 +401,16 @@ def run_sync(
     gate_ref: Any = None
 
     try:
-        # 2. 获取各 mapping 目录树：非强刷时优先命中本地缓存（0 次 115 请求），仅对未命中/强刷映射开启 115 会话
-        loaded_trees: dict[str, RemoteTree] = {}
-        aborted_map: dict[str, str] = {}
-        db_snapshots: dict[str, tuple[Optional[Any], dict[str, Any], dict[str, Any]]] = {}
+        # 2A. 预判哪些映射需要联网拉树（在进入 W 锁前完成全部 115 拉树，严格保证 A -> W 锁序）
         need_cloud_fetch: list[tuple[MappingCfg, str]] = []
-
-        t_cache0 = time.monotonic()
-        cache_hits = 0
         for mcfg in selected:
             db_m = load_mapping_row(conn, mcfg.name)
             expected_cid = db_m.cloud_cid if db_m is not None else ""
-            if db_m is not None:
-                db_dirs = load_mapping_dirs(conn, db_m.id)
-                db_files = load_mapping_files(conn, db_m.id)
-            else:
-                db_dirs = {}
-                db_files = {}
-            db_snapshots[mcfg.name] = (db_m, db_dirs, db_files)
+            if force_refresh or not _mapping_has_local_baseline(conn, cfg, mcfg):
+                need_cloud_fetch.append((mcfg, expected_cid))
 
-            if not force_refresh:
-                eff_s = _effective_subs(mcfg)
-                hit = load_tree_cache(cfg, mcfg, expected_cid=expected_cid, include_subtitles=eff_s, logger=logger)
-                if hit is not None:
-                    loaded_trees[mcfg.name] = hit[0]
-                    cache_hits += 1
-                    continue
-                fb = build_tree_from_db(mcfg, db_m, db_dirs, db_files, cfg, include_subtitles=eff_s)
-                if fb is not None:
-                    loaded_trees[mcfg.name] = fb
-                    cache_hits += 1
-                    continue
-            need_cloud_fetch.append((mcfg, expected_cid))
-
-        if cache_hits and logger:
-            tot_cached = sum(len(t.files) for t in loaded_trees.values())
-            logger(
-                f"[hub115-cache] 命中本地目录树缓存 {cache_hits}/{len(selected)} 个映射 "
-                f"({tot_cached:,} 文件，耗时 {time.monotonic() - t_cache0:.2f}s，0 次 115 请求)"
-            )
+        fresh_trees: dict[str, RemoteTree] = {}
+        aborted_map: dict[str, str] = {}
 
         if need_cloud_fetch:
             with SyncSession(cfg, enable_call_log=not dry_run, logger=logger) as sess:
@@ -195,13 +423,11 @@ def run_sync(
                             mcfg,
                             cfg,
                             expected_cid=expected_cid,
-                            include_subtitles=_effective_subs(mcfg),
+                            include_subtitles=_effective_subs(cfg, mcfg, no_subs),
                             type_filter=mcfg.files_type_filter,
                             logger=logger,
                         )
-                        loaded_trees[mcfg.name] = tree
-                        # 拉取完整即刻落盘写入本地目录树缓存，局部同步也能把最新变更同步进缓存
-                        save_tree_cache(cfg, tree, logger=logger)
+                        fresh_trees[mcfg.name] = tree
                     except MappingAbortError as exc:
                         aborted_map[mcfg.name] = str(exc)
                         has_tripped = True
@@ -210,174 +436,219 @@ def run_sync(
                 api_calls += sess.gate.call_count
                 api_summary = sess.gate.summary_line()
 
-        if len(loaded_trees) >= 2:
-            validate_remote_overlaps(list(loaded_trees.values()))
+        # 2B. 持 W 锁（apply 模式）读取缓存、前滚增量、规划、STRM 落盘与安全保存 tree_cache v2
+        write_ctx = nullcontext() if dry_run else hub_write_lock(cfg, wait_seconds=300.0, logger=logger)
+        pending_sub_tasks: list[tuple[MappingCfg, int, SyncPlan, ExecResult, int]] = []
 
-        # 3. 并行预热多映射本地磁盘扫描（纯只读 os.scandir 释放 GIL），再统一生成 SyncPlan
-        t_plan0 = time.monotonic()
-        if logger and loaded_trees:
-            logger(f"[hub115] 开始本地并行扫描与对比规划 ({len(loaded_trees)} 个映射)...")
-        active_mappings = [mcfg for mcfg in selected if mcfg.name not in aborted_map]
-        probes: dict[str, RealDiskProbe] = {mcfg.name: RealDiskProbe(mcfg.local_root) for mcfg in active_mappings}
-        if len(probes) >= 2:
-            with ThreadPoolExecutor(max_workers=min(8, len(probes))) as ex:
-                list(ex.map(lambda p: p.list_strm_and_empty_dirs(), probes.values()))
-        elif len(probes) == 1:
-            next(iter(probes.values())).list_strm_and_empty_dirs()
+        with write_ctx:
+            loaded_trees: dict[str, RemoteTree] = {}
+            db_snapshots: dict[str, tuple[Optional[MappingRow], dict[str, Any], dict[str, Any]]] = {}
+            rebuilt_from_db: set[str] = set()
+            caught_up_names: set[str] = set()
+            catchup_pulls: list[PullRequest] = []
+            life_st = life_get_state(conn)
+            target_applied_id = int(life_st.get("applied_id") or 0)
 
-        planned_items: list[tuple[MappingCfg, RemoteTree, SyncPlan, Optional[int]]] = []
-        sub_budget_rem: Optional[int] = (
-            cfg.subtitles.max_downloads_per_run if cfg.subtitles.max_downloads_per_run > 0 else None
-        )
+            t_cache0 = time.monotonic()
+            cache_hits = 0
+            for mcfg in selected:
+                if mcfg.name in aborted_map:
+                    continue
+                db_m = load_mapping_row(conn, mcfg.name)
+                expected_cid = db_m.cloud_cid if db_m is not None else ""
+                if db_m is not None:
+                    db_dirs = load_mapping_dirs(conn, db_m.id)
+                    db_files = load_mapping_files(conn, db_m.id)
+                else:
+                    db_dirs = {}
+                    db_files = {}
+                db_snapshots[mcfg.name] = (db_m, db_dirs, db_files)
 
-        for mcfg in active_mappings:
-            tree = loaded_trees[mcfg.name]
-            db_m, db_dirs, db_files = db_snapshots[mcfg.name]
-            existing_mid: Optional[int] = db_m.id if db_m is not None else None
+                if mcfg.name in fresh_trees:
+                    tree = fresh_trees[mcfg.name]
+                    if target_applied_id > 0:
+                        cu_sc, pls = catch_up_single_tree(conn, tree, cfg, target_applied_id)
+                        if pls:
+                            catchup_pulls.extend(pls)
+                        if cu_sc is not None:
+                            caught_up_names.add(mcfg.name)
+                    loaded_trees[mcfg.name] = tree
+                    continue
 
-            probe = probes[mcfg.name]
-            plan = plan_mapping(
-                mcfg,
-                db_dirs,
-                db_files,
-                tree,
-                probe,
-                cfg,
-                include_subtitles=_effective_subs(mcfg),
-                adopt_existing_strm=_effective_adopt(mcfg),
-                force_delete=force_delete,
-                sub_download_budget=sub_budget_rem,
-            )
-            if sub_budget_rem is not None:
-                sub_budget_rem = max(0, sub_budget_rem - plan.sub_budget_used)
-            if plan.tripped:
+                eff_s = _effective_subs(cfg, mcfg, no_subs)
+                hit = load_tree_cache(cfg, mcfg, expected_cid=expected_cid, include_subtitles=eff_s, logger=logger)
+                if hit is not None:
+                    tree = hit[0]
+                    if db_m is not None and db_m.tree_life_id > 0 and tree.life_cursor == 0:
+                        tree.life_cursor = db_m.tree_life_id
+                    if target_applied_id > tree.life_cursor:
+                        cu_sc, pls = catch_up_single_tree(conn, tree, cfg, target_applied_id)
+                        if pls:
+                            catchup_pulls.extend(pls)
+                        if cu_sc is not None or target_applied_id > 0:
+                            caught_up_names.add(mcfg.name)
+                    loaded_trees[mcfg.name] = tree
+                    cache_hits += 1
+                    continue
+
+                fb = build_tree_from_db(mcfg, db_m, db_dirs, db_files, cfg, include_subtitles=eff_s)
+                if fb is not None:
+                    if db_m is not None:
+                        fb.life_cursor = db_m.tree_life_id
+                    fb.snapshot_at = 0
+                    if target_applied_id > fb.life_cursor:
+                        _, pls = catch_up_single_tree(conn, fb, cfg, target_applied_id)
+                        if pls:
+                            catchup_pulls.extend(pls)
+                    loaded_trees[mcfg.name] = fb
+                    rebuilt_from_db.add(mcfg.name)
+                    cache_hits += 1
+                    continue
+
+                aborted_map[mcfg.name] = "本地目录树缓存缺失或已损坏，请勾选「强制拉取云端」重新同步"
                 has_tripped = True
-            planned_items.append((mcfg, tree, plan, existing_mid))
-        if logger and planned_items:
-            tot_w = sum(p.stats["create"] + p.stats["rewrite"] for _, _, p, _ in planned_items)
-            tot_s = sum(p.stats["sub_fetch"] for _, _, p, _ in planned_items)
-            logger(
-                f"[hub115] 本地规划完成 ({time.monotonic() - t_plan0:.2f}s): "
-                f"待写 STRM {tot_w:,} 个 / 待拉取外挂字幕 {tot_s:,} 个"
+
+            if cache_hits and logger:
+                tot_cached = sum(len(loaded_trees[m.name].files) for m in selected if m.name in loaded_trees and m.name not in fresh_trees)
+                logger(
+                    f"[hub115-cache] 命中本地目录树缓存 {cache_hits}/{len(selected)} 个映射 "
+                    f"({tot_cached:,} 文件，耗时 {time.monotonic() - t_cache0:.2f}s，0 次 115 请求)"
+                )
+
+            if len(loaded_trees) >= 2:
+                validate_remote_overlaps(list(loaded_trees.values()))
+
+            run_id, reports, pending_sub_tasks, all_emby_updates, tripped_now, partial_now = apply_trees_locked(
+                cfg,
+                conn,
+                selected,
+                loaded_trees,
+                scopes=None,
+                aborted_map=aborted_map,
+                db_snapshots=db_snapshots,
+                dry_run=dry_run,
+                no_subs=no_subs,
+                no_emby=no_emby,
+                adopt_strm=adopt_strm,
+                force_delete=force_delete,
+                trigger=trigger,
+                logger=logger,
             )
+            has_tripped = has_tripped or tripped_now
+            has_partial_err = has_partial_err or partial_now
 
-        if not dry_run:
-            run_id = create_sync_run(conn, [m.name for m in selected])
+            # 规划并执行完毕后，仅对未触发删除熔断（或显式 force_delete）的映射落盘替换 tree_cache v2
+            if not dry_run:
+                for pr in catchup_pulls:
+                    pull_enqueue(conn, pr.cid, kind=pr.kind, reason=pr.reason, event_id=pr.event_id, delay_sec=pr.delay_sec)
 
-        # 4A. 先对全部 mapping 并行完成本地 STRM 落盘与 SQLite 提交（秒级写完，绝不被慢速网络字幕阻塞）
-        planned_by_name = {m.name: (m, t, p, mid) for m, t, p, mid in planned_items}
-        pending_sub_tasks: list[tuple[MappingCfg, int, SyncPlan, ExecResult]] = []
-
-        for mcfg in selected:
-            if mcfg.name in aborted_map:
-                reports.append(
-                    MappingReport(name=mcfg.name, aborted=True, abort_reason=aborted_map[mcfg.name])
-                )
-                continue
-
-            _, tree, plan, existing_mid = planned_by_name[mcfg.name]
-            try:
-                mapping_id = existing_mid or 0
-                if not dry_run:
-                    ensured = ensure_mapping_row(
-                        conn,
-                        name=mcfg.name,
-                        cloud_cid=tree.scan_cid,
-                        cloud_path=tree.scan_path,
-                        local_root=str(mcfg.local_root),
-                        emby_root=mcfg.emby_root,
+                report_by_name = {r.name: r for r in reports}
+                for mcfg in selected:
+                    rep = report_by_name.get(mcfg.name)
+                    if rep is None or rep.aborted or rep.plan is None or rep.result is None:
+                        continue
+                    tree = loaded_trees.get(mcfg.name)
+                    if tree is None:
+                        continue
+                    need_save = (
+                        mcfg.name in fresh_trees
+                        or mcfg.name in caught_up_names
+                        or mcfg.name in rebuilt_from_db
                     )
-                    mapping_id = ensured.id
+                    if rep.plan.delete_held and not force_delete:
+                        if logger and mcfg.name in fresh_trees:
+                            logger(f"[hub115-cache] {mcfg.name} 触发删除熔断，保留旧 tree_cache 不覆盖")
+                        # 仅写 life_flag='held'，绝不篡改旧 tree_cache 对应的 tree_life_id
+                        mapping_set_life_flag(conn, mcfg.name, "held")
+                        continue
+                    cache_ok = True
+                    if need_save and not rep.result.errors:
+                        cache_ok = save_tree_cache(cfg, tree, logger=logger)
+                    if cache_ok and not rep.plan.tripped and not rep.result.errors:
+                        mapping_set_life_cursor(conn, mcfg.name, tree.life_cursor, life_flag="")
 
-                exec_res = execute_plan(
-                    plan,
-                    mapping_id=mapping_id,
-                    run_id=run_id or 0,
-                    conn=None if dry_run else conn,
-                    api=None,
-                    cfg=cfg,
-                    dry_run=dry_run,
-                    logger=logger,
-                    defer_subtitles=not dry_run,
-                )
-            except (sqlite3.Error, OSError) as exc:
-                has_partial_err = True
-                err_msg = f"执行异常（已隔离，不影响其他 mapping）: {type(exc).__name__}: {exc}"
-                if logger:
-                    logger(f"[hub115] {mcfg.name} {err_msg}")
-                exec_res = ExecResult(
-                    mapping_name=mcfg.name,
-                    dry_run=dry_run,
-                    stats=plan.stats.copy(),
-                    errors=[err_msg],
-                    warnings=list(plan.warnings),
-                    tripped=list(plan.tripped),
-                )
-                reports.append(MappingReport(name=mcfg.name, plan=plan, result=exec_res))
-                continue
+                if rebuilt_from_db and cfg.life.enabled:
+                    life_set_state(conn, needs_full=1)
 
-            if exec_res.pending_sub_ops and not dry_run:
-                pending_sub_tasks.append((mcfg, mapping_id, plan, exec_res))
-            else:
-                if exec_res.errors:
-                    has_partial_err = True
-                if not dry_run and run_id is not None:
-                    mark_mapping_synced(
-                        conn,
-                        mapping_id,
-                        run_id,
-                        ok=(not plan.tripped and not exec_res.errors),
-                    )
-                all_emby_updates.extend(exec_res.emby_updates)
-            reports.append(MappingReport(name=mcfg.name, plan=plan, result=exec_res))
+                # 若本次是对全部启用映射的强刷全量且完全无熔断/错误，清除 needs_full（及洪峰标记）
+                if force_refresh and not has_tripped and not has_partial_err:
+                    enabled_names = {m.name for m in cfg.mappings if m.enabled}
+                    sel_names = {m.name for m in selected}
+                    if enabled_names and enabled_names.issubset(sel_names):
+                        upd: dict[str, Any] = {"needs_full": 0}
+                        if life_st.get("status") == "flood":
+                            upd["status"] = "idle"
+                            upd["last_error"] = ""
+                        life_set_state(conn, **upd)
 
-        # 4B. 全部 STRM 落盘完毕后，仅在确有待下载外挂字幕时开启 115 会话统一限速补齐
+        # 3. 全部 STRM 落盘完毕后，按 A -> W 顺序补齐外挂字幕
         if pending_sub_tasks and not dry_run:
-            tot_sub_n = sum(len(er.pending_sub_ops) for _, _, _, er in pending_sub_tasks)
+            tot_sub_n = sum(len(er.pending_sub_ops) for _, _, _, er, _ in pending_sub_tasks)
             if logger:
                 logger(f"[hub115-sub] 全部 STRM 已落盘完毕，开始补齐外挂字幕 (共 {tot_sub_n} 个，受 115 限速保护)...")
+            emby_q_sub = EmbyQueue(
+                cfg.emby,
+                delay_seconds=cfg.life.emby_delay,
+                max_items=cfg.life.emby_max_items,
+                logger=logger,
+            )
             with SyncSession(cfg, enable_call_log=True, logger=logger) as sess_sub:
                 assert sess_sub.api is not None and sess_sub.gate is not None
                 gate_ref = sess_sub.gate
-                for mcfg, mapping_id, plan, exec_res in pending_sub_tasks:
-                    execute_subtitles(
-                        exec_res.pending_sub_ops,
-                        mapping_cfg=mcfg,
-                        mapping_id=mapping_id,
-                        run_id=run_id or 0,
-                        conn=conn,
-                        api=sess_sub.api,
-                        cfg=cfg,
-                        res=exec_res,
-                        logger=logger,
-                    )
-                    exec_res.pending_sub_ops.clear()
-                    if exec_res.errors:
-                        has_partial_err = True
-                    if run_id is not None:
-                        mark_mapping_synced(
-                            conn,
-                            mapping_id,
-                            run_id,
-                            ok=(not plan.tripped and not exec_res.errors),
+                with hub_write_lock(cfg, wait_seconds=300.0, logger=logger):
+                    for mcfg, mapping_id, plan, exec_res, prev_item_cnt in pending_sub_tasks:
+                        execute_subtitles(
+                            exec_res.pending_sub_ops,
+                            mapping_cfg=mcfg,
+                            mapping_id=mapping_id,
+                            run_id=run_id or 0,
+                            conn=conn,
+                            api=sess_sub.api,
+                            cfg=cfg,
+                            res=exec_res,
+                            logger=logger,
                         )
-                    all_emby_updates.extend(exec_res.emby_updates)
+                        exec_res.pending_sub_ops.clear()
+                        if exec_res.errors:
+                            has_partial_err = True
+                        if run_id is not None:
+                            mark_mapping_synced(
+                                conn,
+                                mapping_id,
+                                run_id,
+                                ok=(not plan.tripped and not exec_res.errors),
+                            )
+                        if not no_emby and cfg.emby.enabled and len(exec_res.emby_items) > prev_item_cnt:
+                            emby_q_sub.enqueue_rel_items(
+                                conn,
+                                exec_res.emby_items[prev_item_cnt:],
+                                mapping_id=mapping_id,
+                                local_root=mcfg.local_root,
+                                emby_root=mcfg.emby_root,
+                            )
+                        all_emby_updates.extend(exec_res.emby_updates)
                 api_calls += sess_sub.gate.call_count
                 api_summary = sess_sub.gate.summary_line()
 
         if not api_summary:
             api_summary = "api_calls=0 (local cache)"
 
-        # 5. 可选 Emby 局部刷新（释放 115 账号锁后再发 HTTP）
+        # 4. 可选 Emby 局部刷新（释放 A 与 W 后经持久化 EmbyQueue 立即提交）
         if no_emby or not cfg.emby.enabled:
             emby_status = "disabled"
         elif dry_run:
             emby_status = "dry_run_preview"
         else:
-            ok_emb, emby_sent, emb_detail = notify_emby(cfg.emby, all_emby_updates, logger=logger)
+            emby_q = EmbyQueue(
+                cfg.emby,
+                delay_seconds=cfg.life.emby_delay,
+                max_items=cfg.life.emby_max_items,
+                logger=logger,
+            )
+            ok_emb, emby_sent, emb_detail = emby_q.flush(conn, force=True, single_batch=False)
             emby_status = "ok" if ok_emb else f"warn:{emb_detail}"
 
-        # 6. 确定最终退出码（优先级：5 > 3 > 4 > 0）
+        # 5. 确定最终退出码（优先级：5 > 3 > 4 > 0）
         if has_tripped:
             exit_code = 3
             run_status = "tripped"
@@ -443,7 +714,7 @@ def run_sync(
             except Exception:
                 pass
         raise
-    except (AccountLockBusyError, ConfigError):
+    except (AccountLockBusyError, WriteLockBusyError, ConfigError):
         if not dry_run and run_id is not None:
             try:
                 finish_sync_run(conn, run_id, status="failed", stats={}, api_calls=api_calls, error="aborted_before_sync")
@@ -465,8 +736,11 @@ def run_sync(
 
 __all__ = [
     "AccountLockBusyError",
+    "WriteLockBusyError",
     "MappingAbortError",
     "MappingReport",
     "SyncRunReport",
+    "catch_up_single_tree",
+    "apply_trees_locked",
     "run_sync",
 ]

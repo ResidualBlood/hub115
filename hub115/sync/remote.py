@@ -37,14 +37,11 @@ from api115.utils import extract_file_ext
 
 from ..core.config import ConfigError, HubConfig, MappingCfg
 from ..core.db import DirRow, FileRow, MappingRow
+from ..core.locks import AccountLockBusyError, acquire_lock_with_wait
 from ..core.naming import normalize_sha1, split_stem_ext
 
 LogFn = Callable[[str], None]
 _SAFE_CACHE_NAME_RE = re.compile(r"[^0-9A-Za-z._-]+")
-
-
-class AccountLockBusyError(RuntimeError):
-    """同账号进程锁被其他实例占用且等待超时（CLI 映射为退出码 75）。"""
 
 
 class MappingAbortError(RuntimeError):
@@ -86,6 +83,15 @@ class RemoteTree:
     listed_count: int = 0
     complete: bool = True
     incomplete_reasons: list[str] = field(default_factory=list)
+    # Phase 3 (tree_cache v2 & 生活事件前滚基线字段)
+    snapshot_at: int = 0
+    life_cursor: int = 0
+    subs_complete: bool = True
+    excluded_cids: set[str] = field(default_factory=set)
+    # 未匹配上视频的候选外挂字幕池（fid -> RemoteFile），供后续视频到达/改名时零请求重新匹配
+    aux_subs: dict[str, RemoteFile] = field(default_factory=dict)
+    # 正在等待子树补拉的目录 cid 集合（规划期冻结其下所有 DB 行防误删）
+    pending_cids: set[str] = field(default_factory=set)
 
 
 def _peek_cookie_uid(cookie_path: str) -> str:
@@ -101,21 +107,13 @@ def _peek_cookie_uid(cookie_path: str) -> str:
 
 
 def _acquire_lock_with_wait(uid: str, wait_seconds: float, logger: Optional[LogFn] = None) -> P115AccountLock:
-    deadline = time.monotonic() + max(0.0, float(wait_seconds or 0.0))
-    warned = False
-    while True:
-        lock = P115AccountLock(uid, enabled=True)
-        try:
-            lock.__enter__()
-            return lock
-        except RuntimeError as exc:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise AccountLockBusyError(str(exc)) from exc
-            if not warned and logger:
-                logger(f"[hub115] 115 账号锁 (uid={uid}) 被占用，等待最多 {wait_seconds:.0f}s...")
-                warned = True
-            time.sleep(min(2.0, remaining))
+    return acquire_lock_with_wait(
+        uid,
+        wait_seconds=wait_seconds,
+        busy_exc_cls=AccountLockBusyError,
+        label="115 账号锁",
+        logger=logger,
+    )
 
 
 class SyncSession:
@@ -126,10 +124,18 @@ class SyncSession:
         cfg: HubConfig,
         *,
         enable_call_log: bool = False,
+        wait_seconds: Optional[float] = None,
+        max_calls: Optional[int] = None,
+        rate: Optional[float] = None,
+        cookie_only: Optional[bool] = None,
         logger: Optional[LogFn] = None,
     ):
         self.cfg = cfg
         self.enable_call_log = bool(enable_call_log)
+        self.wait_seconds = wait_seconds
+        self.max_calls = max_calls
+        self.rate = rate
+        self.cookie_only = cookie_only
         self.logger = logger
         self._lock: Optional[P115AccountLock] = None
         self.api: Optional[P115ApiClient] = None
@@ -137,7 +143,10 @@ class SyncSession:
 
     def __enter__(self) -> "SyncSession":
         uid = _peek_cookie_uid(self.cfg.account.cookie_path)
-        self._lock = _acquire_lock_with_wait(uid, self.cfg.account.lock_wait_seconds, self.logger)
+        eff_wait = self.cfg.account.lock_wait_seconds if self.wait_seconds is None else float(self.wait_seconds)
+        if self.wait_seconds is None and self.cfg.life.enabled and eff_wait < 180:
+            eff_wait = 180.0
+        self._lock = _acquire_lock_with_wait(uid, eff_wait, self.logger)
         call_log = str(self.cfg.log_dir / "api_calls.jsonl") if self.enable_call_log else ""
         try:
             self.api, self.gate = create_client(
@@ -145,9 +154,9 @@ class SyncSession:
                 auth_cookie_path=self.cfg.account.auth_cookie_path,
                 open_token_path=self.cfg.account.open_token_path,
                 open_app_id=self.cfg.account.open_app_id,
-                cookie_only=self.cfg.account.cookie_only,
-                rate=self.cfg.account.rate,
-                max_calls=self.cfg.safety.max_api_calls,
+                cookie_only=self.cfg.account.cookie_only if self.cookie_only is None else bool(self.cookie_only),
+                rate=self.cfg.account.rate if self.rate is None else float(self.rate),
+                max_calls=self.cfg.safety.max_api_calls if self.max_calls is None else int(self.max_calls),
                 call_log_path=call_log,
                 logger=self.logger,
             )
@@ -190,6 +199,37 @@ def _matches_any_regex(text: str, patterns: Sequence[Any]) -> bool:
     return any(p.search(text) for p in patterns)
 
 
+def dir_parts_excluded(parts: Sequence[str], cfg: HubConfig) -> bool:
+    """判断相对目录段是否命中 exclude_dir_names 或 exclude_regex（全量与增量共用）。"""
+    exclude_names = cfg.filters.exclude_dir_names
+    exclude_regex = cfg.filters.exclude_regex
+    return any(
+        seg.strip().casefold() in exclude_names or _matches_any_regex(seg, exclude_regex)
+        for seg in parts
+    )
+
+
+def classify_file(
+    name: str,
+    size: int,
+    cfg: HubConfig,
+    *,
+    include_subs: bool = True,
+    files_type_filter: int = 0,
+) -> Optional[Literal["video", "subtitle"]]:
+    """统一文件分类函数（全量与生活事件增量共用，确保过滤规则逐字节一致）。"""
+    if not name or _matches_any_regex(name, cfg.filters.exclude_regex):
+        return None
+    ext = extract_file_ext(name).lower()
+    if ext in cfg.filters.video_exts:
+        if int(size or 0) < cfg.filters.min_video_size_bytes:
+            return None
+        return "video"
+    if include_subs and int(files_type_filter or 0) != 4 and ext in cfg.subtitles.exts:
+        return "subtitle"
+    return None
+
+
 def _sub_matches_video_stems(sub_stem_cf: str, video_stems_cf: set[str]) -> bool:
     if sub_stem_cf in video_stems_cf:
         return True
@@ -200,6 +240,53 @@ def _sub_matches_video_stems(sub_stem_cf: str, video_stems_cf: set[str]) -> bool
             if sub_stem_cf[len(vs)] in (".", "_", "-", " ", "[", "("):
                 return True
     return False
+
+
+def rematch_subtitles_in_dir(
+    tree: RemoteTree,
+    pid: str,
+    cfg: HubConfig,
+    *,
+    include_subs: Optional[bool] = None,
+) -> None:
+    """在单目录 pid 内根据当前视频主名集合重新匹配字幕（在 tree.files 与 tree.aux_subs 之间无损双向移动）。"""
+    subs_on = (
+        (cfg.subtitles.enabled if tree.mapping.subtitles is None else bool(tree.mapping.subtitles))
+        if include_subs is None
+        else bool(include_subs)
+    )
+    video_stems: set[str] = set()
+    dir_subs: dict[str, RemoteFile] = {}
+    for fid, rf in list(tree.files.items()):
+        if rf.pid != pid:
+            continue
+        if rf.kind == "video":
+            st, _ = split_stem_ext(rf.name)
+            video_stems.add(st.casefold())
+        elif rf.kind == "subtitle":
+            dir_subs[fid] = rf
+            tree.files.pop(fid, None)
+    for fid, rf in list(tree.aux_subs.items()):
+        if rf.pid != pid:
+            continue
+        dir_subs[fid] = rf
+        tree.aux_subs.pop(fid, None)
+
+    if not dir_subs:
+        return
+    if not subs_on or not video_stems:
+        tree.aux_subs.update(dir_subs)
+        return
+    match_mode = cfg.subtitles.match
+    for fid, sub in dir_subs.items():
+        if match_mode == "same_dir":
+            tree.files[fid] = sub
+        else:
+            s_stem, _ = split_stem_ext(sub.name)
+            if _sub_matches_video_stems(s_stem.casefold(), video_stems):
+                tree.files[fid] = sub
+            else:
+                tree.aux_subs[fid] = sub
 
 
 def load_remote_tree(
@@ -230,6 +317,7 @@ def load_remote_tree(
         )
 
     eff_type_filter = mapping_cfg.files_type_filter if type_filter is None else int(type_filter)
+    snapshot_at = int(time.time())
     loader = P115TreeLoader(api, logger=logger)
     try:
         snap = loader.load_snapshot(
@@ -380,13 +468,15 @@ def load_remote_tree(
                 )
             )
 
-    # 3. 按同目录视频匹配规则筛出目标字幕
+    # 3. 按同目录视频匹配规则筛出目标字幕（未命中者存入 aux_subs 供增量期零请求重匹配）
     files: dict[str, RemoteFile] = dict(videos)
+    aux_subs: dict[str, RemoteFile] = {}
     if subs_on and candidate_subs:
         match_mode = cfg.subtitles.match
         for sub in candidate_subs:
             v_stems = video_stems_by_pid.get(sub.pid)
             if not v_stems:
+                aux_subs[sub.fid] = sub
                 continue
             if match_mode == "same_dir":
                 files[sub.fid] = sub
@@ -394,6 +484,8 @@ def load_remote_tree(
                 s_stem, _ = split_stem_ext(sub.name)
                 if _sub_matches_video_stems(s_stem.casefold(), v_stems):
                     files[sub.fid] = sub
+                else:
+                    aux_subs[sub.fid] = sub
 
     # 4. 完整性评估
     incomplete_reasons: list[str] = []
@@ -415,7 +507,84 @@ def load_remote_tree(
         listed_count=listed_count,
         complete=not bool(incomplete_reasons),
         incomplete_reasons=incomplete_reasons,
+        snapshot_at=snapshot_at,
+        life_cursor=0,
+        subs_complete=subs_on and (eff_type_filter != 4),
+        excluded_cids=excluded_dir_cids,
+        aux_subs=aux_subs,
+        pending_cids=set(),
     )
+
+
+def load_subtree_payload(
+    api: P115ApiClient,
+    root_cid: str,
+    *,
+    type_filter: int = 0,
+    logger: Optional[LogFn] = None,
+) -> dict[str, Any]:
+    """拉取单个子目录（如 receive_files/copy_folder/外部移入目录）的平铺快照，返回可压缩序列化的原始载荷。"""
+    pulled_at = int(time.time())
+    loader = P115TreeLoader(api, logger=logger)
+    snap = loader.load_snapshot(
+        scan_cid=str(root_cid),
+        out_cid=str(root_cid),
+        load_out_index=False,
+        type_filter=int(type_filter or 0),
+    )
+    return {
+        "kind": "subtree",
+        "root_cid": str(root_cid),
+        "pulled_at": pulled_at,
+        "dirs": [
+            {"cid": str(d.get("cid") or ""), "pid": str(d.get("pid") or ""), "name": str(d.get("name") or "")}
+            for d in snap.dirs
+            if d.get("cid") and d.get("name")
+        ],
+        "files": [
+            {
+                "fid": str(f.get("fid") or ""),
+                "pid": str(f.get("pid") or ""),
+                "name": str(f.get("name") or ""),
+                "size": int(f.get("size") or 0),
+                "sha1": str(f.get("sha1") or ""),
+                "pickcode": str(f.get("pickcode") or ""),
+                "mtime": int(f.get("mtime") or 0),
+            }
+            for f in snap.files
+            if f.get("fid")
+        ],
+    }
+
+
+def relist_dir_payload(api: P115ApiClient, dir_cid: str) -> dict[str, Any]:
+    """单层重列一个目录的直接子项（用于 sha1 暂空延迟回补、未知类型事件与字幕补全）。"""
+    pulled_at = int(time.time())
+    children = api.list_dir_children(str(dir_cid), dirs_only=False)
+    dirs_out: list[dict[str, Any]] = []
+    files_out: list[dict[str, Any]] = []
+    for it in children:
+        if it.get("is_dir"):
+            dirs_out.append({"cid": str(it.get("id") or ""), "pid": str(dir_cid), "name": str(it.get("name") or "")})
+        else:
+            files_out.append(
+                {
+                    "fid": str(it.get("id") or ""),
+                    "pid": str(dir_cid),
+                    "name": str(it.get("name") or ""),
+                    "size": int(it.get("size") or 0),
+                    "sha1": str(it.get("sha1") or ""),
+                    "pickcode": str(it.get("pickcode") or ""),
+                    "mtime": int(it.get("mtime") or 0),
+                }
+            )
+    return {
+        "kind": "relist",
+        "root_cid": str(dir_cid),
+        "pulled_at": pulled_at,
+        "dirs": dirs_out,
+        "files": files_out,
+    }
 
 
 # ---------------------------------------------------------------- 本地目录树持久化缓存（参考 gd_strm_sync）
@@ -433,27 +602,68 @@ def tree_cache_mtime(cfg: HubConfig, mapping_name: str) -> Optional[float]:
         return None
 
 
+def peek_tree_cache_meta(cfg: HubConfig, mapping_name: str) -> Optional[dict[str, Any]]:
+    """快速读取 tree_cache 头部元信息（v/snapshot_at/fetched_at/life_cursor/scan_cid），用于首次开启 life 零成本判断锚定模式。"""
+    p = tree_cache_path(cfg, mapping_name)
+    if not p.is_file():
+        return None
+    try:
+        with gzip.open(p, "rt", encoding="utf-8") as gz:
+            head = gz.read(2048)
+        m_v = re.search(r'"v"\s*:\s*(\d+)', head)
+        m_fa = re.search(r'"fetched_at"\s*:\s*(\d+)', head)
+        m_sa = re.search(r'"snapshot_at"\s*:\s*(\d+)', head)
+        m_lc = re.search(r'"life_cursor"\s*:\s*(\d+)', head)
+        m_cid = re.search(r'"scan_cid"\s*:\s*"([^"]+)"', head)
+        if not m_v:
+            return None
+        v = int(m_v.group(1))
+        fa = int(m_fa.group(1)) if m_fa else int(p.stat().st_mtime)
+        sa = int(m_sa.group(1)) if m_sa else max(0, fa - 3600)
+        lc = int(m_lc.group(1)) if m_lc else 0
+        return {
+            "v": v,
+            "fetched_at": fa,
+            "snapshot_at": sa,
+            "life_cursor": lc,
+            "scan_cid": m_cid.group(1) if m_cid else "",
+        }
+    except Exception:
+        return None
+
+
 def save_tree_cache(cfg: HubConfig, tree: RemoteTree, *, logger: Optional[LogFn] = None) -> bool:
-    """将完整拉取的远端目录树原子持久化到 data/tree_cache/<mapping>.json.gz，供后续 0 请求秒级复用。"""
+    """将远端目录树原子持久化为 v2 格式（含 snapshot_at / life_cursor / aux_subs / excluded_cids / pending_cids）。"""
     if not tree.complete:
         return False
     p = tree_cache_path(cfg, tree.mapping.name)
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
+        now_ts = int(time.time())
+        snap_ts = max(0, int(tree.snapshot_at or 0))
         payload = {
-            "v": 1,
+            "v": 2,
             "mapping": tree.mapping.name,
             "scan_cid": tree.scan_cid,
             "scan_path": tree.scan_path,
-            "fetched_at": int(time.time()),
+            "fetched_at": now_ts,
+            "snapshot_at": snap_ts,
+            "life_cursor": int(tree.life_cursor or 0),
+            "subs_complete": bool(tree.subs_complete),
             "reported_count": tree.reported_count,
             "listed_count": tree.listed_count,
             "dirs": [[cid, pid, name, list(parts)] for cid, (pid, name, parts) in tree.dirs.items()],
-            "all_descendant_cids": list(tree.all_descendant_cids),
+            "excluded_cids": list(tree.excluded_cids),
+            "all_descendant_cids": list(tree.all_descendant_cids | set(tree.dirs.keys()) | tree.excluded_cids),
             "files": [
                 [rf.fid, rf.pid, rf.name, rf.size, rf.sha1, rf.pickcode, rf.mtime, list(rf.dir_parts), rf.ext, rf.kind]
                 for rf in tree.files.values()
             ],
+            "aux_subs": [
+                [rf.fid, rf.pid, rf.name, rf.size, rf.sha1, rf.pickcode, rf.mtime, list(rf.dir_parts), rf.ext, rf.kind]
+                for rf in tree.aux_subs.values()
+            ],
+            "pending_cids": list(tree.pending_cids),
             "unresolved_fids": list(tree.unresolved_fids),
         }
         tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
@@ -475,15 +685,16 @@ def load_tree_cache(
     include_subtitles: Optional[bool] = None,
     logger: Optional[LogFn] = None,
 ) -> Optional[tuple[RemoteTree, int]]:
-    """读取 data/tree_cache/<mapping>.json.gz；命中返回 (RemoteTree, fetched_at_ts)，未命中或损坏返回 None。"""
+    """读取 data/tree_cache/<mapping>.json.gz（兼容 v1 与 v2）；命中返回 (RemoteTree, fetched_at_ts)。"""
     p = tree_cache_path(cfg, mapping_cfg.name)
     if not p.is_file():
         return None
     try:
         with gzip.open(p, "rt", encoding="utf-8") as gz:
             raw = json.load(gz)
-        if not isinstance(raw, dict) or raw.get("v") != 1:
+        if not isinstance(raw, dict) or raw.get("v") not in (1, 2):
             return None
+        ver = int(raw.get("v"))
         scan_cid = str(raw.get("scan_cid") or "").strip()
         if not scan_cid:
             return None
@@ -495,40 +706,59 @@ def load_tree_cache(
             if isinstance(item, list) and len(item) == 4:
                 dirs[str(item[0])] = (str(item[1]), str(item[2]), tuple(str(x) for x in item[3]))
         all_desc = {str(x) for x in (raw.get("all_descendant_cids") or [])}
-        files: dict[str, RemoteFile] = {}
-        for f in raw.get("files") or []:
-            if not isinstance(f, list) or len(f) != 10:
-                continue
-            kind = "subtitle" if f[9] == "subtitle" else "video"
-            if kind == "subtitle" and not subs_on:
-                continue
-            fid = str(f[0])
-            files[fid] = RemoteFile(
-                fid=fid,
-                pid=str(f[1]),
-                name=str(f[2]),
-                size=int(f[3]),
-                sha1=str(f[4]),
-                pickcode=str(f[5]),
-                mtime=int(f[6]),
-                dir_parts=tuple(str(x) for x in f[7]),
-                ext=str(f[8]),
-                kind=kind,
-            )
+        excluded = {str(x) for x in (raw.get("excluded_cids") or [])}
+        if ver == 1 and all_desc and not excluded:
+            excluded = all_desc - set(dirs.keys())
+
+        def _parse_file_list(arr: Any, *, filter_subs: bool) -> dict[str, RemoteFile]:
+            out_f: dict[str, RemoteFile] = {}
+            for f in arr or []:
+                if not isinstance(f, list) or len(f) != 10:
+                    continue
+                kind: Literal["video", "subtitle"] = "subtitle" if f[9] == "subtitle" else "video"
+                if filter_subs and kind == "subtitle" and not subs_on:
+                    continue
+                fid = str(f[0])
+                out_f[fid] = RemoteFile(
+                    fid=fid,
+                    pid=str(f[1]),
+                    name=str(f[2]),
+                    size=int(f[3]),
+                    sha1=str(f[4]),
+                    pickcode=str(f[5]),
+                    mtime=int(f[6]),
+                    dir_parts=tuple(str(x) for x in f[7]),
+                    ext=str(f[8]),
+                    kind=kind,
+                )
+            return out_f
+
+        files = _parse_file_list(raw.get("files"), filter_subs=True)
+        aux_subs = _parse_file_list(raw.get("aux_subs"), filter_subs=False) if ver >= 2 else {}
+        pending = {str(x) for x in (raw.get("pending_cids") or [])} if ver >= 2 else set()
         unresolved = {str(x) for x in (raw.get("unresolved_fids") or [])}
         fetched_at = int(raw.get("fetched_at") or 0)
+        snapshot_at = int(raw.get("snapshot_at") or 0) if ver >= 2 else max(0, fetched_at - 3600)
+        life_cursor = int(raw.get("life_cursor") or 0) if ver >= 2 else 0
+        subs_complete = bool(raw.get("subs_complete", False)) if ver >= 2 else False
         tree = RemoteTree(
             mapping=mapping_cfg,
             scan_cid=scan_cid,
             scan_path=str(raw.get("scan_path") or ""),
             dirs=dirs,
-            all_descendant_cids=all_desc or set(dirs.keys()),
+            all_descendant_cids=all_desc or (set(dirs.keys()) | excluded),
             files=files,
             unresolved_fids=unresolved,
             reported_count=int(raw.get("reported_count") or len(files)),
             listed_count=int(raw.get("listed_count") or len(files)),
             complete=True,
             incomplete_reasons=[],
+            snapshot_at=snapshot_at,
+            life_cursor=life_cursor,
+            subs_complete=subs_complete,
+            excluded_cids=excluded,
+            aux_subs=aux_subs,
+            pending_cids=pending,
         )
         return tree, fetched_at
     except Exception as exc:
@@ -638,6 +868,9 @@ def build_tree_from_db(
         listed_count=len(files),
         complete=True,
         incomplete_reasons=[],
+        snapshot_at=0,
+        life_cursor=int(getattr(db_m, "tree_life_id", 0) or 0),
+        subs_complete=False,
     )
 
 
@@ -665,9 +898,15 @@ __all__ = [
     "RemoteTree",
     "SyncSession",
     "resolve_mapping_cid",
+    "dir_parts_excluded",
+    "classify_file",
+    "rematch_subtitles_in_dir",
     "load_remote_tree",
+    "load_subtree_payload",
+    "relist_dir_payload",
     "tree_cache_path",
     "tree_cache_mtime",
+    "peek_tree_cache_meta",
     "save_tree_cache",
     "load_tree_cache",
     "build_tree_from_db",

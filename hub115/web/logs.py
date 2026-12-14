@@ -18,6 +18,7 @@ from typing import Any
 _LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \[(\w+)\] (.*)$")
 _SOURCES: tuple[tuple[str, str], ...] = (
     ("hub115.log", "sync"),
+    ("life.log", "sync"),
     ("proxy.log", "proxy"),
     ("gateway.log", "gateway"),
     ("web.log", "web"),

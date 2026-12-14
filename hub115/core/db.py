@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 import urllib.parse
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import contextmanager
@@ -22,7 +23,7 @@ from typing import Any, Iterator, Optional
 
 from .contracts import MasterFileRef
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 _VERIFIED_DB_KEYS: set[tuple[str, int]] = set()
 
 _MIGRATION_V1 = """
@@ -300,9 +301,95 @@ CREATE TABLE IF NOT EXISTS ua_bans (
 );
 """
 
+_MIGRATION_V3 = """
+-- ========== Phase 3：115 生活事件实时增量同步 + Emby 去抖队列 ==========
+ALTER TABLE mappings  ADD COLUMN tree_life_id INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE mappings  ADD COLUMN life_flag    TEXT    NOT NULL DEFAULT '';
+ALTER TABLE sync_runs ADD COLUMN trigger      TEXT    NOT NULL DEFAULT 'sync';
+CREATE INDEX IF NOT EXISTS idx_dirs_parent ON master_dirs(parent_cid);
+
+CREATE TABLE IF NOT EXISTS life_state (
+  id              INTEGER PRIMARY KEY CHECK (id = 1),
+  uid             TEXT    NOT NULL DEFAULT '',
+  poll_id         INTEGER NOT NULL DEFAULT 0,
+  poll_time       INTEGER NOT NULL DEFAULT 0,
+  applied_id      INTEGER NOT NULL DEFAULT 0,
+  anchor_mode     TEXT    NOT NULL DEFAULT '',
+  anchored_at     INTEGER NOT NULL DEFAULT 0,
+  needs_full      INTEGER NOT NULL DEFAULT 0,
+  paused          INTEGER NOT NULL DEFAULT 0,
+  status          TEXT    NOT NULL DEFAULT 'idle'
+                  CHECK (status IN ('idle','polling','applying','yield','backoff','tripped','error','disabled','flood','paused')),
+  channel_eff     TEXT    NOT NULL DEFAULT '',
+  app_risk_until  INTEGER NOT NULL DEFAULT 0,
+  fail_streak     INTEGER NOT NULL DEFAULT 0,
+  next_poll_at    INTEGER NOT NULL DEFAULT 0,
+  last_poll_at    INTEGER NOT NULL DEFAULT 0,
+  last_event_time INTEGER NOT NULL DEFAULT 0,
+  last_ok_at      INTEGER NOT NULL DEFAULT 0,
+  last_error      TEXT,
+  stats_json      TEXT    NOT NULL DEFAULT '{}',
+  housekeep_at    INTEGER NOT NULL DEFAULT 0,
+  updated_at      INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO life_state(id) VALUES (1);
+
+CREATE TABLE IF NOT EXISTS life_events (
+  id          INTEGER PRIMARY KEY,
+  type        INTEGER NOT NULL,
+  file_id     TEXT    NOT NULL,
+  parent_id   TEXT    NOT NULL,
+  name        TEXT    NOT NULL DEFAULT '',
+  sha1        TEXT    NOT NULL DEFAULT '',
+  size        INTEGER NOT NULL DEFAULT 0,
+  pickcode    TEXT    NOT NULL DEFAULT '',
+  update_time INTEGER NOT NULL,
+  state       TEXT    NOT NULL DEFAULT 'new'
+              CHECK (state IN ('new','applied','outside','ignored','flood')),
+  action      TEXT    NOT NULL DEFAULT '',
+  mapping_ids TEXT    NOT NULL DEFAULT '',
+  polled_at   INTEGER NOT NULL,
+  applied_at  INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_life_ev_state ON life_events(state, id);
+CREATE INDEX IF NOT EXISTS idx_life_ev_fid   ON life_events(file_id);
+
+CREATE TABLE IF NOT EXISTS life_pending_pull (
+  cid         TEXT    PRIMARY KEY,
+  kind        TEXT    NOT NULL CHECK (kind IN ('subtree','relist')),
+  reason      TEXT    NOT NULL DEFAULT '',
+  event_id    INTEGER NOT NULL DEFAULT 0,
+  since       INTEGER NOT NULL,
+  state       TEXT    NOT NULL DEFAULT 'queued' CHECK (state IN ('queued','ready','dead')),
+  attempts    INTEGER NOT NULL DEFAULT 0,
+  next_try_at INTEGER NOT NULL DEFAULT 0,
+  pulled_at   INTEGER,
+  payload     BLOB,
+  last_error  TEXT
+);
+
+CREATE TABLE IF NOT EXISTS life_dir_probe (
+  cid        TEXT    PRIMARY KEY,
+  verdict    TEXT    NOT NULL CHECK (verdict IN ('outside','excluded','inside')),
+  mapping_id INTEGER,
+  checked_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS emby_pending (
+  path       TEXT    PRIMARY KEY,
+  mapping_id INTEGER,
+  kind       TEXT    NOT NULL CHECK (kind IN ('Created','Deleted','Modified')),
+  is_file    INTEGER NOT NULL DEFAULT 0,
+  local_path TEXT    NOT NULL DEFAULT '',
+  first_at   INTEGER NOT NULL,
+  last_at    INTEGER NOT NULL
+);
+"""
+
 MIGRATIONS: list[tuple[int, str]] = [
     (1, _MIGRATION_V1),
     (2, _MIGRATION_V2),
+    (3, _MIGRATION_V3),
 ]
 
 
@@ -320,6 +407,8 @@ class MappingRow:
     emby_root: str
     last_run_id: Optional[int]
     last_ok_at: Optional[str]
+    tree_life_id: int = 0
+    life_flag: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -490,12 +579,12 @@ def connect(path: Path | None, *, readonly: bool = False, check_same_thread: boo
 
 def load_mapping_row(conn: sqlite3.Connection, name: str) -> Optional[MappingRow]:
     row = conn.execute(
-        "SELECT id, name, cloud_cid, cloud_path, local_root, emby_root, last_run_id, last_ok_at "
-        "FROM mappings WHERE name = ?",
+        "SELECT * FROM mappings WHERE name = ?",
         (name,),
     ).fetchone()
     if row is None:
         return None
+    keys = row.keys()
     return MappingRow(
         id=int(row["id"]),
         name=str(row["name"]),
@@ -505,6 +594,8 @@ def load_mapping_row(conn: sqlite3.Connection, name: str) -> Optional[MappingRow
         emby_root=str(row["emby_root"]),
         last_run_id=int(row["last_run_id"]) if row["last_run_id"] is not None else None,
         last_ok_at=str(row["last_ok_at"]) if row["last_ok_at"] is not None else None,
+        tree_life_id=int(row["tree_life_id"] or 0) if "tree_life_id" in keys else 0,
+        life_flag=str(row["life_flag"] or "") if "life_flag" in keys else "",
     )
 
 
@@ -628,13 +719,21 @@ def load_mapping_files(conn: sqlite3.Connection, mapping_id: int) -> dict[str, F
     }
 
 
-def create_sync_run(conn: sqlite3.Connection, mapping_names: Sequence[str]) -> int:
+def create_sync_run(conn: sqlite3.Connection, mapping_names: Sequence[str], *, trigger: str = "sync") -> int:
     now = utc_now_iso()
     with transaction(conn):
-        cur = conn.execute(
-            "INSERT INTO sync_runs(started_at, mappings, status, stats_json, api_calls) VALUES (?, ?, 'running', '{}', 0)",
-            (now, json.dumps(list(mapping_names), ensure_ascii=False)),
-        )
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(sync_runs)").fetchall()}
+        if "trigger" in cols:
+            cur = conn.execute(
+                "INSERT INTO sync_runs(started_at, mappings, status, stats_json, api_calls, trigger) "
+                "VALUES (?, ?, 'running', '{}', 0, ?)",
+                (now, json.dumps(list(mapping_names), ensure_ascii=False), str(trigger or "sync")),
+            )
+        else:
+            cur = conn.execute(
+                "INSERT INTO sync_runs(started_at, mappings, status, stats_json, api_calls) VALUES (?, ?, 'running', '{}', 0)",
+                (now, json.dumps(list(mapping_names), ensure_ascii=False)),
+            )
         return int(cur.lastrowid)
 
 
@@ -903,6 +1002,501 @@ def get_status_summary(
     }
 
 
+# ---------------------------------------------------------------- Phase 3：生活事件 & Emby 去抖 DAO
+
+_LIFE_STATE_FIELDS = frozenset({
+    "uid", "poll_id", "poll_time", "applied_id", "anchor_mode", "anchored_at",
+    "needs_full", "paused", "status", "channel_eff", "app_risk_until", "fail_streak", "next_poll_at",
+    "last_poll_at", "last_event_time", "last_ok_at", "last_error", "stats_json",
+    "housekeep_at", "updated_at",
+})
+
+
+def _default_life_state() -> dict[str, Any]:
+    return {
+        "uid": "", "poll_id": 0, "poll_time": 0, "applied_id": 0,
+        "anchor_mode": "", "anchored_at": 0, "needs_full": 0, "paused": 0,
+        "status": "idle", "channel_eff": "", "app_risk_until": 0, "fail_streak": 0,
+        "next_poll_at": 0, "last_poll_at": 0, "last_event_time": 0,
+        "last_ok_at": 0, "last_error": "", "stats_json": "{}",
+        "housekeep_at": 0, "updated_at": 0,
+    }
+
+
+def life_get_state(conn: sqlite3.Connection) -> dict[str, Any]:
+    try:
+        row = conn.execute("SELECT * FROM life_state WHERE id = 1").fetchone()
+    except sqlite3.OperationalError:
+        return _default_life_state()
+    if row is None:
+        return _default_life_state()
+    d = _default_life_state()
+    for k in d:
+        if k in row.keys() and row[k] is not None:
+            d[k] = row[k]
+    return d
+
+
+def life_set_state(conn: sqlite3.Connection, **kv: Any) -> None:
+    clean = {k: v for k, v in kv.items() if k in _LIFE_STATE_FIELDS}
+    if not clean:
+        return
+    clean.setdefault("updated_at", int(time.time()))
+    sets = ", ".join(f"{k} = ?" for k in clean)
+    vals = list(clean.values())
+    with transaction(conn):
+        conn.execute("INSERT OR IGNORE INTO life_state(id) VALUES (1)")
+        conn.execute(f"UPDATE life_state SET {sets} WHERE id = 1", vals)
+
+
+def life_journal_insert(
+    conn: sqlite3.Connection,
+    events: Sequence[Any],
+    *,
+    poll_id: int,
+    poll_time: int,
+    channel_eff: str = "",
+    state_override: str = "new",
+    last_event_time: int = 0,
+) -> int:
+    """单事务写入本轮拉取的事件并推进 poll_id / poll_time；返回实际新插入条数。"""
+    now = int(time.time())
+    inserted = 0
+    with transaction(conn):
+        conn.execute("INSERT OR IGNORE INTO life_state(id) VALUES (1)")
+        if events:
+            rows = [
+                (
+                    int(e.id), int(e.type), str(e.file_id), str(e.parent_id),
+                    str(e.name), str(e.sha1), int(e.size), str(e.pickcode),
+                    int(e.update_time), state_override, "", "", now,
+                )
+                for e in events
+            ]
+            before = conn.total_changes
+            conn.executemany(
+                "INSERT OR IGNORE INTO life_events("
+                "id, type, file_id, parent_id, name, sha1, size, pickcode, update_time, "
+                "state, action, mapping_ids, polled_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+            inserted = conn.total_changes - before
+        cur_st = conn.execute("SELECT poll_id, poll_time, last_event_time FROM life_state WHERE id = 1").fetchone()
+        new_pid = max(int(cur_st["poll_id"] or 0), int(poll_id or 0))
+        new_pt = max(int(cur_st["poll_time"] or 0), int(poll_time or 0))
+        new_let = max(int(cur_st["last_event_time"] or 0), int(last_event_time or 0))
+        conn.execute(
+            "UPDATE life_state SET poll_id = ?, poll_time = ?, last_event_time = ?, "
+            "channel_eff = COALESCE(NULLIF(?, ''), channel_eff), last_poll_at = ?, updated_at = ? WHERE id = 1",
+            (new_pid, new_pt, new_let, channel_eff, now, now),
+        )
+    return inserted
+
+
+def life_load_new(conn: sqlite3.Connection, *, limit: int = 50000) -> list[dict[str, Any]]:
+    try:
+        rows = conn.execute(
+            "SELECT * FROM life_events WHERE state = 'new' ORDER BY id ASC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    except sqlite3.OperationalError:
+        return []
+
+
+def life_load_replay(conn: sqlite3.Connection, lo_exclusive: int, hi_inclusive: int) -> list[dict[str, Any]]:
+    if hi_inclusive <= lo_exclusive:
+        return []
+    try:
+        rows = conn.execute(
+            "SELECT * FROM life_events WHERE id > ? AND id <= ? AND state IN ('applied', 'new') ORDER BY id ASC",
+            (int(lo_exclusive), int(hi_inclusive)),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    except sqlite3.OperationalError:
+        return []
+
+
+def life_load_recent(
+    conn: sqlite3.Connection,
+    *,
+    limit: int = 50,
+    include_outside: bool = False,
+) -> list[dict[str, Any]]:
+    """供面板“最近事件”展示：默认仅返回命中受控 Emby 目录的有效事件，彻底剔除非监控目录噪音。"""
+    try:
+        if include_outside:
+            rows = conn.execute(
+                "SELECT id, type, file_id, parent_id, name, sha1, size, update_time, state, action, mapping_ids, applied_at "
+                "FROM life_events ORDER BY id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT id, type, file_id, parent_id, name, sha1, size, update_time, state, action, mapping_ids, applied_at "
+                "FROM life_events WHERE state = 'applied' ORDER BY id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        return [dict(r) for r in rows]
+    except sqlite3.OperationalError:
+        return []
+
+
+def life_commit_applied(
+    conn: sqlite3.Connection,
+    *,
+    event_marks: Sequence[tuple[int, str, str, str]],
+    applied_id: int,
+    mapping_cursors: Mapping[str, int],
+    mapping_flags: Optional[Mapping[str, str]] = None,
+    drop_pull_cids: Sequence[str] = (),
+    purge_outside_ids: Sequence[int] = (),
+) -> None:
+    """
+    L4 原子提交：更新事件状态 + 推进各受控 mapping 的 tree_life_id 与全局 applied_id + 清除已合并补拉；
+    对于完全不在监控目录内的 outside 事件直接删除不留脏记录，保持表极度清爽。
+    """
+    now = int(time.time())
+    with transaction(conn):
+        if event_marks:
+            conn.executemany(
+                "UPDATE life_events SET state = ?, action = ?, mapping_ids = ?, applied_at = ? WHERE id = ?",
+                [(st, act, mids, now, int(eid)) for eid, st, act, mids in event_marks],
+            )
+        if purge_outside_ids:
+            ids_l = [int(x) for x in purge_outside_ids]
+            for i in range(0, len(ids_l), 500):
+                part = ids_l[i : i + 500]
+                ph = ",".join("?" for _ in part)
+                conn.execute(f"DELETE FROM life_events WHERE id IN ({ph})", part)
+        for mname, cur_id in mapping_cursors.items():
+            conn.execute(
+                "UPDATE mappings SET tree_life_id = MAX(tree_life_id, ?), updated_at = ? WHERE name = ?",
+                (int(cur_id), utc_now_iso(), str(mname)),
+            )
+        if mapping_flags:
+            for mname, flag in mapping_flags.items():
+                conn.execute(
+                    "UPDATE mappings SET life_flag = ?, updated_at = ? WHERE name = ?",
+                    (str(flag or ""), utc_now_iso(), str(mname)),
+                )
+        if drop_pull_cids:
+            cids_l = [str(c) for c in drop_pull_cids]
+            ph = ",".join("?" for _ in cids_l)
+            conn.execute(f"DELETE FROM life_pending_pull WHERE cid IN ({ph})", cids_l)
+        conn.execute(
+            "UPDATE life_state SET applied_id = MAX(applied_id, ?), last_ok_at = ?, fail_streak = 0, "
+            "last_error = '', updated_at = ? WHERE id = 1",
+            (int(applied_id), now, now),
+        )
+
+
+def mapping_set_life_cursor(
+    conn: sqlite3.Connection,
+    mapping_name: str,
+    tree_life_id: int,
+    *,
+    life_flag: Optional[str] = None,
+) -> None:
+    with transaction(conn):
+        if life_flag is None:
+            conn.execute(
+                "UPDATE mappings SET tree_life_id = ?, updated_at = ? WHERE name = ?",
+                (int(tree_life_id), utc_now_iso(), str(mapping_name)),
+            )
+        else:
+            conn.execute(
+                "UPDATE mappings SET tree_life_id = ?, life_flag = ?, updated_at = ? WHERE name = ?",
+                (int(tree_life_id), str(life_flag), utc_now_iso(), str(mapping_name)),
+            )
+
+
+def mapping_set_life_flag(conn: sqlite3.Connection, mapping_name: str, life_flag: str) -> None:
+    """仅更新 mapping 的 life_flag 标记，绝不篡改 tree_life_id 游标。"""
+    with transaction(conn):
+        conn.execute(
+            "UPDATE mappings SET life_flag = ?, updated_at = ? WHERE name = ?",
+            (str(life_flag or ""), utc_now_iso(), str(mapping_name)),
+        )
+
+
+def life_cleanup(conn: sqlite3.Connection, *, keep_days: int = 14, max_rows: int = 200000) -> dict[str, int]:
+    """每日清理过期事件日志、过老 dead 补拉与过期目录探测缓存；永不删越过活跃 mapping 的重放下界。"""
+    now = int(time.time())
+    cutoff_ev = now - max(1, int(keep_days)) * 86400
+    cutoff_dead = now - 30 * 86400
+    cutoff_probe = now - 86400
+    ev_deleted = 0
+    truncated_gap = 0
+    with transaction(conn):
+        row = conn.execute("SELECT MIN(tree_life_id) FROM mappings WHERE tree_life_id > 0").fetchone()
+        min_cur = int(row[0] or 0) if row and row[0] is not None else 0
+        if min_cur > 0:
+            cur = conn.execute(
+                "DELETE FROM life_events WHERE state != 'new' AND id <= ? AND polled_at < ?",
+                (min_cur, cutoff_ev),
+            )
+            ev_deleted += cur.rowcount
+        else:
+            cur = conn.execute(
+                "DELETE FROM life_events WHERE state != 'new' AND polled_at < ?",
+                (cutoff_ev,),
+            )
+            ev_deleted += cur.rowcount
+
+        total_ev = int(conn.execute("SELECT COUNT(*) FROM life_events").fetchone()[0])
+        if total_ev > max_rows:
+            excess = total_ev - max_rows
+            cut_row = conn.execute(
+                "SELECT id FROM life_events WHERE state != 'new' ORDER BY id ASC LIMIT 1 OFFSET ?",
+                (excess - 1,),
+            ).fetchone()
+            if cut_row is not None:
+                cut_id = int(cut_row[0])
+                cur2 = conn.execute("DELETE FROM life_events WHERE state != 'new' AND id <= ?", (cut_id,))
+                ev_deleted += cur2.rowcount
+                if min_cur > 0 and cut_id >= min_cur:
+                    truncated_gap = 1
+                    conn.execute("UPDATE life_state SET needs_full = 1, updated_at = ? WHERE id = 1", (now,))
+
+        dead_del = conn.execute(
+            "DELETE FROM life_pending_pull WHERE state = 'dead' AND since < ?",
+            (cutoff_dead,),
+        ).rowcount
+        probe_del = conn.execute(
+            "DELETE FROM life_dir_probe WHERE checked_at < ?",
+            (cutoff_probe,),
+        ).rowcount
+        conn.execute("UPDATE life_state SET housekeep_at = ?, updated_at = ? WHERE id = 1", (now, now))
+    return {"events_deleted": ev_deleted, "dead_deleted": dead_del, "probes_deleted": probe_del, "gap": truncated_gap}
+
+
+# ---- life_pending_pull DAO
+
+def pull_enqueue(
+    conn: sqlite3.Connection,
+    cid: str,
+    *,
+    kind: str = "subtree",
+    reason: str = "",
+    event_id: int = 0,
+    delay_sec: int = 0,
+) -> None:
+    now = int(time.time())
+    k = "relist" if kind == "relist" else "subtree"
+    with transaction(conn):
+        cur = conn.execute("SELECT kind, state FROM life_pending_pull WHERE cid = ?", (str(cid),)).fetchone()
+        if cur is None:
+            conn.execute(
+                "INSERT INTO life_pending_pull(cid, kind, reason, event_id, since, state, attempts, next_try_at) "
+                "VALUES (?, ?, ?, ?, ?, 'queued', 0, ?)",
+                (str(cid), k, str(reason), int(event_id), now, now + max(0, int(delay_sec))),
+            )
+        else:
+            eff_k = "subtree" if (cur["kind"] == "subtree" or k == "subtree") else "relist"
+            conn.execute(
+                "UPDATE life_pending_pull SET kind = ?, reason = ?, event_id = MAX(event_id, ?), "
+                "state = 'queued', next_try_at = MIN(next_try_at, ?), payload = NULL WHERE cid = ?",
+                (eff_k, str(reason), int(event_id), now + max(0, int(delay_sec)), str(cid)),
+            )
+
+
+def pull_due(conn: sqlite3.Connection, *, now_ts: Optional[int] = None, limit: int = 50) -> list[dict[str, Any]]:
+    now = int(time.time()) if now_ts is None else int(now_ts)
+    try:
+        rows = conn.execute(
+            "SELECT cid, kind, reason, event_id, since, attempts FROM life_pending_pull "
+            "WHERE state = 'queued' AND next_try_at <= ? ORDER BY since ASC, cid ASC LIMIT ?",
+            (now, int(limit)),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    except sqlite3.OperationalError:
+        return []
+
+
+def pull_ready(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    try:
+        rows = conn.execute(
+            "SELECT cid, kind, reason, event_id, pulled_at, payload FROM life_pending_pull "
+            "WHERE state = 'ready' ORDER BY since ASC, cid ASC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+    except sqlite3.OperationalError:
+        return []
+
+
+def pull_store_payload(conn: sqlite3.Connection, cid: str, payload: bytes, *, pulled_at: int) -> None:
+    with transaction(conn):
+        conn.execute(
+            "UPDATE life_pending_pull SET state = 'ready', pulled_at = ?, payload = ?, last_error = '' WHERE cid = ?",
+            (int(pulled_at), sqlite3.Binary(payload), str(cid)),
+        )
+
+
+def pull_mark_fail(conn: sqlite3.Connection, cid: str, error: str, *, max_attempts: int = 8) -> str:
+    now = int(time.time())
+    with transaction(conn):
+        row = conn.execute("SELECT attempts FROM life_pending_pull WHERE cid = ?", (str(cid),)).fetchone()
+        att = (int(row["attempts"] or 0) if row is not None else 0) + 1
+        if att >= max_attempts:
+            new_state = "dead"
+            nxt = now + 86400
+        else:
+            new_state = "queued"
+            nxt = now + min(1800, 60 * (2 ** (att - 1)))
+        conn.execute(
+            "UPDATE life_pending_pull SET state = ?, attempts = ?, next_try_at = ?, last_error = ? WHERE cid = ?",
+            (new_state, att, nxt, str(error)[:400], str(cid)),
+        )
+        return new_state
+
+
+def pull_drop(conn: sqlite3.Connection, cids: Sequence[str]) -> int:
+    cids_l = [str(c) for c in cids if c]
+    if not cids_l:
+        return 0
+    with transaction(conn):
+        ph = ",".join("?" for _ in cids_l)
+        return conn.execute(f"DELETE FROM life_pending_pull WHERE cid IN ({ph})", cids_l).rowcount
+
+
+def pull_counts(conn: sqlite3.Connection) -> dict[str, int]:
+    out = {"queued": 0, "ready": 0, "dead": 0}
+    try:
+        for r in conn.execute("SELECT state, COUNT(*) AS cnt FROM life_pending_pull GROUP BY state").fetchall():
+            st = str(r["state"])
+            if st in out:
+                out[st] = int(r["cnt"])
+    except sqlite3.OperationalError:
+        pass
+    return out
+
+
+# ---- life_dir_probe 负/正缓存 DAO
+
+def dir_probe_get(conn: sqlite3.Connection, cid: str, *, ttl_seconds: int = 86400) -> Optional[dict[str, Any]]:
+    now = int(time.time())
+    try:
+        row = conn.execute("SELECT cid, verdict, mapping_id, checked_at FROM life_dir_probe WHERE cid = ?", (str(cid),)).fetchone()
+        if row is None:
+            return None
+        if now - int(row["checked_at"] or 0) > ttl_seconds:
+            return None
+        return dict(row)
+    except sqlite3.OperationalError:
+        return None
+
+
+def dir_probe_set(conn: sqlite3.Connection, cid: str, verdict: str, mapping_id: Optional[int] = None) -> None:
+    now = int(time.time())
+    with transaction(conn):
+        conn.execute(
+            "INSERT OR REPLACE INTO life_dir_probe(cid, verdict, mapping_id, checked_at) VALUES (?, ?, ?, ?)",
+            (str(cid), str(verdict), mapping_id, now),
+        )
+
+
+# ---- emby_pending 去抖队列 DAO
+
+def emby_enqueue(
+    conn: sqlite3.Connection,
+    items: Sequence[tuple[str, Optional[int], str, bool, str]],
+) -> int:
+    """
+    批量入队 Emby 局部刷新项：每项为 (emby_path, mapping_id, kind, is_file, local_path)。
+    同路径再次变更时保留最早 first_at、刷新 last_at，Deleted+Created 合并为 Modified。
+    """
+    if not items:
+        return 0
+    now = int(time.time())
+    with transaction(conn):
+        for ep, mid, kind, is_file, lpath in items:
+            ep_s = str(ep or "").strip()
+            if not ep_s:
+                continue
+            k = kind if kind in ("Created", "Deleted", "Modified") else "Modified"
+            cur = conn.execute("SELECT kind FROM emby_pending WHERE path = ?", (ep_s,)).fetchone()
+            if cur is None:
+                conn.execute(
+                    "INSERT INTO emby_pending(path, mapping_id, kind, is_file, local_path, first_at, last_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (ep_s, mid, k, 1 if is_file else 0, str(lpath or ""), now, now),
+                )
+            else:
+                prev_k = str(cur["kind"])
+                eff_k = "Modified" if ({prev_k, k} == {"Created", "Deleted"}) else k
+                conn.execute(
+                    "UPDATE emby_pending SET kind = ?, is_file = ?, local_path = ?, last_at = ? WHERE path = ?",
+                    (eff_k, 1 if is_file else 0, str(lpath or ""), now, ep_s),
+                )
+    return len(items)
+
+
+def emby_list_pending(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    try:
+        rows = conn.execute(
+            "SELECT path, mapping_id, kind, is_file, local_path, first_at, last_at "
+            "FROM emby_pending ORDER BY first_at ASC, path ASC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+    except sqlite3.OperationalError:
+        return []
+
+
+def emby_delete_paths(conn: sqlite3.Connection, paths: Sequence[str]) -> int:
+    ps = [str(p) for p in paths if p]
+    if not ps:
+        return 0
+    with transaction(conn):
+        deleted = 0
+        for i in range(0, len(ps), 300):
+            part = ps[i : i + 300]
+            ph = ",".join("?" for _ in part)
+            deleted += conn.execute(f"DELETE FROM emby_pending WHERE path IN ({ph})", part).rowcount
+        return deleted
+
+
+def emby_count_pending(conn: sqlite3.Connection) -> int:
+    try:
+        return int(conn.execute("SELECT COUNT(*) FROM emby_pending").fetchone()[0])
+    except sqlite3.OperationalError:
+        return 0
+
+
+def lookup_master_owners(
+    conn: sqlite3.Connection,
+    *,
+    fids: Sequence[str] = (),
+    cids: Sequence[str] = (),
+) -> tuple[dict[str, str], dict[str, str]]:
+    """通过索引表快速反查一批 fid/cid 所属的 mapping 名称（仅扫描主键索引，零全表扫描）。"""
+    id_to_name = {int(r["id"]): str(r["name"]) for r in conn.execute("SELECT id, name FROM mappings").fetchall()}
+    cid_owner: dict[str, str] = {}
+    for r in conn.execute("SELECT id, cloud_cid FROM mappings").fetchall():
+        cid_owner[str(r["cloud_cid"])] = id_to_name[int(r["id"])]
+
+    c_list = sorted({str(c) for c in cids if c and str(c) not in cid_owner})
+    for i in range(0, len(c_list), 400):
+        part = c_list[i : i + 400]
+        ph = ",".join("?" for _ in part)
+        for r in conn.execute(f"SELECT cid, mapping_id FROM master_dirs WHERE cid IN ({ph})", part).fetchall():
+            nm = id_to_name.get(int(r["mapping_id"]))
+            if nm:
+                cid_owner[str(r["cid"])] = nm
+
+    fid_owner: dict[str, str] = {}
+    f_list = sorted({str(f) for f in fids if f})
+    for i in range(0, len(f_list), 400):
+        part = f_list[i : i + 400]
+        ph = ",".join("?" for _ in part)
+        for r in conn.execute(f"SELECT fid, mapping_id FROM master_files WHERE fid IN ({ph})", part).fetchall():
+            nm = id_to_name.get(int(r["mapping_id"]))
+            if nm:
+                fid_owner[str(r["fid"])] = nm
+    return fid_owner, cid_owner
+
+
 __all__ = [
     "SCHEMA_VERSION",
     "MIGRATIONS",
@@ -925,4 +1519,28 @@ __all__ = [
     "touch_last_seen_files",
     "lookup_master_for_gateway",
     "get_status_summary",
+    "life_get_state",
+    "life_set_state",
+    "life_journal_insert",
+    "life_load_new",
+    "life_load_replay",
+    "life_load_recent",
+    "life_commit_applied",
+    "mapping_set_life_cursor",
+    "mapping_set_life_flag",
+    "life_cleanup",
+    "pull_enqueue",
+    "pull_due",
+    "pull_ready",
+    "pull_store_payload",
+    "pull_mark_fail",
+    "pull_drop",
+    "pull_counts",
+    "dir_probe_get",
+    "dir_probe_set",
+    "emby_enqueue",
+    "emby_list_pending",
+    "emby_delete_paths",
+    "emby_count_pending",
+    "lookup_master_owners",
 ]

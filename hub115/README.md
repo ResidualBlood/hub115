@@ -6,19 +6,21 @@
 
 ---
 
-## 一、两阶段路线与分层结构
+## 一、三阶段路线与分层结构
 
-- **Phase 1（已实现）**：基于 `api115` 的全量平铺拉树 + SQLite WAL 差量同步、无 `?` 去路径化 STRM 输出、目录级与文件级本地 `os.rename` 最小惊扰迁移、外挂字幕按需拉取与校验、保留 `mtime` 零重扫改写、可选 Emby 精准局部刷新。
-- **Phase 2（已实现）**：Emby 反代 302 播放中枢（`hub115 proxy`，默认 `:8116`）+ 大号冷库与播放彻底隔离 + 纯标准库 RFC 8439 ChaCha20-Poly1305 加密凭据保险箱（`hub115/vault/`）+ 纯 115 4.0 秒传（无分享兜底）+ 可选中转护盾号（`relay`）+ 小号池 4 级负载均衡（支持管理员指定固定小号 `assigned`）+ 邀请 Token 与用户自助绑定自有 115 门户（`/hub/`，用户密封加密，管理员零明文可见）。
+- **Phase 1（已实现）**：基于 `api115` 的全量平铺拉树 + 目录树压缩缓存 v2 + SQLite WAL 差量同步、无 `?` 去路径化 STRM 输出、目录级与文件级本地 `os.rename` 最小惊扰迁移（含伴随 `-mediainfo.json` 随行改名）、外挂字幕按需拉取与校验、保留 `mtime` 零重扫改写、可选 Emby 精准局部刷新。
+- **Phase 2（已实现）**：Emby 反代 302 播放中枢（`hub115 proxy`，默认 `:8097`）+ 大号冷库与播放彻底隔离 + 纯标准库 RFC 8439 ChaCha20-Poly1305 加密凭据保险箱（`hub115/vault/`）+ 纯 115 4.0 秒传（无分享兜底）+ 可选中转护盾号（`relay`）+ 小号池 4 级负载均衡（支持管理员指定固定小号 `assigned`）+ 邀请 Token 与用户自助绑定自有 115 门户（`/hub/`，用户密封加密，管理员零明文可见）。
+- **Phase 3（已实现）**：115 生活事件实时增量同步（`hub115 life` + 面板内置 `LifeRunner`）——支持 App / Web / 自动通道，**严格只监控已启用 Emby 映射目录**（外部目录事件 0 内存剔除 + 24h 负缓存），三把跨进程锁严格有序 `A -> W`、零影响 302 播放、持久化 Emby 去抖队列与大目录防全扫守卫，配合夜间定时全量对账兜底与事件洪峰自动全量。
 
 ```text
 hub115/
 ├── __init__.py           # 版本与顶层导出
 ├── __main__.py           # python3 -m hub115 入口
-├── cli.py                # 极简 CLI（sync / status / serve / proxy / web）
-├── core/                 # 【共享底座】Phase 1 与 Phase 2 共用
-│   ├── config.py         # JSON 配置模型（含 gateway / proxy / web）与重叠校验
-│   ├── db.py             # SQLite WAL、PRAGMA user_version v1->v2 无损迁移、建表与 DAO
+├── cli.py                # 极简 CLI（sync / status / life / serve / proxy / web）
+├── core/                 # 【共享底座】Phase 1 / 2 / 3 共用
+│   ├── config.py         # JSON 配置模型（含 life / gateway / proxy / web）与重叠校验
+│   ├── db.py             # SQLite WAL、PRAGMA user_version v1->v2->v3 无损迁移、建表与 DAO
+│   ├── locks.py          # 三把跨进程锁：账号锁 A、本地写锁 W、生活事件单实例锁 L（严格有序 A->W）
 │   ├── naming.py         # 无 `?` STRM URL 编解码（Phase 1 生成 & Phase 2 解析共用）+ Portable 路径清洗
 │   ├── fsutil.py         # 原子写、保留 mtime 替换、两步大小写 rename、空目录剪枝
 │   └── contracts.py      # WorkerPool / TransferStrategy / DirectLinkResolver Protocol 契约
@@ -26,13 +28,15 @@ hub115/
 │   ├── aead.py           # RFC 8439 AEAD 认证加密
 │   ├── kdf.py            # HKDF-SHA256 / scrypt / HMAC-SHA256 查找摘要
 │   └── store.py          # 服务端密封（pool/relay）+ 用户密封（own）+ 密码学粉碎
-├── sync/                 # 【Phase 1：STRM 同步子系统】
-│   ├── __init__.py       # run_sync() 编排入口
-│   ├── remote.py         # 账号锁 -> create_client -> P115TreeLoader -> pid 链重建
-│   ├── planner.py        # 纯函数差量 Diff 状态机（熔断、MOVE_DIR、FID/SHA1 迁移）
-│   ├── executor.py       # 按物理依赖落盘、受管三重校验、分批落库与空目录剪枝
+├── sync/                 # 【STRM 同步与 115 生活事件实时增量子系统】
+│   ├── __init__.py       # run_sync() / apply_trees_locked() / catch_up_single_tree()
+│   ├── remote.py         # 账号锁 -> create_client -> P115TreeLoader -> tree_cache v2 与子树补拉
+│   ├── planner.py        # 纯函数差量 Diff 状态机（支持 PlanScope 局部规划、熔断、MOVE_DIR、pending 冻结）
+│   ├── executor.py       # 按物理依赖落盘、受管三重校验、单文件改名伴随迁移 mediainfo、分批落库
+│   ├── lifeapply.py      # 纯函数 115 生活事件应用状态机（零 I/O，跨库内存移植、批内移回还原）
+│   ├── life.py           # LifeEngine 增量调度引擎（N1 拉取 / N2 补拉与未知父探测 / L1~L4 / S / E / H）
 │   ├── subtitles.py      # 外挂字幕按需经 api115.read_small_file 拉取与完整性校验
-│   └── emby.py           # 可选 Emby /Library/Media/Updated 精准局部目录刷新
+│   └── emby.py           # 持久化 EmbyQueue 去抖队列 + 大目录守卫 + /Library/Media/Updated 精准刷新
 ├── playback/             # 【Phase 2：播放调度、秒传与小号池】
 │   ├── links.py          # 30 分钟滑动 TTL 直链 LRU 缓存 + 30 分钟防穿透负缓存
 │   ├── accounts.py       # 115 扫码代理、账号生命周期、目录扫描入库、配额 LRU 清理
@@ -97,6 +101,14 @@ python3 -m hub115 sync --apply --force-delete
 # 5. 只读查看本地 SQLite 索引库统计（不联网、不加锁）
 python3 -m hub115 status
 python3 -m hub115 status --json
+
+# 6. 115 生活事件实时增量同步 CLI（无面板部署或排障使用；有 Web 面板时直接在「STRM 同步」页开关即可）
+python3 -m hub115 life status                # 查看游标、待补拉队列、Emby 队列与最近受控目录事件
+python3 -m hub115 life anchor --auto         # 零重拉平滑锚定游标（默认开启增量时也会自动执行）
+python3 -m hub115 life once --dry-run -v     # 单轮只读试跑
+python3 -m hub115 life once                  # 执行单轮生活事件增量落盘
+python3 -m hub115 life run                   # 前台常驻监听（适合无 Web 面板部署）
+python3 -m hub115 life pause / resume        # 暂停或恢复（同时清除熔断标记）
 ```
 
 配置文件查找顺序：`-c / --config` > 环境变量 `$HUB115_CONFIG` > `hub115/config.json`。
@@ -216,6 +228,11 @@ WantedBy=multi-user.target
 | `emby.enabled` | `false` | Phase 2 网关上线前建议保持 `false`；启用后仅精准刷新变更目录，永不扫全库 |
 | `emby.url` / `api_key` | — | Emby 服务地址（老版本可填 `http://host:8096/emby`）与 API Key |
 | `emby.batch_size` / `collapse_threshold` | `50` / `20` | 单批刷新目录上限与同父目录向上折叠阈值 |
+| `life.enabled` | `false` | 是否开启 115 生活事件实时增量同步（仅监控已启用 Emby 映射目录） |
+| `life.interval` | `60` | 轮询间隔（秒，自动钳制在 `30..3600`） |
+| `life.channel` | `"app"` | 接口通道：`app`（无 1 万条 offset 上限）/ `web`（轻风控，上限 1 万条）/ `auto`（优先 app，风控自动切 web） |
+| `life.auto_full` | `true` | 发生单轮事件洪峰（超 2 万条或截断）且空闲时自动提交一次全量对账任务 |
+| `life.emby_delay` / `life.emby_max_items` | `60` / `1000` | Emby 持久化去抖安静等待秒数与单目录 `.strm` 防全扫上限 |
 
 ---
 

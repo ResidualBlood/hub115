@@ -63,6 +63,8 @@ class ExecResult:
     dry_run: bool
     stats: Counter = field(default_factory=Counter)
     emby_updates: list[tuple[str, str]] = field(default_factory=list)
+    # 精确 Emby 队列项：(local_rel, kind, is_file) —— 新增/删除 STRM 走文件级，字幕/改写走目录级
+    emby_items: list[tuple[str, str, bool]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     tripped: list[str] = field(default_factory=list)
@@ -187,6 +189,20 @@ def _build_upsert_dict(
     }
 
 
+def _move_companion_mediainfo(src_strm: Path, dst_strm: Path, *, perms: Optional[FilePerms] = None) -> None:
+    """视频 .strm 改名或移动后，若存在伴生 <stem>-mediainfo.json 且目标无冲突，则同步改名迁移避免 Emby 重扫。"""
+    if src_strm.suffix.lower() != ".strm" or dst_strm.suffix.lower() != ".strm":
+        return
+    src_mi = src_strm.with_name(src_strm.stem + "-mediainfo.json")
+    dst_mi = dst_strm.with_name(dst_strm.stem + "-mediainfo.json")
+    if src_mi == dst_mi or not src_mi.is_file() or dst_mi.exists():
+        return
+    try:
+        safe_rename(src_mi, dst_mi, tag="mi", replace_existing=False, perms=perms)
+    except OSError:
+        pass
+
+
 def _execute_moves_safely(
     move_ops: list[Op],
     local_root: Path,
@@ -196,6 +212,7 @@ def _execute_moves_safely(
     errors: list[str],
     prune_dirs: list[Path],
     emby_raw: list[tuple[str, str]],
+    emby_items: Optional[list[tuple[str, str, bool]]] = None,
     perms: Optional[FilePerms] = None,
 ) -> dict[str, Op]:
     """
@@ -229,10 +246,19 @@ def _execute_moves_safely(
                 dst_p = _rel_to_path(local_root, op.dst_rel)
                 try:
                     safe_rename(src_p, dst_p, tag=op.fid, replace_existing=op.replace_existing, perms=perms)
+                    if op.file_type == "video":
+                        _move_companion_mediainfo(src_p, dst_p, perms=perms)
                     succeeded[op.fid] = op
                     prune_dirs.append(src_p.parent)
                     emby_raw.append((_parent_rel(op.src_rel), "Deleted"))
                     emby_raw.append((_parent_rel(op.dst_rel), "Created"))
+                    if emby_items is not None:
+                        if op.file_type == "video":
+                            emby_items.append((op.src_rel, "Deleted", True))
+                            emby_items.append((op.dst_rel, "Created", True))
+                        else:
+                            emby_items.append((_parent_rel(op.src_rel), "Modified", False))
+                            emby_items.append((_parent_rel(op.dst_rel), "Modified", False))
                     src_keys.discard(sk)
                 except OSError as exc:
                     # 失败绝不 discard(sk)，加入 failed_vacate_keys 阻断链式覆盖
@@ -285,10 +311,19 @@ def _execute_moves_safely(
             dst_p = _rel_to_path(local_root, op.dst_rel)
             try:
                 safe_rename(tmp_p, dst_p, tag=op.fid, replace_existing=op.replace_existing, perms=perms)
+                if op.file_type == "video":
+                    _move_companion_mediainfo(_rel_to_path(local_root, op.src_rel), dst_p, perms=perms)
                 succeeded[op.fid] = op
                 prune_dirs.append(_rel_to_path(local_root, op.src_rel).parent)
                 emby_raw.append((_parent_rel(op.src_rel), "Deleted"))
                 emby_raw.append((_parent_rel(op.dst_rel), "Created"))
+                if emby_items is not None:
+                    if op.file_type == "video":
+                        emby_items.append((op.src_rel, "Deleted", True))
+                        emby_items.append((op.dst_rel, "Created", True))
+                    else:
+                        emby_items.append((_parent_rel(op.src_rel), "Modified", False))
+                        emby_items.append((_parent_rel(op.dst_rel), "Modified", False))
             except OSError as exc:
                 failed_fids.add(op.fid)
                 failed_vacate_keys.add(sk)
@@ -394,6 +429,10 @@ def execute_plan(
                 deleted_fids_ok.append(op.fid)
             prune_candidates.append(p.parent)
             emby_raw_rel.append((_parent_rel(op.src_rel), "Modified"))
+            if op.file_type == "video":
+                res.emby_items.append((op.src_rel, "Deleted", True))
+            else:
+                res.emby_items.append((_parent_rel(op.src_rel), "Modified", False))
         except OSError as exc:
             failed_vacate_keys.add(local_key(op.src_rel))
             res.errors.append(f"DELETE 失败 {op.src_rel}: {exc}")
@@ -406,8 +445,11 @@ def execute_plan(
         try:
             safe_rename(src_p, dst_p, tag=op.cid or "dir", replace_existing=False, perms=perms)
             prune_candidates.append(src_p.parent)
-            emby_raw_rel.append((_parent_rel(op.src_rel), "Deleted"))
+            emby_raw_rel.append((op.src_rel, "Deleted"))
             emby_raw_rel.append((op.dst_rel, "Created"))
+            # 修正语义：旧目录自身 Deleted + 新目录自身 Created（不对仍存在的旧父目录发 Deleted）
+            res.emby_items.append((op.src_rel, "Deleted", True))
+            res.emby_items.append((op.dst_rel, "Created", False))
         except OSError as exc:
             res.errors.append(f"MOVE_DIR 失败 {op.src_rel} -> {op.dst_rel}: {exc}")
             failed_move_dir_dsts.append(op.dst_rel)
@@ -429,6 +471,10 @@ def execute_plan(
                 _delete_companion_mediainfo(p)
             prune_candidates.append(p.parent)
             emby_raw_rel.append((_parent_rel(op.src_rel), "Modified"))
+            if op.file_type == "video":
+                res.emby_items.append((op.src_rel, "Deleted", True))
+            else:
+                res.emby_items.append((_parent_rel(op.src_rel), "Modified", False))
         except OSError as exc:
             failed_vacate_keys.add(local_key(op.src_rel))
             res.errors.append(f"DELETE(旧文件清理) 失败 {op.src_rel}: {exc}")
@@ -452,6 +498,7 @@ def execute_plan(
         errors=res.errors,
         prune_dirs=prune_candidates,
         emby_raw=emby_raw_rel,
+        emby_items=res.emby_items,
         perms=perms,
     )
 
@@ -665,6 +712,10 @@ def execute_plan(
         if need_emby:
             utype = "Created" if op.kind == OpKind.CREATE else "Modified"
             emby_raw_rel.append((_parent_rel(op.dst_rel), utype))
+            if op.kind == OpKind.CREATE and op.file_type == "video":
+                res.emby_items.append((op.dst_rel, "Created", True))
+            else:
+                res.emby_items.append((_parent_rel(op.dst_rel), "Modified", False))
         if op.kind == OpKind.REWRITE and _is_pure_inplace_meta_match(op, mapping_id):
             # 纯原地覆写：走轻量 UPDATE，完全不重建 uq_files_local/uq_files_pc/idx_files_sha1/idx_files_parent
             pending_inplace_updates.append(
@@ -897,6 +948,7 @@ def execute_subtitles(
             if ok_sub and st is not None:
                 sub_ok_cnt += 1
                 emby_raw_rel.append((_parent_rel(op.dst_rel), "Created"))
+                res.emby_items.append((_parent_rel(op.dst_rel), "Modified", False))
                 sub_batch.append(
                     _build_upsert_dict(
                         rf,

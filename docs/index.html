@@ -748,8 +748,8 @@ footer nav a:hover { color: var(--p); }
         </article>
         <article class="b-card">
           <div class="b-ic"><svg class="ic" viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></div>
-          <h3 data-i="f3t">目录树缓存 · 极速写 STRM</h3>
-          <p data-i="f3p">拉取过的目录树自动压缩缓存，局部刷新实时同步入缓存；8 线程并行扫盘 + POSIX <code>dir_fd</code> 多进程写盘，SQLite 差量写入，0 变更秒过且外挂字幕独立解耦。</p>
+          <h3 data-i="f3t">115 生活事件实时增量 · 极速写 STRM</h3>
+          <p data-i="f3p">内置 115 生活事件增量引擎，仅监控已启用 Emby 目录（外部目录 0 内存剔除 + 24h 负缓存），增删改移分钟级同步 STRM 并配合夜间定时全量兜底；本地压缩缓存目录树 + 8 线程扫盘与 POSIX <code>dir_fd</code> 多进程写盘，零影响 302 播放。</p>
         </article>
         <article class="b-card">
           <div class="b-ic"><svg class="ic" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg></div>
@@ -1109,7 +1109,7 @@ python3 -m hub115 serve --allow-master-temp     <span class="cm"># :8098 本机 
       featH:"只做必要的事，但做到极致。", featP:"每一层都围绕「大号安全、零惊扰、低内存、傻瓜式运维」重新设计。",
       f1t:"100% 纯标准库 · 彻底告别 CD2", f1p:"内置纯标准库 api115 底层引擎，OpenAPI 优先 + 批量通道混合调度，账号级进程锁与全局 ≤ 3.0 次/秒硬限速，零第三方 pip 依赖，轻量稳定。",
       f2t:"大号冷库隔离 · 秒开起播与护盾中转", f2p:"大号 0 播放流量；播放端具备 115/Emby 双 Keep-Alive 连接池、PlaybackInfo 黄金窗口异步预热、副本优先小号池调度、无锁两段 4.0 秒传与 0 同步写库热路径，支持中转护盾号彻底隔离主账号。",
-      f3t:"目录树缓存 · 极速写 STRM", f3p:"拉取过的目录树自动压缩缓存，局部刷新实时同步入缓存；8 线程并行扫盘 + POSIX dir_fd 多进程写盘，SQLite 差量写入，0 变更秒过且外挂字幕独立解耦。",
+      f3t:"115 生活事件实时增量 · 极速写 STRM", f3p:"内置 115 生活事件增量引擎，仅监控已启用 Emby 目录（外部目录 0 内存剔除 + 24h 负缓存），增删改移分钟级同步 STRM 并配合夜间定时全量兜底；本地压缩缓存目录树 + 8 线程扫盘与 POSIX dir_fd 多进程写盘，零影响 302 播放。",
       f4t:"Emby 精准局部扫描 · 零重扫", f4p:"永不扫全库：仅针对变更目录提交 /Library/Media/Updated，内置空目录祖先回退、同父目录超阈值折叠合并与分批限速提交；旧 STRM 原地升级保留原 mtime，Emby 零全库重扫。",
       f5t:"用户密钥加密 · 零明文留存", f5p:"纯标准库 ChaCha20-Poly1305 AEAD 与 HKDF-SHA256，用户自助接入的 115 Cookie 由其个人密钥密封，管理员侧也无法查看明文。",
       f6tag:"INNOVATION · 独创 MediaInfo 秒扫黑科技", f6badge:"35s 超时 → 1.5s 精准秒扫",
@@ -1143,7 +1143,7 @@ python3 -m hub115 serve --allow-master-temp     <span class="cm"># :8098 本机 
       featH:"Everything essential. Nothing bloated.", featP:"Designed around master-account safety, zero Emby rescans, tiny footprint, and effortless operation.",
       f1t:"100% Stdlib · Ditch CD2", f1p:"Built-in pure-stdlib api115 engine with OpenAPI-first routing, strict <= 3.0 req/s rate limit, and cross-process account locking — zero pip packages.",
       f2t:"Master Cold Storage · Fast Start & Shield Relay", f2p:"Zero playback traffic touches your master account. Dual 115/Emby keep-alive pools, PlaybackInfo async prewarm, replica-first scheduling, lock-free two-stage 4.0 rapid transfer, and 0 sync DB writes on the hot path.",
-      f3t:"Tree Cache · Ultra-Fast STRM Engine", f3p:"Pulled directory trees are cached locally and updated in place on partial refreshes. 8-thread scan + POSIX dir_fd multi-process writes with diff-only SQLite updates (0 DB writes on 0-change runs).",
+      f3t:"115 Life-Event Live Sync · Ultra-Fast STRM", f3p:"Built-in pure-stdlib 115 life-event incremental sync monitors only enabled Emby directories (external dirs purged with 0 RAM & 24h negative cache), syncing uploads/renames/moves/deletes in ~1 min with nightly full-sync fallback and zero 302 impact.",
       f4t:"Precision Emby Partial Scan · Zero Rescans", f4p:"Never scans the full library: posts only changed folders to /Library/Media/Updated with empty-dir ancestor fallback, parent-folder threshold collapsing, and batched throttling; in-place STRM upgrades preserve mtime for zero Emby rescans.",
       f5t:"Zero-Knowledge ChaCha20-Poly1305 Vault", f5p:"Pure-stdlib AEAD + HKDF-SHA256 user-key sealing. Self-bound user cookies via /hub/ cannot be read in plaintext even by the server admin.",
       f6tag:"INNOVATION · Instant fMP4 MediaInfo Fast-Probe", f6badge:"35s Timeout → 1.5s Scan",

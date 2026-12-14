@@ -6,6 +6,7 @@ hub115 极简命令行入口：
   python3 -m hub115 [-c CONFIG] serve  [--host H] [--port P] [--allow-master-temp]
   python3 -m hub115 [-c CONFIG] proxy  [--host H] [--port P]
   python3 -m hub115 [-c CONFIG] web    [--host H] [--port P] [--reset-password]
+  python3 -m hub115 [-c CONFIG] life   {status|once|run|anchor|resume|pause}
 
 退出码约定（多状态并存按严重度：5 > 3 > 4 > 0）：
   0  成功（含 dry-run 存在待执行变更）
@@ -31,8 +32,10 @@ from typing import Any, Optional
 from . import __version__
 from .core.config import ConfigError, HubConfig, load_config
 from .core.db import connect, get_status_summary
+from .core.locks import AccountLockBusyError, LifeSingletonBusyError, WriteLockBusyError
 from .gateway import serve_gateway
-from .sync import AccountLockBusyError, MappingReport, SyncRunReport, run_sync
+from .sync import MappingReport, SyncRunReport, run_sync
+from .sync.life import LifeEngine, get_life_status_snapshot
 from .sync.planner import OpKind
 
 
@@ -362,6 +365,108 @@ def _cmd_web(args: argparse.Namespace) -> int:
     return serve_web(cfg, host=args.host or None, port=args.port or None, logger=log)
 
 
+def _parse_since_ts(raw: str) -> int:
+    s = str(raw or "").strip()
+    if not s:
+        return 0
+    if s.isdigit():
+        return int(s)
+    from datetime import datetime
+
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return int(datetime.strptime(s, fmt).timestamp())
+        except ValueError:
+            continue
+    raise ConfigError(f"无法解析 --since 时间格式: {s!r}（支持 Unix 秒或 YYYY-MM-DD HH:MM）")
+
+
+def _cmd_life(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    action = str(getattr(args, "life_action", "") or "status").strip().lower()
+    if action == "status":
+        snap = get_life_status_snapshot(cfg, recent_limit=int(getattr(args, "limit", 20) or 20))
+        if getattr(args, "json", False):
+            print(json.dumps(snap, ensure_ascii=False, indent=2))
+            return 0
+        st = snap["state"]
+        pulls = snap["pulls"]
+        print(
+            f"[hub115 life] enabled={snap['enabled']} status={st.get('status')} paused={st.get('paused')} "
+            f"channel={st.get('channel_eff') or cfg.life.channel} needs_full={st.get('needs_full')}"
+        )
+        print(
+            f"  游标: poll_id=#{st.get('poll_id', 0)} applied_id=#{st.get('applied_id', 0)} | "
+            f"待补拉: queued={pulls['queued']} ready={pulls['ready']} dead={pulls['dead']} | "
+            f"Emby 队列: {snap['emby_pending']} | 今日命中: {snap['today_applied']}"
+        )
+        print(f"  监控范围（仅已启用 Emby 目录）: {', '.join(snap['monitored_mappings']) or '(无)'}")
+        if snap["mapping_flags"]:
+            print(f"  目录告警标记: {snap['mapping_flags']}")
+        if st.get("last_error"):
+            print(f"  最近错误: {st['last_error']}")
+        if snap["recent_events"]:
+            print(f"  最近 {len(snap['recent_events'])} 条受控目录事件:")
+            for ev in snap["recent_events"]:
+                print(
+                    f"    #{ev['id']} type={ev['type']} act={ev['action']} "
+                    f"map={ev['mapping_ids'] or '-'} name={ev['name']}"
+                )
+        return 0
+
+    verbose = bool(getattr(args, "verbose", False))
+    log = _setup_logger(cfg, enable_file=(action != "once" or not getattr(args, "dry_run", False)), verbose=verbose, file_name="life.log")
+    eng = LifeEngine(cfg, logger=log.info)
+
+    if action == "anchor":
+        mode = "auto"
+        since_ts = 0
+        if getattr(args, "now", False):
+            mode = "now"
+        elif getattr(args, "since", ""):
+            mode = "since"
+            since_ts = _parse_since_ts(args.since)
+        res = eng.anchor(mode=mode, since_ts=since_ts)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    if action == "resume":
+        st = eng.resume()
+        print(f"[hub115 life] 已恢复监听 (status={st.get('status')}, paused={st.get('paused')})")
+        return 0
+
+    if action == "pause":
+        st = eng.pause()
+        print(f"[hub115 life] 已暂停监听 (status={st.get('status')}, paused={st.get('paused')})")
+        return 0
+
+    if action == "run":
+        return eng.run_forever()
+
+    # action == "once"
+    rep = eng.tick(force=bool(getattr(args, "force", False)), dry_run=bool(getattr(args, "dry_run", False)))
+    print(
+        f"[hub115 life once] status={rep.status} ch={rep.channel or cfg.life.channel} "
+        f"polled={rep.polled_new}/{rep.polled_raw} applied={rep.applied_events} "
+        f"outside_purged={rep.outside_purged} pulls={rep.pulls_fetched}/{rep.pulls_merged} "
+        f"strm(+{rep.strm_create}/~{rep.strm_rewrite}/->{rep.strm_move}/-{rep.strm_delete}) "
+        f"emby={rep.emby_sent} api={rep.api_calls} ({rep.duration_sec:.2f}s)"
+    )
+    if rep.error:
+        print(f"  detail: {rep.error}", file=sys.stderr)
+    jpath = getattr(args, "json_report", "")
+    if jpath:
+        p = Path(jpath)
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_name(p.name + ".tmp")
+            tmp.write_text(json.dumps(rep.to_dict(), ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, p)
+        except OSError as exc:
+            print(f"[hub115 life] 写入 JSON 报告失败: {exc}", file=sys.stderr)
+    return int(rep.exit_code)
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="python3 -m hub115",
@@ -416,10 +521,45 @@ def build_parser() -> argparse.ArgumentParser:
     p_web.add_argument("-v", "--verbose", action="store_true", help="打印详细请求日志")
     p_web.set_defaults(func=_cmd_web)
 
+    p_life = sub.add_parser("life", help="115 生活事件实时增量同步（仅监控已启用 Emby 目录，配合全量兜底）")
+    life_sub = p_life.add_subparsers(dest="life_action")
+
+    p_ls = life_sub.add_parser("status", help="只读查看生活事件游标、待补拉队列与最近命中事件")
+    p_ls.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+    p_ls.add_argument("--limit", type=int, default=20, help="显示最近受控目录事件条数（默认 20）")
+    p_ls.set_defaults(func=_cmd_life)
+
+    p_lo = life_sub.add_parser("once", help="执行单轮生活事件增量同步并退出")
+    p_lo.add_argument("--dry-run", action="store_true", help="只读试跑，不写库不写盘")
+    p_lo.add_argument("--force", action="store_true", help="忽略退避倒计时立即拉取")
+    p_lo.add_argument("--json-report", default="", help="将本轮 JSON 报告写入指定文件")
+    p_lo.add_argument("-v", "--verbose", action="store_true", help="打印详细日志")
+    p_lo.set_defaults(func=_cmd_life)
+
+    p_lr = life_sub.add_parser("run", help="前台常驻生活事件增量守护（适用于无 Web 面板部署）")
+    p_lr.add_argument("-v", "--verbose", action="store_true", help="打印详细日志")
+    p_lr.set_defaults(func=_cmd_life)
+
+    p_la = life_sub.add_parser("anchor", help="锚定生活事件游标（默认 auto，零重拉平滑接入现有库）")
+    la_grp = p_la.add_mutually_exclusive_group()
+    la_grp.add_argument("--auto", action="store_true", help="自动检测 tree_cache 缺口决定回补或锚定当前")
+    la_grp.add_argument("--now", action="store_true", help="直接锚定至当前最新事件并由夜间全量兜底")
+    la_grp.add_argument("--since", default="", help="从指定时间起回放（Unix 秒或 'YYYY-MM-DD HH:MM'）")
+    p_la.add_argument("-v", "--verbose", action="store_true", help="打印详细日志")
+    p_la.set_defaults(func=_cmd_life)
+
+    p_lres = life_sub.add_parser("resume", help="清除暂停或熔断状态，恢复实时增量监听")
+    p_lres.set_defaults(func=_cmd_life)
+
+    p_lp = life_sub.add_parser("pause", help="手动暂停生活事件监听")
+    p_lp.set_defaults(func=_cmd_life)
+
+    p_life.set_defaults(func=_cmd_life, life_action="status", json=False, limit=20)
+
     return ap
 
 
-_SUBCOMMANDS = frozenset({"sync", "status", "serve", "proxy", "web"})
+_SUBCOMMANDS = frozenset({"sync", "status", "serve", "proxy", "web", "life"})
 
 
 def _configure_stdio_safe() -> None:
@@ -479,8 +619,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     except ConfigError as exc:
         print(f"[hub115 配置错误] {exc}", file=sys.stderr)
         return 2
-    except AccountLockBusyError as exc:
-        print(f"[hub115 账号锁忙碌] {exc}", file=sys.stderr)
+    except (AccountLockBusyError, WriteLockBusyError, LifeSingletonBusyError) as exc:
+        print(f"[hub115 进程锁忙碌] {exc}", file=sys.stderr)
         return 75
     except Exception as exc:
         print(f"[hub115 异常] {type(exc).__name__}: {exc}", file=sys.stderr)

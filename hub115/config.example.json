@@ -146,5 +146,20 @@
         "enabled": false
       }
     ]
+  },
+  "life": {
+    "enabled": false,
+    "interval": 60,
+    "channel": "app",
+    "app": "android",
+    "cooldown": 5,
+    "max_pages": 20,
+    "budget_per_tick": 300,
+    "flood_events": 20000,
+    "backfill_max_hours": 72,
+    "keep_days": 14,
+    "auto_full": true,
+    "emby_delay": 60,
+    "emby_max_items": 1000
   }
 }

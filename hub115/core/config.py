@@ -219,6 +219,25 @@ class EmbyCfg:
 
 
 @dataclass(frozen=True, slots=True)
+class LifeCfg:
+    """115 生活事件实时增量同步配置（仅监控已启用的 Emby 映射目录，其余目录全部剔除）。"""
+
+    enabled: bool = False
+    interval: int = 60                  # 轮询间隔（秒，[30, 3600]）
+    channel: str = "app"                # app | web | auto
+    app: str = "android"                # app 通道设备标识
+    cooldown: float = 5.0               # 翻页冷却秒数（app >= 5.0 / web >= 2.0）
+    max_pages: int = 20                 # 单轮最多翻页数（超限判为事件洪峰）
+    budget_per_tick: int = 300          # 单轮 115 API 调用上限
+    flood_events: int = 20000           # 单轮事件洪峰阈值（降级自动全量）
+    backfill_max_hours: int = 72        # 首次开启时允许回放缺口的最大缓存年龄（小时）
+    keep_days: int = 14                 # 已应用事件日志保留天数
+    auto_full: bool = True              # 发生洪峰或断档时由 web 空闲自动补跑全量
+    emby_delay: int = 60                # Emby 局部刷新去抖安静时间（秒）
+    emby_max_items: int = 1000          # 单目录最大 .strm 守卫阈值（防大目录触发 Emby 慢扫）
+
+
+@dataclass(frozen=True, slots=True)
 class HubConfig:
     config_path: Path
     base_url: str
@@ -233,6 +252,7 @@ class HubConfig:
     gateway: GatewayCfg = GatewayCfg()
     proxy: ProxyCfg = ProxyCfg()
     web: WebCfg = WebCfg()
+    life: LifeCfg = LifeCfg()
     warnings: tuple[str, ...] = ()
 
 
@@ -681,6 +701,31 @@ def load_config(config_path: str | Path = "") -> HubConfig:
         schedules=tuple(schedules),
     )
 
+    # ---- life (115 生活事件实时增量同步)
+    life_raw = raw.get("life") or {}
+    if not isinstance(life_raw, dict):
+        raise ConfigError("life 字段必须为对象")
+    life_ch = str(life_raw.get("channel") or "app").strip().lower()
+    if life_ch not in ("app", "web", "auto"):
+        raise ConfigError(f"life.channel 非法（仅支持 app / web / auto）: {life_ch!r}")
+    life_cd_raw = _as_float(life_raw.get("cooldown"), 5.0, "life.cooldown")
+    life_cd = max(2.0 if life_ch == "web" else 5.0, life_cd_raw)
+    life = LifeCfg(
+        enabled=bool(life_raw.get("enabled", False)),
+        interval=max(30, min(3600, _as_int(life_raw.get("interval"), 60, "life.interval"))),
+        channel=life_ch,
+        app=str(life_raw.get("app") or "android").strip().lower() or "android",
+        cooldown=life_cd,
+        max_pages=max(1, min(100, _as_int(life_raw.get("max_pages"), 20, "life.max_pages"))),
+        budget_per_tick=max(20, _as_int(life_raw.get("budget_per_tick"), 300, "life.budget_per_tick")),
+        flood_events=max(500, _as_int(life_raw.get("flood_events"), 20000, "life.flood_events")),
+        backfill_max_hours=max(1, _as_int(life_raw.get("backfill_max_hours"), 72, "life.backfill_max_hours")),
+        keep_days=max(1, _as_int(life_raw.get("keep_days"), 14, "life.keep_days")),
+        auto_full=bool(life_raw.get("auto_full", True)),
+        emby_delay=max(5, min(600, _as_int(life_raw.get("emby_delay"), 60, "life.emby_delay"))),
+        emby_max_items=max(50, _as_int(life_raw.get("emby_max_items"), 1000, "life.emby_max_items")),
+    )
+
     return HubConfig(
         config_path=path,
         base_url=base_url,
@@ -695,6 +740,7 @@ def load_config(config_path: str | Path = "") -> HubConfig:
         gateway=gateway,
         proxy=proxy,
         web=web,
+        life=life,
         warnings=tuple(warnings),
     )
 
@@ -717,6 +763,7 @@ __all__ = [
     "ScheduleCfg",
     "WebCfg",
     "EmbyCfg",
+    "LifeCfg",
     "HubConfig",
     "resolve_config_path",
     "load_config",

@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>hub115</title>
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-    <link rel="stylesheet" href="/static/app.css?v=20261212p14">
+    <link rel="stylesheet" href="/static/app.css?v=20261214p17">
     <script>
         (function () {
             var t = localStorage.getItem("hub115_theme") || "dark";
@@ -160,6 +160,34 @@
                 <label class="pill warn" title="即使全局未开，本次也把旧路径 STRM 原地升级为 SHA-1"><input type="checkbox" data-opt="adopt"><span>本次强制接管旧 STRM</span></label>
                 <label class="pill danger"><input type="checkbox" data-opt="force"><span>本次突破删除熔断</span></label>
             </div>
+        </div>
+
+        <div class="card life-card" id="lifeCard" style="margin-bottom:14px">
+            <div class="life-bar">
+                <label class="switch" title="开启或关闭 115 生活事件实时增量同步"><input type="checkbox" id="lifeEnableChk"><span></span></label>
+                <div class="life-ttl">
+                    <b>115 实时增量</b>
+                    <span class="life-dot off" id="lifeStatusDot"></span>
+                    <span class="badge b-gray" id="lifeStatusBadge">未开启</span>
+                </div>
+                <select class="input life-sel" id="lifeIntervalSel" title="生活事件轮询间隔">
+                    <option value="30">每 30 秒</option>
+                    <option value="60" selected>每 1 分钟</option>
+                    <option value="120">每 2 分钟</option>
+                    <option value="300">每 5 分钟</option>
+                </select>
+                <div class="seg" id="lifeChannelSeg" title="115 生活事件接口通道">
+                    <button class="on" data-v="app">App</button>
+                    <button data-v="web">Web</button>
+                    <button data-v="auto">自动</button>
+                </div>
+                <div class="life-acts">
+                    <button class="btn btn-ghost btn-xs" id="lifeRunBtn" type="button" title="立即检查一次 115 生活事件"><i data-ic="refresh"></i>立即拉取</button>
+                    <button class="btn btn-ghost btn-xs" id="lifeEventsBtn" type="button" title="查看已启用 Emby 目录的最近变动记录"><i data-ic="history"></i>最近事件</button>
+                </div>
+            </div>
+            <div class="life-meta" id="lifeMetaLine">正在读取实时增量状态…</div>
+            <div class="life-warn" id="lifeWarnBar" style="display:none"></div>
         </div>
 
         <div id="syncMapsPane">
@@ -815,6 +843,25 @@
     </div>
 </div>
 
+<!-- ================= 115 生活事件最近记录弹窗 ================= -->
+<div class="modal" id="lifeEventsModal">
+    <div class="modal-box" style="max-width:740px">
+        <div class="modal-h">
+            <h3>115 实时增量 · 最近命中事件</h3>
+            <button class="icon-btn x" data-close><i data-ic="x"></i></button>
+        </div>
+        <div class="modal-b" style="padding-top:12px">
+            <div class="hint" id="lifeEvScopeHint" style="margin-bottom:10px">仅展示已启用 Emby 媒体目录的 115 变动记录（其余目录事件已自动过滤）</div>
+            <div class="table-wrap" id="lifeEvTable" style="max-height:56vh;overflow:auto"></div>
+        </div>
+        <div class="modal-f">
+            <button class="btn btn-ghost btn-sm" id="lifeAnchorBtn" type="button" style="margin-right:auto" title="重新从当前最新事件锚定游标">重新锚定游标</button>
+            <button class="btn btn-ghost btn-sm" id="lifeEvRefreshBtn" type="button"><i data-ic="refresh"></i>刷新</button>
+            <button class="btn btn-primary btn-sm" data-close>关闭</button>
+        </div>
+    </div>
+</div>
+
 <!-- ================= 通用确认弹窗 ================= -->
 <div class="modal" id="confirmModal">
     <div class="modal-box" style="max-width:440px">
@@ -825,6 +872,6 @@
 </div>
 
 <div class="toasts" id="toasts"></div>
-<script src="/static/app.js?v=20261212p15"></script>
+<script src="/static/app.js?v=20261214p16"></script>
 </body>
 </html>

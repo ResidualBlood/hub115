@@ -30,6 +30,7 @@ from .auth import (
     parse_cookie_meta,
     read_open_token_file,
 )
+from .life import IGNORE_BEHAVIOR_TYPES
 from .login import main as login_main
 from .ratelimit import HARD_MAX_RATE, P115AccountLock
 from .tree import P115TreeLoader
@@ -257,6 +258,54 @@ def _cmd_undo(args) -> int:
             gate.close()
 
 
+def _cmd_life(args) -> int:
+    uid_hint = _peek_cookie_uid(args.cookie)
+    with P115AccountLock(uid_hint, enabled=not args.no_lock):
+        api, gate = create_client(
+            cookie_path=args.cookie,
+            auth_cookie_path=args.auth_cookie,
+            open_token_path=args.open_token,
+            open_app_id=args.open_app_id,
+            cookie_only=True,
+            rate=args.rate,
+            call_log_path=args.call_log,
+            logger=print,
+        )
+        try:
+            res = api.iter_life_events(
+                from_id=int(args.from_id or 0),
+                channel=args.channel,
+                app=args.app,
+                max_pages=1,
+                first_limit=max(1, min(1000, int(args.limit or 20))),
+                ignore_types=None if args.all else IGNORE_BEHAVIOR_TYPES,
+            )
+            if args.json:
+                out = [
+                    {
+                        "id": e.id,
+                        "type": e.type,
+                        "type_name": e.type_name,
+                        "file_id": e.file_id,
+                        "parent_id": e.parent_id,
+                        "name": e.name,
+                        "sha1": e.sha1,
+                        "size": e.size,
+                        "pickcode": e.pickcode,
+                        "update_time": e.update_time,
+                    }
+                    for e in res.events[-int(args.limit or 20) :]
+                ]
+                print(json.dumps({"channel": res.channel, "max_id": res.max_id, "events": out}, ensure_ascii=False, indent=2))
+            else:
+                print(f"[life] channel={res.channel} raw={res.raw_count} shown={len(res.events)} max_id={res.max_id}")
+                for e in res.events[-int(args.limit or 20) :]:
+                    print(f"  #{e.id} [{e.type:2d}:{e.type_name:<17}] fid={e.file_id} pid={e.parent_id} sha1={e.sha1[:8] or '-':8} {e.name}")
+            return 0
+        finally:
+            gate.close()
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "login":
@@ -298,6 +347,16 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_undo.add_argument("ops_log", help="操作日志 JSONL 路径")
     _add_conn_args(p_undo)
     p_undo.set_defaults(func=_cmd_undo)
+
+    p_life = sub.add_parser("life", help="只读查看最近 115 生活操作事件（排障用）")
+    p_life.add_argument("--limit", type=int, default=20, help="查看条数（默认 20）")
+    p_life.add_argument("--from-id", type=int, default=0, help="仅看大于该事件 ID 的记录")
+    p_life.add_argument("--channel", default="app", choices=["app", "web", "auto"], help="拉取通道（默认 app）")
+    p_life.add_argument("--app", default="android", help="app 通道设备标识（默认 android）")
+    p_life.add_argument("--all", action="store_true", help="包含浏览/星标等忽略事件")
+    p_life.add_argument("--json", action="store_true", help="JSON 格式输出")
+    _add_conn_args(p_life)
+    p_life.set_defaults(func=_cmd_life)
 
     args = ap.parse_args(raw_argv)
     try:

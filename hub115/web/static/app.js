@@ -208,6 +208,7 @@
         logTimer: null,
         settings: null,
         schedDraft: [],
+        life: null,
     };
 
     const readOnceOpts = () => {
@@ -269,11 +270,23 @@
             </div>`).join("");
 
         const sm = d.summary || {};
+        const lf = d.life || {};
+        let lfTxt = "未开启", lfCol = "var(--muted)";
+        if (lf.enabled) {
+            if (lf.status === "tripped" || lf.has_flags) { lfTxt = "需处理"; lfCol = "var(--danger)"; }
+            else if (lf.paused) { lfTxt = "已暂停"; lfCol = "var(--warn)"; }
+            else if (lf.needs_full) { lfTxt = "待全量对账"; lfCol = "var(--warn)"; }
+            else if (lf.running) { lfTxt = "拉取中"; lfCol = "var(--primary-2)"; }
+            else { lfTxt = `监控 ${lf.monitored_count || 0} 目录`; lfCol = "var(--success)"; }
+        }
         $("#dashStrip").innerHTML = `
             <span>索引视频 <b>${fmtNum(sm.videos)}</b></span>
             <span>映射 <b>${sm.mappings || 0}</b></span>
             <span>小号在线 <b>${sm.acc_active || 0}/${sm.acc_total || 0}</b></span>
-            <span>Emby 用户 <b>${sm.users || 0}</b></span>`;
+            <span>Emby 用户 <b>${sm.users || 0}</b></span>
+            <span class="dash-life-link" id="dashLifeBadge" title="点击前往管理 115 实时增量">实时增量 <b style="color:${lfCol}">${esc(lfTxt)}</b></span>`;
+        const dl = $("#dashLifeBadge");
+        if (dl) dl.onclick = () => go("sync");
 
         const sy = d.sys || {};
         const cpu = Math.max(0, Math.min(100, Number(sy.cpu_pct || 0)));
@@ -405,19 +418,163 @@
     const groupLabel = (g) => GROUP_LABEL[g] || g;
     const libImgUrl = (lb) => `/api/emby/libraries/image/${encodeURIComponent(lb.image_id || lb.id)}?name=${encodeURIComponent(lb.name || "")}&ctype=${encodeURIComponent(lb.collection_type || "")}`;
 
+    function fmtAgo(ts) {
+        ts = Number(ts || 0);
+        if (!ts) return "暂无";
+        const diff = Math.max(0, Math.floor(Date.now() / 1000) - ts);
+        if (diff < 60) return diff + " 秒前";
+        if (diff < 3600) return Math.floor(diff / 60) + " 分钟前";
+        if (diff < 86400) return Math.floor(diff / 3600) + " 小时前";
+        return Math.floor(diff / 86400) + " 天前";
+    }
+
+    async function loadLifeStatus(limit) {
+        const d = await api("/api/life/status?limit=" + (limit || 50));
+        S.life = d;
+        renderLifeCard();
+        if ($("#lifeEventsModal").classList.contains("show")) renderLifeEventsTable();
+        return d;
+    }
+
+    function renderLifeCard() {
+        const d = S.life;
+        if (!d) return;
+        const cfg = d.config || {};
+        const st = d.state || {};
+        const pulls = d.pulls || {};
+        const rv = d.runner || {};
+        const flags = d.mapping_flags || {};
+        const mon = d.monitored_mappings || [];
+
+        const enChk = $("#lifeEnableChk");
+        if (enChk) enChk.checked = !!cfg.enabled;
+        const intSel = $("#lifeIntervalSel");
+        if (intSel) {
+            const v = String(cfg.interval || 60);
+            if (!Array.from(intSel.options).some((o) => o.value === v)) {
+                const opt = document.createElement("option");
+                opt.value = v; opt.textContent = `每 ${v} 秒`;
+                intSel.appendChild(opt);
+            }
+            intSel.value = v;
+        }
+        $$("#lifeChannelSeg button").forEach((b) => b.classList.toggle("on", b.dataset.v === (cfg.channel || "app")));
+
+        let dotCls = "off", bCls = "b-gray", bTxt = "未开启";
+        if (cfg.enabled) {
+            if (rv.running) { dotCls = "run"; bCls = "b-blue"; bTxt = "拉取中"; }
+            else if (st.status === "tripped") { dotCls = "err"; bCls = "b-red"; bTxt = "已熔断"; }
+            else if (Number(st.paused || 0) === 1) { dotCls = "warn"; bCls = "b-amber"; bTxt = "已暂停"; }
+            else if (st.status === "flood") { dotCls = "warn"; bCls = "b-amber"; bTxt = "洪峰待对账"; }
+            else if (st.status === "backoff" || st.status === "error") { dotCls = "warn"; bCls = "b-amber"; bTxt = st.status === "error" ? "异常" : "退避中"; }
+            else if (st.status === "yield") { dotCls = "warn"; bCls = "b-cyan"; bTxt = "让行中"; }
+            else { dotCls = "ok"; bCls = "b-green"; bTxt = "监听中"; }
+        }
+        const dot = $("#lifeStatusDot"), badge = $("#lifeStatusBadge");
+        if (dot) dot.className = "life-dot " + dotCls;
+        if (badge) { badge.className = "badge " + bCls; badge.textContent = bTxt; }
+
+        const pullCnt = Number(pulls.queued || 0) + Number(pulls.ready || 0);
+        const deadCnt = Number(pulls.dead || 0);
+        const curId = Number(st.applied_id || st.poll_id || 0);
+        const parts = [
+            `<span>仅监控已启用 Emby 目录 <b>${mon.length}</b> 个</span>`,
+            `<span>游标 <b>${curId ? "#" + curId : "待锚定"}</b></span>`,
+            `<span>最新事件 <b>${fmtAgo(st.last_event_time)}</b></span>`,
+            `<span>今日同步 <b>${fmtNum(d.today_applied || 0)}</b></span>`,
+            `<span>待补拉 <b>${pullCnt}</b>${deadCnt ? ` (<span style="color:var(--danger)">失败 ${deadCnt}</span>)` : ""}</span>`,
+            `<span>Emby 队列 <b>${Number(d.emby_pending || 0)}</b></span>`,
+        ];
+        $("#lifeMetaLine").innerHTML = parts.join('<span class="sep">·</span>');
+
+        const warnBar = $("#lifeWarnBar");
+        const heldNames = Object.keys(flags).filter((k) => flags[k] === "held");
+        const rootNames = Object.keys(flags).filter((k) => flags[k] !== "held");
+        const msgs = [];
+        const acts = [];
+        let isDanger = false;
+
+        if (st.status === "tripped") {
+            isDanger = true;
+            msgs.push(`熔断暂停：${esc(st.last_error || "检测到异常根目录变动，已中止删除保护本地 STRM")}`);
+            acts.push(`<button class="btn btn-warn btn-xs" id="lifeResumeAct" type="button">恢复监听</button>`);
+        }
+        if (rootNames.length) {
+            isDanger = true;
+            msgs.push(`根目录标记：${rootNames.map((n) => `${esc(n)}(${esc(flags[n])})`).join("、")}`);
+        }
+        if (heldNames.length) {
+            msgs.push(`删除熔断暂缓：<b>${heldNames.map(esc).join("、")}</b>（云端批量删除超过安全阈值，本地 STRM 暂保留）`);
+            acts.push(`<button class="btn btn-soft-danger btn-xs" id="lifeReleaseHeldAct" type="button">确认放行删除</button>`);
+        }
+        if (Number(st.needs_full || 0) === 1 && cfg.enabled) {
+            msgs.push(st.status === "flood"
+                ? "检测到单轮事件洪峰，需执行一次全量拉取补齐本地缓存。"
+                : "本地缓存与云端可能存在历史缺口，将由下次定时全量自动补齐（或立即手动对账）。");
+            acts.push(`<button class="btn btn-primary btn-xs" id="lifeFullSyncAct" type="button">立即全量对账</button>`);
+        }
+        if ((st.status === "backoff" || st.status === "error") && st.last_error && cfg.enabled) {
+            msgs.push(`最近提示：${esc(st.last_error)}`);
+        }
+
+        if (msgs.length) {
+            warnBar.className = "life-warn" + (isDanger ? " danger" : "");
+            warnBar.innerHTML = `<div>${msgs.join("<br>")}</div><div class="lw-acts">${acts.join("")}</div>`;
+            warnBar.style.display = "flex";
+            const rBtn = $("#lifeResumeAct");
+            if (rBtn) rBtn.onclick = async () => {
+                try { await api("/api/life/resume", { body: {} }); toast("已恢复实时增量监听", "ok"); loadLifeStatus(); }
+                catch (e) { toast(e.message, "err"); }
+            };
+            const hBtn = $("#lifeReleaseHeldAct");
+            if (hBtn) hBtn.onclick = () => startRun(
+                { scope: "mappings", mappings: heldNames, force_delete: true, force_refresh: false, label: `放行删除 (${heldNames.join(",")})` },
+                { apply: true, force_refresh: false }
+            );
+            const fBtn = $("#lifeFullSyncAct");
+            if (fBtn) fBtn.onclick = () => startRun({ scope: "all", force_refresh: true }, { apply: true, force_refresh: true });
+        } else {
+            warnBar.style.display = "none";
+        }
+    }
+
+    function renderLifeEventsTable() {
+        const d = S.life || {};
+        const evs = d.recent_events || [];
+        const mon = d.monitored_mappings || [];
+        $("#lifeEvScopeHint").textContent = `当前仅监控 ${mon.length} 个已启用 Emby 媒体目录（${mon.slice(0, 6).join("、")}${mon.length > 6 ? " 等" : ""}），其余 115 目录事件已彻底过滤`;
+        if (!evs.length) {
+            $("#lifeEvTable").innerHTML = `<div class="empty" style="padding:26px 0">暂无命中已启用 Emby 目录的 115 变动记录</div>`;
+            return;
+        }
+        $("#lifeEvTable").innerHTML = `<table class="tbl">
+            <thead><tr><th>时间</th><th>类型</th><th>动作</th><th>所属目录</th><th>文件名</th></tr></thead>
+            <tbody>${evs.map((e) => `<tr>
+                <td class="mono nowrap">${fmtShortTs(e.update_time || e.applied_at)}</td>
+                <td class="nowrap"><span class="badge b-blue">${esc(e.type_label || ("#" + e.type))}</span></td>
+                <td class="nowrap">${esc(e.action_label || e.action || "-")}</td>
+                <td class="mono nowrap">${esc(e.mapping_ids || "-")}</td>
+                <td class="ell" title="${esc(e.name || "")}">${esc(e.name || "-")}</td>
+            </tr>`).join("")}</tbody>
+        </table>`;
+    }
+
     async function loadSyncPage(force) {
         const fq = force ? "?force=1" : "";
-        const [ov, st, libs] = await Promise.all([
+        const [ov, st, libs, lf] = await Promise.all([
             api("/api/overview" + fq),
             api("/api/tasks/status?limit=30"),
             api("/api/emby/libraries" + fq).catch(() => ({ ok: true, has_emby_api_key: false, libraries: [], unmatched_mappings: [] })),
+            api("/api/life/status?limit=50").catch(() => null),
         ]);
         S.ov = ov;
         S.embyLibs = libs;
+        if (lf) S.life = lf;
         if (ov.master) syncMasterUI(ov.master);
         $("#verText").textContent = "v" + (ov.version || "0.1.0");
         S.taskHistory = st.history || [];
         updateTask(st.current, true);
+        renderLifeCard();
         renderSyncPage();
         if (S.openLibId && $("#libDetailModal").classList.contains("show")) {
             renderLibDetail(S.openLibId);
@@ -1559,6 +1716,53 @@
             }
         });
         $("#mapAddBtn").onclick = () => openMapModal(null);
+
+        // 115 实时增量卡片控制
+        const saveLifePatch = async (patch, msg) => {
+            try {
+                const d = await api("/api/life/settings", { body: patch });
+                S.life = d;
+                renderLifeCard();
+                toast(msg, "ok");
+            } catch (e) {
+                toast(e.message, "err");
+                loadLifeStatus().catch(() => {});
+            }
+        };
+        $("#lifeEnableChk").addEventListener("change", (ev) => {
+            const on = !!ev.target.checked;
+            saveLifePatch({ enabled: on }, on ? "已开启 115 生活事件实时增量（仅监控已启用 Emby 目录）" : "已关闭 115 实时增量");
+        });
+        $("#lifeIntervalSel").addEventListener("change", (ev) => {
+            saveLifePatch({ interval: Number(ev.target.value || 60) }, "轮询间隔已更新");
+        });
+        $("#lifeChannelSeg").addEventListener("click", (ev) => {
+            const b = ev.target.closest("button"); if (!b) return;
+            saveLifePatch({ channel: b.dataset.v }, `已切换至 ${b.textContent} 通道`);
+        });
+        $("#lifeRunBtn").onclick = async () => {
+            try {
+                await api("/api/life/run", { body: {} });
+                toast("已触发一次实时增量检查", "ok");
+                setTimeout(() => loadLifeStatus().catch(() => {}), 1500);
+            } catch (e) { toast(e.message, "err"); }
+        };
+        $("#lifeEventsBtn").onclick = async () => {
+            try { await loadLifeStatus(50); } catch (_) {}
+            renderLifeEventsTable();
+            $("#lifeEventsModal").classList.add("show");
+        };
+        $("#lifeEvRefreshBtn").onclick = () => loadLifeStatus(50).then(() => toast("已刷新", "ok")).catch((e) => toast(e.message, "err"));
+        $("#lifeAnchorBtn").onclick = async () => {
+            if (!(await confirmDlg("重新锚定游标", "将以当前云端最新事件重新锚定游标（历史差异交由下次全量对账补齐），不会重拉全库。确认继续？", { ok: "确认锚定" }))) return;
+            try {
+                const d = await api("/api/life/anchor", { body: { mode: "now" } });
+                S.life = d;
+                renderLifeCard();
+                renderLifeEventsTable();
+                toast("生活事件游标已重新锚定", "ok");
+            } catch (e) { toast(e.message, "err"); }
+        };
         $("#conStopBtn").onclick = stopTask;
         $("#conClearBtn").onclick = () => { $("#conBody").textContent = ""; S.conCount = 0; };
         $("#conScrollBtn").onclick = () => { S.autoScroll = !S.autoScroll; $("#conScrollBtn").textContent = "自动滚动: " + (S.autoScroll ? "开" : "关"); };
@@ -1988,6 +2192,7 @@
     setInterval(() => {
         if (document.hidden) return;
         if (S.page === "dashboard") loadDashboard().catch(() => {});
+        else if (S.page === "sync") loadLifeStatus(20).catch(() => {});
         else if (S.page === "pool") loadPoolPage().catch(() => {});
     }, 15000);
 

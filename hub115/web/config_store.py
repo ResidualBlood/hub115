@@ -60,6 +60,21 @@ _SECTION_KEYS: dict[str, tuple[str, ...]] = {
         "template_emby_user_id",
     ),
     "web": ("host", "port", "session_hours", "gateway_url", "schedules"),
+    "life": (
+        "enabled",
+        "interval",
+        "channel",
+        "app",
+        "cooldown",
+        "max_pages",
+        "budget_per_tick",
+        "flood_events",
+        "backfill_max_hours",
+        "keep_days",
+        "auto_full",
+        "emby_delay",
+        "emby_max_items",
+    ),
 }
 
 _MAPPING_KEYS: tuple[str, ...] = (

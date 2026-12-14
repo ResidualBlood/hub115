@@ -45,21 +45,64 @@ from api115 import (
     write_cookie_atomic,
 )
 from api115.client import P115ApiClient
+from api115.life import BEHAVIOR_TYPE_TO_NAME
 
 from .. import __version__
 from ..core.config import MAPPING_GROUPS, ConfigError, HubConfig, load_config
 from ..core.cronexpr import CronError, parse_cron
-from ..core.db import connect, get_status_summary, transaction, utc_now_iso
+from ..core.db import connect, get_status_summary, life_set_state, transaction, utc_now_iso
+from ..core.locks import AccountLockBusyError, LifeSingletonBusyError, WriteLockBusyError
 from ..playback.accounts import AccountManager, mask_uid
 from ..proxy.emby import EmbyBridge
+from ..sync.life import LifeEngine, get_life_status_snapshot
 from ..sync.remote import tree_cache_mtime
 from ..vault import Vault
 from .auth import COOKIE_NAME, AuthStore
 from .config_store import ConfigStore
+from .life_runner import LifeRunner
 from .logs import clear_logs, read_system_logs
 from .scheduler import Scheduler, schedule_next_runs
 from .sysmon import SysMonitor
 from .tasks import TaskBusyError, TaskManager, TaskRecord, TaskSpec
+
+_LIFE_TYPE_ZH: dict[int, str] = {
+    1: "上传图片",
+    2: "上传/秒传",
+    5: "移动图片",
+    6: "移动",
+    11: "媒体上传",
+    14: "接收/转存",
+    17: "新建目录",
+    18: "复制目录",
+    20: "目录改名",
+    22: "删除",
+    23: "复制文件",
+    24: "文件改名",
+}
+
+_LIFE_ACTION_ZH: dict[str, str] = {
+    "upsert_video": "新增/更新 STRM",
+    "upsert_subtitle": "匹配外挂字幕",
+    "delete_file": "删除 STRM",
+    "delete_dir": "删除目录",
+    "delete_filtered": "改名后过滤移除",
+    "new_dir": "新建目录",
+    "rename_dir": "目录改名",
+    "move_dir": "目录移动",
+    "cross_move_dir": "跨库移植目录",
+    "dir_moved_out": "移出监控目录",
+    "file_moved_out": "移出监控目录",
+    "dir_excluded": "进入过滤规则",
+    "dir_unexcluded_pull": "恢复受控·补拉子树",
+    "dir_receive_files_pull": "接收目录·补拉子树",
+    "dir_copy_folder_pull": "复制目录·补拉子树",
+    "dir_move_in_pull": "外部移入·补拉子树",
+    "dir_restored_in_batch": "批内移回还原",
+    "root_renamed": "根目录改名告警",
+    "root_deleted": "根目录删除熔断",
+    "unknown_type_relist": "未知事件·重列目录",
+    "ambiguous_relist": "重列目录确认",
+}
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -186,8 +229,19 @@ class WebApp:
             on_finish=self._on_task_finish,
         )
         self.scheduler = Scheduler(lambda: self.cfg, self.tasks, logger=self.log.info)
+        self.life_runner = LifeRunner(
+            lambda: self.cfg,
+            self.tasks,
+            REPO_ROOT,
+            logger=self.log.info,
+            on_applied=self._invalidate_summary,
+        )
         self.sysmon = SysMonitor(cfg.db_path.parent)
         self.started_at = time.time()
+
+    def _invalidate_summary(self) -> None:
+        with self._summary_lock:
+            self._summary_cache = (0.0, None)
 
     # ------------------------------------------------------------ 配置（加锁从最新磁盘重读防并发写回退）
     def reload_cfg(self, new_cfg: Optional[HubConfig] = None) -> HubConfig:
@@ -198,11 +252,31 @@ class WebApp:
             self.emby.cfg = self.cfg
             self._summary_cache = (0.0, None)
             self.notify_proxy_reload()
+            if self.cfg.life.enabled:
+                self.life_runner.kick(force=False)
             return self.cfg
 
     def _on_task_finish(self, rec: TaskRecord) -> None:
         with self._summary_lock:
             self._summary_cache = (0.0, None)
+        if self.cfg.life.enabled:
+            self.life_runner.kick(force=False)
+
+    def life_status_view(self, *, recent_limit: int = 50) -> dict[str, Any]:
+        snap = get_life_status_snapshot(self.cfg, recent_limit=recent_limit)
+        for ev in snap["recent_events"]:
+            et = int(ev.get("type") or 0)
+            ev["type_label"] = _LIFE_TYPE_ZH.get(et, BEHAVIOR_TYPE_TO_NAME.get(et, f"事件#{et}"))
+            ev["action_label"] = _LIFE_ACTION_ZH.get(str(ev.get("action") or ""), str(ev.get("action") or ""))
+        snap["config"] = {
+            "enabled": self.cfg.life.enabled,
+            "interval": self.cfg.life.interval,
+            "channel": self.cfg.life.channel,
+            "auto_full": self.cfg.life.auto_full,
+            "emby_delay": self.cfg.life.emby_delay,
+        }
+        snap["runner"] = self.life_runner.status_view()
+        return snap
 
     # ------------------------------------------------------------ 数据库汇总
     def db_summary(self, *, force: bool = False) -> Optional[dict[str, Any]]:
@@ -330,6 +404,23 @@ class WebApp:
             "sync_runs": (summary or {}).get("sync_runs", []),
             "phase2_pool": (summary or {}).get("phase2_pool", {}),
             "master": self.master_status(live=False),
+            "life": self._life_overview_brief(),
+        }
+
+    def _life_overview_brief(self) -> dict[str, Any]:
+        snap = get_life_status_snapshot(self.cfg, recent_limit=0)
+        st = snap["state"]
+        rv = self.life_runner.status_view()
+        return {
+            "enabled": self.cfg.life.enabled,
+            "running": rv["running"],
+            "status": str(st.get("status") or "idle"),
+            "paused": int(st.get("paused") or 0),
+            "needs_full": int(st.get("needs_full") or 0),
+            "today_applied": snap["today_applied"],
+            "emby_pending": snap["emby_pending"],
+            "has_flags": bool(snap["mapping_flags"]),
+            "monitored_count": len(snap["monitored_mappings"]),
         }
 
     # -------------------------------------------------------- 主账号（大号冷库）状态与网页扫码绑定
@@ -1369,6 +1460,7 @@ class WebApp:
                 "users": user_total,
             },
             "master": self.master_status(live=False),
+            "life": self._life_overview_brief(),
         }
 
     def list_invites(self) -> list[dict[str, Any]]:
@@ -1876,6 +1968,9 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
             elif path == "/api/tasks/status":
                 limit = int((qs.get("limit") or ["50"])[0])
                 self._json(200, {"current": app.tasks.current(), "history": app.tasks.history(limit)})
+            elif path == "/api/life/status":
+                lim = int((qs.get("limit") or ["50"])[0] or 50)
+                self._json(200, {"ok": True, **app.life_status_view(recent_limit=max(1, min(lim, 200)))})
             elif path == "/api/tasks/stream":
                 self._sse(int((qs.get("since") or ["0"])[0] or 0))
             elif path.startswith("/api/tasks/log/"):
@@ -2000,17 +2095,75 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 self._json(200, {"ok": True, "task": rec})
             elif path == "/api/tasks/stop":
                 self._json(200, {"ok": app.tasks.stop()})
-            elif path == "/api/mappings/save":
-                cfg = app.store.upsert_mapping(body.get("original_name") or None, dict(body.get("mapping") or {}))
+            elif path == "/api/life/settings":
+                patch: dict[str, Any] = {}
+                for k in ("enabled", "interval", "channel", "auto_full", "emby_delay"):
+                    if k in body:
+                        patch[k] = body[k]
+                cfg = app.store.save_settings({"life": patch})
                 app.reload_cfg(cfg)
+                if patch.get("enabled") is True and cfg.db_path.is_file():
+                    try:
+                        snap0 = get_life_status_snapshot(cfg, recent_limit=0)
+                        if int((snap0.get("state") or {}).get("paused") or 0) == 1:
+                            LifeEngine(cfg, app.log.info).resume()
+                    except Exception:
+                        pass
+                if cfg.life.enabled:
+                    app.life_runner.kick(force=True)
+                self._json(200, {"ok": True, **app.life_status_view(recent_limit=20)})
+            elif path == "/api/life/run":
+                started = app.life_runner.kick(force=True)
+                self._json(200, {"ok": True, "kicked": started})
+            elif path == "/api/life/pause":
+                LifeEngine(app.cfg, app.log.info).pause()
+                self._json(200, {"ok": True, **app.life_status_view(recent_limit=20)})
+            elif path == "/api/life/resume":
+                LifeEngine(app.cfg, app.log.info).resume()
+                app.life_runner.kick(force=True)
+                self._json(200, {"ok": True, **app.life_status_view(recent_limit=20)})
+            elif path == "/api/life/anchor":
+                mode = str(body.get("mode") or "auto").strip().lower()
+                if mode not in ("auto", "now"):
+                    raise ValueError("mode 仅支持 auto 或 now")
+                try:
+                    res = LifeEngine(app.cfg, app.log.info).anchor(mode=mode, wait_lock_seconds=10.0)
+                except (AccountLockBusyError, WriteLockBusyError, LifeSingletonBusyError) as exc:
+                    self._err(409, f"当前有同步或增量任务正在执行，请稍后再重新锚定: {exc}")
+                    return
+                if app.cfg.life.enabled:
+                    app.life_runner.kick(force=True)
+                self._json(200, {"ok": True, "anchor": res, **app.life_status_view(recent_limit=20)})
+            elif path == "/api/mappings/save":
+                orig_name = body.get("original_name") or None
+                mp_in = dict(body.get("mapping") or {})
+                prev_enabled = {m.name for m in app.cfg.mappings if m.enabled}
+                cfg = app.store.upsert_mapping(orig_name, mp_in)
+                app.reload_cfg(cfg)
+                new_enabled = {m.name for m in cfg.mappings if m.enabled}
+                if cfg.life.enabled and (new_enabled - prev_enabled) and cfg.db_path.is_file():
+                    conn_lf = connect(cfg.db_path, readonly=False)
+                    try:
+                        life_set_state(conn_lf, needs_full=1)
+                    finally:
+                        conn_lf.close()
                 self._json(200, {"ok": True, "warnings": list(cfg.warnings)})
             elif path == "/api/mappings/delete":
                 cfg = app.store.delete_mapping(str(body.get("name") or ""))
                 app.reload_cfg(cfg)
                 self._json(200, {"ok": True})
             elif path == "/api/mappings/toggle":
-                cfg = app.store.toggle_mapping(str(body.get("name") or ""), bool(body.get("enabled")))
+                m_name = str(body.get("name") or "")
+                en_flag = bool(body.get("enabled"))
+                was_enabled = any(m.name == m_name and m.enabled for m in app.cfg.mappings)
+                cfg = app.store.toggle_mapping(m_name, en_flag)
                 app.reload_cfg(cfg)
+                if cfg.life.enabled and en_flag and not was_enabled and cfg.db_path.is_file():
+                    conn_lf = connect(cfg.db_path, readonly=False)
+                    try:
+                        life_set_state(conn_lf, needs_full=1)
+                    finally:
+                        conn_lf.close()
                 self._json(200, {"ok": True})
             elif path == "/api/mappings/reorder":
                 cfg = app.store.reorder_mappings([str(x) for x in (body.get("names") or [])])
@@ -2303,16 +2456,19 @@ def serve_web(cfg: HubConfig, *, host: Optional[str] = None, port: Optional[int]
                 pass
 
     app.scheduler.start()
+    app.life_runner.start()
     logger.info(
-        "[hub115-web] 管理面板已启动: http://%s:%s | config=%s | 定时计划 %d 个",
+        "[hub115-web] 管理面板已启动: http://%s:%s | config=%s | 定时计划 %d 个 | 实时增量=%s",
         bind_host,
         bind_port,
         cfg.config_path,
         len(cfg.web.schedules),
+        "开" if cfg.life.enabled else "关",
     )
     try:
         httpd.serve_forever(poll_interval=0.5)
     finally:
+        app.life_runner.stop()
         app.scheduler.stop()
         app.tasks.shutdown()
         app.accounts.close_all()

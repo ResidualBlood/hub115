@@ -304,6 +304,41 @@ def _is_disk_modified_by_user(row: FileRow, st: os.stat_result) -> bool:
     return st.st_size != row.local_size or st.st_mtime_ns != row.local_mtime_ns
 
 
+@dataclass(frozen=True, slots=True)
+class PlanScope:
+    """局部增量规划范围：路径分配仍按全库保证一致，磁盘 stat 与 DB/文件系统操作严格限定在 scope 内。"""
+
+    dirty_parents: frozenset[str] = frozenset()
+    dirty_subtrees: frozenset[str] = frozenset()
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.dirty_parents and not self.dirty_subtrees
+
+
+def _expand_cid_subtrees(
+    roots: set[str],
+    remote_dirs: Mapping[str, tuple[str, str, tuple[str, ...]]],
+    db_dirs: Mapping[str, DirRow],
+) -> set[str]:
+    if not roots:
+        return set()
+    children_map: dict[str, list[str]] = {}
+    for cid, (pid, _, _) in remote_dirs.items():
+        children_map.setdefault(pid, []).append(cid)
+    for cid, dr in db_dirs.items():
+        children_map.setdefault(dr.parent_cid, []).append(cid)
+    out = set(roots)
+    stack = list(roots)
+    while stack:
+        cur = stack.pop()
+        for ch in children_map.get(cur, ()):
+            if ch not in out:
+                out.add(ch)
+                stack.append(ch)
+    return out
+
+
 def plan_mapping(
     mapping_cfg: MappingCfg,
     db_dirs: Mapping[str, DirRow],
@@ -316,8 +351,9 @@ def plan_mapping(
     adopt_existing_strm: Optional[bool] = None,
     force_delete: bool = False,
     sub_download_budget: Optional[int] = None,
+    scope: Optional[PlanScope] = None,
 ) -> SyncPlan:
-    """纯函数生成单个 mapping 的完整同步计划 SyncPlan。"""
+    """纯函数生成单个 mapping 的完整或局部（scope）同步计划 SyncPlan。"""
     eff_adopt = cfg.safety.adopt_existing_strm if adopt_existing_strm is None else bool(adopt_existing_strm)
     plan = SyncPlan(
         mapping=mapping_cfg,
@@ -329,8 +365,20 @@ def plan_mapping(
         delete_held=False,
     )
 
-    unresolved_fids = remote_tree.unresolved_fids
+    unresolved_fids = set(remote_tree.unresolved_fids)
     remote_files = remote_tree.files
+
+    # 若存在待补拉目录（pending_cids），冻结其子树下所有既有 DB 行，补拉失败最多延迟、绝不误删
+    if remote_tree.pending_cids:
+        pending_closure = _expand_cid_subtrees(set(remote_tree.pending_cids), remote_tree.dirs, db_dirs)
+        for fid, r in db_files.items():
+            if r.parent_cid in pending_closure:
+                unresolved_fids.add(fid)
+
+    # 局部规划目录闭包（None 表示全量规划）
+    scope_cids: Optional[set[str]] = None
+    if scope is not None:
+        scope_cids = set(scope.dirty_parents) | _expand_cid_subtrees(set(scope.dirty_subtrees), remote_tree.dirs, db_dirs)
 
     # 1. 分类 frozen / new / gone
     # 关闭字幕（--no-subs 或 subtitles.enabled=false）时，冻结所有既有字幕 DB 行，绝不误删
@@ -338,12 +386,31 @@ def plan_mapping(
         {fid for fid, r in db_files.items() if r.file_type == "subtitle"} if not include_subtitles else set()
     )
     frozen_db_fids = {fid for fid in db_files if fid in unresolved_fids} | disabled_sub_fids
-    if frozen_db_fids:
+    if frozen_db_fids and scope_cids is None:
         plan.noop_touch_fids.extend(sorted(frozen_db_fids))
         plan.stats["frozen"] += len(frozen_db_fids)
+    elif frozen_db_fids and scope_cids is not None:
+        scoped_frozen = [fid for fid in frozen_db_fids if db_files[fid].parent_cid in scope_cids]
+        plan.stats["frozen"] += len(scoped_frozen)
 
-    new_fids = [fid for fid in remote_files if fid not in db_files]
-    gone_fids = [fid for fid in db_files if fid not in remote_files and fid not in frozen_db_fids]
+    if scope_cids is None:
+        scoped_remote_fids = set(remote_files.keys())
+        scoped_db_fids = set(db_files.keys())
+    else:
+        # 若某文件原在 scope 内或现落在 scope 内，均纳入本轮增量规划
+        scoped_remote_fids = {
+            fid
+            for fid, rf in remote_files.items()
+            if rf.pid in scope_cids or (fid in db_files and db_files[fid].parent_cid in scope_cids)
+        }
+        scoped_db_fids = {
+            fid
+            for fid, r in db_files.items()
+            if r.parent_cid in scope_cids or (fid in remote_files and remote_files[fid].pid in scope_cids)
+        }
+
+    new_fids = [fid for fid in scoped_remote_fids if fid not in db_files]
+    gone_fids = [fid for fid in scoped_db_fids if fid not in remote_files and fid not in frozen_db_fids]
 
     # 2. sha1 一对一二级配对（仅在 remote_tree.complete 时执行）
     sha1_pairs: dict[str, FileRow] = {}  # new_fid -> paired_gone_row
@@ -374,12 +441,11 @@ def plan_mapping(
     if paired_gone_fids:
         gone_fids = [fid for fid in gone_fids if fid not in paired_gone_fids]
 
-    # 3. 预扫描磁盘上未入库的孤儿 .strm（严格保证本地 .strm 与云端视频 100% 一致；仅在 complete 时参与计算）
-    #    为准确识别哪些是多余孤儿，先按云端目录/文件预算出期望的视频路径键（不含尚未分配的保留键冲突）
+    # 3. 预扫描磁盘上未入库的孤儿 .strm（仅全量规划执行；scoped 增量模式跳过全盘 walk 留给全量兜底）
     disk_strm_rels: list[str] = []
     disk_empty_dirs: list[str] = []
     unmanaged_orphan_strms: list[str] = []
-    if cfg.safety.prune_orphan_strm and remote_tree.complete:
+    if scope_cids is None and cfg.safety.prune_orphan_strm and remote_tree.complete:
         if hasattr(disk_probe, "list_strm_and_empty_dirs"):
             disk_strm_rels, disk_empty_dirs = disk_probe.list_strm_and_empty_dirs()
         else:
@@ -533,12 +599,15 @@ def plan_mapping(
     reserved_dir_keys: set[str] = set()
     for cid, dr in db_dirs.items():
         if cid not in remote_tree.dirs:
+            if scope_cids is not None and cid not in scope_cids:
+                reserved_dir_keys.add(dr.local_key)
+                continue
             if plan.delete_held or _dir_has_pinned(dr.local_rel):
                 reserved_dir_keys.add(dr.local_key)
             else:
                 plan.dir_deletes.append(cid)
 
-    # 5. 粘性分配期望目录路径与文件路径（避让所有 DB 保留键）
+    # 5. 粘性分配期望目录路径与文件路径（全局计算确保与全量路径 100% 一致，避让所有 DB 保留键）
     desired_dir_local = allocate_dir_paths(
         remote_tree.dirs,
         remote_tree.scan_cid,
@@ -559,7 +628,7 @@ def plan_mapping(
     # 6. 规划目录级 MOVE_DIR（由浅入深）
     virtual_dir_rel: dict[str, str] = {cid: dr.local_rel for cid, dr in db_dirs.items()}
     virtual_file_rel: dict[str, str] = {}
-    for fid in remote_files:
+    for fid in scoped_remote_fids:
         prev = db_files.get(fid) or sha1_pairs.get(fid)
         if prev is not None and prev.local_rel:
             virtual_file_rel[fid] = prev.local_rel
@@ -568,7 +637,11 @@ def plan_mapping(
     dir_candidates = [
         cid
         for cid, dr in db_dirs.items()
-        if cid in desired_dir_local and dr.local_rel and desired_dir_local[cid] and dr.local_rel != desired_dir_local[cid]
+        if (scope_cids is None or cid in scope_cids)
+        and cid in desired_dir_local
+        and dr.local_rel
+        and desired_dir_local[cid]
+        and dr.local_rel != desired_dir_local[cid]
     ]
     dir_candidates.sort(key=lambda c: (db_dirs[c].local_rel.count("/"), db_dirs[c].local_rel))
 
@@ -621,6 +694,8 @@ def plan_mapping(
     for cid, (pid, name, parts) in remote_tree.dirs.items():
         if cid == remote_tree.scan_cid:
             continue
+        if scope_cids is not None and cid not in scope_cids:
+            continue
         l_rel = desired_dir_local.get(cid)
         if not l_rel:
             continue
@@ -656,7 +731,7 @@ def plan_mapping(
 
     # 预收集计划移动文件的源路径（仅包含真正能移动的文件，供目标占槽检测使用）
     moving_src_keys: set[str] = set()
-    for fid, rf in remote_files.items():
+    for fid in scoped_remote_fids:
         cur_rel = virtual_file_rel.get(fid)
         dst_rel = desired_file_local[fid]
         if cur_rel and cur_rel != dst_rel and post_probe.stat(cur_rel) is not None:
@@ -696,7 +771,7 @@ def plan_mapping(
             "prev_attempts": prev.attempts if prev is not None else 0,
         }
 
-    for fid in sorted(remote_files.keys()):
+    for fid in sorted(scoped_remote_fids):
         rf = remote_files[fid]
         prev = db_files.get(fid) or sha1_pairs.get(fid)
         is_sha1_paired = fid in sha1_pairs
@@ -1473,6 +1548,7 @@ def plan_mapping(
 __all__ = [
     "OpKind",
     "Op",
+    "PlanScope",
     "DiskProbeProtocol",
     "RealDiskProbe",
     "SyncPlan",

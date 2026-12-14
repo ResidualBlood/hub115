@@ -10,6 +10,7 @@ from .config import (
     FilterCfg,
     GatewayCfg,
     HubConfig,
+    LifeCfg,
     MappingCfg,
     SafetyCfg,
     SubtitleCfg,
@@ -34,6 +35,14 @@ from .db import (
     ensure_schema,
     transaction,
 )
+from .locks import (
+    AccountLockBusyError,
+    LifeSingletonBusyError,
+    WriteLockBusyError,
+    acquire_lock_with_wait,
+    hub_write_lock,
+    life_singleton_lock,
+)
 from .naming import (
     allocate_dir_paths,
     allocate_file_paths,
@@ -54,6 +63,7 @@ __all__ = [
     "FilterCfg",
     "GatewayCfg",
     "HubConfig",
+    "LifeCfg",
     "MappingCfg",
     "SafetyCfg",
     "SubtitleCfg",
@@ -73,6 +83,12 @@ __all__ = [
     "connect",
     "ensure_schema",
     "transaction",
+    "AccountLockBusyError",
+    "WriteLockBusyError",
+    "LifeSingletonBusyError",
+    "acquire_lock_with_wait",
+    "hub_write_lock",
+    "life_singleton_lock",
     "allocate_dir_paths",
     "allocate_file_paths",
     "build_strm_url",

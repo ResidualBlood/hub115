@@ -41,6 +41,7 @@ OPEN_BASE_URL = "https://proapi.115.com"
 WEB_BASE_URL = "https://webapi.115.com"
 QRCODE_BASE_URL = "https://qrcodeapi.115.com"
 UPLB_BASE_URL = "https://uplb.115.com"
+LIFE_BASE_URL = "https://life.115.com"
 DEFAULT_UPLOAD_APP_VERSION = "30.5.1"
 
 DEFAULT_HTTP_TIMEOUT = 60.0
@@ -1408,6 +1409,44 @@ class NativeCookieClient:
             params={"count_space_nums": int(count_space_nums)},
         )
 
+    # ---- 115 生活事件（行为记录明细，纯 Cookie 通道）
+
+    def life_behavior_detail_app(
+        self,
+        payload: Optional[Mapping[str, Any]] = None,
+        *,
+        app: str = "android",
+    ) -> dict[str, Any]:
+        """GET https://proapi.115.com/{app}/behavior/detail（主用，无 10,000 条 offset 上限，翻页须冷却 >=5s）。"""
+        eff_app = _normalize_app_path(app or "android")
+        url = _build_url(OPEN_BASE_URL, f"/{eff_app}/behavior/detail")
+        params: dict[str, Any] = {"type": "", "date": "", "limit": 64, "offset": 0}
+        if payload:
+            params.update(dict(payload))
+        return self._request(url, method="GET", params=params)
+
+    def life_behavior_detail(
+        self,
+        payload: Optional[Mapping[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """GET https://webapi.115.com/behavior/detail（备用/轻风控，最多翻前 10,000 条）。"""
+        url = _build_url(WEB_BASE_URL, "/behavior/detail")
+        params: dict[str, Any] = {"type": "", "date": "", "limit": 64, "offset": 0}
+        if payload:
+            params.update(dict(payload))
+        return self._request(url, method="GET", params=params)
+
+    def life_calendar_setoption(
+        self,
+        payload: Optional[Mapping[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """POST https://life.115.com/api/1.0/web/1.0/calendar/recent_operations_setoption（确保生活事件开启）。"""
+        url = _build_url(LIFE_BASE_URL, "/api/1.0/web/1.0/calendar/recent_operations_setoption")
+        body: dict[str, Any] = {"locus": 1, "open_life": 1}
+        if payload:
+            body.update(dict(payload))
+        return self._request(url, method="POST", data=body)
+
     def fs_shasearch(self, sha1: str) -> dict[str, Any]:
         """
         GET https://webapi.115.com/files/shasearch?sha1=<40位大写SHA1>
@@ -1639,6 +1678,7 @@ __all__ = [
     "WEB_BASE_URL",
     "QRCODE_BASE_URL",
     "UPLB_BASE_URL",
+    "LIFE_BASE_URL",
     "DEFAULT_UPLOAD_APP_VERSION",
     "DEFAULT_HTTP_TIMEOUT",
     "BATCH_HTTP_TIMEOUT",

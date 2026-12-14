@@ -90,8 +90,11 @@ def main() -> int:
     cfg_arg = str(CONFIG_PATH)
 
     services: list[tuple[str, list[str], bool]] = []
-    if _env_bool("ENABLE_WEB", True):
+    web_on = _env_bool("ENABLE_WEB", True)
+    if web_on:
         services.append(("web", [sys.executable, "-m", "hub115", "-c", cfg_arg, "web"], False))
+    elif _env_bool("ENABLE_LIFE", False):
+        services.append(("life", [sys.executable, "-m", "hub115", "-c", cfg_arg, "life", "run"], True))
     if _env_bool("ENABLE_PROXY", True):
         services.append(("proxy", [sys.executable, "-m", "hub115", "-c", cfg_arg, "proxy"], False))
     if _env_bool("ENABLE_GATEWAY", True):

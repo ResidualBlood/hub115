@@ -46,6 +46,15 @@ from .errors import (
     HttpApiError,
     PartialBatchError,
 )
+from .life import (
+    IGNORE_BEHAVIOR_TYPES,
+    LIFE_COOLDOWN_MIN,
+    WEB_COOLDOWN_MIN,
+    WEB_OFFSET_CAP,
+    LifeFetchResult,
+    fetch_life_events,
+    normalize_life_event,
+)
 from .ratelimit import P115Gate
 from .transport import NativeCookieClient, NativeOpenClient, P115URL, download_range_bytes
 from .utils import (
@@ -1293,3 +1302,130 @@ class P115ApiClient:
                 if on_chunk_done is not None:
                     on_chunk_done(list(part))
         return {"dst_cid": dst_s, "requested": len(ids), "copied": len(copied_fids), "copied_fids": copied_fids, "chunks": chunks}
+
+    # ---------------------------------------------------------------- 7. 115 生活事件增量拉取（纯 Cookie 通道）
+
+    def iter_life_events(
+        self,
+        *,
+        from_id: int = 0,
+        from_time: int = 0,
+        channel: str = "app",
+        app: str = "android",
+        cooldown: float = LIFE_COOLDOWN_MIN,
+        max_pages: int = 20,
+        first_limit: int = 64,
+        page_limit: int = 1000,
+        date: str = "",
+        event_type: str = "",
+        ignore_types=IGNORE_BEHAVIOR_TYPES,
+        sleep=time.sleep,
+    ) -> LifeFetchResult:
+        """
+        拉取 115 生活事件明细（默认按 id 升序输出，翻页冷却在 Gate 锁外执行，不阻塞同机 302 播放）：
+          - channel='app' : 主用 proapi/{app}/behavior/detail（cooldown >= 5.0s）；
+          - channel='web' : 轻风控 webapi/behavior/detail（cooldown >= 2.0s，offset 上限 10,000）；
+          - channel='auto': 优先 app，遇非鉴权/非预算错误时自动回退 web 通道重试一次。
+        """
+        ch = str(channel or "app").strip().lower()
+        if ch not in ("app", "web", "auto"):
+            ch = "app"
+        eff_app = str(app or "android").strip().lower() or "android"
+
+        def _run_channel(use_ch: str) -> LifeFetchResult:
+            if use_ch == "web":
+                eff_cd = max(WEB_COOLDOWN_MIN, float(cooldown or 0.0))
+                off_cap = WEB_OFFSET_CAP
+
+                def _fetch(off: int, lim: int) -> dict[str, Any]:
+                    return self._call_cookie(
+                        "life_behavior_detail",
+                        lambda c: c.life_behavior_detail,
+                        {"type": event_type, "date": date, "limit": lim, "offset": off},
+                        idempotent=True,
+                    )
+            else:
+                eff_cd = max(LIFE_COOLDOWN_MIN, float(cooldown or 0.0))
+                off_cap = 0
+
+                def _fetch(off: int, lim: int) -> dict[str, Any]:
+                    return self._call_cookie(
+                        "life_behavior_detail_app",
+                        lambda c: c.life_behavior_detail_app,
+                        {"type": event_type, "date": date, "limit": lim, "offset": off},
+                        app=eff_app,
+                        idempotent=True,
+                    )
+
+            return fetch_life_events(
+                _fetch,
+                from_id=from_id,
+                from_time=from_time,
+                first_limit=first_limit,
+                page_limit=page_limit,
+                cooldown=eff_cd,
+                max_pages=max_pages,
+                offset_cap=off_cap,
+                ignore_types=ignore_types,
+                channel=use_ch,
+                sleep=sleep,
+            )
+
+        if ch == "auto":
+            try:
+                return _run_channel("app")
+            except (BatchFatalError, BudgetExceededError):
+                raise
+            except Exception as exc:
+                self._log(f"[p115-life] app 通道拉取失败，本次降级为 web 通道: {exc}")
+                return _run_channel("web")
+        return _run_channel(ch)
+
+    def latest_life_event(self, *, channel: str = "app", app: str = "android") -> tuple[int, int]:
+        """单次 limit=1 请求读取最新一条生活事件（含被忽略类型）的 (id, update_time)，用于零成本锚定游标。"""
+        ch = str(channel or "app").strip().lower()
+        eff_app = str(app or "android").strip().lower() or "android"
+
+        def _fetch_one(use_ch: str) -> dict[str, Any]:
+            if use_ch == "web":
+                return self._call_cookie(
+                    "life_behavior_detail",
+                    lambda c: c.life_behavior_detail,
+                    {"type": "", "date": "", "limit": 1, "offset": 0},
+                    idempotent=True,
+                )
+            return self._call_cookie(
+                "life_behavior_detail_app",
+                lambda c: c.life_behavior_detail_app,
+                {"type": "", "date": "", "limit": 1, "offset": 0},
+                app=eff_app,
+                idempotent=True,
+            )
+
+        if ch == "auto":
+            try:
+                resp = _fetch_one("app")
+            except (BatchFatalError, BudgetExceededError):
+                raise
+            except Exception:
+                resp = _fetch_one("web")
+        else:
+            resp = _fetch_one("web" if ch == "web" else "app")
+
+        data = resp.get("data") if isinstance(resp, Mapping) else None
+        lst = data.get("list") if isinstance(data, Mapping) else None
+        if isinstance(lst, list) and lst:
+            ev = normalize_life_event(lst[0])
+            if ev is not None:
+                return ev.id, ev.update_time
+        return 0, int(time.time())
+
+    def ensure_life_recording(self) -> bool:
+        """幂等开启 115 生活事件操作记录（locus=1, open_life=1）。"""
+        self._call_cookie(
+            "life_calendar_setoption",
+            lambda c: c.life_calendar_setoption,
+            {"locus": 1, "open_life": 1},
+            idempotent=True,
+        )
+        return True
