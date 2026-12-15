@@ -395,7 +395,7 @@
         <div class="drv-menu" id="drvCtxMenu"></div>
     </section>
 
-    <!-- ======== 2.5 备份计划（对标 CD2 备份 + 24h 非秒传实体上传 800GB 熔断保护） ======== -->
+    <!-- ======== 2.5 备份计划（GD → 115 自动镜像备份 + 24h 非秒传实体上传 800GB 熔断保护） ======== -->
     <section class="page" id="page-backup">
         <!-- 1. 滚动 24 小时非秒传实体上传配额仪表盘 -->
         <div class="card bk-quota-card">
@@ -406,7 +406,7 @@
                     <span class="badge b-green" id="bkQuotaPct" style="margin-left:4px">0%</span>
                 </h3>
                 <div class="right" style="gap:6px">
-                    <button class="btn btn-ghost btn-sm" id="bkAdjustBtn" type="button" title="若今日曾通过 CD2 或 115 官方客户端上传，可手动补录已用额度防止误触 800 GB 红线"><i data-ic="edit"></i>手动校准</button>
+                    <button class="btn btn-ghost btn-sm" id="bkAdjustBtn" type="button" title="若今日曾通过 115 官方客户端或其他工具上传，可手动补录已用额度防止误触 800 GB 红线"><i data-ic="edit"></i>手动校准</button>
                     <button class="btn btn-ghost btn-sm" id="bkGcBtn" type="button" title="清理已终止/超期任务的阿里云 OSS 孤儿分片会话与僵尸预占"><i data-ic="trash"></i>清理孤儿分片</button>
                     <button class="btn btn-primary btn-sm" id="bkAddRuleBtn" type="button"><i data-ic="plus"></i>新建备份计划</button>
                 </div>
@@ -1425,11 +1425,11 @@
     <div class="modal-box" style="max-width:480px">
         <div class="modal-h"><h3>24h 实体上传配额手动校准</h3><button class="icon-btn x" data-close><i data-ic="x"></i></button></div>
         <div class="modal-b">
-            <div class="hint" style="margin-bottom:10px;line-height:1.55">如果你刚刚通过 CD2 或 115 官方客户端做过非秒传上传，可在此补录对应的上传量，让 hub115 提前计入 24h 窗口避免撞线封禁。</div>
+            <div class="hint" style="margin-bottom:10px;line-height:1.55">如果你刚刚通过 115 官方客户端或其他外部工具做过非秒传上传，可在此补录对应的上传量，让 hub115 提前计入 24h 窗口避免撞线封禁。</div>
             <div class="set-grid">
                 <div class="field"><label>补录已上传量（GB）</label><input class="input mono" id="bkAdjGb" type="number" min="0.1" max="790" step="1" placeholder="例如 120"></div>
                 <div class="field"><label>大约发生在几小时前（0–23.5）</label><input class="input mono" id="bkAdjHours" type="number" min="0" max="23.5" step="0.5" value="1"></div>
-                <div class="field full"><label>备注（可选）</label><input class="input" id="bkAdjNote" placeholder="例如 CD2 今日凌晨备份上传"></div>
+                <div class="field full"><label>备注（可选）</label><input class="input" id="bkAdjNote" placeholder="例如 115 官方客户端今日凌晨上传"></div>
             </div>
             <div style="margin-top:12px">
                 <div class="hint" style="margin-bottom:6px">最近校准记录</div>
@@ -1563,6 +1563,6 @@
 <script src="/static/clouds.js?v=20261215gd10"></script>
 <script src="/static/rapid.js?v=20261215bk2"></script>
 <script src="/static/drive.js?v=20261215bk7"></script>
-<script src="/static/backup.js?v=20261215bk2"></script>
+<script src="/static/backup.js?v=20261215bk3"></script>
 </body>
 </html>

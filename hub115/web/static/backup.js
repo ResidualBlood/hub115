@@ -261,7 +261,7 @@
         if (!B.rules.length) {
             grid.innerHTML = `<div class="card bk-empty">
                 <div style="font-size:15px;font-weight:600;margin-bottom:6px">暂无持久化备份计划</div>
-                <div class="hint" style="margin-bottom:14px">支持像 CloudDrive2 一样配置 Google Drive → 115 自动定时镜像备份：优先走 115 4.0 秒传，未命中自动流式分片上传，并受滚动 24h 配额硬熔断保护绝不超 800 GB。</div>
+                <div class="hint" style="margin-bottom:14px">支持配置 Google Drive → 115 自动定时镜像备份：优先走 115 4.0 秒传，未命中自动流式分片上传，并受滚动 24h 配额硬熔断保护绝不超 800 GB。</div>
                 <button class="btn btn-primary btn-sm" type="button" id="bkEmptyAddBtn">${ic("plus")}创建第一条备份计划</button>
             </div>`;
             const eb = $("#bkEmptyAddBtn");

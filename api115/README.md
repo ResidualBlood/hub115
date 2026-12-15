@@ -1,8 +1,8 @@
 # `api115` 核心 SDK 文档 (v2.0 零依赖原生版)
 
-> 所属总仓：[`115_api`](../README.md)（115 零依赖统一底层与去 CD2 工具总仓）
+> 所属总仓：[`115_api`](../README.md)（115 零依赖开源底层与全栈工具总仓）
 
-通用 **115 网盘 Python API 封装库**，**100% 纯 Python 标准库原生实现（零第三方依赖）**，彻底告别 **CloudDrive2 (CD2)**，支持 **Python 3.10+**（Windows & Linux 通用）。底层 115 协议设计深受 [`p115client`](https://github.com/ChenyangGao/p115client) 作者 ChenyangGao 启发并致以诚挚感谢。
+通用 **115 网盘 Python API 封装库**，**100% 纯 Python 标准库原生实现（零第三方依赖、无需网盘挂载）**，支持 **Python 3.10+**（Windows & Linux 通用）。底层 115 协议设计深受 [`p115client`](https://github.com/ChenyangGao/p115client) 作者 ChenyangGao 启发并致以诚挚感谢。
 
 ---
 
@@ -110,7 +110,7 @@ try:
     # 递归平铺全部文件（自带 40 位 SHA-1、size、pickcode、parent_id）
     files, ancestors, total = api.list_files_flat(cid)
     if files:
-        # 获取文件 302 下载直链（附带请求所需 headers，供播放器/去 CD2 服务使用）
+        # 获取文件 302 下载直链（附带请求所需 headers，供播放器或 302 网关使用）
         dl = api.get_download_url(files[0]["pickcode"])
         print("直链:", str(dl), "请求头:", dl.headers)
     print(f"共 {len(files)} 个文件 | {gate.summary_line()}")

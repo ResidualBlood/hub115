@@ -4,8 +4,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>hub115 · 告别 CD2，零依赖 115 多云备份与 Emby 302 播放中枢</title>
-<meta name="description" content="hub115 是一套 100% 纯 Python 标准库、零第三方依赖的 115 去 CD2 全栈中枢：多云文件面板与零 API 永久目录缓存、GD → 115 防封备份计划（滚动 24h 800 GB 硬熔断 + OSS 流式分片兜底）、生活事件实时增量 STRM、Emby 16:9 海报墙与大小号物理隔离 302 秒播。">
+<title>hub115 · 零依赖开源 115 多云备份与 Emby 302 播放中枢</title>
+<meta name="description" content="hub115 是一套 100% 纯 Python 标准库、零第三方依赖、无需 FUSE 挂载的 115 全栈开源中枢：多云文件面板与零 API 永久目录缓存、GD → 115 防封备份计划（滚动 24h 800 GB 硬熔断 + OSS 流式分片兜底）、生活事件实时增量 STRM、Emby 16:9 海报墙与大小号物理隔离 302 秒播。">
 <script>
 try {
   var s = localStorage.getItem('hub115_site_scheme') || (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
@@ -477,10 +477,10 @@ footer nav a:hover { color: var(--p); }
   <section class="hero">
     <div class="air"></div>
     <div class="wrap">
-      <div class="eyebrow"><i></i><span data-i="eyebrow">100% 纯 Python 标准库 · 零第三方依赖 · 彻底去 CloudDrive2</span></div>
+      <div class="eyebrow"><i></i><span data-i="eyebrow">100% 纯 Python 标准库 · 零第三方依赖 · 无需 FUSE 挂载</span></div>
       <h1>
-        <span data-i="h1a">告别 CD2。</span><br>
-        <span class="k-grad" data-i="h1b">115 全栈播放中枢。</span>
+        <span data-i="h1a">直连 115 API。</span><br>
+        <span class="k-grad" data-i="h1b">开源全栈播放中枢。</span>
       </h1>
       <p class="lede" data-i="lede">
         把 115 + Google Drive 多云文件面板、GD → 115 防封备份（24h 800 GB 配额硬熔断）、生活事件实时增量 STRM、Emby 海报墙与大小号隔离 302 秒播，浓缩进一个零依赖轻量容器。
@@ -790,11 +790,11 @@ footer nav a:hover { color: var(--p); }
       <div class="bento">
         <article class="b-card spot">
           <div class="spot-head">
-            <span class="spot-tag" data-i="f0tag">NEW IN v0.3 · 对标并超越 CD2 备份与多云管理</span>
+            <span class="spot-tag" data-i="f0tag">NEW IN v0.3 · 原生防封备份引擎与多云文件面板</span>
             <span class="spot-badge" data-i="f0badge">24h 750 GB 硬熔断 · 0 临时盘 · 0ms 永久缓存</span>
           </div>
           <h3 data-i="f0t">GD → 115 防封备份计划 &amp; 零 API 多云文件面板</h3>
-          <p data-i="f0p">彻底弥补 CloudDrive2 无法限制 115 每日 800 GB 非秒传实体上传的封号硬伤。纯标准库打通 Google Drive 隔离代理（HTTP / SOCKS5）、4.0 纯秒传优先与阿里云 OSS 流式分片兜底；同时内置 115 + GD 统一文件管理器，Emby 映射大库直读本地 SQLite 零 API 秒开，归档大目录支持设 <code>0</code> 永久磁盘缓存与原地增量同步。</p>
+          <p data-i="f0p">原生解决 115 滚动 24 小时非秒传实体上传超 800 GB 封禁上传 5 天的风险。纯标准库打通 Google Drive 隔离代理（HTTP / SOCKS5）、4.0 纯秒传优先与阿里云 OSS 流式分片兜底；同时内置 115 + GD 统一文件管理器，Emby 映射大库直读本地 SQLite 零 API 秒开，归档大目录支持设 <code>0</code> 永久磁盘缓存与原地增量同步。</p>
           <div class="spot-pipe">
             <div class="sp-step">
               <span class="sn">01 · RAPID FIRST + OSS STREAM</span>
@@ -815,7 +815,7 @@ footer nav a:hover { color: var(--p); }
         </article>
         <article class="b-card wide">
           <div class="b-ic"><svg class="ic" viewBox="0 0 24 24"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg></div>
-          <h3 data-i="f1t">100% 纯标准库 · 彻底告别 CD2</h3>
+          <h3 data-i="f1t">100% 纯标准库 · 零挂载原生直连</h3>
           <p data-i="f1p">内置纯标准库 <code>api115</code> 底层引擎，OpenAPI 优先 + 批量通道混合调度，账号级进程锁与全局 ≤ 3.0 次/秒硬限速，零第三方 pip 依赖，轻量稳定。</p>
         </article>
         <article class="b-card wide">
@@ -844,7 +844,7 @@ footer nav a:hover { color: var(--p); }
             <span class="spot-badge" data-i="f6badge">35s 超时 → 1.5s 精准秒扫</span>
           </div>
           <h3 data-i="f6t">无索引分片 fMP4 · 内存补全极速探测通道</h3>
-          <p data-i="f6p">国内流媒体 4K WEB-DL <code>.mp4</code> 大量采用无 <code>mehd/mfra</code> 总时长索引的分片 fMP4（含 200~600 个链式分片），无论传统 CD2 还是常规 302 网关，<code>ffprobe</code> 跨网跳数百次必然撞死 Emby 35 秒超时。hub115 独创零修改内存补全通道，仅作用于 <code>:8098</code> 扫库请求，不改云盘文件、不影响播放，普通 MKV/MP4 零额外开销。</p>
+          <p data-i="f6p">国内流媒体 4K WEB-DL <code>.mp4</code> 大量采用无 <code>mehd/mfra</code> 总时长索引的分片 fMP4（含 200~600 个链式分片），在传统 FUSE 挂载或常规 302 网关下，<code>ffprobe</code> 跨网跳数百次必然撞死 Emby 35 秒超时。hub115 独创零修改内存补全通道，仅作用于 <code>:8098</code> 扫库请求，不改云盘文件、不影响播放，普通 MKV/MP4 零额外开销。</p>
           <div class="spot-pipe">
             <div class="sp-step">
               <span class="sn">01 · 32 KB HEAD PEEK</span>
@@ -881,8 +881,8 @@ footer nav a:hover { color: var(--p); }
           <div class="big-n"><b>~45<small>MiB</small></b><span data-i="pMemSub">三服务常驻总内存</span></div>
           <div class="bars">
             <div class="bar-row me"><span class="nm">hub115 全栈</span><div class="bar-track"><div class="bar-fill" style="width:12%"></div></div><span class="bar-val">~45 MiB</span></div>
-            <div class="bar-row"><span class="nm">CD2 + 302 组合</span><div class="bar-track"><div class="bar-fill" style="width:68%"></div></div><span class="bar-val">~360 MiB</span></div>
-            <div class="bar-row"><span class="nm">FUSE + 多套工具</span><div class="bar-track"><div class="bar-fill" style="width:100%"></div></div><span class="bar-val">~550+ MiB</span></div>
+            <div class="bar-row"><span class="nm">挂载工具 + 302 组合</span><div class="bar-track"><div class="bar-fill" style="width:68%"></div></div><span class="bar-val">~360 MiB</span></div>
+            <div class="bar-row"><span class="nm">FUSE + 多套脚本</span><div class="bar-track"><div class="bar-fill" style="width:100%"></div></div><span class="bar-val">~550+ MiB</span></div>
           </div>
         </div>
         <div class="panel">
@@ -898,16 +898,16 @@ footer nav a:hover { color: var(--p); }
           <div class="bars">
             <div class="bar-row me"><span class="nm">普通 4K MKV</span><div class="bar-track"><div class="bar-fill" style="width:8%"></div></div><span class="bar-val">1.2 s</span></div>
             <div class="bar-row me"><span class="nm">fMP4 极速通道</span><div class="bar-track"><div class="bar-fill" style="width:10%"></div></div><span class="bar-val">1.5 s</span></div>
-            <div class="bar-row"><span class="nm">CD2 / 常规 302</span><div class="bar-track"><div class="bar-fill" style="width:100%"></div></div><span class="bar-val">35s+ 超时</span></div>
+            <div class="bar-row"><span class="nm">FUSE / 常规 302</span><div class="bar-track"><div class="bar-fill" style="width:100%"></div></div><span class="bar-val">35s+ 超时</span></div>
           </div>
         </div>
       </div>
 
       <details class="cmp">
-        <summary data-i="cmpSum">查看完整方案对比表（hub115 vs 传统 CD2 方案）</summary>
+        <summary data-i="cmpSum">查看完整方案对比表（hub115 vs 传统 FUSE 挂载 / 拼接方案）</summary>
         <div class="cmp-wrap">
           <table class="cmp-tbl">
-            <thead><tr><th>对比维度</th><th>hub115</th><th>CD2 挂载 + 扫盘生成 STRM</th><th>传统纯 302 反代</th></tr></thead>
+            <thead><tr><th>对比维度</th><th>hub115</th><th>传统 FUSE 挂载 + 扫盘生成 STRM</th><th>传统纯 302 反代</th></tr></thead>
             <tbody>
               <tr><td>外部依赖</td><td class="me">0 第三方库（纯 Python 标准库）</td><td>闭源二进制 + FUSE + 第三方脚本</td><td>Node / Go / Python 多依赖</td></tr>
               <tr><td>STRM 生成方式</td><td class="me">直连 115 API + 本地缓存 16 线程秒写</td><td>遍历 FUSE 挂载（易风控/耗时久）</td><td>不负责 STRM 同步</td></tr>
@@ -1071,7 +1071,7 @@ python3 -m hub115 serve --allow-master-temp     <span class="cm"># :8098 本机 
       <span class="brand-mark" style="width:26px;height:26px;border-radius:8px"><svg class="ic" style="width:14px;height:14px" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg></span>
       hub115
     </div>
-    <p data-i="foot">告别 CD2，100% 纯 Python 标准库的 115 STRM 同步与 Emby 302 播放中枢。</p>
+    <p data-i="foot">100% 纯 Python 标准库的开源 115 多云备份、STRM 同步与 Emby 302 播放中枢。</p>
     <nav>
       <a href="#tour">界面预览</a>
       <a href="#features">核心能力</a>
@@ -1174,8 +1174,8 @@ python3 -m hub115 serve --allow-master-temp     <span class="cm"># :8098 本机 
   const I18N = {
     zh: {
       nTour:"界面预览", nFeat:"核心能力", nPerf:"性能对比", nDeploy:"Docker 部署", nDocs:"文档", nGet:"一键部署",
-      eyebrow:"100% 纯 Python 标准库 · 零第三方依赖 · 彻底去 CloudDrive2",
-      h1a:"告别 CD2。", h1b:"115 全栈播放中枢。",
+      eyebrow:"100% 纯 Python 标准库 · 零第三方依赖 · 无需 FUSE 挂载",
+      h1a:"直连 115 API。", h1b:"开源全栈播放中枢。",
       lede:"把 115 + Google Drive 多云文件面板、GD → 115 防封备份（24h 800 GB 配额硬熔断）、生活事件实时增量 STRM、Emby 海报墙与大小号隔离 302 秒播，浓缩进一个零依赖轻量容器。",
       ctaDeploy:"Docker 一键部署", ctaTour:"交互预览面板", ctaSrc:"GitHub 源码",
       fine:"Python 3.10+ · Linux / Docker (amd64 & arm64) / Windows · MIT License",
@@ -1187,35 +1187,35 @@ python3 -m hub115 serve --allow-master-temp     <span class="cm"># :8098 本机 
       tourH:"极简直观，打开即用。", tourP:"零前端构建、零 CDN，单容器内置可视化控制面板、Emby 媒体库海报墙、多云文件与防封备份中心。",
       tDash:"控制台", tBackup:"多云与防封备份", tWall:"Emby 海报墙", tUsers:"用户与加密绑定", tFlow:"302 调度链", winStatus:"反代 :8097 运行中",
       featH:"只做必要的事，但做到极致。", featP:"每一层都围绕「大号安全、零惊扰、低内存、傻瓜式运维」重新设计。",
-      f0tag:"NEW IN v0.3 · 对标并超越 CD2 备份与多云管理", f0badge:"24h 750 GB 硬熔断 · 0 临时盘 · 0ms 永久缓存",
+      f0tag:"NEW IN v0.3 · 原生防封备份引擎与多云文件面板", f0badge:"24h 750 GB 硬熔断 · 0 临时盘 · 0ms 永久缓存",
       f0t:"GD → 115 防封备份计划 & 零 API 多云文件面板",
-      f0p:"彻底弥补 CloudDrive2 无法限制 115 每日 800 GB 非秒传实体上传的封号硬伤。纯标准库打通 Google Drive 隔离代理（HTTP / SOCKS5）、4.0 纯秒传优先与阿里云 OSS 流式分片兜底；同时内置 115 + GD 统一文件管理器，Emby 映射大库直读本地 SQLite 零 API 秒开，归档大目录支持设 0 永久磁盘缓存与原地增量同步。",
+      f0p:"原生解决 115 滚动 24 小时非秒传实体上传超 800 GB 封禁上传 5 天的风险。纯标准库打通 Google Drive 隔离代理（HTTP / SOCKS5）、4.0 纯秒传优先与阿里云 OSS 流式分片兜底；同时内置 115 + GD 统一文件管理器，Emby 映射大库直读本地 SQLite 零 API 秒开，归档大目录支持设 0 永久磁盘缓存与原地增量同步。",
       bk1t:"秒传优先 · 零落盘流式直传", bk1p:"4.0 秒传命中 0 配额消耗；未命中走 GD 单条连续流 → 内存缓冲池 → 1~2 通道 OSS 直传，40 GB 视频仅 ~1 次 GD API。",
       bk2t:"滚动 24h 750 GB 防封硬熔断", bk2p:"仅统计真实 OSS PUT 字节（含重试），硬上限 790 GB；触顶分片边界保留 uploadId 挂起，配额释放自动续传，绝不误删镜像文件。",
       bk3t:"Emby 本地索引 + 永久磁盘缓存", bk3p:"1.82 PB Emby 映射库直读 SQLite 0ms 秒开；任意目录可自定义 TTL 或设 0 永久落盘，面板改名/删移原地同步 0 额外读 API。",
-      f1t:"100% 纯标准库 · 彻底告别 CD2", f1p:"内置纯标准库 api115 底层引擎，OpenAPI 优先 + 批量通道混合调度，账号级进程锁与全局 ≤ 3.0 次/秒硬限速，零第三方 pip 依赖，轻量稳定。",
+      f1t:"100% 纯标准库 · 零挂载原生直连", f1p:"内置纯标准库 api115 底层引擎，OpenAPI 优先 + 批量通道混合调度，账号级进程锁与全局 ≤ 3.0 次/秒硬限速，零第三方 pip 依赖，轻量稳定。",
       f2t:"大号冷库隔离 · 秒开起播与护盾中转", f2p:"大号 0 播放流量；播放端具备 115/Emby 双 Keep-Alive 连接池、PlaybackInfo 黄金窗口异步预热、副本优先小号池调度、无锁两段 4.0 秒传与 0 同步写库热路径，支持中转护盾号彻底隔离主账号。",
       f3t:"115 生活事件实时增量 · 极速写 STRM", f3p:"内置 115 生活事件增量引擎，仅监控已启用 Emby 目录（外部目录 0 内存剔除 + 24h 负缓存），增删改移分钟级同步 STRM 并配合夜间定时全量兜底；本地压缩缓存目录树 + 8 线程扫盘与 POSIX dir_fd 多进程写盘，零影响 302 播放。",
       f4t:"Emby 精准局部扫描 · 零重扫", f4p:"永不扫全库：仅针对变更目录提交 /Library/Media/Updated，内置空目录祖先回退、同父目录超阈值折叠合并与分批限速提交；旧 STRM 原地升级保留原 mtime，Emby 零全库重扫。",
       f5t:"用户密钥加密 · 零明文留存", f5p:"纯标准库 ChaCha20-Poly1305 AEAD 与 HKDF-SHA256，用户自助接入的 115 Cookie 由其个人密钥密封，管理员侧也无法查看明文。",
       f6tag:"INNOVATION · 独创 MediaInfo 秒扫黑科技", f6badge:"35s 超时 → 1.5s 精准秒扫",
-      f6t:"无索引分片 fMP4 · 内存补全极速探测通道", f6p:"国内流媒体 4K WEB-DL .mp4 大量采用无 mehd/mfra 总时长索引的分片 fMP4（含 200~600 个链式分片），无论传统 CD2 还是常规 302，ffprobe 跨网跳数百次必撞 Emby 35s 超时。hub115 独创零修改内存补全通道，仅作用于 :8098 扫库，不改云盘文件、不影响播放，普通 MKV/MP4 零开销。",
+      f6t:"无索引分片 fMP4 · 内存补全极速探测通道", f6p:"国内流媒体 4K WEB-DL .mp4 大量采用无 mehd/mfra 总时长索引的分片 fMP4（含 200~600 个链式分片），在传统 FUSE 挂载或常规 302 下，ffprobe 跨网跳数百次必撞 Emby 35s 超时。hub115 独创零修改内存补全通道，仅作用于 :8098 扫库，不改云盘文件、不影响播放，普通 MKV/MP4 零开销。",
       sp1t:"智能识别分片 fMP4", sp1p:"仅针对 ffprobe 的 MP4 请求窥探前 32 KB；常规 MP4 自动缓存并瞬间回退标准 302，MKV 等格式 0 窥探。",
       sp2t:"复用长连接直读末片时长", sp2p:"复用同一条 115 CDN HTTPS 长连接拉取文件尾 8 MB，解析末段 moof (tfdt + trun)，毫秒级还原精确总时长。",
       sp3t:"内存注入索引秒喂 ffprobe", sp3p:"在内存中补全 mvhd/tkhd/mdhd/mehd 并中和首片 sidx，以非 seekable 200 OK 约 1.5 秒输出完整精确 MediaInfo。",
       perfH:"轻量到底，实测说话。", perfP:"基于 2 PB / 38.5 万视频实库生产环境实测数据。",
-      pMemSub:"三服务常驻总内存", pLatSub:"302 直链缓存命中延迟", pMiSub:"分片 fMP4 秒扫 MediaInfo", cmpSum:"查看完整方案对比表（hub115 vs 传统 CD2 方案）",
+      pMemSub:"三服务常驻总内存", pLatSub:"302 直链缓存命中延迟", pMiSub:"分片 fMP4 秒扫 MediaInfo", cmpSum:"查看完整方案对比表（hub115 vs 传统 FUSE 挂载 / 拼接方案）",
       depH:"一分钟 Docker 启动。", depP:"单镜像集成 Web 管理面板 (:8115)、Emby 302 播放反代 (:8097) 与 MediaInfo 网关 (:8098)。",
       st1t:"启动容器", st1p:"映射 ./config 与 STRM 目录，执行 docker compose up -d，首次启动自动生成默认配置与管理员密码。",
       st2t:"网页扫码配置大小号", st2p:"打开 http://IP:8115，直接在网页扫码登录大号（自动签发 OpenAPI 并拉起网关），再在「账号与缓存」扫码添加播放小号，全程零命令行。",
       st3t:"客户端连接 :8097", st3p:"Infuse / SenPlayer / VidHub / 小幻影视 / Emby 客户端直接连接 :8097 即可畅享小号 302 秒播。",
       secNote:"隐私与安全保障：所有 115 Cookie、OpenAPI Token、Vault 密钥与数据库仅落盘在本地挂载的 ./config 目录，已被 .gitignore 与 .dockerignore 严格排除。",
-      docsH:"文档与源码。", ackT:"特别致谢 p115client 作者 ChenyangGao", ackP:"没有 p115client 对 115 协议与生态的长期开源探索与无私分享，就没有这套 115 API 与 hub115。本项目底层协议设计深受 p115client 启发，特此向作者及所有 115 开源社区贡献者致以最诚挚的敬意。", ackBtn:"访问 p115client", foot:"告别 CD2，100% 纯 Python 标准库的 115 STRM 同步与 Emby 302 播放中枢。"
+      docsH:"文档与源码。", ackT:"特别致谢 p115client 作者 ChenyangGao", ackP:"没有 p115client 对 115 协议与生态的长期开源探索与无私分享，就没有这套 115 API 与 hub115。本项目底层协议设计深受 p115client 启发，特此向作者及所有 115 开源社区贡献者致以最诚挚的敬意。", ackBtn:"访问 p115client", foot:"100% 纯 Python 标准库的开源 115 多云备份、STRM 同步与 Emby 302 播放中枢。"
     },
     en: {
       nTour:"Tour", nFeat:"Features", nPerf:"Benchmarks", nDeploy:"Docker", nDocs:"Docs", nGet:"Deploy",
-      eyebrow:"100% Python Stdlib · Zero Dependencies · No CloudDrive2",
-      h1a:"Ditch CD2.", h1b:"All-in-One 115 Media Hub.",
+      eyebrow:"100% Python Stdlib · Zero Dependencies · Mount-Free Architecture",
+      h1a:"Direct 115 API.", h1b:"Open-Source All-in-One Hub.",
       lede:"115 + Google Drive multi-cloud file manager, ban-proof GD → 115 backup plans (rolling 24h 800 GB hard breaker), live life-event STRM sync, Emby 16:9 poster wall, and isolated 302 streaming — in one tiny zero-dep container.",
       ctaDeploy:"Deploy with Docker", ctaTour:"Explore Interface", ctaSrc:"GitHub Source",
       fine:"Python 3.10+ · Linux / Docker (amd64 & arm64) / Windows · MIT License",
@@ -1227,30 +1227,30 @@ python3 -m hub115 serve --allow-master-temp     <span class="cm"># :8098 本机 
       tourH:"Clean, native, ready out of the box.", tourP:"Zero frontend build, zero CDN. Built-in admin panel, multi-cloud file browser, ban-proof GD backup plans, and Emby poster wall.",
       tDash:"Dashboard", tBackup:"Multi-Cloud & Backup", tWall:"Emby Poster Wall", tUsers:"Users & Vault", tFlow:"302 Funnel", winStatus:"Proxy :8097 Online",
       featH:"Everything essential. Nothing bloated.", featP:"Designed around master-account safety, zero Emby rescans, tiny footprint, and effortless operation.",
-      f0tag:"NEW IN v0.3 · Beyond CD2 Backup & Multi-Cloud Browser", f0badge:"24h 750 GB Hard Cap · 0 Temp Disk · 0ms Permanent Cache",
+      f0tag:"NEW IN v0.3 · Native Ban-Proof Backup & Multi-Cloud Browser", f0badge:"24h 750 GB Hard Cap · 0 Temp Disk · 0ms Permanent Cache",
       f0t:"Ban-Proof GD → 115 Backup Plans & Zero-API Cloud Browser",
-      f0p:"Solves CloudDrive2's fatal lack of an 800 GB/24h upload cap on 115. Pure-stdlib Google Drive with isolated HTTP/SOCKS5 proxies, 4.0 rapid-first transfer + streaming Aliyun OSS multipart fallback, plus a unified 115 + GD browser with 0-API Emby SQLite browsing and permanent disk-cached directories.",
+      f0p:"Built-in protection against 115's 800 GB/24h non-rapid upload ban. Pure-stdlib Google Drive with isolated HTTP/SOCKS5 proxies, 4.0 rapid-first transfer + streaming Aliyun OSS multipart fallback, plus a unified 115 + GD browser with 0-API Emby SQLite browsing and permanent disk-cached directories.",
       bk1t:"Rapid-First + Zero-Disk OSS Stream", bk1p:"Rapid-upload hits use 0 quota; misses stream directly from one continuous GD stream into 1–2 Aliyun OSS multipart lanes with zero large temp files.",
       bk2t:"Rolling 24h 750 GB Ban Breaker", bk2p:"Counts every real OSS PUT byte (including retries) under a 790 GB hard cap; pauses at part boundaries preserving uploadId and resumes automatically when quota frees.",
       bk3t:"0-API Emby Index & Permanent Cache", bk3p:"Browse 1.82 PB Emby libraries straight from SQLite in 0ms; pin any archive folder to permanent (0) disk cache with live in-place rename/move/delete sync.",
-      f1t:"100% Stdlib · Ditch CD2", f1p:"Built-in pure-stdlib api115 engine with OpenAPI-first routing, strict <= 3.0 req/s rate limit, and cross-process account locking — zero pip packages.",
+      f1t:"100% Stdlib · Direct API, Zero FUSE", f1p:"Built-in pure-stdlib api115 engine with OpenAPI-first routing, strict <= 3.0 req/s rate limit, and cross-process account locking — zero pip packages.",
       f2t:"Master Cold Storage · Fast Start & Shield Relay", f2p:"Zero playback traffic touches your master account. Dual 115/Emby keep-alive pools, PlaybackInfo async prewarm, replica-first scheduling, lock-free two-stage 4.0 rapid transfer, and 0 sync DB writes on the hot path.",
       f3t:"115 Life-Event Live Sync · Ultra-Fast STRM", f3p:"Built-in pure-stdlib 115 life-event incremental sync monitors only enabled Emby directories (external dirs purged with 0 RAM & 24h negative cache), syncing uploads/renames/moves/deletes in ~1 min with nightly full-sync fallback and zero 302 impact.",
       f4t:"Precision Emby Partial Scan · Zero Rescans", f4p:"Never scans the full library: posts only changed folders to /Library/Media/Updated with empty-dir ancestor fallback, parent-folder threshold collapsing, and batched throttling; in-place STRM upgrades preserve mtime for zero Emby rescans.",
       f5t:"Zero-Knowledge ChaCha20-Poly1305 Vault", f5p:"Pure-stdlib AEAD + HKDF-SHA256 user-key sealing. Self-bound user cookies via /hub/ cannot be read in plaintext even by the server admin.",
       f6tag:"INNOVATION · Instant fMP4 MediaInfo Fast-Probe", f6badge:"35s Timeout → 1.5s Scan",
-      f6t:"Unindexed Fragmented fMP4 · In-Memory Fast-Probe Engine", f6p:"Streaming 4K WEB-DL .mp4 files often lack mehd/mfra duration indexes across 200–600 chained fragments, causing ffprobe to hit Emby's 35s timeout over both CD2 and plain 302. hub115 patches duration headers in memory exclusively for :8098 ffprobe requests — zero cloud mutation, zero playback impact, zero overhead on MKV/normal MP4.",
+      f6t:"Unindexed Fragmented fMP4 · In-Memory Fast-Probe Engine", f6p:"Streaming 4K WEB-DL .mp4 files often lack mehd/mfra duration indexes across 200–600 chained fragments, causing ffprobe to hit Emby's 35s timeout over FUSE mounts or plain 302. hub115 patches duration headers in memory exclusively for :8098 ffprobe requests — zero cloud mutation, zero playback impact, zero overhead on MKV/normal MP4.",
       sp1t:"Smart fMP4 Detection (32 KB)", sp1p:"Peeks only the first 32 KB for ffprobe MP4 requests; standard MP4s are cached and fall back to instant 302, while MKV skips probing entirely.",
       sp2t:"Reused-TLS Tail Duration Parse", sp2p:"Reuses the same 115 CDN HTTPS keep-alive socket to read the tail 8 MB and compute exact duration from the final moof (tfdt + trun).",
       sp3t:"In-Memory Index Patch & Stream", sp3p:"Patches mvhd/tkhd/mdhd/mehd and neutralizes the opening sidx box, streaming a non-seekable 200 OK so ffprobe finishes accurately in ~1.5s.",
       perfH:"Measured on a real 2 PB library.", perfP:"Production numbers across 385,000 indexed videos and 19 mapped directories.",
-      pMemSub:"Total idle RAM (all 3 services)", pLatSub:"Cached 302 playback latency", pMiSub:"Fragmented fMP4 MediaInfo scan", cmpSum:"Full comparison (hub115 vs CD2 + scripts)",
+      pMemSub:"Total idle RAM (all 3 services)", pLatSub:"Cached 302 playback latency", pMiSub:"Fragmented fMP4 MediaInfo scan", cmpSum:"Full comparison (hub115 vs FUSE mount / stitched setups)",
       depH:"Up and running in one minute.", depP:"One lightweight image ships Web UI (:8115), Emby 302 Proxy (:8097), and MediaInfo Gateway (:8098).",
       st1t:"Start Container", st1p:"Mount ./config and your STRM folder, run docker compose up -d. Default config and admin password are created automatically.",
       st2t:"QR-Login Master & Workers in Web UI", st2p:"Open http://IP:8115, scan QR to bind your master account (auto-mints OpenAPI & starts gateway), then scan QR to add playback workers — zero CLI needed.",
       st3t:"Connect Clients to :8097", st3p:"Point Infuse, SenPlayer, VidHub, RodelPlayer, or Emby apps to :8097 for instant worker-pool 302 playback.",
       secNote:"Privacy & Safety: All 115 Cookies, OpenAPI tokens, Vault keys, and SQLite databases live strictly inside your mounted ./config volume and are excluded by .gitignore and .dockerignore.",
-      docsH:"Documentation & Source.", ackT:"Special Thanks to ChenyangGao (p115client)", ackP:"Without ChenyangGao's pioneering open-source work on p115client and the 115 protocol ecosystem, this 115 API and hub115 would not exist. Deepest gratitude to the author and the entire 115 open-source community.", ackBtn:"Visit p115client", foot:"Ditch CD2. Zero-dependency 115 STRM sync & Emby 302 playback hub in pure Python."
+      docsH:"Documentation & Source.", ackT:"Special Thanks to ChenyangGao (p115client)", ackP:"Without ChenyangGao's pioneering open-source work on p115client and the 115 protocol ecosystem, this 115 API and hub115 would not exist. Deepest gratitude to the author and the entire 115 open-source community.", ackBtn:"Visit p115client", foot:"100% pure Python stdlib open-source 115 multi-cloud backup, STRM sync & Emby 302 playback hub."
     }
   };
   let lang = "zh";

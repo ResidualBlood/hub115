@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-115 Cookie 端原生批量接口安全封装（P115BatchOps，纯 Python 标准库零依赖，已彻底脱离 CD2 与 p115client）。
+115 Cookie 端原生批量接口安全封装（P115BatchOps，纯 Python 标准库零依赖，独立直连）。
 
 - fs_makedirs_app：一次调用建好整条多级路径（<=25 级），已存在时幂等返回原 cid
 - fs_move_check_conflict + fs_move：移动前批量查重防覆盖，单批最多 50,000 个，强制串行 + 目标 cid 校验防悬空节点
@@ -88,10 +88,7 @@ class P115BatchOps:
         logger=None,
         budget_fn=None,
         audit_fn=None,
-        cd2_sync: Any = None,  # 已废弃：彻底脱离 CD2，保留仅防旧调用方报 TypeError
     ):
-        if cd2_sync is not None:
-            raise ValueError("api115 已彻底脱离 CD2，不再支持传入非空 cd2_sync")
         self.client = client
         self.limiter = limiter if limiter is not None else NoopLimiter()
         self.pause = pause if pause is not None else NoopPause()

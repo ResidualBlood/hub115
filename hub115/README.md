@@ -1,8 +1,8 @@
-# `hub115` — 去 CD2 的 115 STRM 同步与播放中枢
+# `hub115` — 零依赖开源 115 多云管理、备份与 Emby 302 播放中枢
 
 > 所属总仓：[`115_api`](../README.md) · 唯一底层出口：[`api115`](../api115/README.md) · **100% 纯 Python 3.10+ 标准库，零第三方依赖**
 
-`hub115` 用于彻底告别 CloudDrive2 (CD2)，基于 100% 纯 Python 标准库原生实现的 `api115`（底层协议设计致敬开源项目 [`p115client`](https://github.com/ChenyangGao/p115client)），提供可控、低惊扰的 115 网盘 STRM 目录树同步、外挂字幕按需拉取、Emby 精准局部刷新、独创分片 fMP4 秒扫 MediaInfo 网关，以及大号冷库隔离的小号池 302 播放中枢。
+`hub115` 基于 100% 纯 Python 标准库原生实现的 `api115`（底层协议设计致敬开源项目 [`p115client`](https://github.com/ChenyangGao/p115client)），无需任何 FUSE 网盘挂载或闭源客户端，独立提供可控、低惊扰的 115 网盘 STRM 目录树同步、多云文件管理与永久目录缓存、GD → 115 防封备份计划、外挂字幕按需拉取、Emby 精准局部刷新、独创分片 fMP4 秒扫 MediaInfo 网关，以及大号冷库隔离的小号池 302 播放中枢。
 
 ---
 
@@ -207,8 +207,8 @@ WantedBy=multi-user.target
 | `safety.max_delete_ratio` | `0.10` | 删除熔断比例阈值（受管文件 ≥ 20 且待删占比超限时抑制本 mapping 全部删除） |
 | `safety.max_delete_count` | `500` | 删除熔断数量阈值（待删超限时抑制删除，加 `--force-delete` 放行） |
 | `safety.max_api_calls` | `20000` | 单次运行 115 API 调用预算上限（`0` 表示不限，超限安全停机返回退出码 `5`） |
-| `safety.adopt_existing_strm` | `true` | `false` 时进入**补缺+建库模式**：保留已有旧 CD2 `.strm` 不覆写并记为 `state='legacy'` 入库，仅补齐缺失的新格式 `.strm`；设为 `true`（或 CLI 临时传 `--adopt-strm`）时接管/升级旧 `.strm` 为新格式；字幕永不覆盖 |
-| `safety.preserve_mtime_on_rewrite` | `true` | 覆盖改写已有 `.strm`（如旧 CD2 升级为无路径 SHA-1 URL）时，在 `os.replace` 前精确还原原文件的纳秒级 `(atime_ns, mtime_ns)` 且不主动推 Emby 刷新，避免 Emby 误判 `DateModified` 变更触发全库重扫 |
+| `safety.adopt_existing_strm` | `true` | `false` 时进入**补缺+建库模式**：保留已有历史旧格式 `.strm` 不覆写并记为 `state='legacy'` 入库，仅补齐缺失的新格式 `.strm`；设为 `true`（或 CLI 临时传 `--adopt-strm`）时接管/升级旧 `.strm` 为新格式；字幕永不覆盖 |
+| `safety.preserve_mtime_on_rewrite` | `true` | 覆盖改写已有 `.strm`（如旧格式升级为无路径 SHA-1 URL）时，在 `os.replace` 前精确还原原文件的纳秒级 `(atime_ns, mtime_ns)` 且不主动推 Emby 刷新，避免 Emby 误判 `DateModified` 变更触发全库重扫 |
 | `safety.prune_orphan_strm` | `true` | 清理映射目录内云端已不存在的孤儿 `.strm`（及伴生 `*-mediainfo.json`）与彻底变空的残留目录 |
 | `safety.fsync` | `false` | 原子写是否调用 `os.fsync` |
 | `mappings[].name` | 必填 | 映射唯一名称（用于 CLI `-m` 与 SQLite 关联） |

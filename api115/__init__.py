@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-api115 — 通用 115 网盘 Python API 封装总库（100% 纯 Python 标准库，零第三方依赖，彻底脱离 p115client 与 CD2）。
+api115 — 通用 115 网盘 Python API 封装总库（100% 纯 Python 标准库，零第三方依赖，零挂载直连）。
 
 架构原则：
   - 零外部依赖：所有 HTTP 传输、PKCE/扫码登录、M115 RSA+XOR 编解码与 pickcode 换算全部由标准库原生实现，Python 3.10+ 直接运行；

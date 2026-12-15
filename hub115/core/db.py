@@ -525,7 +525,7 @@ CREATE INDEX IF NOT EXISTS idx_fs_ops_state ON fs_ops(local_state, id);
 """
 
 _MIGRATION_V6 = """
--- ========== Phase 6：CD2 级备份计划 + 115 OSS 分片断点续传 + 24h 非秒传实体上传配额账本 ==========
+-- ========== Phase 6：持久化备份计划 + 115 OSS 分片断点续传 + 24h 非秒传实体上传配额账本 ==========
 -- ① rapid_jobs 严禁 DROP/重建（子表有 ON DELETE CASCADE），仅用 ALTER TABLE 安全加列
 ALTER TABLE rapid_jobs ADD COLUMN rule_id        INTEGER;
 ALTER TABLE rapid_jobs ADD COLUMN wait_reason    TEXT    NOT NULL DEFAULT '';
@@ -568,7 +568,7 @@ DROP TABLE rapid_job_items;
 ALTER TABLE rapid_job_items_v6 RENAME TO rapid_job_items;
 CREATE INDEX IF NOT EXISTS idx_rji_state ON rapid_job_items(job_id, state, rel_dir, name);
 
--- ③ 持久化备份计划规则（对标 CD2 备份）
+-- ③ 持久化备份计划规则
 CREATE TABLE IF NOT EXISTS backup_rules (
   id               INTEGER PRIMARY KEY,
   name             TEXT    NOT NULL UNIQUE,

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 云盘目录自定义缓存时长策略与永久/长效子树磁盘持久化（policy.py）：
-  - 参考 CloudDrive2「缓存管理」设计，同时支持 115 网盘（provider="115"）与 Google Drive（provider="gd:{drive_id}"）；
+  - 目录级「缓存管理」引擎，同时支持 115 网盘（provider="115"）与 Google Drive（provider="gd:{drive_id}"）；
   - 策略存入 SQLite `dir_cache_policies` 表，支持祖先目录向下自动继承（在父目录设置后，内部任意深层子目录均自动生效）；
   - `ttl_sec == 0` 表示「永久缓存（永不过期，除非用户手动强制刷新或在面板内执行写操作）」；
   - 对设置为永久（0）或长效（>= 1 小时）的目录树自动异步 gzip 落盘至 `data/dir_cache/`，服务重启后首次点入依然 0 API 秒开！

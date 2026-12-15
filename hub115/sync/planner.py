@@ -14,7 +14,7 @@ hub115 差量同步规划器（纯函数，无任何写盘与写库副作用）�
   4. 保留键（reserved_keys）自动避让：DB 中冻结/熔断暂缓/保留行所占槽位绝不被新文件覆盖或撞 UNIQUE
   5. 目录级 MOVE_DIR（由浅入深，保护用户手放的 .nfo / 海报随目录整体迁走；含冻结/暂缓文件时自动回退单文件 MOVE）
   6. 删除三重校验（DB 受管记录 + 磁盘 stat 匹配 + STRM 内容验证）
-  7. 首次接管（adopt_existing_strm 可覆盖旧 CD2 STRM；字幕永不覆盖，仅同大小 0 请求接管）
+  7. 首次接管（adopt_existing_strm 可覆盖既有旧格式 STRM；字幕永不覆盖，仅同大小 0 请求接管）
 """
 
 from __future__ import annotations
@@ -845,7 +845,7 @@ def plan_mapping(
 
             cur_st = post_probe.stat(cur_rel) if cur_rel else None
             if prev is not None and cur_rel and cur_st is not None and stat_mod.S_ISREG(cur_st.st_mode):
-                # 既有旧 CD2 遗留 STRM（state='legacy'）：
+                # 既有历史旧格式 STRM（state='legacy'）：
                 #   - adopt_existing_strm=False：原样保留，0 写入、0 冲突刷屏，持续刷新元数据入库；
                 #   - adopt_existing_strm=True ：自动升级重写为最新无 '?' SHA-1 URL 并转正为 synced。
                 if prev.state == "legacy":
@@ -900,7 +900,7 @@ def plan_mapping(
                             plan.emby_preview_rel_dirs.append((_parent_rel_dir(cur_rel), "Modified"))
                     else:
                         if cur_rel == desired_rel:
-                            # 仅当磁盘字节长度恰好匹配新 SHA-1 URL 时才读盘核对，跳过数十万旧 CD2 STRM 的无效读盘
+                            # 仅当磁盘字节长度恰好匹配新 SHA-1 URL 时才读盘核对，跳过数十万历史旧 STRM 的无效读盘
                             cur_bytes = (
                                 post_probe.read_bytes(cur_rel, max_bytes=8192)
                                 if cur_st.st_size == len(desired_bytes)
@@ -1192,7 +1192,7 @@ def plan_mapping(
                 plan.metadata_sync_rows.append(meta)
             elif dst_occupied:
                 ext_st = post_probe.stat(desired_rel)
-                # 仅在字节长度恰好匹配时才读盘确认是否已为相同新格式 STRM（极大加速几十万旧 CD2 STRM 建库）
+                # 仅在字节长度恰好匹配时才读盘确认是否已为相同新格式 STRM（极大加速几十万历史旧 STRM 建库）
                 same_already = False
                 if ext_st is not None and stat_mod.S_ISREG(ext_st.st_mode) and ext_st.st_size == len(desired_bytes):
                     ext_bytes = post_probe.read_bytes(desired_rel, max_bytes=8192)
@@ -1230,7 +1230,7 @@ def plan_mapping(
                     if not cfg.safety.preserve_mtime_on_rewrite:
                         plan.emby_preview_rel_dirs.append((_parent_rel_dir(desired_rel), "Modified"))
                 elif ext_st is not None and stat_mod.S_ISREG(ext_st.st_mode):
-                    # adopt_existing_strm=False（补缺建库模式）：保留旧 CD2 STRM 不覆盖、不刷冲突告警，记为 state='legacy' 入库
+                    # adopt_existing_strm=False（补缺建库模式）：保留既有旧格式 STRM 不覆盖、不刷冲突告警，记为 state='legacy' 入库
                     plan.stats["legacy"] += 1
                     meta = _base_meta(rf, prev)
                     meta.update(

@@ -595,7 +595,7 @@ def _cmd_backup(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="python3 -m hub115",
-        description=f"hub115 v{__version__} — 去 CD2 的 115 STRM 同步与播放中枢（基于 api115，纯 Python 标准库）",
+        description=f"hub115 v{__version__} — 开源零依赖 115 多云备份、STRM 同步与 Emby 302 播放中枢（纯 Python 标准库）",
     )
     ap.add_argument(
         "-c",

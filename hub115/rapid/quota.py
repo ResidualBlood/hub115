@@ -220,7 +220,7 @@ class QuotaLedger:
         hours_ago: float = 1.0,
         note: str = "",
     ) -> dict[str, Any]:
-        """手动校准：录入外部客户端（如 CD2 / 115 官方端）过去 N 小时已上传的实体字节。"""
+        """手动校准：录入外部客户端（如 115 官方客户端或其他工具）过去 N 小时已上传的实体字节。"""
         b = int(bytes_added or 0)
         if b <= 0:
             raise ValueError("校准上传量必须大于 0")

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""GD -> 115 备份计划（对标 CD2 备份 + 24h 非秒传实体上传配额熔断 + Cron/间隔定时调度）。"""
+"""GD -> 115 持久化备份计划（秒传优先 + OSS 流式兜底 + 24h 非秒传实体上传配额熔断 + Cron/间隔定时调度）。"""
 
 from __future__ import annotations
 

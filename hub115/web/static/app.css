@@ -1192,7 +1192,7 @@ input.input.drv-jump-inp { width: 58px; height: 30px; padding: 0 8px; font-size:
 .rp-det-pager { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; }
 .badge.b-cyan { background: rgba(6, 182, 212, .16); color: #22d3ee; }
 
-/* ================= 备份计划（24h 配额仪表盘 & CD2 风格规则卡片） ================= */
+/* ================= 备份计划（24h 配额仪表盘 & 定时备份规则卡片） ================= */
 .bk-quota-nums {
     display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap;
     margin-bottom: 10px;
@@ -1281,7 +1281,7 @@ input.input.drv-jump-inp { width: 58px; height: 30px; padding: 0 8px; font-size:
 .bk-adj-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 5px 0; border-bottom: 1px solid var(--border); font-size: 12px; }
 .bk-adj-row:last-child { border-bottom: 0; }
 
-/* 目录属性面板 · 缓存管理（CD2 风格） */
+/* 目录属性面板 · 缓存管理 */
 .drv-cache-card {
     margin-top: 10px; padding: 11px 12px; border-radius: 10px;
     background: var(--panel-2); border: 1px solid var(--border);

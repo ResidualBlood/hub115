@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-115 统一 API 客户端 P115ApiClient（纯 Python 标准库零依赖；默认官方 OpenAPI 优先 + 仅 3 处高倍效接口借道 Cookie，彻底脱离 p115client 与 CD2）。
+115 统一 API 客户端 P115ApiClient（纯 Python 标准库零依赖；默认官方 OpenAPI 优先 + 仅 3 处高倍效接口借道 Cookie，独立直连）。
 
 默认走官方 NativeOpenClient（由账号 Cookie 调 login_another_open 免扫码签发并本地持久化续期）：
   * 路径查 CID / 目录详情：fs_info_open
@@ -88,7 +88,7 @@ class P115ApiClient:
     115 统一 API 客户端（所有 115 脚本的推荐入口）：
       - 官方 OpenAPI 优先，仅 3 处高倍效批量接口自动借道 Cookie (P115BatchOps / download_folders_app)；
       - OpenAPI 鉴权不可用时自动无缝退化为 Cookie 通道（cookie_only=True 仅供排障）；
-      - 全程严格经由 P115Gate 限速、风控暂停与串行互斥，零 CD2 依赖。
+      - 全程严格经由 P115Gate 限速、风控暂停与串行互斥，零外部挂载依赖。
 
     最简用法：
         from api115 import P115ApiClient
@@ -1262,7 +1262,7 @@ class P115ApiClient:
                     on_chunk_done(list(part))
         return {"requested": len(ids), "deleted": len(deleted_fids), "deleted_fids": deleted_fids, "chunks": chunks}
 
-    # ---------------------------------------------------------------- 6. 下载直链 / 小文件读取 / 扩展通用能力（去 CD2 底座）
+    # ---------------------------------------------------------------- 6. 下载直链 / 小文件读取 / 扩展通用能力（直连底座）
 
     def get_download_url(
         self,
