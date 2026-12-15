@@ -4,8 +4,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>hub115 · 零依赖开源 115 多云备份与 Emby 302 播放中枢</title>
-<meta name="description" content="hub115 是一套 100% 纯 Python 标准库、零第三方依赖、无需 FUSE 挂载的 115 全栈开源中枢：多云文件面板与零 API 永久目录缓存、GD → 115 防封备份计划（滚动 24h 800 GB 硬熔断 + OSS 流式分片兜底）、生活事件实时增量 STRM、Emby 16:9 海报墙与大小号物理隔离 302 秒播。">
+<title>hub115 · 直连网盘官方 API，零依赖开源多云备份与 Emby 302 播放中枢</title>
+<meta name="description" content="hub115 是一套 100% 纯 Python 标准库、零第三方依赖、无需 FUSE 挂载的多云全栈开源中枢（现已原生支持 115 与 Google Drive，可扩展接入更多网盘）：多云文件面板与零 API 永久目录缓存、防封备份计划、生活事件实时增量 STRM、Emby 16:9 海报墙与大小号隔离 302 秒播。">
 <script>
 try {
   var s = localStorage.getItem('hub115_site_scheme') || (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
@@ -477,13 +477,13 @@ footer nav a:hover { color: var(--p); }
   <section class="hero">
     <div class="air"></div>
     <div class="wrap">
-      <div class="eyebrow"><i></i><span data-i="eyebrow">100% 纯 Python 标准库 · 零第三方依赖 · 无需 FUSE 挂载</span></div>
+      <div class="eyebrow"><i></i><span data-i="eyebrow">100% 纯 Python 标准库 · 零第三方依赖 · 无需 FUSE 挂载 · 可扩展多云架构</span></div>
       <h1>
-        <span data-i="h1a">直连 115 API。</span><br>
-        <span class="k-grad" data-i="h1b">开源全栈播放中枢。</span>
+        <span data-i="h1a">直连网盘官方 API。</span><br>
+        <span class="k-grad" data-i="h1b">开源全栈媒体中枢。</span>
       </h1>
       <p class="lede" data-i="lede">
-        把 115 + Google Drive 多云文件面板、GD → 115 防封备份（24h 800 GB 配额硬熔断）、生活事件实时增量 STRM、Emby 海报墙与大小号隔离 302 秒播，浓缩进一个零依赖轻量容器。
+        原生直连各大网盘 API（现已内置 115 与 Google Drive，可持续扩展更多网盘），把多云文件面板、防封备份计划、实时增量 STRM、Emby 海报墙与大小号隔离 302 秒播，浓缩进一个零依赖轻量容器。
       </p>
       <div class="cta">
         <a class="btn primary big" href="#deploy">
@@ -1071,7 +1071,7 @@ python3 -m hub115 serve --allow-master-temp     <span class="cm"># :8098 本机 
       <span class="brand-mark" style="width:26px;height:26px;border-radius:8px"><svg class="ic" style="width:14px;height:14px" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg></span>
       hub115
     </div>
-    <p data-i="foot">100% 纯 Python 标准库的开源 115 多云备份、STRM 同步与 Emby 302 播放中枢。</p>
+    <p data-i="foot">直连网盘官方 API，100% 纯 Python 标准库的开源多云备份、STRM 同步与 Emby 302 播放中枢。</p>
     <nav>
       <a href="#tour">界面预览</a>
       <a href="#features">核心能力</a>
@@ -1174,9 +1174,9 @@ python3 -m hub115 serve --allow-master-temp     <span class="cm"># :8098 本机 
   const I18N = {
     zh: {
       nTour:"界面预览", nFeat:"核心能力", nPerf:"性能对比", nDeploy:"Docker 部署", nDocs:"文档", nGet:"一键部署",
-      eyebrow:"100% 纯 Python 标准库 · 零第三方依赖 · 无需 FUSE 挂载",
-      h1a:"直连 115 API。", h1b:"开源全栈播放中枢。",
-      lede:"把 115 + Google Drive 多云文件面板、GD → 115 防封备份（24h 800 GB 配额硬熔断）、生活事件实时增量 STRM、Emby 海报墙与大小号隔离 302 秒播，浓缩进一个零依赖轻量容器。",
+      eyebrow:"100% 纯 Python 标准库 · 零第三方依赖 · 无需 FUSE 挂载 · 可扩展多云架构",
+      h1a:"直连网盘官方 API。", h1b:"开源全栈媒体中枢。",
+      lede:"原生直连各大网盘 API（现已内置 115 与 Google Drive，可持续扩展更多网盘），把多云文件面板、防封备份计划、实时增量 STRM、Emby 海报墙与大小号隔离 302 秒播，浓缩进一个零依赖轻量容器。",
       ctaDeploy:"Docker 一键部署", ctaTour:"交互预览面板", ctaSrc:"GitHub 源码",
       fine:"Python 3.10+ · Linux / Docker (amd64 & arm64) / Windows · MIT License",
       mfTitle:"永远开源免费 · MIT 协议 · 欢迎所有大佬 PR 共建",
@@ -1210,13 +1210,13 @@ python3 -m hub115 serve --allow-master-temp     <span class="cm"># :8098 本机 
       st2t:"网页扫码配置大小号", st2p:"打开 http://IP:8115，直接在网页扫码登录大号（自动签发 OpenAPI 并拉起网关），再在「账号与缓存」扫码添加播放小号，全程零命令行。",
       st3t:"客户端连接 :8097", st3p:"Infuse / SenPlayer / VidHub / 小幻影视 / Emby 客户端直接连接 :8097 即可畅享小号 302 秒播。",
       secNote:"隐私与安全保障：所有 115 Cookie、OpenAPI Token、Vault 密钥与数据库仅落盘在本地挂载的 ./config 目录，已被 .gitignore 与 .dockerignore 严格排除。",
-      docsH:"文档与源码。", ackT:"特别致谢 p115client 作者 ChenyangGao", ackP:"没有 p115client 对 115 协议与生态的长期开源探索与无私分享，就没有这套 115 API 与 hub115。本项目底层协议设计深受 p115client 启发，特此向作者及所有 115 开源社区贡献者致以最诚挚的敬意。", ackBtn:"访问 p115client", foot:"100% 纯 Python 标准库的开源 115 多云备份、STRM 同步与 Emby 302 播放中枢。"
+      docsH:"文档与源码。", ackT:"特别致谢 p115client 作者 ChenyangGao", ackP:"没有 p115client 对 115 协议与生态的长期开源探索与无私分享，就没有这套 115 API 与 hub115。本项目底层协议设计深受 p115client 启发，特此向作者及所有 115 开源社区贡献者致以最诚挚的敬意。", ackBtn:"访问 p115client", foot:"直连网盘官方 API，100% 纯 Python 标准库的开源多云备份、STRM 同步与 Emby 302 播放中枢。"
     },
     en: {
       nTour:"Tour", nFeat:"Features", nPerf:"Benchmarks", nDeploy:"Docker", nDocs:"Docs", nGet:"Deploy",
-      eyebrow:"100% Python Stdlib · Zero Dependencies · Mount-Free Architecture",
-      h1a:"Direct 115 API.", h1b:"Open-Source All-in-One Hub.",
-      lede:"115 + Google Drive multi-cloud file manager, ban-proof GD → 115 backup plans (rolling 24h 800 GB hard breaker), live life-event STRM sync, Emby 16:9 poster wall, and isolated 302 streaming — in one tiny zero-dep container.",
+      eyebrow:"100% Python Stdlib · Zero Dependencies · Mount-Free Multi-Cloud Hub",
+      h1a:"Direct Cloud APIs.", h1b:"Open-Source Media Hub.",
+      lede:"Native official cloud-drive APIs (115 & Google Drive built-in, extensible to more clouds) — unified file browser, ban-proof backup plans, live STRM sync, Emby 16:9 poster wall, and isolated 302 streaming in one tiny zero-dep container.",
       ctaDeploy:"Deploy with Docker", ctaTour:"Explore Interface", ctaSrc:"GitHub Source",
       fine:"Python 3.10+ · Linux / Docker (amd64 & arm64) / Windows · MIT License",
       mfTitle:"Forever Open Source & Free · MIT License · PRs Welcome",
@@ -1250,7 +1250,7 @@ python3 -m hub115 serve --allow-master-temp     <span class="cm"># :8098 本机 
       st2t:"QR-Login Master & Workers in Web UI", st2p:"Open http://IP:8115, scan QR to bind your master account (auto-mints OpenAPI & starts gateway), then scan QR to add playback workers — zero CLI needed.",
       st3t:"Connect Clients to :8097", st3p:"Point Infuse, SenPlayer, VidHub, RodelPlayer, or Emby apps to :8097 for instant worker-pool 302 playback.",
       secNote:"Privacy & Safety: All 115 Cookies, OpenAPI tokens, Vault keys, and SQLite databases live strictly inside your mounted ./config volume and are excluded by .gitignore and .dockerignore.",
-      docsH:"Documentation & Source.", ackT:"Special Thanks to ChenyangGao (p115client)", ackP:"Without ChenyangGao's pioneering open-source work on p115client and the 115 protocol ecosystem, this 115 API and hub115 would not exist. Deepest gratitude to the author and the entire 115 open-source community.", ackBtn:"Visit p115client", foot:"100% pure Python stdlib open-source 115 multi-cloud backup, STRM sync & Emby 302 playback hub."
+      docsH:"Documentation & Source.", ackT:"Special Thanks to ChenyangGao (p115client)", ackP:"Without ChenyangGao's pioneering open-source work on p115client and the 115 protocol ecosystem, this 115 API and hub115 would not exist. Deepest gratitude to the author and the entire 115 open-source community.", ackBtn:"Visit p115client", foot:"Direct official cloud APIs — 100% pure Python stdlib open-source multi-cloud backup, STRM sync & Emby 302 media hub."
     }
   };
   let lang = "zh";

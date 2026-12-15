@@ -2,7 +2,7 @@
 
 # hub115
 
-**100% 纯 Python 标准库的开源 115 多云管理、备份与 Emby 302 播放全栈中枢**
+**直连网盘官方 API · 100% 纯 Python 标准库的开源多云管理、备份与 Emby 302 播放全栈中枢（现已原生支持 115 与 Google Drive，可扩展更多网盘）**
 
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](#原生-python-部署无-docker)
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-0%20pip%20packages-10B981)](#核心亮点)
