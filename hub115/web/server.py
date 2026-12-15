@@ -1904,11 +1904,19 @@ class WebApp:
         ov_sum = self.db_summary()
         total_videos = sum(int((m.get("videos") or {}).get("total") or 0) for m in (ov_sum or {}).get("mappings", []))
 
+        proxy_standby = (
+            proxy_st is None
+            and not self.cfg.emby.enabled
+            and not self.cfg.emby.api_key
+            and not self.cfg.proxy.emby_api_key
+            and not self.cfg.mappings
+        )
         return {
             "ok": True,
             "range": rng_k,
             "proxy_online": proxy_st is not None,
-            "proxy_error": proxy_err,
+            "proxy_standby": proxy_standby,
+            "proxy_error": "" if proxy_standby else proxy_err,
             "proxy_port": self.cfg.proxy.port,
             "active_sessions": int((proxy_st or {}).get("active_sessions") or 0),
             "cached_links": int((proxy_st or {}).get("cached_links") or 0),

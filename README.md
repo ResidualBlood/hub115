@@ -125,9 +125,11 @@ STRM 差量落盘（仅记录实际新增 / 迁移 / 删除目录）
 
 ---
 
-## 一分钟 Docker 开箱即用（推荐）
+## 一分钟 Docker 开箱即用（统一部署 · 按需自动拉起）
 
-单镜像内置三项服务（`Web :8115` / `Proxy :8097` / `Gateway :8098`），自动支持 `linux/amd64` 与 `linux/arm64`。
+单镜像内置三项服务（`Web :8115` / `Proxy :8097` / `Gateway :8098`），自动支持 `linux/amd64` 与 `linux/arm64`：
+- **无 Emby 机器（如海外高带宽备份 / 多云管理机）**：只需挂载 `./config:/config`，默认仅运行 `:8115` 管理面板（**~25 MiB**），`:8097` 与 `:8098` 静默待命零占用；
+- **日后随时接入 Emby 无需重装**：在网页「系统设置」填入 Emby 地址与 API Key（或新增 STRM 映射）后，容器 2 秒内自动热拉起反代与 MediaInfo 网关。
 
 ### 1. 创建 `docker-compose.yml`
 
@@ -138,20 +140,22 @@ services:
     container_name: hub115
     init: true
     restart: unless-stopped
-    network_mode: host              # 与同机 Emby (:8096) 零延迟回环直连
+    network_mode: host              # 推荐：无 Emby 时仅监听 :8115；日后接 Emby 零重装自动开 :8097/:8098
     ulimits:
       nofile:
         soft: 65536
         hard: 65536
     environment:
       - TZ=Asia/Shanghai
-      - EMBY_URL=http://127.0.0.1:8096
+      # 可选：若同机已装 Emby 可直接取消注释（也可稍后在网页「系统设置」填写自动拉起）
+      # - EMBY_URL=http://127.0.0.1:8096
     volumes:
-      - ./config:/config            # 配置、Cookie、密钥、SQLite 与目录树缓存
-      - /mnt/strm:/strm             # STRM 输出目录（建议与 Emby 内路径一致）
+      - ./config:/config            # 唯一必需挂载：配置、Cookie、密钥、SQLite 与永久目录缓存
+      # 可选：仅需生成 STRM 接入 Emby 时取消注释（建议与 Emby 内路径一致）
+      # - /mnt/strm:/strm
 ```
 
-> 若使用 `bridge` 网络，注释 `network_mode: host`，映射 `8115:8115`、`8097:8097`、`127.0.0.1:8098:8098`，并将 `EMBY_URL` 改为 Emby 可达地址即可。
+> 若使用 `bridge` 网络，注释 `network_mode: host`，按需映射 `8115:8115`（接入 Emby 时追加 `8097:8097`、`127.0.0.1:8098:8098`）即可。
 
 ### 2. 三步上手（全程网页可视化，零命令行）
 
@@ -160,24 +164,25 @@ services:
 docker compose up -d && docker logs hub115
 ```
 
-2. 打开 `http://<你的IP>:8115` 登录后，直接点击顶部引导条（或「账号与缓存」顶部卡片）的 **「扫码登录主账号」**，用 115 App 扫码绑定大号冷库——系统自动 0600 落盘、免扫码签发官方 OpenAPI 令牌，容器在 1 秒内自动拉起 `:8098` MediaInfo 网关，全程无需进入容器敲命令（也可在同弹窗配置可选「双 Cookie 续登母端」）。
-3. 在「账号与缓存」扫码添加 1 个或多个播放小号，在「系统设置」填入 Emby API Key；客户端连接 **`:8097`**（或你的反代域名）即可直接秒播。
+2. 打开 `http://<你的IP>:8115` 登录后，扫码绑定 115 主账号（可选添加 Google Drive 及独立代理）——**此时无需 Emby 即可立即使用「云盘文件」与「备份计划」**（支持 4.0 秒传 + OSS 流式分片兜底 + 滚动 24h 750 GB 防封硬熔断）。
+3. *(可选 · 接入 Emby 时)* 在「系统设置」填入 Emby 地址与 API Key、在「STRM 同步」添加目录映射并挂载 `/strm`，容器会自动热拉起 `:8097` 播放反代与 `:8098` MediaInfo 网关；在「账号与缓存」扫码添加播放小号后，客户端连接 **`:8097`** 即可畅享秒播。
 
 ### 端口与环境变量
 
-| 端口 | 服务 | 说明 |
-|---|---|---|
-| **`8115`** | `hub115-web` | Web 管理面板（控制台、Emby 海报墙、用户管理、小号池、日志与设置） |
-| **`8097`** | `hub115-proxy` | Emby 302 播放反代 & `/hub/` 用户自助绑定中心（对外暴露此端口） |
-| **`8098`** | `hub115-gateway` | 供同机 Emby `ffprobe` 扫描 MediaInfo 使用（仅建议本机/内网访问） |
+| 端口 | 服务 | 启动方式 | 说明 |
+|---|---|---|---|
+| **`8115`** | `hub115-web` | 始终启动 | Web 管理面板（多云文件、备份计划、STRM 同步、海报墙、用户与设置） |
+| **`8097`** | `hub115-proxy` | `auto` 按需拉起 | Emby 302 播放反代 & `/hub/` 自助绑定中心（填入 Emby 后自动启动） |
+| **`8098`** | `hub115-gateway` | `auto` 按需拉起 | 供同机 Emby `ffprobe` 秒扫 MediaInfo（配置映射与主账号后自动启动） |
 
 | 环境变量 | 默认值 | 说明 |
 |---|---|---|
 | `TZ` | `Asia/Shanghai` | 容器时区 |
-| `EMBY_URL` | `http://127.0.0.1:8096` | 上游 Emby 地址（首次生成 `config.json` 时写入） |
+| `WEB_PORT` | `8115` | 自定义 Web 管理面板监听端口（首次生成 `config.json` 时写入） |
+| `EMBY_URL` | *(空 · 可选)* | 上游 Emby 地址（留空不启反代；也可日后直接在网页填写） |
 | `GATEWAY_HOST` | `127.0.0.1` | MediaInfo 网关监听地址（bridge 网络可设为 `0.0.0.0`） |
-| `ENABLE_WEB` / `ENABLE_PROXY` / `ENABLE_GATEWAY` | `true` | 按需单独启停某项服务（支持拆分多容器部署） |
-| `ENABLE_LIFE` | `false` | 仅在 `ENABLE_WEB=false`（无面板部署）时设为 `true` 以启用独立 `hub115 life run` 守护（有面板时由 `hub115-web` 内置调度） |
+| `ENABLE_PROXY` / `ENABLE_GATEWAY` | `auto` | `auto`（按需自动热拉起，推荐）/ `true`（强制启用）/ `false`（禁用） |
+| `ENABLE_WEB` / `ENABLE_LIFE` | `true` / `false` | 按需单独启停面板，或无面板时设 `ENABLE_WEB=false` + `ENABLE_LIFE=true` 仅跑生活事件守护 |
 
 ---
 
@@ -190,11 +195,10 @@ git clone https://github.com/blu-jeans/hub115.git
 cd hub115
 cp hub115/config.example.json hub115/config.json
 
-# 1. 扫码登录主账号 Cookie（默认写入 ~/.config/115_api/cookies-115.txt）
-python3 -m api115 login
-
-# 2. 启动服务（生产环境建议配 systemd 并设 LimitNOFILE=65536）
+# 1. 启动管理面板（仅需此一条即可在网页扫码登录 115 / 添加 GD / 使用多云管理与防封备份）
 python3 -m hub115 web                           # :8115 管理面板
+
+# 2. 可选：需要接入 Emby 302 播放与 MediaInfo 扫库时，再按需启动以下两项（建议配 systemd）
 python3 -m hub115 proxy                         # :8097 Emby 302 播放反代
 python3 -m hub115 serve --allow-master-temp     # :8098 MediaInfo 网关
 ```

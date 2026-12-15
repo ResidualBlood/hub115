@@ -522,10 +522,12 @@ def load_config(config_path: str | Path = "") -> HubConfig:
         dir_mode=str(saf_raw.get("dir_mode") or "").strip(),
     )
 
-    # ---- mappings
+    # ---- mappings（允许为空数组：纯多云文件管理 / 备份机无需配置 Emby 或 STRM 映射即可直接启动）
     maps_raw = raw.get("mappings")
-    if not isinstance(maps_raw, list) or not maps_raw:
-        raise ConfigError("mappings 必须为非空数组")
+    if maps_raw is None:
+        maps_raw = []
+    if not isinstance(maps_raw, list):
+        raise ConfigError("mappings 必须为数组")
     mappings: list[MappingCfg] = []
     seen_names: set[str] = set()
     for idx, item in enumerate(maps_raw):

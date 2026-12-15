@@ -325,10 +325,11 @@
             <div class="row"><span class="k" style="color:var(--primary-2)">${ic("up")}UPLOAD</span><span class="v">${Number(sy.tx_mb_s || 0).toFixed(2)} MB/s</span></div>
             <div class="row"><span class="k" style="color:var(--warn)">${ic("hdd")}DISK USED</span><span class="v">${Number(sy.disk_used_gb || 0).toFixed(1)} GB / ${Number(sy.disk_total_gb || 0).toFixed(0)} GB</span></div>`;
 
-        $("#proxyStrip").innerHTML = `
-            <span>反代 :${d.proxy_port} ${d.proxy_online ? '<b style="color:var(--success)">运行中</b>' : '<b style="color:var(--danger)">未连接</b>'}</span>
-            <span>在线播放 <b>${d.active_sessions || 0}</b> 路</span>
-            <span>30m 直链缓存 <b>${d.cached_links || 0}</b> 条</span>`;
+        $("#proxyStrip").innerHTML = d.proxy_standby
+            ? `<span>反代 :${d.proxy_port} <b style="color:var(--muted)">按需待命</b></span><span class="hint">未配置 Emby 时零占用 · 填入 Emby 后自动启动</span>`
+            : `<span>反代 :${d.proxy_port} ${d.proxy_online ? '<b style="color:var(--success)">运行中</b>' : '<b style="color:var(--danger)">未连接</b>'}</span>
+               <span>在线播放 <b>${d.active_sessions || 0}</b> 路</span>
+               <span>30m 直链缓存 <b>${d.cached_links || 0}</b> 条</span>`;
 
         renderDashChart(d.timeline || []);
         renderUaPanel();

@@ -931,26 +931,26 @@ footer nav a:hover { color: var(--p); }
     <div class="wrap">
       <div class="sec-head">
         <div>
-          <h2 data-i="depH">一分钟 Docker 启动。</h2>
-          <p data-i="depP">单镜像集成 Web 管理面板 (:8115)、Emby 302 播放反代 (:8097) 与 MediaInfo 网关 (:8098)。</p>
+          <h2 data-i="depH">一套部署，按需自动拉起。</h2>
+          <p data-i="depP">无 Emby 机器只需挂 1 个目录即刻开启多云管理与防封备份（~25 MiB）；日后填入 Emby 自动热拉起 :8097 反代与 :8098 网关，零重装。</p>
         </div>
       </div>
 
       <div class="steps3">
         <div class="st-card">
           <div class="st-num">STEP 01</div>
-          <h3 data-i="st1t">启动容器</h3>
-          <p data-i="st1p">映射 <code>./config</code> 与 STRM 目录，执行 <code>docker compose up -d</code>，首次启动自动生成默认配置与管理员密码。</p>
+          <h3 data-i="st1t">一键启动容器</h3>
+          <p data-i="st1p">仅需挂载 <code>./config</code> 目录，无需 Emby 或 <code>/strm</code> 即可启动，首次自动生成空白配置与随机管理员密码。</p>
         </div>
         <div class="st-card">
           <div class="st-num">STEP 02</div>
-          <h3 data-i="st2t">网页扫码配置大小号</h3>
-          <p data-i="st2p">打开 <code>http://IP:8115</code>，直接在网页扫码登录大号（自动签发 OpenAPI 并拉起网关），再在「账号与缓存」扫码添加播放小号，全程零命令行。</p>
+          <h3 data-i="st2t">网页绑定网盘即用</h3>
+          <p data-i="st2p">打开 <code>http://IP:8115</code>，网页扫码登录 115 或接入 Google Drive，立即可用多云文件浏览、永久缓存与 800 GB 防封备份计划。</p>
         </div>
         <div class="st-card">
           <div class="st-num">STEP 03</div>
-          <h3 data-i="st3t">客户端连接 :8097</h3>
-          <p data-i="st3p">Infuse / SenPlayer / VidHub / 小幻影视 / Emby 客户端直接连接 <code>:8097</code>（或反代域名）即可畅享小号 302 秒播。</p>
+          <h3 data-i="st3t">按需接入 Emby（可选）</h3>
+          <p data-i="st3p">日后随时在「系统设置」填入 Emby 地址与 API Key，容器 2 秒内自动热拉起 <code>:8097</code> 播放反代与 <code>:8098</code> 扫库网关，无需重新部署。</p>
         </div>
       </div>
 
@@ -971,17 +971,19 @@ footer nav a:hover { color: var(--p); }
     <span class="kw">container_name</span>: <span class="str">hub115</span>
     <span class="kw">restart</span>: <span class="str">unless-stopped</span>
     <span class="kw">init</span>: <span class="kw">true</span>
-    <span class="kw">network_mode</span>: <span class="str">host</span>          <span class="cm"># 与同机 Emby (:8096) 零延迟回环直连</span>
+    <span class="kw">network_mode</span>: <span class="str">host</span>          <span class="cm"># 无 Emby 仅监听 :8115；日后网页填 Emby 自动开 :8097/:8098 零重装</span>
     <span class="kw">ulimits</span>:
       <span class="kw">nofile</span>: { <span class="kw">soft</span>: 65536, <span class="kw">hard</span>: 65536 }
     <span class="kw">environment</span>:
       - <span class="str">TZ=Asia/Shanghai</span>
-      - <span class="str">EMBY_URL=http://127.0.0.1:8096</span>
+      <span class="cm"># 可选：同机已装 Emby 时可取消注释（也可稍后在网页填写自动拉起）</span>
+      <span class="cm"># - EMBY_URL=http://127.0.0.1:8096</span>
     <span class="kw">volumes</span>:
-      - <span class="str">./config:/config</span>        <span class="cm"># 配置、Cookie、密钥、SQLite 与目录树缓存</span>
-      - <span class="str">/mnt/strm:/strm</span>         <span class="cm"># STRM 输出目录（建议与 Emby 路径保持一致）</span></pre>
+      - <span class="str">./config:/config</span>        <span class="cm"># 唯一必需挂载：配置、Cookie、密钥、SQLite 与永久目录缓存</span>
+      <span class="cm"># 可选：仅使用 STRM 同步接入 Emby 时取消注释</span>
+      <span class="cm"># - /mnt/strm:/strm</span></pre>
 
-<pre data-codepane="run"><span class="cm"># 一键拉取多架构镜像并启动（单镜像内置 Web :8115 / Proxy :8097 / Gateway :8098）</span>
+<pre data-codepane="run"><span class="cm"># 极简一行启动（无 Emby 机器仅需挂 ./config；日后网页配 Emby 自动热拉起 :8097/:8098）</span>
 docker run -d \
   --name hub115 \
   --restart unless-stopped \
@@ -989,9 +991,7 @@ docker run -d \
   --network host \
   --ulimit nofile=65536:65536 \
   -e TZ=Asia/Shanghai \
-  -e EMBY_URL=http://127.0.0.1:8096 \
   -v $(pwd)/config:/config \
-  -v /mnt/strm:/strm \
   ghcr.io/blu-jeans/hub115:latest
 
 <span class="cm"># 查看首次启动生成的随机管理员密码</span>
@@ -1002,11 +1002,10 @@ git clone https://github.com/blu-jeans/hub115.git
 cd hub115
 cp hub115/config.example.json hub115/config.json
 
-<span class="cm"># 1. 扫码登录主账号 Cookie（保存至 ~/.config/115_api/cookies-115.txt）</span>
-python3 -m api115 login
-
-<span class="cm"># 2. 分别启动三项核心服务（或配置为 systemd 服务）</span>
+<span class="cm"># 1. 仅启管理面板（无 Emby 机器直接网页扫码登录 115 / 添加 GD / 使用多云与防封备份）</span>
 python3 -m hub115 web                           <span class="cm"># :8115 管理面板</span>
+
+<span class="cm"># 2. 可选：需要接入 Emby 302 播放与 MediaInfo 扫库时，再按需启动</span>
 python3 -m hub115 proxy                         <span class="cm"># :8097 Emby 302 播放反代</span>
 python3 -m hub115 serve --allow-master-temp     <span class="cm"># :8098 本机 MediaInfo 网关</span></pre>
       </div>
@@ -1205,10 +1204,10 @@ python3 -m hub115 serve --allow-master-temp     <span class="cm"># :8098 本机 
       sp3t:"内存注入索引秒喂 ffprobe", sp3p:"在内存中补全 mvhd/tkhd/mdhd/mehd 并中和首片 sidx，以非 seekable 200 OK 约 1.5 秒输出完整精确 MediaInfo。",
       perfH:"轻量到底，实测说话。", perfP:"基于 2 PB / 38.5 万视频实库生产环境实测数据。",
       pMemSub:"三服务常驻总内存", pLatSub:"302 直链缓存命中延迟", pMiSub:"分片 fMP4 秒扫 MediaInfo", cmpSum:"查看完整方案对比表（hub115 vs 传统 FUSE 挂载 / 拼接方案）",
-      depH:"一分钟 Docker 启动。", depP:"单镜像集成 Web 管理面板 (:8115)、Emby 302 播放反代 (:8097) 与 MediaInfo 网关 (:8098)。",
-      st1t:"启动容器", st1p:"映射 ./config 与 STRM 目录，执行 docker compose up -d，首次启动自动生成默认配置与管理员密码。",
-      st2t:"网页扫码配置大小号", st2p:"打开 http://IP:8115，直接在网页扫码登录大号（自动签发 OpenAPI 并拉起网关），再在「账号与缓存」扫码添加播放小号，全程零命令行。",
-      st3t:"客户端连接 :8097", st3p:"Infuse / SenPlayer / VidHub / 小幻影视 / Emby 客户端直接连接 :8097 即可畅享小号 302 秒播。",
+      depH:"一套部署，按需自动拉起。", depP:"无 Emby 机器只需挂 1 个目录即刻开启多云管理与防封备份（~25 MiB）；日后填入 Emby 自动热拉起 :8097 反代与 :8098 网关，零重装。",
+      st1t:"一键启动容器", st1p:"仅需挂载 ./config 目录，无需 Emby 或 /strm 即可启动，首次自动生成空白配置与随机管理员密码。",
+      st2t:"网页绑定网盘即用", st2p:"打开 http://IP:8115，网页扫码登录 115 或接入 Google Drive，立即可用多云文件浏览、永久缓存与 800 GB 防封备份计划。",
+      st3t:"按需接入 Emby（可选）", st3p:"日后随时在「系统设置」填入 Emby 地址与 API Key，容器 2 秒内自动热拉起 :8097 播放反代与 :8098 扫库网关，无需重新部署。",
       secNote:"隐私与安全保障：所有 115 Cookie、OpenAPI Token、Vault 密钥与数据库仅落盘在本地挂载的 ./config 目录，已被 .gitignore 与 .dockerignore 严格排除。",
       docsH:"文档与源码。", ackT:"特别致谢 p115client 作者 ChenyangGao", ackP:"没有 p115client 对 115 协议与生态的长期开源探索与无私分享，就没有这套 115 API 与 hub115。本项目底层协议设计深受 p115client 启发，特此向作者及所有 115 开源社区贡献者致以最诚挚的敬意。", ackBtn:"访问 p115client", foot:"直连网盘官方 API，100% 纯 Python 标准库的开源多云备份、STRM 同步与 Emby 302 播放中枢。"
     },
@@ -1245,10 +1244,10 @@ python3 -m hub115 serve --allow-master-temp     <span class="cm"># :8098 本机 
       sp3t:"In-Memory Index Patch & Stream", sp3p:"Patches mvhd/tkhd/mdhd/mehd and neutralizes the opening sidx box, streaming a non-seekable 200 OK so ffprobe finishes accurately in ~1.5s.",
       perfH:"Measured on a real 2 PB library.", perfP:"Production numbers across 385,000 indexed videos and 19 mapped directories.",
       pMemSub:"Total idle RAM (all 3 services)", pLatSub:"Cached 302 playback latency", pMiSub:"Fragmented fMP4 MediaInfo scan", cmpSum:"Full comparison (hub115 vs FUSE mount / stitched setups)",
-      depH:"Up and running in one minute.", depP:"One lightweight image ships Web UI (:8115), Emby 302 Proxy (:8097), and MediaInfo Gateway (:8098).",
-      st1t:"Start Container", st1p:"Mount ./config and your STRM folder, run docker compose up -d. Default config and admin password are created automatically.",
-      st2t:"QR-Login Master & Workers in Web UI", st2p:"Open http://IP:8115, scan QR to bind your master account (auto-mints OpenAPI & starts gateway), then scan QR to add playback workers — zero CLI needed.",
-      st3t:"Connect Clients to :8097", st3p:"Point Infuse, SenPlayer, VidHub, RodelPlayer, or Emby apps to :8097 for instant worker-pool 302 playback.",
+      depH:"One deploy. Services wake on demand.", depP:"Start with just ./config (~25 MiB) for cloud browsing & ban-proof backups without Emby; add Emby in Web UI anytime to auto-start :8097 & :8098 with zero redeployment.",
+      st1t:"Start One Container", st1p:"Mount only ./config — no Emby or /strm required. Fresh config and random admin password are created automatically.",
+      st2t:"Connect Clouds in Web UI", st2p:"Open http://IP:8115, QR-login 115 or add Google Drive, and immediately use multi-cloud browsing, permanent cache, and 800 GB ban-proof backups.",
+      st3t:"Add Emby Anytime (Optional)", st3p:"Fill in your Emby URL & API Key in Settings whenever ready — :8097 302 proxy and :8098 MediaInfo gateway wake up automatically in 2 seconds.",
       secNote:"Privacy & Safety: All 115 Cookies, OpenAPI tokens, Vault keys, and SQLite databases live strictly inside your mounted ./config volume and are excluded by .gitignore and .dockerignore.",
       docsH:"Documentation & Source.", ackT:"Special Thanks to ChenyangGao (p115client)", ackP:"Without ChenyangGao's pioneering open-source work on p115client and the 115 protocol ecosystem, this 115 API and hub115 would not exist. Deepest gratitude to the author and the entire 115 open-source community.", ackBtn:"Visit p115client", foot:"Direct official cloud APIs — 100% pure Python stdlib open-source multi-cloud backup, STRM sync & Emby 302 media hub."
     }
