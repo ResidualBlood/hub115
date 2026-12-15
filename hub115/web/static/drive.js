@@ -791,6 +791,10 @@
         closeCtxMenu();
         closeInspector();
 
+        if (!isGD() && D.shortcuts && D.shortcuts.configured === false && !force) {
+            renderUnconfigured115();
+            return;
+        }
         let skelTimer = setTimeout(() => { if (seq === D.reqSeq) renderSkeleton(); }, 150);
 
         let url;
@@ -863,7 +867,7 @@
             clearTimeout(skelTimer);
             if (err && err.name === "AbortError") return;
             if (seq !== D.reqSeq) return;
-            renderError(err.message || "加载失败", err.status);
+            renderError(err.message || "加载失败", err.status, err.data);
         }
     }
 
@@ -965,7 +969,28 @@
         $("#drvTbody").innerHTML = rows.join("");
     }
 
-    function renderError(msg, status) {
+    function renderUnconfigured115() {
+        D.items = [];
+        D.total = 0;
+        D.path = [];
+        D.scope = null;
+        renderCrumb();
+        renderBanners();
+        renderHeadStat();
+        renderPager();
+        $("#drvTbody").innerHTML = `<tr><td colspan="7" class="empty" style="padding:48px 16px">
+            <div style="font-size:15px;font-weight:600;color:var(--text-1);margin-bottom:6px">尚未接入 115 主账号</div>
+            <div style="margin-bottom:14px;color:var(--text-3);font-size:13px">支持 115 App 扫码或直接粘贴主账号 Cookie 接入，保存后将自动签发 OpenAPI 并载入云盘目录</div>
+            <div style="display:flex;gap:8px;justify-content:center">
+                <button class="btn btn-primary btn-sm" id="drvUnconfLoginBtn" type="button">${ic("key")}扫码 / Cookie 登录主账号</button>
+                <button class="btn btn-ghost btn-sm" id="drvUnconfRefreshBtn" type="button">刷新状态</button>
+            </div>
+        </td></tr>`;
+        const bL = $("#drvUnconfLoginBtn"); if (bL) bL.onclick = () => openMasterModal("work");
+        const bR = $("#drvUnconfRefreshBtn"); if (bR) bR.onclick = () => refresh();
+    }
+
+    function renderError(msg, status, errData) {
         if (isGD()) {
             $("#drvTbody").innerHTML = `<tr><td colspan="7" class="empty" style="padding:40px 16px">
                 <div style="margin-bottom:10px;color:var(--danger)">${esc(msg)}</div>
@@ -980,11 +1005,15 @@
             if (br) br.onclick = () => fetchPage({ force: true });
             return;
         }
-        const needLogin = status === 424 || String(msg).includes("主账号") || String(msg).includes("cookie");
+        if (errData && errData.unconfigured) {
+            renderUnconfigured115();
+            return;
+        }
+        const needLogin = status === 424 || (errData && errData.need_master_login) || String(msg).includes("主账号") || String(msg).includes("cookie");
         $("#drvTbody").innerHTML = `<tr><td colspan="7" class="empty" style="padding:40px 16px">
             <div style="margin-bottom:10px;color:var(--danger)">${esc(msg)}</div>
             <div style="display:flex;gap:8px;justify-content:center">
-                ${needLogin ? `<button class="btn btn-primary btn-sm" id="drvErrLoginBtn" type="button">扫码登录主账号</button>` : ""}
+                ${needLogin ? `<button class="btn btn-primary btn-sm" id="drvErrLoginBtn" type="button">扫码 / Cookie 登录主账号</button>` : ""}
                 <button class="btn btn-ghost btn-sm" id="drvErrRetryBtn" type="button">重试</button>
                 ${D.cid !== "0" ? `<button class="btn btn-ghost btn-sm" id="drvErrRootBtn" type="button">返回全部文件</button>` : ""}
             </div>
@@ -2031,8 +2060,24 @@
         await fetchPage({ force: true });
     }
 
+    async function onMasterSaved(role) {
+        const prevUid = D.shortcuts ? String(D.shortcuts.uid_masked || "") : "";
+        D.insCache.clear();
+        await loadShortcuts().catch(() => {});
+        renderCloudList();
+        if (role === "auth") return;
+        const newUid = D.shortcuts ? String(D.shortcuts.uid_masked || "") : "";
+        if (!isGD()) {
+            if (!D.items.length || (prevUid && newUid && prevUid !== newUid)) {
+                D.cid = "0";
+                D.page = 1;
+            }
+            await fetchPage({ force: true });
+        }
+    }
+
     bindDrive();
-    window.HubDrive = { load, refresh, switchSource };
+    window.HubDrive = { load, refresh, switchSource, onMasterSaved };
     if (location.hash.startsWith("#drive")) {
         load(location.hash.slice(1).split("/").slice(1)).catch((e) => toast(e.message, "err"));
     }

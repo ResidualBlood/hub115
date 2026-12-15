@@ -511,8 +511,15 @@ class DriveService:
         if isinstance(exc, FileNotFoundError):
             return DriveNotFoundError(str(exc) or "目标目录在云端已不存在")
         if isinstance(exc, BatchFatalError):
+            raw_msg = str(exc)
+            if ("找不到 cookie 文件" in raw_msg) or ("cookie 文件为空" in raw_msg):
+                return DriveError(
+                    "尚未登录 115 主账号，请点击扫码或粘贴 Cookie 接入",
+                    status=424,
+                    extra={"need_master_login": True, "unconfigured": True},
+                )
             return DriveError(
-                f"115 主账号登录已失效，请前往「账号与缓存」重新扫码: {exc}",
+                f"115 主账号登录已失效，请重新扫码或粘贴新 Cookie: {raw_msg}",
                 status=424,
                 extra={"need_master_login": True},
             )

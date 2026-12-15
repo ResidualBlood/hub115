@@ -2022,6 +2022,12 @@
                 if (S.page === "pool") loadPoolPage().catch(() => {});
                 else if (S.page === "sync") loadSyncPage().catch(() => {});
                 else if (S.page === "dashboard") loadDashboard().catch(() => {});
+                else if (S.page === "drive" && window.HubDrive && typeof window.HubDrive.onMasterSaved === "function") {
+                    window.HubDrive.onMasterSaved(masterRole).catch(() => {});
+                }
+                else if (S.page === "backup" && window.HubBackup && typeof window.HubBackup.load === "function") {
+                    window.HubBackup.load().catch(() => {});
+                }
             } catch (e) {
                 $("#mfQrState").textContent = "❌ 保存失败：" + e.message;
                 toast(e.message, "err");
