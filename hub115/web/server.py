@@ -81,13 +81,17 @@ from ..rapid import (
     rapid_job_active_transfers,
     rapid_job_create,
     rapid_job_delete,
+    rapid_job_enrich_upload_breakdown,
     rapid_job_export_csv,
     rapid_job_get,
     rapid_job_items_page,
     rapid_job_list,
     rapid_job_retry_items,
     rapid_job_set_control,
+    read_transfer_live,
     resolve_master_uid,
+    tasks_center_counts,
+    tasks_items_page,
 )
 from ..sync.life import LifeEngine, get_life_status_snapshot
 from ..sync.remote import tree_cache_mtime
@@ -566,6 +570,9 @@ class WebApp:
         conn = connect(self.cfg.db_path, readonly=True)
         try:
             rules = backup_rule_list(conn)
+            active_jobs_in_rules = [r["active_job"] for r in rules if isinstance(r.get("active_job"), dict)]
+            if active_jobs_in_rules:
+                rapid_job_enrich_upload_breakdown(conn, active_jobs_in_rules)
             scopes = load_mapping_scopes(conn, self.cfg)
         finally:
             conn.close()
@@ -657,12 +664,21 @@ class WebApp:
         return {"ok": True, "job_id": jid, "job": res["job"], "rule": updated_rule}
 
     def backup_transfers_view(self) -> dict[str, Any]:
+        live_snap = read_transfer_live(self.cfg.db_path)
+        live_summary = live_snap.get("summary") or {}
         if not self.cfg.db_path.is_file():
-            return {"ok": True, "transfers": [], "active_jobs": [], "quota": self.backup_quota_view()}
+            return {
+                "ok": True,
+                "transfers": [],
+                "active_jobs": [],
+                "live_summary": live_summary,
+                "quota": self.backup_quota_view(),
+            }
         conn = connect(self.cfg.db_path, readonly=True)
         try:
-            transfers = rapid_job_active_transfers(conn)
+            transfers = rapid_job_active_transfers(conn, live_snap=live_snap)
             active_jobs = rapid_job_list(conn, active_only=True, limit=20)
+            rapid_job_enrich_upload_breakdown(conn, active_jobs)
             uid = self._master_uid()
             ledger = QuotaLedger(
                 daily_limit_bytes=self.cfg.backup.daily_limit_bytes,
@@ -671,7 +687,86 @@ class WebApp:
             quota = ledger.get_snapshot(conn, uid)
         finally:
             conn.close()
-        return {"ok": True, "transfers": transfers, "active_jobs": active_jobs, "quota": quota}
+        return {
+            "ok": True,
+            "transfers": transfers,
+            "active_jobs": active_jobs,
+            "live_summary": live_summary,
+            "quota": quota,
+        }
+
+    def tasks_overview_view(self, *, limit: int = 30) -> dict[str, Any]:
+        """任务中心聚合接口：一次返回实时双向速率、活跃流、任务队列、5 顶卡统计与 24h 配额摘要。"""
+        live_snap = read_transfer_live(self.cfg.db_path)
+        live_summary = live_snap.get("summary") or {}
+        if not self.cfg.db_path.is_file():
+            return {
+                "ok": True,
+                "live_summary": live_summary,
+                "transfers": [],
+                "jobs": [],
+                "counts": {
+                    "jobs_active": 0,
+                    "jobs_total": 0,
+                    "dl_active": 0,
+                    "up_active": 0,
+                    "total_dl_bps": 0,
+                    "total_up_bps": 0,
+                    "active_lanes": 0,
+                    "uploading": 0,
+                    "need_upload": 0,
+                    "quota_deferred": 0,
+                    "queue_total": 0,
+                    "done_rapid": 0,
+                    "done_uploaded": 0,
+                    "done_ok": 0,
+                    "failed": 0,
+                },
+                "quota": self.backup_quota_view(),
+                "limits": self.backup_limits_view(),
+            }
+        conn = connect(self.cfg.db_path, readonly=True)
+        try:
+            transfers = rapid_job_active_transfers(conn, live_snap=live_snap)
+            jobs = rapid_job_list(conn, active_only=False, limit=limit)
+            rapid_job_enrich_upload_breakdown(conn, jobs)
+            counts = tasks_center_counts(conn, jobs=jobs, transfers=transfers, live_summary=live_summary)
+            uid = self._master_uid()
+            ledger = QuotaLedger(
+                daily_limit_bytes=self.cfg.backup.daily_limit_bytes,
+                window_slack_min=self.cfg.backup.window_slack_min,
+            )
+            quota = ledger.get_snapshot(conn, uid)
+        finally:
+            conn.close()
+        return {
+            "ok": True,
+            "live_summary": live_summary,
+            "transfers": transfers,
+            "jobs": jobs,
+            "counts": counts,
+            "quota": quota,
+            "limits": self.backup_limits_view(),
+        }
+
+    def tasks_items_view(
+        self,
+        *,
+        tab: str = "all",
+        job_id: int = 0,
+        state: str = "",
+        q: str = "",
+        offset: int = 0,
+        limit: int = 80,
+    ) -> dict[str, Any]:
+        if not self.cfg.db_path.is_file():
+            return {"ok": True, "total": 0, "offset": offset, "limit": limit, "items": []}
+        conn = connect(self.cfg.db_path, readonly=True)
+        try:
+            data = tasks_items_page(conn, tab=tab, job_id=job_id, state=state, q=q, offset=offset, limit=limit)
+        finally:
+            conn.close()
+        return {"ok": True, **data}
 
     def backup_gc(self) -> dict[str, Any]:
         cleaned_oss = gc_orphan_upload_sessions(self.cfg, max_age_hours=48, logger=self.log.info)
@@ -694,6 +789,7 @@ class WebApp:
         conn = connect(self.cfg.db_path, readonly=True)
         try:
             jobs = rapid_job_list(conn, active_only=active_only, limit=limit)
+            rapid_job_enrich_upload_breakdown(conn, jobs)
             active_jobs = jobs if active_only else [j for j in jobs if j.get("state") in ACTIVE_JOB_STATES]
             return {"ok": True, "jobs": jobs, "active_count": len(active_jobs)}
         finally:
@@ -2699,6 +2795,17 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 self._json(200, app.backup_list_rules())
             elif path == "/api/backup/transfers":
                 self._json(200, app.backup_transfers_view())
+            elif path == "/api/tasks/overview":
+                lim = int((qs.get("limit") or ["30"])[0] or 30)
+                self._json(200, app.tasks_overview_view(limit=lim))
+            elif path == "/api/tasks/items":
+                tab_v = (qs.get("tab") or ["all"])[0]
+                jid_v = int((qs.get("job_id") or ["0"])[0] or 0)
+                st_v = (qs.get("state") or [""])[0]
+                q_v = (qs.get("q") or [""])[0]
+                off_v = int((qs.get("offset") or ["0"])[0] or 0)
+                lim_v = int((qs.get("limit") or ["80"])[0] or 80)
+                self._json(200, app.tasks_items_view(tab=tab_v, job_id=jid_v, state=st_v, q=q_v, offset=off_v, limit=lim_v))
             elif path.startswith("/api/rapid/jobs/"):
                 parts = [p for p in path[len("/api/rapid/jobs/") :].split("/") if p]
                 if parts and parts[0].isdigit():

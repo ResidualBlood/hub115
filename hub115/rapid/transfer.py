@@ -35,6 +35,7 @@ from ..clouds.net.proxy import ProxyError
 from ..core.db import transaction
 from .budget import BufferPool, ByteRateLimiter, TransferBudget
 from .quota import FileExceedsDailyLimitError, QuotaLedger
+from .telemetry import TransferTelemetry
 
 LogFn = Callable[[str], None]
 _STALL_TIMEOUT_SEC = 60.0
@@ -82,6 +83,9 @@ class StreamingUploader:
         round_context_fn: Optional[Callable[[], Any]] = None,
         stop_event: threading.Event,
         read_control_fn: Callable[[], str],
+        telemetry: Optional[TransferTelemetry] = None,
+        drive_name: str = "",
+        dst_path: str = "",
         logger: Optional[LogFn] = None,
     ):
         self._conn = conn
@@ -99,12 +103,17 @@ class StreamingUploader:
         self._round_ctx = round_context_fn
         self._stop = stop_event
         self._read_ctrl = read_control_fn
+        self._telemetry = telemetry
+        self._drive_name = str(drive_name or "")
+        self._dst_path = str(dst_path or "")
         self._logger = logger
 
-        # 按默认分片大小建共享全局缓冲池；遇到超大文件(>150GB)动态放大分片时临时独立分配
+        # 按默认分片大小建共享全局缓冲池（256 MiB / 16 MiB = 16 槽，充分喂饱 5 文件 × 2 通道 = 10 条 OSS 流水线）
         default_ps = self._pref_part_mb * 1024 * 1024
-        max_slots = max(4, min(budget.max_threads + budget.max_files, self._buf_budget_bytes // default_ps))
+        max_slots = max(10, min(24, self._buf_budget_bytes // default_ps))
         self._default_pool = BufferPool(default_ps, max_slots)
+        if self._telemetry is not None:
+            self._telemetry.set_buffer_stats_fn(self._default_pool.usage)
 
     def _log(self, msg: str) -> None:
         if self._logger:
@@ -126,6 +135,8 @@ class StreamingUploader:
         expected_total: int,
         dst_buf: bytearray,
         stream_holder: list[Any],
+        *,
+        on_bytes: Optional[Callable[[int], None]] = None,
     ) -> int:
         """从持续 GD 流中读取精确 want_bytes 字节到 dst_buf；遇断线或 60s 停滞自动按当前偏移 Range 续读。"""
         mv = memoryview(dst_buf)
@@ -175,6 +186,8 @@ class StreamingUploader:
             n = len(chunk)
             mv[got : got + n] = chunk
             got += n
+            if on_bytes is not None:
+                on_bytes(n)
             self._rate.wait(n, self._stop)
         return got
 
@@ -188,6 +201,7 @@ class StreamingUploader:
         expected_total: int,
         sha1_h: Any,
         stream_holder: list[Any],
+        on_bytes: Optional[Callable[[int], None]] = None,
     ) -> bool:
         """
         断点续传强校验（P1-2）：
@@ -203,7 +217,7 @@ class StreamingUploader:
             rem = plen
             while rem > 0:
                 want = min(len(buf), rem)
-                n = self._read_exact_from_gd(gd_id, cur_off, want, expected_total, buf, stream_holder)
+                n = self._read_exact_from_gd(gd_id, cur_off, want, expected_total, buf, stream_holder, on_bytes=on_bytes)
                 mv = memoryview(buf)[:n]
                 sha1_h.update(mv)
                 part_md5.update(mv)
@@ -313,6 +327,8 @@ class StreamingUploader:
         size: int,
         sha1: str,
         init_res: Optional[dict[str, Any]] = None,
+        display_name: str = "",
+        rel_dir: str = "",
     ) -> TransferOutcome:
         """
         对单个文件执行：断点校验 -> 配额预占 -> 115 init（若已可秒传则 0 配额秒传完成）->
@@ -413,7 +429,30 @@ class StreamingUploader:
         stream_holder: list[Any] = [None]
         bytes_sent_this_run = 0
         sent_lock = threading.Lock()
-        extra_lane_acquired = False
+        extra_lane_lock = threading.Lock()
+        extra_lane_held = [False]
+        telem = self._telemetry
+
+        def _release_extra_lane_once() -> None:
+            with extra_lane_lock:
+                if not extra_lane_held[0]:
+                    return
+                extra_lane_held[0] = False
+            self._budget.release_extra_lane()
+
+        if telem is not None:
+            telem.start_item(
+                item_id=item_id,
+                name=display_name or upload_name,
+                rel_dir=rel_dir,
+                drive_name=self._drive_name,
+                dst_path=self._dst_path,
+                size=sz,
+                part_size=part_size,
+                resume_bytes=resume_offset,
+                done_parts=contiguous_parts,
+                lanes=1,
+            )
 
         def _before_send_quota(nbytes: int) -> None:
             """P1-1: 每次真实 PUT 发送（含 OSS 重试）前原子扣减 24h 配额，绝不少算字节。"""
@@ -473,8 +512,18 @@ class StreamingUploader:
 
             # 4) 小文件（<4 MiB 且非续传）：单次 PUT + callback 一步完成（重试也通过 before_send 记账）
             if existing_sess is None and sz < SIMPLE_PUT_THRESHOLD:
+                if telem is not None:
+                    telem.set_phase(item_id, "transferring")
                 buf = bytearray(sz)
-                n = self._read_exact_from_gd(gd_id, 0, sz, sz, buf, stream_holder)
+                n = self._read_exact_from_gd(
+                    gd_id,
+                    0,
+                    sz,
+                    sz,
+                    buf,
+                    stream_holder,
+                    on_bytes=(lambda nb: telem.on_dl_bytes(item_id, nb)) if telem is not None else None,
+                )
                 if sha1_u and hashlib.sha1(memoryview(buf)[:n]).hexdigest().upper() != sha1_u:
                     return TransferOutcome(status="failed", reason="GD 下载内容 SHA-1 与元数据不匹配，已放弃提交")
                 md5_b64 = base64.b64encode(hashlib.md5(memoryview(buf)[:n]).digest()).decode("ascii")
@@ -487,6 +536,8 @@ class StreamingUploader:
                         callback_var=cbv_str,
                         md5_b64=md5_b64,
                         before_send=_before_send_quota,
+                        on_progress=(lambda nb: telem.on_up_bytes(item_id, 1, nb)) if telem is not None else None,
+                        on_attempt_start=(lambda: telem.on_part_attempt_start(item_id, 1)) if telem is not None else None,
                     )
                 except _QuotaGateStop as qs_exc:
                     return TransferOutcome(
@@ -504,6 +555,8 @@ class StreamingUploader:
                             reason=f"小文件 PUT 已落盘但 115 回调异常 (203): {str(exc)[:140]}",
                         )
                     raise
+                if telem is not None:
+                    telem.on_part_committed(item_id, 1, n)
                 self._add_item_bytes_sent(item_id, n)
                 return TransferOutcome(
                     status="uploaded",
@@ -533,6 +586,8 @@ class StreamingUploader:
 
             # 5a) 续传时先用 GD 前缀逐片核对 MD5/ETag 并恢复整文件 SHA-1
             if resume_offset > 0:
+                if telem is not None:
+                    telem.set_phase(item_id, "verifying")
                 try:
                     prefix_ok = self._verify_and_hash_gd_prefix(
                         gd_id,
@@ -542,6 +597,7 @@ class StreamingUploader:
                         expected_total=sz,
                         sha1_h=sha1_h,
                         stream_holder=stream_holder,
+                        on_bytes=(lambda nb: telem.on_dl_bytes(item_id, nb, advance_pos=False)) if telem is not None else None,
                     )
                 except InterruptedError as ie:
                     st_i = str(ie) or "pause"
@@ -559,23 +615,39 @@ class StreamingUploader:
                         reason="断点续传校验发现 GD 源文件内容已变更（分片 MD5 与 OSS 不一致），已中止旧会话，重试将重新上传",
                     )
 
-            # 5b) 若仍有剩余分片需上传，启动 1~2 条 OSS 上传通道并发分片上传
+            # 5b) 若仍有剩余分片需上传，启动 1~2 条 OSS 上传通道并发分片上传（支持运行时动态让渡第 2 通道）
             if resume_offset < sz:
                 buf_pool = self._default_pool if part_size == self._default_pool.slot_size else BufferPool(part_size, 3)
-                extra_lane_acquired = self._budget.try_acquire_extra_lane()
-                num_lanes = 2 if extra_lane_acquired else 1
+                got_extra = self._budget.try_acquire_extra_lane()
+                with extra_lane_lock:
+                    extra_lane_held[0] = got_extra
+                num_lanes = 2 if got_extra else 1
+                if telem is not None:
+                    telem.set_phase(item_id, "transferring")
+                    telem.set_lanes(item_id, num_lanes)
 
-                part_q: queue.Queue[Optional[tuple[int, bytearray, int, str]]] = queue.Queue(maxsize=num_lanes)
+                part_q: queue.Queue[tuple[int, bytearray, int, str]] = queue.Queue(maxsize=num_lanes)
                 parts_lock = threading.Lock()
                 pipe_stop = threading.Event()
+                producer_done = threading.Event()
                 worker_err: list[Any] = []  # [("quota", defer_ts) | ("exc", Exception)]
 
-                def _oss_lane_worker() -> None:
+                def _oss_lane_worker(lane_idx: int) -> None:
                     while True:
-                        item_p = part_q.get()
-                        if item_p is None:
-                            part_q.task_done()
+                        # 第 2 条额外通道在片边界检测：若用户已调高并发文件数且有新文件排队等待连接，立即优雅让出连接
+                        if lane_idx > 0 and self._budget.should_yield_extra_lane():
+                            _release_extra_lane_once()
+                            if telem is not None:
+                                telem.set_lanes(item_id, 1)
                             return
+                        if pipe_stop.is_set():
+                            return
+                        try:
+                            item_p = part_q.get(timeout=0.3)
+                        except queue.Empty:
+                            if producer_done.is_set() or pipe_stop.is_set():
+                                return
+                            continue
                         pno, buf, length, md5_b64 = item_p
                         try:
                             if pipe_stop.is_set():
@@ -588,7 +660,19 @@ class StreamingUploader:
                                 memoryview(buf)[:length],
                                 md5_b64=md5_b64,
                                 before_send=_before_send_quota,
+                                on_progress=(
+                                    (lambda nb, _p=pno: telem.on_up_bytes(item_id, _p, nb))
+                                    if telem is not None
+                                    else None
+                                ),
+                                on_attempt_start=(
+                                    (lambda _p=pno: telem.on_part_attempt_start(item_id, _p))
+                                    if telem is not None
+                                    else None
+                                ),
                             )
+                            if telem is not None:
+                                telem.on_part_committed(item_id, pno, length)
                             self._record_part_done(session_id, item_id, pno, etag, length, md5_b64)
                             with parts_lock:
                                 completed_parts[pno] = etag
@@ -600,10 +684,9 @@ class StreamingUploader:
                             pipe_stop.set()
                         finally:
                             buf_pool.release(buf)
-                            part_q.task_done()
 
                 lanes = [
-                    threading.Thread(target=_oss_lane_worker, name=f"hub115-oss-{item_id}-{i}", daemon=True)
+                    threading.Thread(target=_oss_lane_worker, args=(i,), name=f"hub115-oss-{item_id}-{i}", daemon=True)
                     for i in range(num_lanes)
                 ]
                 for t in lanes:
@@ -624,7 +707,15 @@ class StreamingUploader:
                         if buf is None:
                             break
                         try:
-                            n = self._read_exact_from_gd(gd_id, cur_off, want, sz, buf, stream_holder)
+                            n = self._read_exact_from_gd(
+                                gd_id,
+                                cur_off,
+                                want,
+                                sz,
+                                buf,
+                                stream_holder,
+                                on_bytes=(lambda nb: telem.on_dl_bytes(item_id, nb)) if telem is not None else None,
+                            )
                         except InterruptedError as ie:
                             buf_pool.release(buf)
                             ctrl_aborted = str(ie) or "pause"
@@ -654,10 +745,16 @@ class StreamingUploader:
                         cur_off += n
                         cur_pno += 1
                 finally:
-                    for _ in lanes:
-                        part_q.put(None)
+                    producer_done.set()
                     for t in lanes:
                         t.join()
+                    # 若因 pipe_stop 提前终止，归还队列里未被消费的 buffer 槽位，防止池泄漏
+                    while True:
+                        try:
+                            _, leftover_buf, _, _ = part_q.get_nowait()
+                            buf_pool.release(leftover_buf)
+                        except queue.Empty:
+                            break
 
                 if worker_err:
                     kind_e, val_e = worker_err[0]
@@ -692,6 +789,8 @@ class StreamingUploader:
                 )
 
             # 7) CompleteMultipartUpload + 115 回调注册（任何超时/203/网络异常均保持 completing 并转 uncertain 对账，绝不白扔分片）
+            if telem is not None:
+                telem.set_phase(item_id, "completing")
             self._set_session_state(session_id, "completing", bytes_done=sz)
             parts_list = sorted(completed_parts.items(), key=lambda x: x[0])
             try:
@@ -746,13 +845,14 @@ class StreamingUploader:
                 reason=f"实体上传异常: {type(exc).__name__}: {exc}"[:220],
             )
         finally:
+            if telem is not None:
+                telem.finish_item(item_id)
             if stream_holder[0] is not None:
                 try:
                     stream_holder[0].abort()
                 except Exception:
                     pass
-            if extra_lane_acquired:
-                self._budget.release_extra_lane()
+            _release_extra_lane_once()
             if res_id is not None:
                 with self._db_lock:
                     self._quota.release_reservation(self._conn, res_id)

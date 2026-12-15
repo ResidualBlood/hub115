@@ -1,0 +1,1041 @@
+/* hub115 系统任务中心（全屏监控：GD 实时下载 + 115 分片上传 + 秒传/备份任务队列 + 跨任务明细筛选） */
+(function () {
+    "use strict";
+    const H = window.Hub;
+    if (!H) return;
+    const { $, $$, esc, ic, api, toast, confirmDlg, fmtBytes, fmtNum, fmtShortTs, go } = H;
+
+    const ACTIVE_JOB_STATES = new Set(["queued", "scanning", "running", "waiting_sync", "cancelling"]);
+
+    const JOB_STATE_META = {
+        queued: { lbl: "排队中", cls: "b-gray" },
+        scanning: { lbl: "扫描目录…", cls: "b-blue" },
+        running: { lbl: "执行中", cls: "b-blue" },
+        waiting_sync: { lbl: "等待全量同步", cls: "b-amber" },
+        paused: { lbl: "已暂停", cls: "b-amber" },
+        cancelling: { lbl: "终止中…", cls: "b-amber" },
+        done: { lbl: "已完成", cls: "b-green" },
+        cancelled: { lbl: "已终止", cls: "b-gray" },
+        failed: { lbl: "失败", cls: "b-red" },
+    };
+
+    const ITEM_STATE_META = {
+        pending: ["等待中", "b-gray"],
+        ok: ["成功", "b-green"],
+        exists: ["已存在", "b-cyan"],
+        need_upload: ["待实体上传", "b-blue"],
+        uploading: ["实体上传中", "b-blue"],
+        quota_deferred: ["配额延后", "b-amber"],
+        too_large: ["超出日限", "b-red"],
+        miss: ["秒传未命中", "b-amber"],
+        conflict: ["同名冲突", "b-amber"],
+        no_sha1: ["无 SHA1", "b-gray"],
+        filtered: ["已过滤", "b-gray"],
+        skipped: ["已跳过", "b-gray"],
+        uncertain: ["待对账", "b-amber"],
+        failed: ["失败", "b-red"],
+    };
+
+    const PHASE_ZH = {
+        init: "初始化",
+        verifying: "校验断点",
+        transferring: "分片传输中",
+        completing: "合并提交中",
+        active: "分片传输中",
+    };
+
+    const GD_MINI_SVG = `<svg class="spd-ic" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M8.6 3.5h6.8l6.3 11H14.9L8.6 3.5Z" fill="#fbbc04"/><path d="M2.3 14.5 8.6 3.5l3.4 5.9-6.3 11-3.4-5.9Z" fill="#34a853"/><path d="M5.7 20.4h12.6l3.4-5.9H9.1l-3.4 5.9Z" fill="#4285f4"/></svg>`;
+    const P115_MINI_IMG = `<img class="spd-ic" src="/static/icon-115.svg?v=1" alt="115">`;
+
+    function renderRatePill(kind, bps, opts) {
+        const v = Number(bps || 0);
+        const buffered = !!(opts && opts.buffered);
+        if (kind === "gd") {
+            if (v <= 0 && buffered) {
+                return `<span class="spd-pill gd" title="Google Drive 已提前拉满内存分片缓冲，等待 115 上传消费">${GD_MINI_SVG}<b>缓冲满</b></span>`;
+            }
+            const idle = v <= 0 ? " idle" : "";
+            return `<span class="spd-pill gd${idle}" title="Google Drive 实时下载速度">${GD_MINI_SVG}<span class="spd-arr">↓</span><b>${esc(fmtRate(v))}</b></span>`;
+        }
+        const idle = v <= 0 ? " idle" : "";
+        return `<span class="spd-pill p115${idle}" title="115 实时上传速度">${P115_MINI_IMG}<span class="spd-arr">↑</span><b>${esc(fmtRate(v))}</b></span>`;
+    }
+
+    const T = {
+        active: false,
+        tab: "upload",          // jobs | download | upload | queue | history
+        autoTabDone: false,
+        paused: false,
+        intervalMs: 2000,
+        pollTimer: null,
+        searchTimer: null,
+        q: "",
+        filterJobId: 0,
+        filterState: "all",
+
+        overview: null,         // { live_summary, transfers, jobs, counts, quota, limits }
+        itemsData: { total: 0, offset: 0, limit: 60, items: [] },
+        itemsPage: 1,
+        itemsSeq: 0,
+        itemsAbort: null,
+        itemsUserBusy: false,
+
+        // 任务卡展开的内联明细状态
+        openJobId: 0,
+        jobDetailState: "all",
+        jobDetailQ: "",
+        jobDetailPage: 1,
+        jobDetailTotal: 0,
+        jobDetailItems: [],
+        jobDetailSeq: 0,
+        jobDetailAbort: null,
+        jobDetailUserBusy: false,
+    };
+
+    function fmtRate(bps) {
+        const v = Number(bps || 0);
+        if (v <= 0) return "0 MB/s";
+        if (v >= 1048576) return (v / 1048576).toFixed(1) + " MB/s";
+        if (v >= 1024) return (v / 1024).toFixed(0) + " KB/s";
+        return v + " B/s";
+    }
+
+    function fmtEta(sec) {
+        const s = Math.max(0, Math.round(Number(sec || 0)));
+        if (!s) return "计算中…";
+        if (s >= 3600) return `${Math.floor(s / 3600)}h${Math.floor((s % 3600) / 60)}m`;
+        if (s >= 60) return `${Math.floor(s / 60)}m${s % 60}s`;
+        return `${s}s`;
+    }
+
+    function fmtCountdown(targetTs) {
+        const rem = Math.max(0, Math.floor(Number(targetTs || 0) - Date.now() / 1000));
+        if (!rem) return "即将释放";
+        const h = Math.floor(rem / 3600);
+        const m = Math.floor((rem % 3600) / 60);
+        const s = rem % 60;
+        const p = (n) => String(n).padStart(2, "0");
+        return h > 0 ? `${p(h)}:${p(m)}:${p(s)}` : `${p(m)}:${p(s)}`;
+    }
+
+    function updateNavBadge(ov) {
+        const badge = $("#tasksNavBadge");
+        if (!badge || !ov) return;
+        const c = ov.counts || {};
+        const n = Number(c.up_active || 0) || Number(c.jobs_active || 0);
+        if (n > 0) {
+            badge.textContent = String(n);
+            badge.style.display = "";
+        } else {
+            badge.style.display = "none";
+        }
+    }
+
+    // ============================================================ 数据加载与轮询
+    async function load(sub) {
+        T.active = true;
+        if (Array.isArray(sub) && sub.length) {
+            if (["jobs", "download", "upload", "queue", "history"].includes(sub[0])) {
+                T.tab = sub[0];
+                T.autoTabDone = true;
+            } else if (/^\d+$/.test(sub[0])) {
+                T.tab = "jobs";
+                T.openJobId = Number(sub[0]);
+                T.jobDetailPage = 1;
+                T.autoTabDone = true;
+            }
+            if (sub[1] && /^\d+$/.test(sub[1])) {
+                T.openJobId = Number(sub[1]);
+                T.jobDetailPage = 1;
+            }
+        }
+        await refreshAll({ firstLoad: true });
+        restartTimer();
+    }
+
+    function onLeave() {
+        T.active = false;
+        stopTimer();
+    }
+
+    function stopTimer() {
+        if (T.pollTimer) { clearInterval(T.pollTimer); T.pollTimer = null; }
+    }
+
+    function restartTimer() {
+        stopTimer();
+        if (!T.active || T.paused) return;
+        T.pollTimer = setInterval(() => {
+            if (!T.active || T.paused || document.hidden) return;
+            refreshAll({ silent: true }).catch(() => {});
+        }, T.intervalMs);
+    }
+
+    async function refreshAll(opts) {
+        opts = opts || {};
+        const ov = await api("/api/tasks/overview?limit=40");
+        if (!T.active) return;
+        T.overview = ov;
+        updateNavBadge(ov);
+
+        // 首次进入且未指定 tab 时：有活跃传输优先看「115 上传」，有任务但无实传则看「任务队列」
+        if (opts.firstLoad && !T.autoTabDone) {
+            const c = ov.counts || {};
+            if (Number(c.up_active || 0) > 0) T.tab = "upload";
+            else if (Number(c.jobs_total || 0) > 0) T.tab = "jobs";
+            else T.tab = "upload";
+            T.autoTabDone = true;
+        }
+
+        renderHeaderRates();
+        renderKpiCards();
+        syncFilterBar();
+
+        if (T.tab === "queue" || T.tab === "history") {
+            if (!opts.silent || !T.itemsUserBusy) {
+                await loadCrossItems({ silent: opts.silent });
+            }
+        } else if (T.tab === "jobs") {
+            const typingInDet = document.activeElement && document.activeElement.id === "tkJdSearch";
+            if (!opts.silent || (!typingInDet && !T.openJobId)) {
+                renderBody();
+            } else if (T.openJobId) {
+                updateOpenJobHeaderInPlace();
+            }
+            if (T.openJobId && (!opts.silent || !T.jobDetailUserBusy)) {
+                await loadJobInlineItems({ inPlace: true, silent: !!opts.silent });
+            }
+        } else {
+            renderBody();
+        }
+    }
+
+    function updateOpenJobHeaderInPlace() {
+        // 静默轮询时若明细已展开，跳过整块重绘以免吞掉标签点击或重置滚动条
+        const jobs = (T.overview && T.overview.jobs) || [];
+        const j = jobs.find((x) => Number(x.id) === Number(T.openJobId));
+        if (!j) return;
+        const statEl = $(`[data-tkjstat="${j.id}"]`);
+        if (statEl) {
+            const nUp = Number(j.n_uploaded || 0);
+            const nRapid = Math.max(0, Number(j.n_ok || 0) - nUp);
+            const nUploading = Number(j.n_uploading || 0);
+            const nNeedUp = Number(j.n_need_upload || 0);
+            const nQdef = Number(j.n_quota_deferred || 0);
+            statEl.innerHTML = `<span class="st-ok">秒传 <b>${fmtNum(nRapid)}</b></span>`
+                + (nUp ? `<span class="st-up">实体上传完成 <b>${fmtNum(nUp)}</b> (${(Number(j.bytes_uploaded || 0) / 1e9).toFixed(2)} GB)</span>` : "")
+                + (j.n_exists ? `<span class="st-ex">已存在 <b>${fmtNum(j.n_exists)}</b></span>` : "")
+                + (nUploading ? `<span class="st-up">正在上传 <b>${fmtNum(nUploading)}</b></span>` : "")
+                + (nNeedUp ? `<span style="color:var(--primary-2)">待上传 <b>${fmtNum(nNeedUp)}</b></span>` : "")
+                + (nQdef ? `<span class="st-ms">配额延后 <b>${fmtNum(nQdef)}</b></span>` : "")
+                + (j.n_miss ? `<span class="st-ms">未命中 <b>${fmtNum(j.n_miss)}</b></span>` : "")
+                + (j.n_failed ? `<span class="st-er">失败 <b>${fmtNum(j.n_failed)}</b></span>` : "")
+                + `<span class="mono hint" style="margin-left:auto">${fmtNum(j.n_done)}/${fmtNum(j.n_total)}${j.bytes_ok ? ` · ${fmtBytes(j.bytes_ok)}` : ""}</span>`;
+        }
+    }
+
+    async function loadCrossItems(opts) {
+        opts = opts || {};
+        if (!opts.silent) {
+            T.itemsUserBusy = true;
+            if (T.itemsAbort) { try { T.itemsAbort.abort(); } catch (_) {} }
+            const tbl = $(".tk-tbl-wrap");
+            if (tbl) tbl.classList.add("tk-loading");
+        }
+        const ctrl = new AbortController();
+        if (!opts.silent) T.itemsAbort = ctrl;
+        const seq = ++T.itemsSeq;
+        const off = (Math.max(1, T.itemsPage) - 1) * 60;
+        const p = new URLSearchParams({
+            tab: T.tab,
+            job_id: String(T.filterJobId || 0),
+            state: T.filterState || "all",
+            q: T.q || "",
+            offset: String(off),
+            limit: "60",
+        });
+        try {
+            const r = await fetch("/api/tasks/items?" + p.toString(), { credentials: "same-origin", signal: ctrl.signal });
+            if (r.status === 401) { location.href = "/login"; return; }
+            const d = await r.json().catch(() => ({}));
+            if (!T.active || seq !== T.itemsSeq) return;
+            T.itemsData = d;
+            renderBody();
+        } catch (err) {
+            if (err && err.name === "AbortError") return;
+            if (!opts.silent) toast(err.message || "加载明细失败", "err");
+        } finally {
+            if (!opts.silent && seq === T.itemsSeq) T.itemsUserBusy = false;
+        }
+    }
+
+    async function loadJobInlineItems(opts) {
+        opts = opts || {};
+        if (!T.openJobId) return;
+        if (!opts.silent) {
+            T.jobDetailUserBusy = true;
+            if (T.jobDetailAbort) { try { T.jobDetailAbort.abort(); } catch (_) {} }
+            const listEl = $("#tkJobDetailList");
+            if (listEl) listEl.style.opacity = "0.55";
+        }
+        const ctrl = new AbortController();
+        if (!opts.silent) T.jobDetailAbort = ctrl;
+        const seq = ++T.jobDetailSeq;
+        const jid = T.openJobId;
+        const off = (Math.max(1, T.jobDetailPage) - 1) * 50;
+        const p = new URLSearchParams({
+            state: T.jobDetailState || "all",
+            q: T.jobDetailQ || "",
+            offset: String(off),
+            limit: "50",
+        });
+        try {
+            const r = await fetch(`/api/rapid/jobs/${jid}/items?${p.toString()}`, { credentials: "same-origin", signal: ctrl.signal });
+            if (r.status === 401) { location.href = "/login"; return; }
+            const d = await r.json().catch(() => ({}));
+            if (!T.active || seq !== T.jobDetailSeq || T.openJobId !== jid) return;
+            T.jobDetailTotal = Number(d.total || 0);
+            T.jobDetailItems = d.items || [];
+            renderJobInlineDetail(!!opts.inPlace);
+        } catch (err) {
+            if (err && err.name === "AbortError") return;
+        } finally {
+            const listEl = $("#tkJobDetailList");
+            if (listEl) listEl.style.opacity = "";
+            if (!opts.silent && seq === T.jobDetailSeq) T.jobDetailUserBusy = false;
+        }
+    }
+
+    // ============================================================ 顶部速率 + 5 张 KPI 卡片
+    function renderHeaderRates() {
+        const ov = T.overview || {};
+        const c = ov.counts || {};
+        const dlBps = Number(c.total_dl_bps || 0);
+        const upBps = Number(c.total_up_bps || 0);
+        const pill = $("#tkLiveRates");
+        if (!pill) return;
+        if (dlBps > 0 || upBps > 0 || Number(c.up_active || 0) > 0) {
+            pill.style.display = "inline-flex";
+            pill.innerHTML = `${renderRatePill("gd", dlBps)}${renderRatePill("115", upBps)}`;
+        } else {
+            pill.style.display = "none";
+        }
+        const pb = $("#tkPausePollBtn");
+        if (pb) {
+            pb.innerHTML = T.paused ? `${ic("play")}恢复刷新` : `${ic("pause")}暂停`;
+            pb.classList.toggle("on", T.paused);
+        }
+    }
+
+    function renderKpiCards() {
+        const ov = T.overview || {};
+        const c = ov.counts || {};
+        const q = ov.quota || {};
+        const jobsSub = c.jobs_active > 0
+            ? `${c.jobs_active} 运行中 · 共 ${c.jobs_total} 个`
+            : (c.jobs_total > 0 ? `空闲 · 历史 ${c.jobs_total} 个` : "空闲");
+        const dlSub = c.total_dl_bps > 0
+            ? `↓ ${fmtRate(c.total_dl_bps)}`
+            : (c.dl_active > 0 ? "读取缓冲中…" : "空闲");
+        const upSub = c.total_up_bps > 0
+            ? `↑ ${fmtRate(c.total_up_bps)} · ${c.active_lanes || c.up_active} 通道`
+            : (c.up_active > 0 ? "分片准备中…" : "空闲");
+        const qParts = [];
+        if (c.uploading > 0) qParts.push(`上传中 ${c.uploading}`);
+        if (c.need_upload > 0) qParts.push(`待传 ${c.need_upload}`);
+        if (c.quota_deferred > 0) qParts.push(`配额延后 ${c.quota_deferred}`);
+        const queueSub = qParts.length ? qParts.join(" · ") : `24h 剩 ${((Number(q.remaining_bytes || 0)) / 1e9).toFixed(0)} GB`;
+        const histSub = c.failed > 0
+            ? `秒传 ${fmtNum(c.done_rapid)} · 实传 ${fmtNum(c.done_uploaded)} · 失败 ${c.failed}`
+            : `秒传 ${fmtNum(c.done_rapid)} · 实传 ${fmtNum(c.done_uploaded)}`;
+
+        const cards = [
+            { id: "jobs", cls: "c-jobs", iconHtml: ic("zap"), title: "备份 / 秒传任务", val: c.jobs_active > 0 ? c.jobs_active : c.jobs_total, sub: jobsSub },
+            { id: "download", cls: "c-dl", iconHtml: GD_MINI_SVG, title: "Google Drive 下载", val: c.dl_active || 0, sub: dlSub, live: c.total_dl_bps > 0 },
+            { id: "upload", cls: "c-up", iconHtml: P115_MINI_IMG, title: "115 分片上传", val: c.up_active || 0, sub: upSub, live: c.total_up_bps > 0 },
+            { id: "queue", cls: "c-q", iconHtml: ic("clock"), title: "待上传 / 配额延后", val: c.queue_total || 0, sub: queueSub },
+            { id: "history", cls: "c-hist", iconHtml: ic("checkc"), title: "已完成 / 异常", val: c.done_ok || 0, sub: histSub, warn: c.failed > 0 },
+        ];
+
+        $("#tkKpiGrid").innerHTML = cards.map((k) => `
+            <button type="button" class="tk-kpi ${k.cls} ${T.tab === k.id ? "on" : ""}" data-tktab="${k.id}">
+                <div class="tk-kpi-h">${k.iconHtml}<span>${esc(k.title)}</span></div>
+                <div class="tk-kpi-v mono">${fmtNum(k.val)}</div>
+                <div class="tk-kpi-sub ${k.live ? "live" : ""} ${k.warn ? "warn" : ""}">${esc(k.sub)}</div>
+            </button>`).join("");
+    }
+
+    function syncFilterBar() {
+        const jobs = (T.overview && T.overview.jobs) || [];
+        const jSel = $("#tkFilterJob");
+        if (jSel) {
+            const cur = String(T.filterJobId || 0);
+            const opts = ['<option value="0">所有任务</option>'].concat(
+                jobs.map((j) => `<option value="${j.id}">#${j.id} ${esc(j.drive_name || "GD")} → ${esc(j.dst_path || j.dst_cid)}</option>`)
+            );
+            const nextHtml = opts.join("");
+            if (jSel.dataset.sig !== nextHtml) {
+                jSel.innerHTML = nextHtml;
+                jSel.dataset.sig = nextHtml;
+            }
+            jSel.value = cur;
+        }
+        const sSel = $("#tkFilterState");
+        if (sSel) {
+            let stateOpts;
+            if (T.tab === "queue") {
+                stateOpts = [
+                    ["all", "全部待传/延后"],
+                    ["uploading", "实体上传中"],
+                    ["need_upload", "待实体上传"],
+                    ["quota_deferred", "24h 配额延后"],
+                ];
+            } else if (T.tab === "history") {
+                stateOpts = [
+                    ["all", "全部历史明细"],
+                    ["rapid_ok", "秒传成功"],
+                    ["uploaded_ok", "实体上传完成"],
+                    ["failed", "失败 / 异常"],
+                    ["miss", "秒传未命中"],
+                    ["conflict", "同名冲突"],
+                ];
+            } else if (T.tab === "jobs") {
+                stateOpts = [
+                    ["all", "所有任务状态"],
+                    ["active", "进行中 / 排队"],
+                    ["paused", "已暂停"],
+                    ["done", "已完成"],
+                    ["failed", "失败 / 已终止"],
+                ];
+            } else {
+                stateOpts = [["all", "全部活动流"]];
+            }
+            const html = stateOpts.map(([v, l]) => `<option value="${v}">${l}</option>`).join("");
+            if (sSel.dataset.tab !== T.tab) {
+                sSel.innerHTML = html;
+                sSel.dataset.tab = T.tab;
+                T.filterState = "all";
+            }
+            sSel.value = T.filterState;
+            sSel.style.display = (T.tab === "download" || T.tab === "upload") ? "none" : "";
+        }
+    }
+
+    // ============================================================ 主视图分发渲染
+    function renderBody() {
+        const box = $("#tkContent");
+        if (!box) return;
+        if (T.tab === "download" || T.tab === "upload") {
+            renderLiveStreamsTable(box);
+        } else if (T.tab === "jobs") {
+            renderJobsView(box);
+        } else {
+            renderCrossItemsTable(box);
+        }
+    }
+
+    function renderLiveStreamsTable(box) {
+        const ov = T.overview || {};
+        const lim = ov.limits || {};
+        const kw = (T.q || "").trim().toLowerCase();
+        const jidF = Number(T.filterJobId || 0);
+        let list = (ov.transfers || []).slice();
+        if (T.tab === "download") {
+            list = list.filter((t) => t.dl_active || Number(t.dl_bps || 0) > 0 || Number(t.dl_bytes || 0) < Number(t.size || 0));
+        }
+        if (jidF > 0) list = list.filter((t) => Number(t.job_id) === jidF);
+        if (kw) {
+            list = list.filter((t) =>
+                String(t.name || "").toLowerCase().includes(kw) ||
+                String(t.rel_dir || "").toLowerCase().includes(kw) ||
+                String(t.dst_path || "").toLowerCase().includes(kw)
+            );
+        }
+
+        const capTip = `<div class="tk-stream-bar">
+            <span>当前并发限制：同时上传 <b>${lim.max_files || 3}/5</b> 文件 · 单文件 <b>${lim.lanes_per_file || 2}</b> 通道 · 115 上传连接 ≤ <b>${lim.max_threads || 10}</b> · 限速 <b>${Number(lim.bwlimit_mbps || 0) > 0 ? lim.bwlimit_mbps + " MB/s" : "不限"}</b></span>
+            <button class="btn btn-ghost btn-xs" type="button" id="tkGoLimitsBtn">${ic("settings")}调整并发/限速（热生效）</button>
+        </div>`;
+
+        if (!list.length) {
+            const isDl = T.tab === "download";
+            box.innerHTML = `${capTip}<div class="tk-empty">
+                <div class="tk-empty-ic">${ic(isDl ? "download" : "upload")}</div>
+                <div class="tk-empty-t">${isDl ? "无活跃 Google Drive 下载流" : "无活跃 115 实体上传任务"}</div>
+                <div class="tk-empty-s">${isDl ? "当备份任务触发非秒传文件实体兜底时，Google Drive 实时拉流进度与速率会显示在此处。" : "秒传命中的文件会瞬间完成不占带宽；未命中走分片直传的文件会实时显示在此处。"}</div>
+            </div>`;
+            const gb = $("#tkGoLimitsBtn");
+            if (gb) gb.onclick = () => go("backup");
+            return;
+        }
+
+        const rows = list.map((t) => {
+            const sz = Math.max(1, Number(t.size || 0));
+            const upB = Math.min(sz, Math.max(0, Number(t.up_bytes ?? t.bytes_done ?? 0)));
+            const dlB = Math.min(sz, Math.max(upB, Number(t.dl_bytes ?? upB)));
+            const upPct = Math.min(100, Number(t.up_pct ?? ((upB / sz) * 100)));
+            const dlPct = Math.min(100, Math.max(upPct, Number(t.dl_pct ?? ((dlB / sz) * 100))));
+            const dlBps = Number(t.dl_bps || 0);
+            const upBps = Number(t.up_bps ?? t.speed_bps ?? 0);
+            const ph = PHASE_ZH[t.phase] || "传输中";
+            const partsStr = t.total_parts ? `${t.done_parts || 0}/${t.total_parts} 片` : "";
+            const fullPath = (t.rel_dir ? t.rel_dir + "/" : "") + (t.name || "");
+            return `<tr>
+                <td class="tk-col-file">
+                    <div class="tk-fn" title="${esc(fullPath)}">${esc(t.name || "-")}</div>
+                    <div class="tk-sub mono" title="${esc(t.rel_dir || "")}">
+                        <span>${esc(t.rel_dir || "/")}</span>
+                        <span class="badge b-blue" style="font-size:10px;padding:1px 6px">${esc(ph)}</span>
+                        <span class="badge b-gray" style="font-size:10px;padding:1px 6px">${Number(t.lanes || 1)} 通道</span>
+                    </div>
+                </td>
+                <td class="tk-col-prog">
+                    <div class="tk-dual-bar" title="浅蓝底条：GD 已下载缓冲 (${dlPct.toFixed(1)}%) · 亮条：115 已上传 (${upPct.toFixed(1)}%)">
+                        <i class="b-dl" style="width:${dlPct.toFixed(1)}%"></i>
+                        <i class="b-up" style="width:${upPct.toFixed(1)}%"></i>
+                    </div>
+                    <div class="tk-prog-meta mono">
+                        <span class="spd-group">${renderRatePill("gd", dlBps, { buffered: !!t.dl_buffered })}${renderRatePill("115", upBps)}</span>
+                        <span class="hint">${fmtBytes(upB)} / ${fmtBytes(sz)} (${upPct.toFixed(1)}%)</span>
+                        ${partsStr ? `<span class="hint">${esc(partsStr)}</span>` : ""}
+                    </div>
+                </td>
+                <td class="num mono nowrap">${fmtBytes(sz)}</td>
+                <td class="tk-col-src">
+                    <div class="tk-src-j"><span class="mono hint">#${t.job_id}</span> <b>${esc(t.drive_name || "GD")}</b></div>
+                    <div class="tk-sub mono" title="${esc(t.dst_path || "")}">→ ${esc(t.dst_path || "/")}</div>
+                </td>
+                <td class="mono nowrap">
+                    <span class="badge ${t.phase === "verifying" ? "b-cyan" : "b-green"}">${esc(t.phase === "verifying" ? "校验断点…" : (t.phase === "completing" ? "合并中…" : fmtEta(t.eta_sec)))}</span>
+                </td>
+                <td class="nowrap">
+                    <button class="btn btn-ghost btn-xs" type="button" data-tkopenjob="${t.job_id}">任务明细</button>
+                </td>
+            </tr>`;
+        }).join("");
+
+        box.innerHTML = `${capTip}<div class="tbl-wrap tk-tbl-wrap">
+            <table class="tbl tk-tbl">
+                <thead>
+                    <tr>
+                        <th>文件与路径</th>
+                        <th>双轨进度与实时速率（浅蓝 GD 下载 · 亮条 115 上传）</th>
+                        <th class="num">大小</th>
+                        <th>来源与目标</th>
+                        <th>预计剩余</th>
+                        <th>操作</th>
+                    </tr>
+                </thead>
+                <tbody>${rows}</tbody>
+            </table>
+        </div>`;
+
+        const gb = $("#tkGoLimitsBtn");
+        if (gb) gb.onclick = () => go("backup");
+    }
+
+    // ============================================================ 任务队列卡（完整保留彩色分段进度条 + 秒传/实传内联明细）
+    function renderJobsView(box) {
+        const ov = T.overview || {};
+        const kw = (T.q || "").trim().toLowerCase();
+        const jidF = Number(T.filterJobId || 0);
+        const stF = T.filterState || "all";
+        const transfersByJob = new Map();
+        for (const tr of (ov.transfers || [])) {
+            const jid = Number(tr.job_id || 0);
+            const cur = transfersByJob.get(jid) || { dl: 0, up: 0, cnt: 0 };
+            cur.dl += Number(tr.dl_bps || 0);
+            cur.up += Number(tr.up_bps || 0);
+            cur.cnt += 1;
+            transfersByJob.set(jid, cur);
+        }
+
+        let jobs = (ov.jobs || []).slice();
+        if (jidF > 0) jobs = jobs.filter((j) => Number(j.id) === jidF);
+        if (stF === "active") jobs = jobs.filter((j) => ACTIVE_JOB_STATES.has(j.state));
+        else if (stF === "paused") jobs = jobs.filter((j) => j.state === "paused");
+        else if (stF === "done") jobs = jobs.filter((j) => j.state === "done");
+        else if (stF === "failed") jobs = jobs.filter((j) => j.state === "failed" || j.state === "cancelled");
+        if (kw) {
+            jobs = jobs.filter((j) =>
+                String(j.drive_name || "").toLowerCase().includes(kw) ||
+                String(j.dst_path || "").toLowerCase().includes(kw) ||
+                String(j.current_name || "").toLowerCase().includes(kw) ||
+                String("#" + j.id).includes(kw)
+            );
+        }
+
+        if (!jobs.length) {
+            box.innerHTML = `<div class="tk-empty">
+                <div class="tk-empty-ic">${ic("zap")}</div>
+                <div class="tk-empty-t">暂无匹配的备份 / 秒传任务</div>
+                <div class="tk-empty-s">前往「备份计划」创建定时备份，或在「云盘文件」选择 Google Drive 文件发起跨云秒传。</div>
+            </div>`;
+            return;
+        }
+
+        box.innerHTML = `<div class="tk-jobs-list">${jobs.map((j) => renderOneJobCard(j, transfersByJob.get(Number(j.id)))).join("")}</div>`;
+        if (T.openJobId) renderJobInlineDetail(false);
+    }
+
+    function renderOneJobCard(j, liveRate) {
+        let sm = JOB_STATE_META[j.state] || { lbl: j.state, cls: "b-gray" };
+        const isQuotaWait = j.state === "queued" && j.wait_reason === "quota" && Number(j.cooldown_until || 0) > 0;
+        if (isQuotaWait) sm = { lbl: `等待配额 ${fmtCountdown(j.cooldown_until)}`, cls: "b-amber" };
+        const isActive = ACTIVE_JOB_STATES.has(j.state);
+        const tot = Math.max(1, Number(j.n_total || 0));
+        const pct = (n) => ((Number(n || 0) / tot) * 100).toFixed(2);
+        const opts = j.options || {};
+        const isSync = opts.sync_mode === "sync";
+        const isUploadMode = opts.transfer_mode === "rapid_then_upload";
+        const confLbl = opts.conflict === "skip" ? "跳过" : (opts.conflict === "rename" ? "改名" : "覆盖");
+        const maps = j.target_mappings_list || [];
+        const ss = j.sync_stats || {};
+        const nUploaded = Number(j.n_uploaded || 0);
+        const nRapidOk = Math.max(0, Number(j.n_ok || 0) - nUploaded);
+        const bytesUp = Number(j.bytes_uploaded || 0);
+        const nUploading = Number(j.n_uploading || 0);
+        const nNeedUp = Number(j.n_need_upload || 0);
+        const nQuotaDef = Number(j.n_quota_deferred || 0);
+        const nDefTotal = nUploading + nNeedUp + nQuotaDef || Number(j.n_deferred || 0);
+
+        const segBar = j.n_total > 0
+            ? `<div class="rp-segbar" title="秒传 ${nRapidOk} · 实体上传 ${nUploaded} · 已存在 ${j.n_exists} · 上传中/待传 ${nUploading + nNeedUp} · 配额延后 ${nQuotaDef} · 未命中 ${j.n_miss} · 失败 ${j.n_failed}">
+                <i class="s-ok" style="width:${pct(nRapidOk)}%"></i>
+                <i class="s-up" style="width:${pct(nUploaded)}%"></i>
+                <i class="s-ex" style="width:${pct(j.n_exists)}%"></i>
+                <i class="s-df" style="width:${pct(nDefTotal)}%"></i>
+                <i class="s-ms" style="width:${pct(j.n_miss)}%"></i>
+                <i class="s-cf" style="width:${pct(j.n_conflict)}%"></i>
+                <i class="s-sk" style="width:${pct(j.n_no_sha1 + j.n_filtered)}%"></i>
+                <i class="s-er" style="width:${pct(j.n_failed)}%"></i>
+            </div>`
+            : `<div class="rp-segbar"><i class="s-scan" style="width:${j.state === "scanning" ? "35%" : (j.state === "done" ? "100%" : "0%")}"></i></div>`;
+
+        const liveHtml = liveRate && (liveRate.dl > 0 || liveRate.up > 0 || liveRate.cnt > 0)
+            ? `<span class="spd-group">
+                ${renderRatePill("gd", liveRate.dl)}
+                ${renderRatePill("115", liveRate.up)}
+                <span class="hint mono" style="font-size:11px">(${liveRate.cnt} 文件)</span>
+               </span>`
+            : "";
+
+        const hasSyncBar = isSync && (ss.moved || ss.renamed || ss.pruned_files || ss.pruned_dirs || ss.prune_held);
+        const syncBarHtml = hasSyncBar
+            ? `<div class="rp-sync-bar">
+                ${ss.moved ? `<span>批量移动复用 <b>${fmtNum(ss.moved)}</b></span>` : ""}
+                ${ss.renamed ? `<span>批量改名复用 <b>${fmtNum(ss.renamed)}</b></span>` : ""}
+                ${(ss.pruned_files || ss.pruned_dirs) ? `<span>镜像清理 <b>${fmtNum(ss.pruned_files || 0)}</b> 文件 / <b>${fmtNum(ss.pruned_dirs || 0)}</b> 目录</span>` : ""}
+                ${ss.prune_held ? `<span class="warn-t">⚠ ${esc(ss.prune_held)}</span>` : ""}
+            </div>`
+            : "";
+
+        const acts = [];
+        if (isActive && j.state !== "cancelling") {
+            acts.push(`<button class="btn btn-ghost btn-xs" type="button" data-tkact="pause" data-jid="${j.id}">暂停</button>`);
+            acts.push(`<button class="btn btn-soft-danger btn-xs" type="button" data-tkact="cancel" data-jid="${j.id}">终止</button>`);
+        } else if (j.state === "paused" || j.state === "failed") {
+            acts.push(`<button class="btn btn-primary btn-xs" type="button" data-tkact="resume" data-jid="${j.id}">继续</button>`);
+            if (j.state === "paused") acts.push(`<button class="btn btn-soft-danger btn-xs" type="button" data-tkact="cancel" data-jid="${j.id}">终止</button>`);
+        }
+        if (!isActive && j.n_failed > 0) acts.push(`<button class="btn btn-ghost btn-xs" type="button" data-tkact="retry_failed" data-jid="${j.id}">重试失败 (${j.n_failed})</button>`);
+        if (!isActive && j.n_miss > 0) acts.push(`<button class="btn btn-ghost btn-xs" type="button" data-tkact="retry_miss" data-jid="${j.id}">重试未命中 (${j.n_miss})</button>`);
+        const isDet = Number(T.openJobId) === Number(j.id);
+        acts.push(`<button class="btn ${isDet ? "btn-primary" : "btn-ghost"} btn-xs" type="button" data-tkact="detail" data-jid="${j.id}">${isDet ? "收起明细" : "展开明细"}</button>`);
+        if (j.n_total > 0) acts.push(`<a class="btn btn-ghost btn-xs" href="/api/rapid/jobs/${j.id}/export.csv" download>导出 CSV</a>`);
+        if (!isActive) acts.push(`<button class="btn btn-ghost btn-xs" type="button" data-tkact="delete" data-jid="${j.id}" title="删除任务记录">${ic("trash")}</button>`);
+
+        return `<div class="card rp-card tk-job-card ${isActive ? "active" : ""}">
+            <div class="rp-card-h">
+                <div class="rp-card-title">
+                    <span class="mono hint">#${j.id}</span>
+                    <b>${esc(j.drive_name || "Google Drive")}</b>
+                    <span class="hint">→</span>
+                    <span class="rp-dst" title="${esc(j.dst_path || j.dst_cid)}">${esc(j.dst_path || j.dst_cid)}</span>
+                    ${isUploadMode ? `<span class="badge b-blue">秒传+实体兜底</span>` : `<span class="badge b-gray">仅纯秒传</span>`}
+                    ${isSync ? `<span class="badge b-cyan">镜像 sync</span>` : `<span class="badge b-gray">增量 copy</span>`}
+                    <span class="hint" style="font-size:11.5px">${opts.concurrency || 4} 线程 · 同名${esc(confLbl)}</span>
+                    ${maps.length ? `<span class="badge b-green">Emby: ${esc(maps.join(","))}</span>` : ""}
+                </div>
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                    ${liveHtml}
+                    <span class="badge ${sm.cls}">${esc(sm.lbl)}</span>
+                    <span class="mono hint" style="font-size:11.5px">${fmtShortTs(j.created_at)}</span>
+                </div>
+            </div>
+            ${segBar}
+            <div class="rp-stats" data-tkjstat="${j.id}">
+                <span class="st-ok">秒传 <b>${fmtNum(nRapidOk)}</b></span>
+                ${nUploaded ? `<span class="st-up">实体上传完成 <b>${fmtNum(nUploaded)}</b> (${(bytesUp / 1e9).toFixed(2)} GB)</span>` : ""}
+                ${j.n_exists ? `<span class="st-ex">已存在 <b>${fmtNum(j.n_exists)}</b></span>` : ""}
+                ${nUploading ? `<span class="st-up">正在上传 <b>${fmtNum(nUploading)}</b></span>` : ""}
+                ${nNeedUp ? `<span style="color:var(--primary-2)">待上传 <b>${fmtNum(nNeedUp)}</b></span>` : ""}
+                ${nQuotaDef ? `<span class="st-ms">配额延后 <b>${fmtNum(nQuotaDef)}</b></span>` : ""}
+                ${j.n_miss ? `<span class="st-ms">未命中 <b>${fmtNum(j.n_miss)}</b></span>` : ""}
+                ${j.n_conflict ? `<span class="st-cf">冲突 <b>${fmtNum(j.n_conflict)}</b></span>` : ""}
+                ${(j.n_no_sha1 + j.n_filtered) ? `<span class="st-sk">跳过 <b>${fmtNum(j.n_no_sha1 + j.n_filtered)}</b></span>` : ""}
+                ${j.n_failed ? `<span class="st-er">失败 <b>${fmtNum(j.n_failed)}</b></span>` : ""}
+                <span class="mono hint" style="margin-left:auto">${fmtNum(j.n_done)}/${fmtNum(j.n_total)}${j.bytes_ok ? ` · ${fmtBytes(j.bytes_ok)}` : ""}</span>
+            </div>
+            ${syncBarHtml}
+            ${j.error ? `<div class="rp-err">${esc(j.error)}</div>` : ""}
+            <div class="rp-acts">${acts.join("")}</div>
+            ${isDet ? `<div class="rp-detail tk-inline-detail" id="tkJobDetailBox"></div>` : ""}
+        </div>`;
+    }
+
+    function renderJobInlineDetail(inPlace) {
+        const box = $("#tkJobDetailBox");
+        if (!box) return;
+        const transfersMap = new Map();
+        for (const tr of ((T.overview && T.overview.transfers) || [])) {
+            transfersMap.set(Number(tr.item_id), tr);
+        }
+        const rowsHtml = T.jobDetailItems.length
+            ? T.jobDetailItems.map((it) => {
+                const [lbl, cls] = ITEM_STATE_META[it.state] || [it.state, "b-gray"];
+                const viaTag = it.state === "ok"
+                    ? (it.via === "upload" ? `<span class="badge b-blue" style="font-size:10px">实体上传</span>` : `<span class="badge b-green" style="font-size:10px">秒传</span>`)
+                    : "";
+                const lv = transfersMap.get(Number(it.id));
+                let liveSub = "";
+                if (lv) {
+                    const sz = Math.max(1, Number(lv.size || it.size || 0));
+                    const upB = Number(lv.up_bytes ?? lv.bytes_done ?? 0);
+                    const upPct = Math.min(100, Number(lv.up_pct ?? ((upB / sz) * 100)));
+                    liveSub = `${renderRatePill("gd", lv.dl_bps, { buffered: !!lv.dl_buffered })} ${renderRatePill("115", lv.up_bps)} · ${fmtBytes(upB)}/${fmtBytes(sz)} (${upPct.toFixed(1)}%)`;
+                } else if (it.state === "uploading" && Number(it.size || 0) > 0) {
+                    const p = Math.min(100, Math.round((Number(it.bytes_sent || 0) / Number(it.size)) * 100));
+                    liveSub = `${fmtBytes(it.bytes_sent || 0)}/${fmtBytes(it.size)} (${p}%)`;
+                }
+                const defTxt = (it.state === "quota_deferred" && Number(it.defer_until || 0) > 0)
+                    ? ` · 约 ${fmtCountdown(it.defer_until)} 后自动续传`
+                    : "";
+                const fullP = (it.rel_dir ? it.rel_dir + "/" : "") + it.name;
+                return `<div class="rp-it-row">
+                    <div class="rp-it-main">
+                        <div class="rp-it-name mono" title="${esc(fullP)}">${esc(fullP)}</div>
+                        <div class="rp-it-sub">${fmtBytes(it.size)}${liveSub ? ` · ${liveSub}` : ""}${it.reason && !lv ? ` · ${esc(it.reason)}` : ""}${esc(defTxt)}</div>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:4px;flex:none">
+                        ${viaTag}
+                        <span class="badge ${cls}">${esc(lbl)}</span>
+                    </div>
+                </div>`;
+            }).join("")
+            : `<div class="hint" style="text-align:center;padding:18px 0">当前筛选下无明细记录</div>`;
+
+        const totalPages = Math.max(1, Math.ceil(T.jobDetailTotal / 50));
+        if (inPlace) {
+            const listEl = $("#tkJobDetailList");
+            const pgEl = $("#tkJobDetailPg");
+            if (listEl && pgEl) {
+                listEl.innerHTML = rowsHtml;
+                pgEl.innerHTML = `<span class="hint">共 ${fmtNum(T.jobDetailTotal)} 条 · 第 ${T.jobDetailPage}/${totalPages} 页</span>
+                    <div style="display:flex;gap:6px">
+                        <button class="btn btn-ghost btn-xs" type="button" id="tkJdPrev" ${T.jobDetailPage <= 1 ? "disabled" : ""}>上一页</button>
+                        <button class="btn btn-ghost btn-xs" type="button" id="tkJdNext" ${T.jobDetailPage >= totalPages ? "disabled" : ""}>下一页</button>
+                    </div>`;
+                bindJobDetailPager(totalPages);
+                return;
+            }
+        }
+
+        const tabs = [
+            ["all", "全部"],
+            ["uploading", "正在上传"],
+            ["need_upload", "待实体上传"],
+            ["quota_deferred", "配额延后"],
+            ["rapid_ok", "秒传成功"],
+            ["uploaded_ok", "实体上传完成"],
+            ["exists", "已存在"],
+            ["miss", "未命中"],
+            ["failed", "失败"],
+        ];
+        box.innerHTML = `
+            <div class="rp-det-tabs">
+                ${tabs.map(([k, l]) => `<button type="button" class="${T.jobDetailState === k ? "on" : ""}" data-tkjdst="${k}">${l}</button>`).join("")}
+            </div>
+            <div class="rp-det-search">
+                <input class="input" id="tkJdSearch" placeholder="按文件名、目录或原因筛选…" value="${esc(T.jobDetailQ)}">
+            </div>
+            <div class="rp-det-list tk-det-list" id="tkJobDetailList">${rowsHtml}</div>
+            <div class="rp-det-pg" id="tkJobDetailPg">
+                <span class="hint">共 ${fmtNum(T.jobDetailTotal)} 条 · 第 ${T.jobDetailPage}/${totalPages} 页</span>
+                <div style="display:flex;gap:6px">
+                    <button class="btn btn-ghost btn-xs" type="button" id="tkJdPrev" ${T.jobDetailPage <= 1 ? "disabled" : ""}>上一页</button>
+                    <button class="btn btn-ghost btn-xs" type="button" id="tkJdNext" ${T.jobDetailPage >= totalPages ? "disabled" : ""}>下一页</button>
+                </div>
+            </div>`;
+        bindJobDetailEvents(totalPages);
+    }
+
+    function bindJobDetailPager(totalPages) {
+        const bp = $("#tkJdPrev"), bn = $("#tkJdNext");
+        if (bp) bp.onclick = () => { if (T.jobDetailPage > 1) { T.jobDetailPage--; loadJobInlineItems().catch(() => {}); } };
+        if (bn) bn.onclick = () => { if (T.jobDetailPage < totalPages) { T.jobDetailPage++; loadJobInlineItems().catch(() => {}); } };
+    }
+
+    function bindJobDetailEvents(totalPages) {
+        const box = $("#tkJobDetailBox");
+        if (!box) return;
+        $$("[data-tkjdst]", box).forEach((b) => {
+            b.onclick = () => {
+                // 0ms 乐观高亮切换，不等待网络往返
+                T.jobDetailState = b.dataset.tkjdst;
+                T.jobDetailPage = 1;
+                $$("[data-tkjdst]", box).forEach((x) => x.classList.toggle("on", x === b));
+                loadJobInlineItems({ inPlace: true }).catch(() => {});
+            };
+        });
+        const si = $("#tkJdSearch");
+        if (si) {
+            let tm = null;
+            si.oninput = () => {
+                clearTimeout(tm);
+                tm = setTimeout(() => {
+                    T.jobDetailQ = si.value.trim();
+                    T.jobDetailPage = 1;
+                    loadJobInlineItems().catch(() => {});
+                }, 220);
+            };
+        }
+        bindJobDetailPager(totalPages);
+    }
+
+    // ============================================================ 跨任务文件明细表格（待传 / 历史）
+    function renderCrossItemsTable(box) {
+        const data = T.itemsData || { total: 0, items: [] };
+        const items = data.items || [];
+        const total = Number(data.total || 0);
+        const totalPages = Math.max(1, Math.ceil(total / 60));
+        const transfersMap = new Map();
+        for (const tr of ((T.overview && T.overview.transfers) || [])) {
+            transfersMap.set(Number(tr.item_id), tr);
+        }
+
+        if (!items.length) {
+            box.innerHTML = `<div class="tk-empty">
+                <div class="tk-empty-ic">${ic(T.tab === "queue" ? "clock" : "checkc")}</div>
+                <div class="tk-empty-t">${T.tab === "queue" ? "当前没有待上传或配额延后的文件" : "暂无历史传输记录"}</div>
+                <div class="tk-empty-s">可调整上方任务或状态筛选条件查看更多记录。</div>
+            </div>`;
+            return;
+        }
+
+        const rows = items.map((it) => {
+            const [lbl, cls] = ITEM_STATE_META[it.state] || [it.state, "b-gray"];
+            const viaTag = it.state === "ok"
+                ? (it.via === "upload" ? `<span class="badge b-blue">实体上传</span>` : `<span class="badge b-green">秒传</span>`)
+                : (it.state === "uploading" ? `<span class="badge b-blue">实传中</span>` : `<span class="hint">-</span>`);
+            const lv = transfersMap.get(Number(it.id));
+            let detailLine = it.reason || "";
+            if (lv) {
+                const sz = Math.max(1, Number(lv.size || it.size || 0));
+                const upB = Number(lv.up_bytes ?? lv.bytes_done ?? 0);
+                const upPct = Math.min(100, Number(lv.up_pct ?? ((upB / sz) * 100)));
+                detailLine = `<span class="spd-group">${renderRatePill("gd", lv.dl_bps, { buffered: !!lv.dl_buffered })}${renderRatePill("115", lv.up_bps)}</span> <span>${fmtBytes(upB)}/${fmtBytes(sz)} (${upPct.toFixed(1)}%)</span>`;
+            } else {
+                const defTxt = (it.state === "quota_deferred" && Number(it.defer_until || 0) > 0)
+                    ? `（约 ${fmtCountdown(it.defer_until)} 后自动续传）`
+                    : "";
+                detailLine = esc((it.reason || "") + defTxt);
+            }
+            const fullP = (it.rel_dir ? it.rel_dir + "/" : "") + it.name;
+            return `<tr class="${it.state === "uploading" ? "tk-row-live" : ""}">
+                <td class="tk-col-file">
+                    <div class="tk-fn" title="${esc(fullP)}">${esc(it.name)}</div>
+                    <div class="tk-sub mono" title="${esc(it.rel_dir || "/")}">${esc(it.rel_dir || "/")}</div>
+                </td>
+                <td class="num mono nowrap">${fmtBytes(it.size)}</td>
+                <td class="tk-col-src">
+                    <div class="tk-src-j"><button type="button" class="link-btn mono" data-tkopenjob="${it.job_id}">#${it.job_id}</button> <span>${esc(it.drive_name || "GD")}</span></div>
+                    <div class="tk-sub mono" title="${esc(it.dst_path || "")}">→ ${esc(it.dst_path || "/")}</div>
+                </td>
+                <td class="nowrap">${viaTag}</td>
+                <td class="tk-col-reason">
+                    <span class="badge ${cls}">${esc(lbl)}</span>
+                    ${detailLine ? `<div class="tk-sub mono" style="margin-top:3px">${detailLine}</div>` : ""}
+                </td>
+                <td class="mono hint nowrap">${fmtShortTs(it.updated_at)}</td>
+            </tr>`;
+        }).join("");
+
+        box.innerHTML = `<div class="tbl-wrap tk-tbl-wrap">
+            <table class="tbl tk-tbl">
+                <thead>
+                    <tr>
+                        <th>文件与路径</th>
+                        <th class="num">大小</th>
+                        <th>来源任务</th>
+                        <th>方式</th>
+                        <th>状态与说明</th>
+                        <th>更新时间</th>
+                    </tr>
+                </thead>
+                <tbody>${rows}</tbody>
+            </table>
+        </div>
+        <div class="tk-pager">
+            <span class="hint">共 ${fmtNum(total)} 条 · 第 ${T.itemsPage}/${totalPages} 页</span>
+            <div style="display:flex;gap:6px">
+                <button class="btn btn-ghost btn-xs" type="button" id="tkPgPrev" ${T.itemsPage <= 1 ? "disabled" : ""}>上一页</button>
+                <button class="btn btn-ghost btn-xs" type="button" id="tkPgNext" ${T.itemsPage >= totalPages ? "disabled" : ""}>下一页</button>
+            </div>
+        </div>`;
+
+        const bp = $("#tkPgPrev"), bn = $("#tkPgNext");
+        if (bp) bp.onclick = () => { if (T.itemsPage > 1) { T.itemsPage--; loadCrossItems().catch(() => {}); } };
+        if (bn) bn.onclick = () => { if (T.itemsPage < totalPages) { T.itemsPage++; loadCrossItems().catch(() => {}); } };
+    }
+
+    // ============================================================ 事件绑定
+    function bindTasks() {
+        const kpi = $("#tkKpiGrid");
+        if (kpi) {
+            kpi.addEventListener("click", (ev) => {
+                const btn = ev.target.closest("[data-tktab]");
+                if (!btn) return;
+                const nt = btn.dataset.tktab;
+                if (T.tab === nt) return;
+                T.tab = nt;
+                T.itemsPage = 1;
+                T.filterState = "all";
+                renderKpiCards();
+                syncFilterBar();
+                if (T.tab === "queue" || T.tab === "history") loadCrossItems().catch(() => {});
+                else renderBody();
+            });
+        }
+
+        const intSel = $("#tkIntervalSel");
+        if (intSel) {
+            intSel.onchange = () => {
+                T.intervalMs = Math.max(1000, Number(intSel.value || 2000));
+                restartTimer();
+            };
+        }
+        const pauseBtn = $("#tkPausePollBtn");
+        if (pauseBtn) {
+            pauseBtn.onclick = () => {
+                T.paused = !T.paused;
+                renderHeaderRates();
+                if (T.paused) stopTimer();
+                else { refreshAll().catch(() => {}); restartTimer(); }
+            };
+        }
+        const refBtn = $("#tkRefreshNowBtn");
+        if (refBtn) {
+            refBtn.onclick = () => refreshAll().catch((e) => toast(e.message, "err"));
+        }
+
+        const qInp = $("#tkSearchInp");
+        if (qInp) {
+            qInp.oninput = () => {
+                clearTimeout(T.searchTimer);
+                T.searchTimer = setTimeout(() => {
+                    T.q = qInp.value.trim();
+                    T.itemsPage = 1;
+                    if (T.tab === "queue" || T.tab === "history") loadCrossItems().catch(() => {});
+                    else renderBody();
+                }, 200);
+            };
+        }
+        const jSel = $("#tkFilterJob");
+        if (jSel) {
+            jSel.onchange = () => {
+                T.filterJobId = Number(jSel.value || 0);
+                T.itemsPage = 1;
+                if (T.tab === "queue" || T.tab === "history") loadCrossItems().catch(() => {});
+                else renderBody();
+            };
+        }
+        const sSel = $("#tkFilterState");
+        if (sSel) {
+            sSel.onchange = () => {
+                T.filterState = sSel.value || "all";
+                T.itemsPage = 1;
+                if (T.tab === "queue" || T.tab === "history") loadCrossItems().catch(() => {});
+                else renderBody();
+            };
+        }
+
+        const content = $("#tkContent");
+        if (content) {
+            content.addEventListener("click", async (ev) => {
+                const oj = ev.target.closest("[data-tkopenjob]");
+                if (oj) {
+                    const jid = Number(oj.dataset.tkopenjob || 0);
+                    if (jid > 0) {
+                        T.tab = "jobs";
+                        T.openJobId = jid;
+                        T.jobDetailState = "all";
+                        T.jobDetailQ = "";
+                        T.jobDetailPage = 1;
+                        renderKpiCards();
+                        syncFilterBar();
+                        renderBody();
+                        loadJobInlineItems().catch(() => {});
+                    }
+                    return;
+                }
+
+                const actBtn = ev.target.closest("[data-tkact]");
+                if (!actBtn) return;
+                const act = actBtn.dataset.tkact;
+                const jid = Number(actBtn.dataset.jid || 0);
+                if (!jid) return;
+                try {
+                    if (act === "detail") {
+                        if (T.openJobId === jid) {
+                            T.openJobId = 0;
+                            renderBody();
+                        } else {
+                            T.openJobId = jid;
+                            T.jobDetailState = "all";
+                            T.jobDetailQ = "";
+                            T.jobDetailPage = 1;
+                            renderBody();
+                            await loadJobInlineItems();
+                        }
+                        return;
+                    }
+                    if (act === "cancel") {
+                        const ok = await confirmDlg(`终止任务 #${jid}`, "确定终止该跨云传输任务？已入库的文件保留，正在上传的分片会话将自动清理。", { danger: true, ok: "终止任务" });
+                        if (!ok) return;
+                        await api(`/api/rapid/jobs/${jid}/cancel`, { body: {} });
+                        toast(`已发送终止指令给任务 #${jid}`, "info");
+                    } else if (act === "pause") {
+                        await api(`/api/rapid/jobs/${jid}/pause`, { body: {} });
+                        toast(`已暂停任务 #${jid}（分片断点已保留）`, "info");
+                    } else if (act === "resume") {
+                        await api(`/api/rapid/jobs/${jid}/resume`, { body: {} });
+                        toast(`任务 #${jid} 已重新入队续跑`, "ok");
+                    } else if (act === "retry_failed" || act === "retry_miss") {
+                        const scope = act === "retry_failed" ? "failed" : "miss";
+                        const r = await api(`/api/rapid/jobs/${jid}/retry`, { body: { scope } });
+                        toast(`已重置 ${r.reset_count || 0} 个文件并重新排队`, "ok");
+                    } else if (act === "delete") {
+                        const ok = await confirmDlg(`删除任务 #${jid}`, "仅删除任务历史记录与明细，不会删除 115 云端已成功的文件。", { danger: true, ok: "删除记录" });
+                        if (!ok) return;
+                        await api(`/api/rapid/jobs/${jid}`, { method: "DELETE" });
+                        if (T.openJobId === jid) T.openJobId = 0;
+                        toast(`已删除任务 #${jid}`, "ok");
+                    }
+                    await refreshAll();
+                } catch (e) {
+                    toast(e.message, "err");
+                }
+            });
+        }
+    }
+
+    bindTasks();
+    window.HubTasks = {
+        load,
+        onLeave,
+        refresh: () => refreshAll(),
+        openJob: (jid) => go(`tasks/${jid}`),
+        openTab: (tab) => go(`tasks/${tab}`),
+    };
+})();

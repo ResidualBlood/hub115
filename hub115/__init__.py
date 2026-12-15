@@ -17,6 +17,6 @@ hub115 — 基于 api115 的开源零依赖 115 多云管理、备份与 Emby 30
 
 from __future__ import annotations
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 __all__ = ["__version__"]

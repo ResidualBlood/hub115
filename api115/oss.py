@@ -303,6 +303,8 @@ class OssMultipartClient:
         max_retries: int = 4,
         allow_203: bool = False,
         before_send: Optional[Callable[[int], None]] = None,
+        on_progress: Optional[Callable[[int], None]] = None,
+        on_attempt_start: Optional[Callable[[], None]] = None,
     ) -> tuple[int, dict[str, str], bytes]:
         bkt = str(bucket or "").strip()
         okey = str(object_key or "").lstrip("/")
@@ -353,9 +355,27 @@ class OssMultipartClient:
 
             if before_send is not None and body is not None:
                 before_send(len(body))
+            if on_attempt_start is not None:
+                on_attempt_start()
             conn, reused = self._get_conn(host, eff_timeout)
             try:
-                conn.request(method.upper(), encoded_path, body=body, headers=req_hdrs)
+                if on_progress is not None and body is not None and len(body) > 0:
+                    conn.putrequest(method.upper(), encoded_path, skip_host=True, skip_accept_encoding=True)
+                    for hk, hv in req_hdrs.items():
+                        conn.putheader(hk, hv)
+                    conn.endheaders()
+                    mv_body = memoryview(body)
+                    chunk_sz = 256 * 1024
+                    off_b = 0
+                    tot_b = len(mv_body)
+                    while off_b < tot_b:
+                        blk = mv_body[off_b : off_b + chunk_sz]
+                        conn.send(blk)
+                        n_sent = len(blk)
+                        off_b += n_sent
+                        on_progress(n_sent)
+                else:
+                    conn.request(method.upper(), encoded_path, body=body, headers=req_hdrs)
                 raw_resp = conn.getresponse()
                 status = int(raw_resp.status)
                 resp_hdrs = {k.lower(): v for k, v in raw_resp.getheaders()}
@@ -440,6 +460,8 @@ class OssMultipartClient:
         md5_b64: str = "",
         timeout: float = 120.0,
         before_send: Optional[Callable[[int], None]] = None,
+        on_progress: Optional[Callable[[int], None]] = None,
+        on_attempt_start: Optional[Callable[[], None]] = None,
     ) -> str:
         """幂等上传单个分片（携带 Content-MD5 端到端校验），每次实际发送（含重试）前均触发 before_send 记账。"""
         if not md5_b64:
@@ -454,6 +476,8 @@ class OssMultipartClient:
             timeout=timeout,
             max_retries=4,
             before_send=before_send,
+            on_progress=on_progress,
+            on_attempt_start=on_attempt_start,
         )
         etag = str(hdrs.get("etag") or "").strip()
         if not etag:
@@ -562,6 +586,8 @@ class OssMultipartClient:
         callback_var: str = "",
         md5_b64: str = "",
         before_send: Optional[Callable[[int], None]] = None,
+        on_progress: Optional[Callable[[int], None]] = None,
+        on_attempt_start: Optional[Callable[[], None]] = None,
     ) -> dict[str, Any]:
         """小文件（<4 MiB）单次 PUT + callback 一步完成上传（每次重试发送前均触发 before_send 记账）。"""
         if not md5_b64:
@@ -586,6 +612,8 @@ class OssMultipartClient:
             max_retries=3,
             allow_203=True,
             before_send=before_send,
+            on_progress=on_progress,
+            on_attempt_start=on_attempt_start,
         )
         if status == 203:
             code, msg = _parse_oss_xml_error(body)

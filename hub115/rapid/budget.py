@@ -16,55 +16,96 @@ from typing import Optional
 
 class TransferBudget:
     """
-    统一按网络连接数约束实体上传并发：
+    统一按 115 OSS 上传连接数约束实体上传并发（Google Drive 下载流独立不占 115 配额）：
       - max_files     : 同时处于实体上传阶段的文件数（1..5，默认 3）
-      - lanes_per_file: 单文件 OSS 并发分片上传通道（1..2，默认 2；GD 固定 1 条持续流）
-      - max_threads   : 全局 GD 流 + OSS 上传通道总数硬上限（<= 10）
+      - lanes_per_file: 单文件 OSS 并发分片上传通道（1..2，默认 2）
+      - max_threads   : 全局 115 OSS 并发上传通道总数硬上限（<= 10，5 文件 × 2 通道 = 10 满载）
     """
 
     def __init__(self, *, max_files: int = 3, lanes_per_file: int = 2, max_threads: int = 10):
         self.max_files = max(1, min(5, int(max_files or 3)))
         self.lanes_per_file = max(1, min(2, int(lanes_per_file or 2)))
-        self.max_threads = max(2, min(10, int(max_threads or 10)))
+        self.max_threads = max(1, min(10, int(max_threads or 10)))
 
-        self._file_sem = threading.Semaphore(self.max_files)
         self._conn_lock = threading.Condition(threading.Lock())
-        self._conn_used = 0
+        self._files_active = 0
+        self._pending_files = 0
+        self._conn_used = 0  # 仅统计 115 OSS 上传通道数
+        self._extra_lanes = 0
+
+    def update_limits(
+        self,
+        *,
+        max_files: Optional[int] = None,
+        lanes_per_file: Optional[int] = None,
+        max_threads: Optional[int] = None,
+    ) -> dict[str, int]:
+        """运行时热更新并发限制，立刻唤醒等待中的上传槽位并触发多余额外通道在分片边界优雅让渡。"""
+        with self._conn_lock:
+            if max_files is not None:
+                self.max_files = max(1, min(5, int(max_files or 3)))
+            if lanes_per_file is not None:
+                self.lanes_per_file = max(1, min(2, int(lanes_per_file or 2)))
+            if max_threads is not None:
+                self.max_threads = max(1, min(10, int(max_threads or 10)))
+            self._conn_lock.notify_all()
+            return {
+                "max_files": self.max_files,
+                "lanes_per_file": self.lanes_per_file,
+                "max_threads": self.max_threads,
+            }
 
     def acquire_file_base(self, stop_event: Optional[threading.Event] = None) -> bool:
-        """获取 1 个文件槽位 + 2 条基础连接令牌（1 条 GD 下载流 + 1 条 OSS 上传通道）。"""
-        while True:
-            if stop_event is not None and stop_event.is_set():
-                return False
-            if self._file_sem.acquire(timeout=0.5):
-                break
+        """获取 1 个文件槽位 + 1 条基础 OSS 上传通道令牌（支持运行中热扩缩容）。"""
         with self._conn_lock:
-            while (self._conn_used + 2) > self.max_threads:
-                if stop_event is not None and stop_event.is_set():
-                    self._file_sem.release()
-                    return False
-                self._conn_lock.wait(timeout=0.5)
-            self._conn_used += 2
-        return True
+            self._pending_files += 1
+            try:
+                while True:
+                    if stop_event is not None and stop_event.is_set():
+                        return False
+                    if self._files_active < self.max_files and (self._conn_used + 1) <= self.max_threads:
+                        self._files_active += 1
+                        self._conn_used += 1
+                        return True
+                    self._conn_lock.wait(timeout=0.5)
+            finally:
+                self._pending_files = max(0, self._pending_files - 1)
 
     def release_file_base(self) -> None:
         with self._conn_lock:
-            self._conn_used = max(0, self._conn_used - 2)
+            self._files_active = max(0, self._files_active - 1)
+            self._conn_used = max(0, self._conn_used - 1)
             self._conn_lock.notify_all()
-        self._file_sem.release()
 
     def try_acquire_extra_lane(self) -> bool:
-        """若全局总连接数未达上限（<=10）且单文件允许 2 通道，非阻塞申请第 2 条 OSS 上传通道。"""
-        if self.lanes_per_file < 2:
-            return False
+        """若全局 OSS 上传通道数未达上限（<=10）、单文件允许 2 通道且不影响排队文件基础槽位，申请第 2 条 OSS 上传通道。"""
         with self._conn_lock:
+            if self.lanes_per_file < 2:
+                return False
+            # 若已有更多文件排队且尚未达到 max_files，至少为下一个待起飞文件保留 1 条基础 OSS 通道
+            if self._pending_files > 0 and self._files_active < self.max_files:
+                if (self._conn_used + 1 + 1) > self.max_threads:
+                    return False
             if (self._conn_used + 1) <= self.max_threads:
                 self._conn_used += 1
+                self._extra_lanes += 1
                 return True
         return False
 
+    def should_yield_extra_lane(self) -> bool:
+        """分片边界检查：若已调高 max_files 或调低 lanes_per_file/max_threads，让出多余的第 2 通道以便拉起排队文件。"""
+        with self._conn_lock:
+            if self._extra_lanes <= 0:
+                return False
+            if self.lanes_per_file < 2 or self._conn_used > self.max_threads:
+                return True
+            if self._pending_files > 0 and self._files_active < self.max_files and (self._conn_used + 1) > self.max_threads:
+                return True
+            return False
+
     def release_extra_lane(self) -> None:
         with self._conn_lock:
+            self._extra_lanes = max(0, self._extra_lanes - 1)
             self._conn_used = max(0, self._conn_used - 1)
             self._conn_lock.notify_all()
 
@@ -104,6 +145,13 @@ class BufferPool:
         except queue.Full:
             pass
 
+    def usage(self) -> tuple[int, int]:
+        """返回 (当前占用槽位数, 最大槽位数)，供实时遥测展示缓冲水位。"""
+        with self._lock:
+            alloc = self._allocated
+        idle = self._q.qsize()
+        return max(0, alloc - idle), self.max_slots
+
 
 class ByteRateLimiter:
     """全局字节令牌桶限速器（mbps <= 0 时为无开销直通）。"""
@@ -115,14 +163,27 @@ class ByteRateLimiter:
         self._last = time.monotonic()
         self._lock = threading.Lock()
 
+    def set_mbps(self, mbps: float) -> None:
+        """运行时热更新带宽限速（<=0 表示不限速）。"""
+        with self._lock:
+            self._bps = max(0.0, float(mbps or 0.0)) * 1_000_000.0
+            self._burst = max(256 * 1024.0, self._bps * 0.5) if self._bps > 0 else 0.0
+            self._tokens = min(self._tokens, self._burst)
+            self._last = time.monotonic()
+
     def wait(self, nbytes: int, stop_event: Optional[threading.Event] = None) -> None:
-        if self._bps <= 0 or nbytes <= 0:
+        if nbytes <= 0:
             return
+        with self._lock:
+            if self._bps <= 0:
+                return
         rem = float(nbytes)
         while rem > 0:
             if stop_event is not None and stop_event.is_set():
                 return
             with self._lock:
+                if self._bps <= 0:
+                    return
                 now = time.monotonic()
                 elapsed = max(0.0, now - self._last)
                 self._last = now

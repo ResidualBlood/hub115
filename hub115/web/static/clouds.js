@@ -76,9 +76,13 @@
         $$("#gdProxySeg button").forEach((b) => b.classList.toggle("on", b.dataset.pt === pt));
         const showFields = pt !== "direct";
         $("#gdProxyFields").style.display = showFields ? "" : "none";
-        const portInp = $("#gdProxyPort");
-        if (showFields && !portInp.value) {
-            portInp.placeholder = pt === "socks5" ? "7891" : "7890";
+        if (showFields) {
+            const hostInp = $("#gdProxyHost");
+            const portInp = $("#gdProxyPort");
+            const defPort = pt === "socks5" ? "7891" : "7890";
+            portInp.placeholder = defPort;
+            if (!hostInp.value.trim()) hostInp.value = "127.0.0.1";
+            if (!portInp.value.trim()) portInp.value = defPort;
         }
     }
 
@@ -121,10 +125,10 @@
             editHint.style.display = "none";
         }
 
-        const p = (drv && drv.proxy) || { type: "http", host: "127.0.0.1", port: 7890, user: "", has_password: false };
-        setProxyType(drv ? (p.type || "direct") : "http");
-        $("#gdProxyHost").value = drv ? (p.host || "") : "127.0.0.1";
-        $("#gdProxyPort").value = drv ? (p.port ? String(p.port) : "") : "7890";
+        const p = (drv && drv.proxy) || { type: "direct", host: "", port: 0, user: "", has_password: false };
+        $("#gdProxyHost").value = drv ? (p.host || "") : "";
+        $("#gdProxyPort").value = drv ? (p.port ? String(p.port) : "") : "";
+        setProxyType(drv ? (p.type || "direct") : "direct");
         $("#gdProxyUser").value = drv ? (p.user || "") : "";
         $("#gdProxyPass").value = "";
         $("#gdProxyPass").placeholder = (drv && p.has_password) ? "已设置密码（留空保持不变）" : "留空表示无密码";
@@ -144,11 +148,15 @@
 
     function collectProxyPayload() {
         if (C.proxyType === "direct") return { type: "direct" };
+        const host = $("#gdProxyHost").value.trim();
+        const portRaw = $("#gdProxyPort").value.trim();
+        // 用户主动清空主机与端口时自动视为直连，避免忘记切换回「直连」按钮而误报空主机
+        if (!host && !portRaw) return { type: "direct" };
         const clear = !!$("#gdProxyClearAuth").checked;
         const payload = {
             type: C.proxyType,
-            host: $("#gdProxyHost").value.trim(),
-            port: Number($("#gdProxyPort").value || 0),
+            host,
+            port: Number(portRaw || 0),
         };
         if (clear) {
             payload.clear_auth = true;

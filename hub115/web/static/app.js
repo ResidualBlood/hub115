@@ -70,6 +70,8 @@
         history: '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/>',
         eye: '<path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/>',
         play: '<polygon points="6 3 20 12 6 21 6 3"/>',
+        pause: '<rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/>',
+        list: '<line x1="8" x2="21" y1="6" y2="6"/><line x1="8" x2="21" y1="12" y2="12"/><line x1="8" x2="21" y1="18" y2="18"/><line x1="3" x2="3.01" y1="6" y2="6"/><line x1="3" x2="3.01" y1="12" y2="12"/><line x1="3" x2="3.01" y1="18" y2="18"/>',
         plus: '<path d="M5 12h14"/><path d="M12 5v14"/>',
         stop: '<rect x="6" y="6" width="12" height="12" rx="1"/>',
         trash: '<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>',
@@ -235,6 +237,7 @@
         sync: { title: "STRM 同步", load: () => loadSyncPage() },
         drive: { title: "云盘文件", load: (sub) => (window.HubDrive ? window.HubDrive.load(sub) : Promise.resolve()) },
         backup: { title: "备份计划", load: () => (window.HubBackup ? window.HubBackup.load() : Promise.resolve()) },
+        tasks: { title: "任务中心", load: (sub) => (window.HubTasks ? window.HubTasks.load(sub) : Promise.resolve()) },
         users: { title: "用户管理", load: () => loadUsersPage() },
         pool: { title: "账号与缓存", load: () => loadPoolPage() },
         logs: { title: "系统日志", load: () => loadLogs() },
@@ -248,6 +251,9 @@
         if (!PAGES[page]) { page = "dashboard"; }
         if (S.page === "backup" && page !== "backup" && window.HubBackup && typeof window.HubBackup.onLeave === "function") {
             window.HubBackup.onLeave();
+        }
+        if (S.page === "tasks" && page !== "tasks" && window.HubTasks && typeof window.HubTasks.onLeave === "function") {
+            window.HubTasks.onLeave();
         }
         S.page = page;
         if (!fromHash) {
@@ -2028,6 +2034,9 @@
                 else if (S.page === "backup" && window.HubBackup && typeof window.HubBackup.load === "function") {
                     window.HubBackup.load().catch(() => {});
                 }
+                else if (S.page === "tasks" && window.HubTasks && typeof window.HubTasks.refresh === "function") {
+                    window.HubTasks.refresh().catch(() => {});
+                }
             } catch (e) {
                 $("#mfQrState").textContent = "❌ 保存失败：" + e.message;
                 toast(e.message, "err");
@@ -2188,7 +2197,9 @@
                 ? loadSyncPage(true)
                 : p === "drive" && window.HubDrive
                     ? window.HubDrive.refresh()
-                    : PAGES[p].load();
+                    : p === "tasks" && window.HubTasks
+                        ? window.HubTasks.refresh()
+                        : PAGES[p].load();
             Promise.resolve(act).then(() => toast("已刷新", "ok")).catch((e) => toast(e.message, "err"));
         };
         $("#menuBtn").onclick = () => {

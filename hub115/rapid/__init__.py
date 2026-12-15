@@ -10,6 +10,7 @@ from .dao import (
     rapid_job_active_transfers,
     rapid_job_create,
     rapid_job_delete,
+    rapid_job_enrich_upload_breakdown,
     rapid_job_export_csv,
     rapid_job_get,
     rapid_job_items_page,
@@ -19,11 +20,14 @@ from .dao import (
     rapid_job_recover_crashed,
     rapid_job_retry_items,
     rapid_job_set_control,
+    tasks_center_counts,
+    tasks_items_page,
 )
 from .engine import RapidEngine
 from .quota import FileExceedsDailyLimitError, QuotaLedger, resolve_master_uid
 from .runner import RapidRunner
 from .scanner import RapidScanner, sanitize_115_name
+from .telemetry import TransferTelemetry, read_transfer_live
 from .transfer import StreamingUploader, TransferOutcome
 
 __all__ = [
@@ -39,7 +43,10 @@ __all__ = [
     "rapid_job_delete",
     "rapid_job_recount",
     "rapid_job_items_page",
+    "rapid_job_enrich_upload_breakdown",
     "rapid_job_active_transfers",
+    "tasks_center_counts",
+    "tasks_items_page",
     "rapid_job_export_csv",
     "sanitize_115_name",
     "RapidScanner",
@@ -51,6 +58,8 @@ __all__ = [
     "TransferBudget",
     "BufferPool",
     "ByteRateLimiter",
+    "TransferTelemetry",
+    "read_transfer_live",
     "TransferOutcome",
     "StreamingUploader",
 ]

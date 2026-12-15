@@ -46,6 +46,21 @@ class QuotaLedger:
         self.limit_bytes = max(10_000_000_000, min(HARD_MAX_DAILY_UPLOAD_BYTES, int(daily_limit_bytes or DEFAULT_DAILY_UPLOAD_BYTES)))
         self.window_sec = 86400 + max(0, min(180, int(window_slack_min or 0))) * 60
 
+    def update_limits(
+        self,
+        *,
+        daily_limit_bytes: Optional[int] = None,
+        window_slack_min: Optional[int] = None,
+    ) -> None:
+        """运行时热更新 24h 配额安全上限与滚动窗口裕量（仍严守 790 GB 代码硬顶）。"""
+        if daily_limit_bytes is not None:
+            self.limit_bytes = max(
+                10_000_000_000,
+                min(HARD_MAX_DAILY_UPLOAD_BYTES, int(daily_limit_bytes or DEFAULT_DAILY_UPLOAD_BYTES)),
+            )
+        if window_slack_min is not None:
+            self.window_sec = 86400 + max(0, min(180, int(window_slack_min or 0))) * 60
+
     def _window_cutoff(self, now: Optional[int] = None) -> int:
         t = int(now if now is not None else time.time())
         return t - self.window_sec

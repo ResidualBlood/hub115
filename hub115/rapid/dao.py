@@ -370,6 +370,10 @@ def rapid_job_items_page(
             where.append("state IN ('failed','too_large')")
         elif st == "deferred":
             where.append("state IN ('quota_deferred','need_upload','uploading')")
+        elif st == "rapid_ok":
+            where.append("state = 'ok' AND COALESCE(via,'') <> 'upload'")
+        elif st == "uploaded_ok":
+            where.append("state = 'ok' AND via = 'upload'")
         else:
             where.append("state = ?")
             args.append(st)
@@ -383,7 +387,18 @@ def rapid_job_items_page(
     rows = conn.execute(
         f"SELECT id, gd_id, rel_dir, name, size, sha1, mime, state, via, defer_until, bytes_sent, "
         f"reason, fid, pickcode, dst_cid, attempts, updated_at "
-        f"FROM rapid_job_items WHERE {wsql} ORDER BY id ASC LIMIT ? OFFSET ?",
+        f"FROM rapid_job_items WHERE {wsql} "
+        f"ORDER BY CASE state "
+        f"WHEN 'uploading' THEN 0 "
+        f"WHEN 'need_upload' THEN 1 "
+        f"WHEN 'quota_deferred' THEN 2 "
+        f"WHEN 'failed' THEN 3 "
+        f"WHEN 'too_large' THEN 3 "
+        f"WHEN 'uncertain' THEN 4 "
+        f"WHEN 'pending' THEN 5 "
+        f"ELSE 6 END ASC, "
+        f"CASE WHEN state = 'uploading' THEN bytes_sent ELSE 0 END DESC, "
+        f"id ASC LIMIT ? OFFSET ?",
         (*args, lim, off),
     ).fetchall()
     return {
@@ -395,8 +410,63 @@ def rapid_job_items_page(
     }
 
 
-def rapid_job_active_transfers(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-    """查询当前处于实体上传或合并阶段的活跃会话（供备份面板实时展示单文件进度与速率）。"""
+def rapid_job_enrich_upload_breakdown(conn: sqlite3.Connection, jobs: Sequence[dict[str, Any]]) -> None:
+    """一次聚合查询为任务列表精准拆分 n_uploading / n_need_upload / n_quota_deferred（避免待传误标成配额延后）。"""
+    ids = [int(j["id"]) for j in jobs if isinstance(j, dict) and j.get("id")]
+    if not ids:
+        return
+    for j in jobs:
+        if isinstance(j, dict):
+            j.setdefault("n_uploading", 0)
+            j.setdefault("n_need_upload", 0)
+            j.setdefault("n_quota_deferred", 0)
+            j.setdefault("n_upload_queue", 0)
+    try:
+        ph = ",".join("?" for _ in ids)
+        rows = conn.execute(
+            f"SELECT job_id, state, COUNT(*) AS cnt FROM rapid_job_items "
+            f"WHERE job_id IN ({ph}) AND state IN ('uploading','need_upload','quota_deferred') "
+            f"GROUP BY job_id, state",
+            ids,
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return
+    by_j: dict[int, dict[str, int]] = {}
+    for r in rows:
+        jid = int(r["job_id"])
+        st = str(r["state"] or "")
+        by_j.setdefault(jid, {})[st] = int(r["cnt"] or 0)
+    for j in jobs:
+        if not isinstance(j, dict) or not j.get("id"):
+            continue
+        m = by_j.get(int(j["id"]), {})
+        n_up = int(m.get("uploading", 0))
+        n_need = int(m.get("need_upload", 0))
+        n_qdef = int(m.get("quota_deferred", 0))
+        j["n_uploading"] = n_up
+        j["n_need_upload"] = n_need
+        j["n_quota_deferred"] = n_qdef
+        j["n_upload_queue"] = n_up + n_need
+
+
+def rapid_job_active_transfers(
+    conn: sqlite3.Connection,
+    *,
+    live_snap: Optional[Mapping[str, Any]] = None,
+) -> list[dict[str, Any]]:
+    """查询当前处于实体上传或合并阶段的活跃会话，并融合跨进程实时双向遥测（GD 下载速率 + 115 上传速率）。"""
+    live_items: dict[int, dict[str, Any]] = {}
+    if isinstance(live_snap, Mapping) and isinstance(live_snap.get("items"), Mapping):
+        for k, v in live_snap["items"].items():
+            if isinstance(v, Mapping):
+                try:
+                    live_items[int(v.get("item_id") or k)] = dict(v)
+                except Exception:
+                    pass
+
+    out: list[dict[str, Any]] = []
+    seen_item_ids: set[int] = set()
+    now = int(time.time())
     try:
         rows = conn.execute(
             "SELECT u.id AS session_id, u.job_id, u.item_id, u.size, u.bytes_done, u.part_size, "
@@ -408,22 +478,259 @@ def rapid_job_active_transfers(conn: sqlite3.Connection) -> list[dict[str, Any]]
             "WHERE u.state IN ('active','completing') AND j.state IN ('running','waiting_sync') "
             "ORDER BY u.updated_at DESC LIMIT 20"
         ).fetchall()
-        out = []
-        now = int(time.time())
-        for r in rows:
-            d = dict(r)
-            sz = max(1, int(d.get("size") or 0))
-            done = min(sz, max(0, int(d.get("bytes_done") or 0)))
-            elapsed = max(1, now - int(d.get("created_at") or now))
-            bps = done / elapsed
-            rem_sec = int((sz - done) / bps) if bps > 1024 else 0
-            d["pct"] = round((done / sz) * 100.0, 1)
-            d["speed_bps"] = int(bps)
-            d["eta_sec"] = rem_sec
-            out.append(d)
-        return out
     except sqlite3.OperationalError:
-        return []
+        rows = []
+
+    for r in rows:
+        d = dict(r)
+        iid = int(d["item_id"])
+        seen_item_ids.add(iid)
+        sz = max(1, int(d.get("size") or 0))
+        ps = max(1, int(d.get("part_size") or 16 * 1024 * 1024))
+        total_parts = max(1, (sz + ps - 1) // ps)
+        db_done = min(sz, max(0, int(d.get("bytes_done") or 0)))
+        lv = live_items.get(iid)
+        if lv is not None:
+            up_b = min(sz, max(db_done, int(lv.get("up_bytes") or 0)))
+            dl_b = min(sz, max(up_b, int(lv.get("dl_bytes") or 0)))
+            dl_bps = int(lv.get("dl_bps") or 0)
+            up_bps = int(lv.get("up_bps") or 0)
+            d["bytes_done"] = up_b
+            d["up_bytes"] = up_b
+            d["up_committed_bytes"] = min(sz, max(db_done, int(lv.get("up_committed_bytes") or db_done)))
+            d["dl_bytes"] = dl_b
+            d["dl_bps"] = dl_bps
+            d["up_bps"] = up_bps
+            d["speed_bps"] = up_bps
+            d["dl_pct"] = round((dl_b / sz) * 100.0, 1)
+            d["up_pct"] = round((up_b / sz) * 100.0, 1)
+            d["pct"] = d["up_pct"]
+            d["dl_active"] = bool(lv.get("dl_active"))
+            d["dl_buffered"] = bool(lv.get("dl_buffered"))
+            d["up_active"] = bool(lv.get("up_active", True))
+            d["lanes"] = int(lv.get("lanes") or 1)
+            d["phase"] = str(lv.get("phase") or d.get("session_state") or "transferring")
+            d["total_parts"] = int(lv.get("total_parts") or total_parts)
+            d["done_parts"] = int(lv.get("done_parts") or min(total_parts, db_done // ps))
+            d["eta_sec"] = int(lv.get("eta_sec") or 0)
+            d["live"] = True
+        else:
+            elapsed = max(1, now - int(d.get("created_at") or now))
+            bps = int(db_done / elapsed)
+            rem_sec = int((sz - db_done) / bps) if bps > 1024 else 0
+            pct_v = round((db_done / sz) * 100.0, 1)
+            d["up_bytes"] = db_done
+            d["up_committed_bytes"] = db_done
+            d["dl_bytes"] = db_done
+            d["dl_bps"] = 0
+            d["up_bps"] = bps
+            d["speed_bps"] = bps
+            d["dl_pct"] = pct_v
+            d["up_pct"] = pct_v
+            d["pct"] = pct_v
+            d["dl_active"] = False
+            d["dl_buffered"] = False
+            d["up_active"] = True
+            d["lanes"] = 1
+            d["phase"] = str(d.get("session_state") or "transferring")
+            d["total_parts"] = total_parts
+            d["done_parts"] = min(total_parts, db_done // ps)
+            d["eta_sec"] = rem_sec
+            d["live"] = False
+        out.append(d)
+
+    # 补充刚启动（小文件直传 / init / 续传前缀校验）尚未写入 upload_sessions 的遥测活跃项
+    for iid, lv in live_items.items():
+        if iid in seen_item_ids:
+            continue
+        sz = max(1, int(lv.get("size") or 0))
+        up_b = min(sz, max(0, int(lv.get("up_bytes") or 0)))
+        dl_b = min(sz, max(up_b, int(lv.get("dl_bytes") or 0)))
+        out.append(
+            {
+                "session_id": 0,
+                "job_id": int(lv.get("job_id") or 0),
+                "item_id": iid,
+                "size": int(lv.get("size") or 0),
+                "bytes_done": up_b,
+                "up_bytes": up_b,
+                "up_committed_bytes": int(lv.get("up_committed_bytes") or 0),
+                "dl_bytes": dl_b,
+                "dl_bps": int(lv.get("dl_bps") or 0),
+                "up_bps": int(lv.get("up_bps") or 0),
+                "speed_bps": int(lv.get("up_bps") or 0),
+                "dl_pct": float(lv.get("dl_pct") or 0.0),
+                "up_pct": float(lv.get("up_pct") or 0.0),
+                "pct": float(lv.get("up_pct") or 0.0),
+                "dl_active": bool(lv.get("dl_active")),
+                "dl_buffered": bool(lv.get("dl_buffered")),
+                "up_active": bool(lv.get("up_active", True)),
+                "part_size": int(lv.get("part_size") or 16 * 1024 * 1024),
+                "total_parts": int(lv.get("total_parts") or 1),
+                "done_parts": int(lv.get("done_parts") or 0),
+                "lanes": int(lv.get("lanes") or 1),
+                "phase": str(lv.get("phase") or "transferring"),
+                "session_state": "active",
+                "item_state": "uploading",
+                "name": str(lv.get("name") or ""),
+                "rel_dir": str(lv.get("rel_dir") or ""),
+                "drive_name": str(lv.get("drive_name") or ""),
+                "dst_path": str(lv.get("dst_path") or ""),
+                "eta_sec": int(lv.get("eta_sec") or 0),
+                "created_at": int(lv.get("started_at") or now),
+                "updated_at": now,
+                "live": True,
+            }
+        )
+
+    out.sort(key=lambda x: (-int(x.get("up_bps") or 0) - int(x.get("dl_bps") or 0), -float(x.get("up_pct") or 0.0), int(x.get("item_id") or 0)))
+    return out
+
+
+def tasks_center_counts(
+    conn: sqlite3.Connection,
+    *,
+    jobs: Sequence[dict[str, Any]],
+    transfers: Sequence[dict[str, Any]],
+    live_summary: Optional[Mapping[str, Any]] = None,
+) -> dict[str, Any]:
+    """聚合任务中心 5 张顶卡统计指标（任务队列 / GD 下载 / 115 上传 / 待传与延后 / 已完成与异常）。"""
+    jobs_active = sum(1 for j in jobs if str(j.get("state") or "") in ACTIVE_JOB_STATES)
+    jobs_total = len(jobs)
+    sum_d = dict(live_summary or {})
+    total_dl_bps = int(sum_d.get("total_dl_bps") or sum(int(t.get("dl_bps") or 0) for t in transfers))
+    total_up_bps = int(sum_d.get("total_up_bps") or sum(int(t.get("up_bps") or 0) for t in transfers))
+    dl_active = int(sum_d.get("active_dl_count") or sum(1 for t in transfers if t.get("dl_active")))
+    up_active = int(sum_d.get("active_up_count") or len(transfers))
+    active_lanes = int(sum_d.get("active_lanes") or sum(int(t.get("lanes") or 1) for t in transfers))
+
+    uploading = need_upload = quota_deferred = done_rapid = done_uploaded = failed = 0
+    try:
+        rows = conn.execute(
+            "SELECT state, COALESCE(via,'') AS via, COUNT(*) AS c FROM rapid_job_items "
+            "WHERE state IN ('uploading','need_upload','quota_deferred','ok','failed','too_large','uncertain') "
+            "GROUP BY state, COALESCE(via,'')"
+        ).fetchall()
+        for r in rows:
+            st = str(r["state"] or "")
+            via = str(r["via"] or "")
+            c = int(r["c"] or 0)
+            if st == "uploading":
+                uploading += c
+            elif st == "need_upload":
+                need_upload += c
+            elif st == "quota_deferred":
+                quota_deferred += c
+            elif st == "ok":
+                if via == "upload":
+                    done_uploaded += c
+                else:
+                    done_rapid += c
+            elif st in ("failed", "too_large", "uncertain"):
+                failed += c
+    except sqlite3.OperationalError:
+        pass
+
+    return {
+        "jobs_active": jobs_active,
+        "jobs_total": jobs_total,
+        "dl_active": dl_active,
+        "up_active": up_active,
+        "total_dl_bps": total_dl_bps,
+        "total_up_bps": total_up_bps,
+        "active_lanes": active_lanes,
+        "uploading": uploading,
+        "need_upload": need_upload,
+        "quota_deferred": quota_deferred,
+        "queue_total": uploading + need_upload + quota_deferred,
+        "done_rapid": done_rapid,
+        "done_uploaded": done_uploaded,
+        "done_ok": done_rapid + done_uploaded,
+        "failed": failed,
+    }
+
+
+def tasks_items_page(
+    conn: sqlite3.Connection,
+    *,
+    tab: str = "all",
+    job_id: int = 0,
+    state: str = "",
+    q: str = "",
+    offset: int = 0,
+    limit: int = 80,
+) -> dict[str, Any]:
+    """跨任务或按任务分页查询文件级明细，支持搜索过滤并自动置顶正在上传的文件。"""
+    lim = max(1, min(200, int(limit or 80)))
+    off = max(0, int(offset or 0))
+    where: list[str] = ["1=1"]
+    args: list[Any] = []
+    if int(job_id or 0) > 0:
+        where.append("i.job_id = ?")
+        args.append(int(job_id))
+
+    tab_n = str(tab or "all").strip().lower()
+    st = str(state or "").strip().lower()
+    if st and st != "all":
+        if st == "filtered":
+            where.append("i.state IN ('filtered','skipped')")
+        elif st == "failed":
+            where.append("i.state IN ('failed','too_large','uncertain')")
+        elif st == "deferred":
+            where.append("i.state IN ('uploading','need_upload','quota_deferred')")
+        elif st == "rapid_ok":
+            where.append("i.state = 'ok' AND COALESCE(i.via,'') <> 'upload'")
+        elif st == "uploaded_ok":
+            where.append("i.state = 'ok' AND i.via = 'upload'")
+        else:
+            where.append("i.state = ?")
+            args.append(st)
+    elif tab_n == "queue":
+        where.append("i.state IN ('uploading','need_upload','quota_deferred')")
+    elif tab_n == "history":
+        where.append("i.state IN ('ok','failed','too_large','uncertain','miss','conflict')")
+
+    kw = str(q or "").strip()
+    if kw:
+        where.append("(i.name LIKE ? OR i.rel_dir LIKE ? OR i.reason LIKE ? OR j.drive_name LIKE ? OR j.dst_path LIKE ?)")
+        pat = f"%{kw}%"
+        args.extend([pat, pat, pat, pat, pat])
+
+    wsql = " AND ".join(where)
+    order_sql = (
+        "ORDER BY i.updated_at DESC, i.id DESC"
+        if tab_n == "history"
+        else (
+            "ORDER BY CASE i.state "
+            "WHEN 'uploading' THEN 0 "
+            "WHEN 'need_upload' THEN 1 "
+            "WHEN 'quota_deferred' THEN 2 "
+            "WHEN 'failed' THEN 3 "
+            "WHEN 'too_large' THEN 3 "
+            "WHEN 'uncertain' THEN 4 "
+            "ELSE 5 END ASC, "
+            "CASE WHEN i.state = 'uploading' THEN i.bytes_sent ELSE 0 END DESC, "
+            "i.id ASC"
+        )
+    )
+    try:
+        total = int(
+            conn.execute(
+                f"SELECT COUNT(*) FROM rapid_job_items i JOIN rapid_jobs j ON j.id = i.job_id WHERE {wsql}",
+                args,
+            ).fetchone()[0]
+        )
+        rows = conn.execute(
+            f"SELECT i.id, i.job_id, i.gd_id, i.rel_dir, i.name, i.size, i.sha1, i.state, i.via, "
+            f"i.defer_until, i.bytes_sent, i.reason, i.fid, i.pickcode, i.updated_at, "
+            f"j.drive_name, j.dst_path, j.state AS job_state "
+            f"FROM rapid_job_items i JOIN rapid_jobs j ON j.id = i.job_id "
+            f"WHERE {wsql} {order_sql} LIMIT ? OFFSET ?",
+            (*args, lim, off),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return {"total": 0, "offset": off, "limit": lim, "items": []}
+    return {"total": total, "offset": off, "limit": lim, "items": [dict(r) for r in rows]}
 
 
 def _safe_csv_cell(val: Any) -> Any:
@@ -480,6 +787,9 @@ __all__ = [
     "rapid_job_retry_items",
     "rapid_job_delete",
     "rapid_job_items_page",
+    "rapid_job_enrich_upload_breakdown",
     "rapid_job_active_transfers",
+    "tasks_center_counts",
+    "tasks_items_page",
     "rapid_job_export_csv",
 ]

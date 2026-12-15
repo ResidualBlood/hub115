@@ -43,13 +43,14 @@ from ..clouds.gdrive.api import GDriveApiError, GDriveClient, RangeGuardError
 from ..clouds.gdrive.auth import GDriveAuthError
 from ..clouds.net.proxy import ProxyError
 from ..clouds.registry import CloudRegistry
-from ..core.config import HubConfig
+from ..core.config import HubConfig, load_config
 from ..core.db import connect, fs_ops_add, transaction
 from ..core.locks import AccountLockBusyError, acquire_lock_with_wait
 from .budget import ByteRateLimiter, TransferBudget
 from .dao import rapid_job_get, rapid_job_recount
 from .quota import QuotaLedger, resolve_master_uid
 from .scanner import RapidScanner, sanitize_115_name
+from .telemetry import TransferTelemetry
 from .transfer import StreamingUploader
 
 LogFn = Callable[[str], None]
@@ -162,8 +163,11 @@ class RapidEngine:
         self._budget: Optional[TransferBudget] = None
         self._rate_lim: Optional[ByteRateLimiter] = None
         self._oss: Optional[OssMultipartClient] = None
+        self._telemetry: Optional[TransferTelemetry] = None
         self._uploader: Optional[StreamingUploader] = None
         self._upload_pool: Optional[ThreadPoolExecutor] = None
+        self._cfg_mtime_ns: int = 0
+        self._last_lim_sig: tuple[Any, ...] = ()
         self._upload_futs_lock = threading.Lock()
         self._upload_futs: set[Any] = set()
         self._sync_live_files: dict[tuple[str, str], dict[str, Any]] = {}
@@ -1067,6 +1071,8 @@ class RapidEngine:
                 size=size,
                 sha1=sha1,
                 init_res=init_res,
+                display_name=orig_name,
+                rel_dir=rel_dir,
             )
 
             def _finalize_uploaded_file(new_fid: str, new_pc: str, via_val: str, reason_in: str) -> None:
@@ -1337,11 +1343,61 @@ class RapidEngine:
             self._log(f"[hub115-rapid] 任务 #{self._job_id} 已批量清理 {deleted} 个因未命中产生的空目录")
         return deleted
 
+    def _maybe_hot_reload_limits(self) -> None:
+        """检测 config.json 修改时间，2 秒内无感热更新同时上传数/通道/总连接/限速/24h 配额。"""
+        cfg_p = getattr(self._cfg, "config_path", None)
+        if not cfg_p or not cfg_p.is_file():
+            return
+        try:
+            mt = cfg_p.stat().st_mtime_ns
+        except OSError:
+            return
+        if self._cfg_mtime_ns == 0:
+            self._cfg_mtime_ns = mt
+            return
+        if mt == self._cfg_mtime_ns:
+            return
+        self._cfg_mtime_ns = mt
+        try:
+            new_cfg = load_config(cfg_p)
+            bk = new_cfg.backup
+            sig = (bk.max_files, bk.lanes_per_file, bk.max_threads, bk.bwlimit_mbps, bk.daily_limit_bytes, bk.window_slack_min)
+            if sig == self._last_lim_sig:
+                return
+            self._last_lim_sig = sig
+            self._cfg = new_cfg
+            if self._budget is not None:
+                self._budget.update_limits(
+                    max_files=bk.max_files,
+                    lanes_per_file=bk.lanes_per_file,
+                    max_threads=bk.max_threads,
+                )
+            if self._rate_lim is not None:
+                self._rate_lim.set_mbps(bk.bwlimit_mbps)
+            if self._quota is not None:
+                self._quota.update_limits(
+                    daily_limit_bytes=bk.daily_limit_bytes,
+                    window_slack_min=bk.window_slack_min,
+                )
+            self._log(
+                f"[hub115-upload] 检测到资源限制更新，已实时热生效: 并发文件={bk.max_files}/5 | "
+                f"单文件通道={bk.lanes_per_file} | 总连接<={bk.max_threads} | "
+                f"限速={'不限' if bk.bwlimit_mbps <= 0 else f'{bk.bwlimit_mbps}MB/s'} | "
+                f"24h上限={bk.daily_limit_bytes / 1e9:.0f}GB"
+            )
+        except Exception as exc:
+            self._log(f"[hub115-upload] 热重载配置忽略异常: {exc}")
+
     def _start_heartbeat(self, stop_ev: threading.Event) -> threading.Thread:
         def _hb() -> None:
-            while not stop_ev.wait(5.0):
+            tick = 0
+            while not stop_ev.wait(2.0):
                 if self._conn is None:
                     break
+                tick += 1
+                self._maybe_hot_reload_limits()
+                if tick % 2 != 0:
+                    continue
                 try:
                     with self._db_lock, transaction(self._conn):
                         self._conn.execute(
@@ -2491,10 +2547,18 @@ class RapidEngine:
             else:
                 self._prediff_against_115()
 
-            # 若开启「秒传优先 + 实体上传兜底」，初始化并发护栏、OSS 直连客户端与流式上传器
+            # 若开启「秒传优先 + 实体上传兜底」，初始化并发护栏、OSS 直连客户端、实时双向遥测与流式上传器
             if self._transfer_mode == "rapid_then_upload":
                 bk = self._cfg.backup
                 assert self._quota is not None
+                self._last_lim_sig = (
+                    bk.max_files,
+                    bk.lanes_per_file,
+                    bk.max_threads,
+                    bk.bwlimit_mbps,
+                    bk.daily_limit_bytes,
+                    bk.window_slack_min,
+                )
                 self._budget = TransferBudget(
                     max_files=bk.max_files,
                     lanes_per_file=bk.lanes_per_file,
@@ -2502,6 +2566,7 @@ class RapidEngine:
                 )
                 self._rate_lim = ByteRateLimiter(bk.bwlimit_mbps)
                 self._oss = OssMultipartClient(lambda force: api.get_upload_token(force_refresh=force))
+                self._telemetry = TransferTelemetry(self._cfg.db_path, job_id=self._job_id)
                 self._uploader = StreamingUploader(
                     conn=conn,
                     db_lock=self._db_lock,
@@ -2518,9 +2583,13 @@ class RapidEngine:
                     round_context_fn=self._account_lock_if_controlled if self._controlled else None,
                     stop_event=self._stop_event,
                     read_control_fn=self._read_control,
+                    telemetry=self._telemetry,
+                    drive_name=str(job.get("drive_name") or rt.name or ""),
+                    dst_path=str(job.get("dst_path") or self._dst_cid),
                     logger=self._logger,
                 )
-                self._upload_pool = ThreadPoolExecutor(max_workers=bk.max_files, thread_name_prefix="hub115-ossup")
+                # 线程池固定 5 worker，实际并发上限完全由 TransferBudget.max_files(1..5) 动态热控制
+                self._upload_pool = ThreadPoolExecutor(max_workers=5, thread_name_prefix="hub115-ossup")
                 self._log(
                     f"[hub115-upload] 已启用实体分片上传兜底: 24h上限={bk.daily_limit_bytes / 1e9:.0f}GB | "
                     f"并发文件={bk.max_files} | 单文件通道={bk.lanes_per_file} | 总线程<={bk.max_threads} | "
@@ -2791,6 +2860,12 @@ class RapidEngine:
                     signal.signal(signal.SIGTERM, prev_sigterm)
                 except Exception:
                     pass
+            if self._telemetry is not None:
+                try:
+                    self._telemetry.close()
+                except Exception:
+                    pass
+                self._telemetry = None
             if self._oss is not None:
                 try:
                     self._oss.close()

@@ -68,6 +68,8 @@
         detailTotal: 0,
         detailItems: [],
         detailSeq: 0,
+        detailAbort: null,
+        detailUserBusy: false,
         detailLastSig: "",
     };
 
@@ -352,15 +354,20 @@
     }
 
     function ensurePolling() {
-        const need = R.drawerOpen || R.activeCount > 0;
-        if (need && !R.pollTimer) {
+        const onTasksPage = location.hash.startsWith("#tasks");
+        const need = (R.drawerOpen || R.activeCount > 0) && !onTasksPage;
+        const ms = R.drawerOpen ? 2500 : 5000;
+        if (need && (!R.pollTimer || R.pollMs !== ms)) {
+            if (R.pollTimer) clearInterval(R.pollTimer);
+            R.pollMs = ms;
             R.pollTimer = setInterval(() => {
-                if (document.hidden) return;
+                if (document.hidden || location.hash.startsWith("#tasks")) return;
                 pollJobs().catch(() => {});
-            }, 1800);
+            }, ms);
         } else if (!need && R.pollTimer) {
             clearInterval(R.pollTimer);
             R.pollTimer = null;
+            R.pollMs = 0;
         }
     }
 
@@ -369,22 +376,54 @@
         R.jobs = d.jobs || [];
         R.activeCount = Number(d.active_count || 0);
         updateTopPill();
+        const badge = $("#tasksNavBadge");
+        if (badge && !location.hash.startsWith("#tasks")) {
+            badge.textContent = String(R.activeCount);
+            badge.style.display = R.activeCount > 0 ? "" : "none";
+        }
         if (R.drawerOpen) {
-            // 若用户正在明细搜索框打字，跳过整栏重绘以免丢焦点，仅更新列表内容
-            const typingInDet = document.activeElement && document.activeElement.id === "rpDetSearch";
-            if (!typingInDet) renderDrawerJobs();
-            if (R.detailJobId) {
+            // 明细已展开时绝不整块 innerHTML 销毁抽屉 DOM，避免吞掉状态标签点击或丢失搜索焦点
+            const hasDetailDom = !!(R.detailJobId && $("#rpDetailBox") && $("#rpDetList"));
+            if (!hasDetailDom) {
+                renderDrawerJobs();
+            } else {
+                updateDrawerSummaryInPlace();
+            }
+            if (R.detailJobId && !R.detailUserBusy) {
                 const j = R.jobs.find((x) => Number(x.id) === Number(R.detailJobId));
                 if (j) {
                     const sig = `${j.state}:${j.n_total}:${j.n_done}`;
                     if (ACTIVE_STATES.has(j.state) || sig !== R.detailLastSig) {
                         R.detailLastSig = sig;
-                        loadJobItems({ inPlace: typingInDet }).catch(() => {});
+                        loadJobItems({ inPlace: true, silent: true }).catch(() => {});
                     }
                 }
             }
         }
         ensurePolling();
+    }
+
+    function updateDrawerSummaryInPlace() {
+        for (const j of R.jobs) {
+            const stEl = $(`[data-rpjstat="${j.id}"]`);
+            if (!stEl) continue;
+            const nUp = Number(j.n_uploaded || 0);
+            const nRapid = Math.max(0, Number(j.n_ok || 0) - nUp);
+            const nUploading = Number(j.n_uploading || 0);
+            const nNeedUp = Number(j.n_need_upload || 0);
+            const nQdef = Number(j.n_quota_deferred || 0);
+            stEl.innerHTML = `<span class="st-ok">秒传 <b>${fmtNum(nRapid)}</b></span>`
+                + (nUp ? `<span class="st-up">实体上传 <b>${fmtNum(nUp)}</b> (${(Number(j.bytes_uploaded || 0) / 1e9).toFixed(2)} GB)</span>` : "")
+                + (j.n_exists ? `<span class="st-ex">已存在 <b>${fmtNum(j.n_exists)}</b></span>` : "")
+                + (nUploading ? `<span class="st-up">正在上传 <b>${fmtNum(nUploading)}</b></span>` : "")
+                + (nNeedUp ? `<span style="color:var(--primary-2)">待上传 <b>${fmtNum(nNeedUp)}</b></span>` : "")
+                + (nQdef ? `<span class="st-ms">配额延后 <b>${fmtNum(nQdef)}</b></span>` : "")
+                + (j.n_miss ? `<span class="st-ms">未命中 <b>${fmtNum(j.n_miss)}</b></span>` : "")
+                + (j.n_conflict ? `<span class="st-cf">冲突 <b>${fmtNum(j.n_conflict)}</b></span>` : "")
+                + ((j.n_no_sha1 + j.n_filtered) ? `<span class="st-sk">跳过 <b>${fmtNum(j.n_no_sha1 + j.n_filtered)}</b></span>` : "")
+                + (j.n_failed ? `<span class="st-er">失败 <b>${fmtNum(j.n_failed)}</b></span>` : "")
+                + `<span class="mono hint" style="margin-left:auto">${fmtNum(j.n_done)}/${fmtNum(j.n_total)}${j.bytes_ok ? ` · ${fmtBytes(j.bytes_ok)}` : ""}</span>`;
+        }
     }
 
     function openDrawer() {
@@ -431,7 +470,10 @@
         const maps = j.target_mappings_list || [];
         const ss = j.sync_stats || {};
         const nUploaded = Number(j.n_uploaded || 0);
-        const nDeferred = Number(j.n_deferred || 0);
+        const nUploading = Number(j.n_uploading || 0);
+        const nNeedUp = Number(j.n_need_upload || 0);
+        const nQuotaDef = Number(j.n_quota_deferred || 0);
+        const nDeferred = (nUploading + nNeedUp + nQuotaDef) || Number(j.n_deferred || 0);
         const bytesUp = Number(j.bytes_uploaded || 0);
         const hasSyncBar = isSync && (ss.moved || ss.renamed || ss.pruned_files || ss.pruned_dirs || ss.prune_held);
         const syncBarHtml = hasSyncBar
@@ -500,11 +542,14 @@
                 <span class="mono hint" style="margin-left:auto">${fmtShortTs(j.created_at)}</span>
             </div>
             ${segBar}
-            <div class="rp-stats">
+            <div class="rp-stats" data-rpjstat="${j.id}">
                 <span class="st-ok">秒传 <b>${fmtNum(nRapidOk)}</b></span>
                 ${nUploaded ? `<span class="st-up">实体上传 <b>${fmtNum(nUploaded)}</b> (${(bytesUp / 1e9).toFixed(2)} GB)</span>` : ""}
                 ${j.n_exists ? `<span class="st-ex">已存在 <b>${fmtNum(j.n_exists)}</b></span>` : ""}
-                ${nDeferred ? `<span class="st-ms">配额延后 <b>${fmtNum(nDeferred)}</b></span>` : ""}
+                ${nUploading ? `<span class="st-up">正在上传 <b>${fmtNum(nUploading)}</b></span>` : ""}
+                ${nNeedUp ? `<span style="color:var(--primary-2)">待上传 <b>${fmtNum(nNeedUp)}</b></span>` : ""}
+                ${nQuotaDef ? `<span class="st-ms">配额延后 <b>${fmtNum(nQuotaDef)}</b></span>` : ""}
+                ${!nUploading && !nNeedUp && !nQuotaDef && nDeferred ? `<span class="st-ms">待传/延后 <b>${fmtNum(nDeferred)}</b></span>` : ""}
                 ${j.n_miss ? `<span class="st-ms">未命中 <b>${fmtNum(j.n_miss)}</b></span>` : ""}
                 ${j.n_conflict ? `<span class="st-cf">冲突 <b>${fmtNum(j.n_conflict)}</b></span>` : ""}
                 ${(j.n_no_sha1 + j.n_filtered) ? `<span class="st-sk">跳过 <b>${fmtNum(j.n_no_sha1 + j.n_filtered)}</b></span>` : ""}
@@ -535,16 +580,35 @@
     async function loadJobItems(opts) {
         opts = opts || {};
         if (!R.detailJobId) return;
+        if (!opts.silent) {
+            R.detailUserBusy = true;
+            if (R.detailAbort) { try { R.detailAbort.abort(); } catch (_) {} }
+            const lst = $("#rpDetList");
+            if (lst) lst.style.opacity = "0.55";
+        }
+        const ctrl = new AbortController();
+        if (!opts.silent) R.detailAbort = ctrl;
         const seq = ++R.detailSeq;
         const targetJid = R.detailJobId;
         const off = (Math.max(1, R.detailPage) - 1) * 50;
-        const d = await api(
-            `/api/rapid/jobs/${targetJid}/items?state=${encodeURIComponent(R.detailState)}&q=${encodeURIComponent(R.detailQ)}&offset=${off}&limit=50`
-        );
-        if (seq !== R.detailSeq || Number(R.detailJobId) !== Number(targetJid)) return;
-        R.detailTotal = Number(d.total || 0);
-        R.detailItems = d.items || [];
-        renderJobDetailBox(!!opts.inPlace);
+        try {
+            const r = await fetch(
+                `/api/rapid/jobs/${targetJid}/items?state=${encodeURIComponent(R.detailState)}&q=${encodeURIComponent(R.detailQ)}&offset=${off}&limit=50`,
+                { credentials: "same-origin", signal: ctrl.signal }
+            );
+            if (r.status === 401) { location.href = "/login"; return; }
+            const d = await r.json().catch(() => ({}));
+            if (seq !== R.detailSeq || Number(R.detailJobId) !== Number(targetJid)) return;
+            R.detailTotal = Number(d.total || 0);
+            R.detailItems = d.items || [];
+            renderJobDetailBox(!!opts.inPlace);
+        } catch (err) {
+            if (err && err.name === "AbortError") return;
+        } finally {
+            const lst = $("#rpDetList");
+            if (lst) lst.style.opacity = "";
+            if (!opts.silent && seq === R.detailSeq) R.detailUserBusy = false;
+        }
     }
 
     function renderJobDetailListHtml() {
@@ -594,8 +658,8 @@
             return;
         }
         const filters = [
-            ["all", "全部"], ["ok", "成功"], ["exists", "已存在"], ["deferred", "待传/延后"],
-            ["miss", "未命中"], ["conflict", "冲突"], ["no_sha1", "无SHA1"], ["failed", "失败"],
+            ["all", "全部"], ["uploading", "正在上传"], ["need_upload", "待上传"], ["quota_deferred", "配额延后"],
+            ["ok", "成功"], ["exists", "已存在"], ["miss", "未命中"], ["failed", "失败"],
         ];
         box.innerHTML = `
             <div class="rp-det-bar">
@@ -671,6 +735,14 @@
         $("#rpDrawerMask").onclick = closeDrawer;
         document.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && R.drawerOpen) closeDrawer(); });
         $("#rpDrawerRefresh").onclick = () => pollJobs().then(() => toast("已刷新", "ok")).catch((e) => toast(e.message, "err"));
+        const fb = $("#rpDrawerFullBtn");
+        if (fb) fb.onclick = () => {
+            const jid = R.detailJobId;
+            closeDrawer();
+            if (window.Hub && typeof window.Hub.go === "function") {
+                window.Hub.go(jid ? ("tasks/" + jid) : "tasks");
+            }
+        };
 
         // 秒传创建弹窗事件
         $("#rpDstQuick").addEventListener("click", (ev) => {
@@ -726,13 +798,15 @@
             if (flt) {
                 R.detailState = flt.dataset.rpdf;
                 R.detailPage = 1;
-                loadJobItems().catch((e) => toast(e.message, "err"));
+                // 0ms 即时切换高亮，原地刷新列表不销毁搜索框和按钮
+                $$("button[data-rpdf]", $("#rpDetailBox") || document).forEach((b) => b.classList.toggle("on", b === flt));
+                loadJobItems({ inPlace: true }).catch((e) => toast(e.message, "err"));
                 return;
             }
             const pg = ev.target.closest("button[data-rpdpage]");
             if (pg && !pg.disabled) {
                 R.detailPage = Math.max(1, Number(pg.dataset.rpdpage || 1));
-                loadJobItems().catch((e) => toast(e.message, "err"));
+                loadJobItems({ inPlace: true }).catch((e) => toast(e.message, "err"));
             }
         });
 

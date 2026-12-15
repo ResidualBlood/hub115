@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>hub115</title>
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-    <link rel="stylesheet" href="/static/app.css?v=20261215bk3">
+    <link rel="stylesheet" href="/static/app.css?v=20261215tk3">
     <script>
         (function () {
             var t = localStorage.getItem("hub115_theme") || "dark";
@@ -28,6 +28,7 @@
         <li data-page="sync"><i data-ic="folders"></i><span>STRM 同步</span><span class="nav-dot" id="syncNavDot"></span></li>
         <li data-page="drive"><i data-ic="cloud"></i><span>云盘文件</span></li>
         <li data-page="backup"><i data-ic="upload"></i><span>备份计划</span></li>
+        <li data-page="tasks"><i data-ic="list"></i><span>任务中心</span><span class="nav-badge" id="tasksNavBadge" style="display:none">0</span></li>
         <li data-page="users"><i data-ic="users"></i><span>用户管理</span></li>
         <li data-page="pool"><i data-ic="server"></i><span>账号与缓存</span></li>
         <li data-page="logs"><i data-ic="file"></i><span>系统日志</span></li>
@@ -449,6 +450,44 @@
 
         <!-- 4. 备份计划规则卡片区 -->
         <div class="bk-rules-grid mt" id="bkRulesGrid"></div>
+    </section>
+
+    <!-- ======== 2.6 任务中心（全屏实时监控：GD 下载 + 115 分片上传 + 秒传/备份队列 + 明细表） ======== -->
+    <section class="page" id="page-tasks">
+        <div class="tk-head">
+            <div>
+                <div class="tk-title">系统任务中心</div>
+                <div class="tk-subtitle">统一监控 Google Drive 流式下载、115 分片上传、秒传任务队列与异常明细</div>
+            </div>
+            <div class="tk-ctrl">
+                <div class="tk-live-rates mono" id="tkLiveRates" style="display:none"></div>
+                <span class="hint" style="font-size:12px">更新间隔</span>
+                <select class="input tk-int-sel" id="tkIntervalSel" title="自动刷新间隔">
+                    <option value="1000">1s</option>
+                    <option value="2000" selected>2s</option>
+                    <option value="5000">5s</option>
+                    <option value="10000">10s</option>
+                </select>
+                <button class="btn btn-ghost btn-sm" id="tkPausePollBtn" type="button"><i data-ic="pause"></i>暂停</button>
+                <button class="btn btn-ghost btn-sm" id="tkRefreshNowBtn" type="button"><i data-ic="refresh"></i>刷新</button>
+            </div>
+        </div>
+
+        <!-- 5 张彩色顶边实时 KPI 切换卡 -->
+        <div class="tk-kpi-grid" id="tkKpiGrid"></div>
+
+        <!-- 统一搜索与筛选栏 -->
+        <div class="tk-filter-bar">
+            <div class="tk-search-wrap">
+                <i data-ic="search"></i>
+                <input class="input" id="tkSearchInp" placeholder="筛选任务、文件名、路径或原因…">
+            </div>
+            <select class="input tk-f-sel" id="tkFilterState" title="按状态筛选"></select>
+            <select class="input tk-f-sel" id="tkFilterJob" title="按所属任务筛选"></select>
+        </div>
+
+        <!-- 动态主内容区 -->
+        <div id="tkContent"></div>
     </section>
 
     <!-- ======== 3. 用户管理（NextEmby 风格） ======== -->
@@ -1385,6 +1424,7 @@
             <h3>GD → 115 秒传与备份任务</h3>
         </div>
         <div style="display:flex;align-items:center;gap:6px">
+            <button class="btn btn-ghost btn-xs" id="rpDrawerFullBtn" type="button" title="在全屏任务中心查看实时下载/上传速率与明细">全屏中心</button>
             <button class="icon-btn" id="rpDrawerRefresh" type="button" title="刷新任务列表"><i data-ic="refresh"></i></button>
             <button class="icon-btn" id="rpDrawerClose" type="button" title="关闭"><i data-ic="x"></i></button>
         </div>
@@ -1559,10 +1599,11 @@
 </div>
 
 <div class="toasts" id="toasts"></div>
-<script src="/static/app.js?v=20261215bk4"></script>
-<script src="/static/clouds.js?v=20261215gd10"></script>
-<script src="/static/rapid.js?v=20261215bk2"></script>
+<script src="/static/app.js?v=20261215tk1"></script>
+<script src="/static/clouds.js?v=20261215gd11"></script>
+<script src="/static/rapid.js?v=20261215tk1"></script>
 <script src="/static/drive.js?v=20261215bk8"></script>
-<script src="/static/backup.js?v=20261215bk3"></script>
+<script src="/static/backup.js?v=20261215tk3"></script>
+<script src="/static/tasks.js?v=20261215tk3"></script>
 </body>
 </html>
