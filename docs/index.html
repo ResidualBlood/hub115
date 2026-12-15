@@ -4,8 +4,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>hub115 · 告别 CD2，零依赖 115 STRM 与 302 播放中枢</title>
-<meta name="description" content="hub115 是一套 100% 纯 Python 标准库、零第三方依赖的 115 网盘去 CD2 中枢：本地目录树缓存秒级写 STRM、Emby 16:9 媒体库海报墙、大小号物理隔离 302 负载均衡与 ChaCha20-Poly1305 零知识自备 115 绑定。">
+<title>hub115 · 告别 CD2，零依赖 115 多云备份与 Emby 302 播放中枢</title>
+<meta name="description" content="hub115 是一套 100% 纯 Python 标准库、零第三方依赖的 115 去 CD2 全栈中枢：多云文件面板与零 API 永久目录缓存、GD → 115 防封备份计划（滚动 24h 800 GB 硬熔断 + OSS 流式分片兜底）、生活事件实时增量 STRM、Emby 16:9 海报墙与大小号物理隔离 302 秒播。">
 <script>
 try {
   var s = localStorage.getItem('hub115_site_scheme') || (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
@@ -453,7 +453,7 @@ footer nav a:hover { color: var(--p); }
       <svg class="ic" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg>
     </span>
     <span>hub115</span>
-    <small>v0.1</small>
+    <small>v0.3</small>
   </a>
   <nav>
     <a href="#tour" data-i="nTour">界面预览</a>
@@ -483,7 +483,7 @@ footer nav a:hover { color: var(--p); }
         <span class="k-grad" data-i="h1b">115 全栈播放中枢。</span>
       </h1>
       <p class="lede" data-i="lede">
-        把 115 目录树缓存同步、去路径化 SHA-1 STRM、Emby 媒体库海报墙、大小号隔离 302 负载均衡与加密自助绑定，浓缩进一个零依赖轻量容器。
+        把 115 + Google Drive 多云文件面板、GD → 115 防封备份（24h 800 GB 配额硬熔断）、生活事件实时增量 STRM、Emby 海报墙与大小号隔离 302 秒播，浓缩进一个零依赖轻量容器。
       </p>
       <div class="cta">
         <a class="btn primary big" href="#deploy">
@@ -531,6 +531,7 @@ footer nav a:hover { color: var(--p); }
         </div>
         <div class="seg" id="mockSeg">
           <button type="button" data-m="dash" aria-pressed="true" data-i="tDash">控制台</button>
+          <button type="button" data-m="backup" aria-pressed="false" data-i="tBackup">多云与防封备份</button>
           <button type="button" data-m="wall" aria-pressed="false" data-i="tWall">Emby 海报墙</button>
           <button type="button" data-m="users" aria-pressed="false" data-i="tUsers">用户与加密绑定</button>
           <button type="button" data-m="flow" aria-pressed="false" data-i="tFlow">302 调度链</button>
@@ -601,6 +602,57 @@ footer nav a:hover { color: var(--p); }
                 <path d="M0,128 C70,124 110,96 165,78 C220,60 270,114 335,102 C400,90 450,36 515,28 C580,20 630,86 695,72 C755,58 785,42 820,38" fill="none" stroke="#10B981" stroke-width="2.6"/>
                 <path d="M0,104 L820,100" fill="none" stroke="#60A5FA" stroke-width="1.8" stroke-dasharray="5 5"/>
               </svg>
+            </div>
+          </div>
+
+          <!-- 1.5 多云文件面板与防封备份计划 -->
+          <div class="mock-pane" data-pane="backup">
+            <div class="m-card" style="margin-bottom:14px">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px">
+                <div style="font-size:13.5px;font-weight:700;display:flex;align-items:center;gap:8px">
+                  <span>🛡 24h 非秒传实体上传配额（800 GB 封禁硬熔断）</span>
+                  <span class="m-b gr">38.4%</span>
+                </div>
+                <span style="font:600 12px var(--mono);color:#94A3B8">已用 <b style="color:#F8FAFC">264.2 GB</b> + 预占 <b style="color:#60A5FA">23.8 GB</b> / 上限 <b style="color:#F8FAFC">750 GB</b></span>
+              </div>
+              <div style="height:10px;border-radius:99px;background:rgba(148,163,184,.16);overflow:hidden;display:flex">
+                <i style="width:35.2%;background:linear-gradient(90deg,#10B981,#3B82F6)"></i>
+                <i style="width:3.2%;background:repeating-linear-gradient(45deg,#60A5FA,#60A5FA 4px,rgba(59,130,246,.28) 4px,rgba(59,130,246,.28) 8px)"></i>
+              </div>
+              <div style="display:flex;justify-content:space-between;margin-top:8px;font-size:11.5px;color:#94A3B8;flex-wrap:wrap;gap:8px">
+                <span>并发限制：3/5 文件 · 单文件 2 通道 OSS 流式直传 · 总连接 ≤ 10 · 0 本地大盘临时文件</span>
+                <span style="color:#34D399">秒传命中 0 配额消耗</span>
+              </div>
+            </div>
+            <div class="m-grid2">
+              <div class="m-card">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+                  <b style="font-size:14px">热门剧集镜像备份</b>
+                  <span class="m-b gr">正常 · Cron 0 3 * * *</span>
+                </div>
+                <div style="font:12px var(--mono);color:#94A3B8;background:#0D121E;padding:9px 11px;border-radius:10px;line-height:1.7">
+                  <span style="color:#60A5FA">GD</span> ##Emby_Last / emby_hot_series<br>
+                  <span style="color:#34D399">115</span> /#Best_Media/#Hot <span class="m-b gr" style="margin-left:6px">Emby 联动</span>
+                </div>
+                <div style="margin-top:10px;display:flex;gap:10px;flex-wrap:wrap;font-size:12px;color:#CBD5E1">
+                  <span>秒传 <b style="color:#34D399">122</b></span>
+                  <span>实体上传 <b style="color:#818CF8">16 (42.8 GB)</b></span>
+                  <span>已存在 <b>34</b></span>
+                  <span>失败 <b>0</b></span>
+                </div>
+              </div>
+              <div class="m-card">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+                  <b style="font-size:14px">多云文件 · 0ms 永久与本地索引</b>
+                  <span class="m-b cy">Emby 本地索引 · 0ms</span>
+                </div>
+                <div style="font-size:12.5px;color:#CBD5E1;display:grid;gap:7px">
+                  <div style="display:flex;justify-content:space-between"><span>📁 01.Emby_Movies_Done</span><b style="font-family:var(--mono);color:#34D399">542.90 TB</b></div>
+                  <div style="display:flex;justify-content:space-between"><span>📁 02.Emby_Series_Done</span><b style="font-family:var(--mono);color:#34D399">655.83 TB</b></div>
+                  <div style="display:flex;justify-content:space-between"><span>📁 Emby_Remux_V2_Fin</span><b style="font-family:var(--mono);color:#60A5FA">616.58 TB · 永久(0)</b></div>
+                </div>
+                <div style="margin-top:9px;font-size:11.5px;color:#94A3B8">面板改名 / 移动 / 删除原地同步快照，0 额外读 API</div>
+              </div>
             </div>
           </div>
 
@@ -736,6 +788,31 @@ footer nav a:hover { color: var(--p); }
         </div>
       </div>
       <div class="bento">
+        <article class="b-card spot">
+          <div class="spot-head">
+            <span class="spot-tag" data-i="f0tag">NEW IN v0.3 · 对标并超越 CD2 备份与多云管理</span>
+            <span class="spot-badge" data-i="f0badge">24h 750 GB 硬熔断 · 0 临时盘 · 0ms 永久缓存</span>
+          </div>
+          <h3 data-i="f0t">GD → 115 防封备份计划 &amp; 零 API 多云文件面板</h3>
+          <p data-i="f0p">彻底弥补 CloudDrive2 无法限制 115 每日 800 GB 非秒传实体上传的封号硬伤。纯标准库打通 Google Drive 隔离代理（HTTP / SOCKS5）、4.0 纯秒传优先与阿里云 OSS 流式分片兜底；同时内置 115 + GD 统一文件管理器，Emby 映射大库直读本地 SQLite 零 API 秒开，归档大目录支持设 <code>0</code> 永久磁盘缓存与原地增量同步。</p>
+          <div class="spot-pipe">
+            <div class="sp-step">
+              <span class="sn">01 · RAPID FIRST + OSS STREAM</span>
+              <b data-i="bk1t">秒传优先 · 零落盘流式直传</b>
+              <span data-i="bk1p">4.0 秒传命中 0 配额消耗；未命中走 GD 单条连续流 → 内存缓冲池 → 1~2 通道 OSS 直传，40 GB 视频仅 ~1 次 GD API。</span>
+            </div>
+            <div class="sp-step">
+              <span class="sn">02 · ROLLING 24H QUOTA GUARD</span>
+              <b data-i="bk2t">滚动 24h 750 GB 防封硬熔断</b>
+              <span data-i="bk2p">仅统计真实 OSS PUT 字节（含重试），硬上限 790 GB；触顶分片边界保留 uploadId 挂起，配额释放自动续传，绝不误删镜像文件。</span>
+            </div>
+            <div class="sp-step">
+              <span class="sn">03 · 0-API BROWSE &amp; PERMANENT CACHE</span>
+              <b data-i="bk3t">Emby 本地索引 + 永久磁盘缓存</b>
+              <span data-i="bk3p">1.82 PB Emby 映射库直读 SQLite 0ms 秒开；任意目录可自定义 TTL 或设 <code>0</code> 永久落盘，面板改名/删移原地同步 0 额外读 API。</span>
+            </div>
+          </div>
+        </article>
         <article class="b-card wide">
           <div class="b-ic"><svg class="ic" viewBox="0 0 24 24"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg></div>
           <h3 data-i="f1t">100% 纯标准库 · 彻底告别 CD2</h3>
@@ -839,6 +916,8 @@ footer nav a:hover { color: var(--p); }
               <tr><td>大号风控隔离</td><td class="me">大号 0 播放 + 小号池 + 中转护盾 + 用户自备</td><td>播放与扫盘共用挂载账号</td><td>部分支持小号</td></tr>
               <tr><td>用户自备 115 加密</td><td class="me">ChaCha20-Poly1305 零知识密封</td><td>不支持</td><td>多为服务端可读存储</td></tr>
               <tr><td>Emby 媒体库可视化</td><td class="me">原生同步 16:9 媒体库海报墙 + 单库强刷</td><td>无</td><td>无</td></tr>
+              <tr><td>多云文件与缓存浏览</td><td class="me">115 + GD 统一面板、Emby 0-API 直读 + 目录永久落盘缓存</td><td>FUSE 挂载遍历（无永久目录快照）</td><td>无</td></tr>
+              <tr><td>GD → 115 备份防封</td><td class="me">4.0 秒传 + OSS 流式兜底 + 滚动 24h 750GB 防封硬熔断</td><td>支持备份但无法限制 800GB/24h（易封上传 5 天）</td><td>不支持</td></tr>
               <tr><td>分片 fMP4 扫 MediaInfo</td><td class="me">内存补全总时长索引，1.5s 秒扫</td><td>跳转数百次分片，35s 易超时</td><td>302 跳转同样超时</td></tr>
             </tbody>
           </table>
@@ -1044,6 +1123,7 @@ python3 -m hub115 serve --allow-master-temp     <span class="cm"># :8098 本机 
   // Interactive Mock Tabs
   const URLS = {
     dash: "http://127.0.0.1:8115/#dashboard",
+    backup: "http://127.0.0.1:8115/#backup",
     wall: "http://127.0.0.1:8115/#sync",
     users: "http://127.0.0.1:8115/#users",
     flow: "http://127.0.0.1:8097/emby/Videos/{id}/stream.mkv → 302 CDN"
@@ -1096,7 +1176,7 @@ python3 -m hub115 serve --allow-master-temp     <span class="cm"># :8098 本机 
       nTour:"界面预览", nFeat:"核心能力", nPerf:"性能对比", nDeploy:"Docker 部署", nDocs:"文档", nGet:"一键部署",
       eyebrow:"100% 纯 Python 标准库 · 零第三方依赖 · 彻底去 CloudDrive2",
       h1a:"告别 CD2。", h1b:"115 全栈播放中枢。",
-      lede:"把 115 目录树缓存同步、去路径化 SHA-1 STRM、Emby 媒体库海报墙、大小号隔离 302 负载均衡与加密自助绑定，浓缩进一个零依赖轻量容器。",
+      lede:"把 115 + Google Drive 多云文件面板、GD → 115 防封备份（24h 800 GB 配额硬熔断）、生活事件实时增量 STRM、Emby 海报墙与大小号隔离 302 秒播，浓缩进一个零依赖轻量容器。",
       ctaDeploy:"Docker 一键部署", ctaTour:"交互预览面板", ctaSrc:"GitHub 源码",
       fine:"Python 3.10+ · Linux / Docker (amd64 & arm64) / Windows · MIT License",
       mfTitle:"永远开源免费 · MIT 协议 · 欢迎所有大佬 PR 共建",
@@ -1104,9 +1184,15 @@ python3 -m hub115 serve --allow-master-temp     <span class="cm"># :8098 本机 
       uDeps:"依赖", s1:"纯 Python 标准库，内置零依赖 api115",
       s2:"双长连接池 + PlaybackInfo 预热，秒开跟手", uWan:"万+", s3:"目录树缓存 + 多进程 dir_fd 极速写 STRM",
       uPlay:"播放", s4:"大号仅存冷库，播放全走小号池 / 护盾号",
-      tourH:"极简直观，打开即用。", tourP:"零前端构建、零 CDN，单容器内置可视化控制面板、Emby 媒体库海报墙与用户中心。",
-      tDash:"控制台", tWall:"Emby 海报墙", tUsers:"用户与加密绑定", tFlow:"302 调度链", winStatus:"反代 :8097 运行中",
+      tourH:"极简直观，打开即用。", tourP:"零前端构建、零 CDN，单容器内置可视化控制面板、Emby 媒体库海报墙、多云文件与防封备份中心。",
+      tDash:"控制台", tBackup:"多云与防封备份", tWall:"Emby 海报墙", tUsers:"用户与加密绑定", tFlow:"302 调度链", winStatus:"反代 :8097 运行中",
       featH:"只做必要的事，但做到极致。", featP:"每一层都围绕「大号安全、零惊扰、低内存、傻瓜式运维」重新设计。",
+      f0tag:"NEW IN v0.3 · 对标并超越 CD2 备份与多云管理", f0badge:"24h 750 GB 硬熔断 · 0 临时盘 · 0ms 永久缓存",
+      f0t:"GD → 115 防封备份计划 & 零 API 多云文件面板",
+      f0p:"彻底弥补 CloudDrive2 无法限制 115 每日 800 GB 非秒传实体上传的封号硬伤。纯标准库打通 Google Drive 隔离代理（HTTP / SOCKS5）、4.0 纯秒传优先与阿里云 OSS 流式分片兜底；同时内置 115 + GD 统一文件管理器，Emby 映射大库直读本地 SQLite 零 API 秒开，归档大目录支持设 0 永久磁盘缓存与原地增量同步。",
+      bk1t:"秒传优先 · 零落盘流式直传", bk1p:"4.0 秒传命中 0 配额消耗；未命中走 GD 单条连续流 → 内存缓冲池 → 1~2 通道 OSS 直传，40 GB 视频仅 ~1 次 GD API。",
+      bk2t:"滚动 24h 750 GB 防封硬熔断", bk2p:"仅统计真实 OSS PUT 字节（含重试），硬上限 790 GB；触顶分片边界保留 uploadId 挂起，配额释放自动续传，绝不误删镜像文件。",
+      bk3t:"Emby 本地索引 + 永久磁盘缓存", bk3p:"1.82 PB Emby 映射库直读 SQLite 0ms 秒开；任意目录可自定义 TTL 或设 0 永久落盘，面板改名/删移原地同步 0 额外读 API。",
       f1t:"100% 纯标准库 · 彻底告别 CD2", f1p:"内置纯标准库 api115 底层引擎，OpenAPI 优先 + 批量通道混合调度，账号级进程锁与全局 ≤ 3.0 次/秒硬限速，零第三方 pip 依赖，轻量稳定。",
       f2t:"大号冷库隔离 · 秒开起播与护盾中转", f2p:"大号 0 播放流量；播放端具备 115/Emby 双 Keep-Alive 连接池、PlaybackInfo 黄金窗口异步预热、副本优先小号池调度、无锁两段 4.0 秒传与 0 同步写库热路径，支持中转护盾号彻底隔离主账号。",
       f3t:"115 生活事件实时增量 · 极速写 STRM", f3p:"内置 115 生活事件增量引擎，仅监控已启用 Emby 目录（外部目录 0 内存剔除 + 24h 负缓存），增删改移分钟级同步 STRM 并配合夜间定时全量兜底；本地压缩缓存目录树 + 8 线程扫盘与 POSIX dir_fd 多进程写盘，零影响 302 播放。",
@@ -1130,7 +1216,7 @@ python3 -m hub115 serve --allow-master-temp     <span class="cm"># :8098 本机 
       nTour:"Tour", nFeat:"Features", nPerf:"Benchmarks", nDeploy:"Docker", nDocs:"Docs", nGet:"Deploy",
       eyebrow:"100% Python Stdlib · Zero Dependencies · No CloudDrive2",
       h1a:"Ditch CD2.", h1b:"All-in-One 115 Media Hub.",
-      lede:"Cached 115 tree STRM sync, pathless SHA-1 URLs, Emby 16:9 library poster wall, isolated worker-pool 302 streaming, and encrypted self-service binding — in one tiny zero-dependency container.",
+      lede:"115 + Google Drive multi-cloud file manager, ban-proof GD → 115 backup plans (rolling 24h 800 GB hard breaker), live life-event STRM sync, Emby 16:9 poster wall, and isolated 302 streaming — in one tiny zero-dep container.",
       ctaDeploy:"Deploy with Docker", ctaTour:"Explore Interface", ctaSrc:"GitHub Source",
       fine:"Python 3.10+ · Linux / Docker (amd64 & arm64) / Windows · MIT License",
       mfTitle:"Forever Open Source & Free · MIT License · PRs Welcome",
@@ -1138,9 +1224,15 @@ python3 -m hub115 serve --allow-master-temp     <span class="cm"># :8098 本机 
       uDeps:"deps", s1:"Pure Python stdlib with built-in zero-dep api115",
       s2:"Dual keep-alive pools + PlaybackInfo prewarm", uWan:"0k+", s3:"Cached tree + multi-process dir_fd STRM write",
       uPlay:"master", s4:"Master cold-storage only; playback runs on workers",
-      tourH:"Clean, native, ready out of the box.", tourP:"Zero frontend build, zero CDN. Built-in admin panel, Emby library poster wall, and user self-service portal.",
-      tDash:"Dashboard", tWall:"Emby Poster Wall", tUsers:"Users & Vault", tFlow:"302 Funnel", winStatus:"Proxy :8097 Online",
+      tourH:"Clean, native, ready out of the box.", tourP:"Zero frontend build, zero CDN. Built-in admin panel, multi-cloud file browser, ban-proof GD backup plans, and Emby poster wall.",
+      tDash:"Dashboard", tBackup:"Multi-Cloud & Backup", tWall:"Emby Poster Wall", tUsers:"Users & Vault", tFlow:"302 Funnel", winStatus:"Proxy :8097 Online",
       featH:"Everything essential. Nothing bloated.", featP:"Designed around master-account safety, zero Emby rescans, tiny footprint, and effortless operation.",
+      f0tag:"NEW IN v0.3 · Beyond CD2 Backup & Multi-Cloud Browser", f0badge:"24h 750 GB Hard Cap · 0 Temp Disk · 0ms Permanent Cache",
+      f0t:"Ban-Proof GD → 115 Backup Plans & Zero-API Cloud Browser",
+      f0p:"Solves CloudDrive2's fatal lack of an 800 GB/24h upload cap on 115. Pure-stdlib Google Drive with isolated HTTP/SOCKS5 proxies, 4.0 rapid-first transfer + streaming Aliyun OSS multipart fallback, plus a unified 115 + GD browser with 0-API Emby SQLite browsing and permanent disk-cached directories.",
+      bk1t:"Rapid-First + Zero-Disk OSS Stream", bk1p:"Rapid-upload hits use 0 quota; misses stream directly from one continuous GD stream into 1–2 Aliyun OSS multipart lanes with zero large temp files.",
+      bk2t:"Rolling 24h 750 GB Ban Breaker", bk2p:"Counts every real OSS PUT byte (including retries) under a 790 GB hard cap; pauses at part boundaries preserving uploadId and resumes automatically when quota frees.",
+      bk3t:"0-API Emby Index & Permanent Cache", bk3p:"Browse 1.82 PB Emby libraries straight from SQLite in 0ms; pin any archive folder to permanent (0) disk cache with live in-place rename/move/delete sync.",
       f1t:"100% Stdlib · Ditch CD2", f1p:"Built-in pure-stdlib api115 engine with OpenAPI-first routing, strict <= 3.0 req/s rate limit, and cross-process account locking — zero pip packages.",
       f2t:"Master Cold Storage · Fast Start & Shield Relay", f2p:"Zero playback traffic touches your master account. Dual 115/Emby keep-alive pools, PlaybackInfo async prewarm, replica-first scheduling, lock-free two-stage 4.0 rapid transfer, and 0 sync DB writes on the hot path.",
       f3t:"115 Life-Event Live Sync · Ultra-Fast STRM", f3p:"Built-in pure-stdlib 115 life-event incremental sync monitors only enabled Emby directories (external dirs purged with 0 RAM & 24h negative cache), syncing uploads/renames/moves/deletes in ~1 min with nightly full-sync fallback and zero 302 impact.",

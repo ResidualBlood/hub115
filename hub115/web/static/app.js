@@ -84,10 +84,23 @@
         edit: '<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
         hdd: '<line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/>',
         download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/>',
+        upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/>',
         up: '<path d="m18 15-6-6-6 6"/>',
         camera: '<path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/>',
         ban: '<circle cx="12" cy="12" r="10"/><path d="m4.9 4.9 14.2 14.2"/>',
         checkc: '<circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/>',
+        cloud: '<path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/>',
+        home: '<path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/>',
+        search: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
+        film: '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 3v18M17 3v18M3 7.5h4M17 7.5h4M3 12h18M3 16.5h4M17 16.5h4"/>',
+        subtitles: '<rect width="20" height="14" x="2" y="5" rx="2"/><path d="M7 15h4M15 15h2M7 11h2M13 11h4"/>',
+        image: '<rect width="18" height="18" x="3" y="3" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/>',
+        archive: '<rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/>',
+        more: '<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>',
+        move: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/><path d="M12 10v6"/><path d="m15 13-3 3-3-3"/>',
+        lock: '<rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
+        copy: '<rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
+        info: '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>',
     };
     const ic = (name, extra) => `<svg class="ic ${extra || ""}" viewBox="0 0 24 24">${ICONS[name] || ""}</svg>`;
     function hydrate(root) {
@@ -220,23 +233,34 @@
     const PAGES = {
         dashboard: { title: "控制台", load: () => loadDashboard() },
         sync: { title: "STRM 同步", load: () => loadSyncPage() },
+        drive: { title: "云盘文件", load: (sub) => (window.HubDrive ? window.HubDrive.load(sub) : Promise.resolve()) },
+        backup: { title: "备份计划", load: () => (window.HubBackup ? window.HubBackup.load() : Promise.resolve()) },
         users: { title: "用户管理", load: () => loadUsersPage() },
         pool: { title: "账号与缓存", load: () => loadPoolPage() },
         logs: { title: "系统日志", load: () => loadLogs() },
         settings: { title: "系统设置", load: () => loadSettings() },
     };
 
-    function go(page, fromHash) {
-        if (!PAGES[page]) page = "dashboard";
+    function go(rawPage, fromHash) {
+        const parts = String(rawPage || "dashboard").split("/");
+        let page = parts[0] || "dashboard";
+        const sub = parts.slice(1);
+        if (!PAGES[page]) { page = "dashboard"; }
+        if (S.page === "backup" && page !== "backup" && window.HubBackup && typeof window.HubBackup.onLeave === "function") {
+            window.HubBackup.onLeave();
+        }
         S.page = page;
-        if (!fromHash && location.hash !== "#" + page) history.replaceState(null, "", "#" + page);
+        if (!fromHash) {
+            const targetHash = "#" + (sub.length ? [page, ...sub].join("/") : page);
+            if (location.hash !== targetHash) history.replaceState(null, "", targetHash);
+        }
         $$(".nav li").forEach((li) => li.classList.toggle("active", li.dataset.page === page));
         $$(".page").forEach((p) => p.classList.toggle("active", p.id === "page-" + page));
         $("#pageTitle").textContent = PAGES[page].title;
         $("#dashRangeSeg").style.display = page === "dashboard" ? "" : "none";
         $("#reloadProxyBtn").style.display = page === "settings" ? "" : "none";
         document.body.classList.remove("mobile-open");
-        PAGES[page].load().catch((e) => toast(e.message, "err"));
+        PAGES[page].load(sub).catch((e) => toast(e.message, "err"));
     }
 
     // ============================================================ 1. 控制台（NextEmby 风格）
@@ -2153,7 +2177,12 @@
         // 顶部通用操作
         $("#refreshBtn").onclick = () => {
             const p = S.page;
-            Promise.resolve(p === "sync" ? loadSyncPage(true) : PAGES[p].load()).then(() => toast("已刷新", "ok")).catch((e) => toast(e.message, "err"));
+            const act = p === "sync"
+                ? loadSyncPage(true)
+                : p === "drive" && window.HubDrive
+                    ? window.HubDrive.refresh()
+                    : PAGES[p].load();
+            Promise.resolve(act).then(() => toast("已刷新", "ok")).catch((e) => toast(e.message, "err"));
         };
         $("#menuBtn").onclick = () => {
             if (window.innerWidth <= 860) document.body.classList.toggle("mobile-open");
@@ -2195,6 +2224,12 @@
         else if (S.page === "sync") loadLifeStatus(20).catch(() => {});
         else if (S.page === "pool") loadPoolPage().catch(() => {});
     }, 15000);
+
+    // 暴露轻量公共桥接供独立模块（如 drive.js）复用，避免 app.js 继续膨胀
+    window.Hub = {
+        $, $$, esc, ic, hydrate, api, toast, confirmDlg, copyText,
+        fmtBytes, fmtNum, fmtShortTs, go, openMasterModal,
+    };
 
     // 启动
     hydrate(document);

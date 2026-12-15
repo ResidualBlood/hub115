@@ -75,6 +75,16 @@ _SECTION_KEYS: dict[str, tuple[str, ...]] = {
         "emby_delay",
         "emby_max_items",
     ),
+    "backup": (
+        "daily_limit_bytes",
+        "window_slack_min",
+        "max_files",
+        "lanes_per_file",
+        "max_threads",
+        "part_size_mb",
+        "buffer_budget_mb",
+        "bwlimit_mbps",
+    ),
 }
 
 _MAPPING_KEYS: tuple[str, ...] = (

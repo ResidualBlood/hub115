@@ -20,8 +20,10 @@
 from __future__ import annotations
 
 import hashlib
+import threading
 import time
 import urllib.request
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
@@ -55,6 +57,7 @@ from .life import (
     fetch_life_events,
     normalize_life_event,
 )
+from .oss import DEFAULT_OSS_ENDPOINT, OssError, OssToken, normalize_oss_endpoint, parse_oss_expiration
 from .ratelimit import P115Gate
 from .transport import NativeCookieClient, NativeOpenClient, P115URL, download_range_bytes
 from .utils import (
@@ -197,7 +200,9 @@ class P115ApiClient:
         # 2. 初始化官方 OpenAPI 客户端（默认开启：优先复用/续期本地 token，否则用 Cookie 免扫码自动签发）
         self.open_client: Any = None
         self.open_auth_status = "disabled_cookie_only"
+        self._open_init_attempted = False
         if not self.cookie_only:
+            self._open_init_attempted = True
             self.open_client, self.open_auth_status = load_or_mint_open_client(
                 self.cookie_client,
                 self.open_token_path,
@@ -210,9 +215,35 @@ class P115ApiClient:
 
         # 目录路径缓存: (parent_cid, norm_rel_path) -> cid
         self.dir_cache: dict[tuple[str, str], str] = {}
+        self._oss_tok_lock = threading.Lock()
+        self._oss_token: Optional[OssToken] = None
 
     @property
     def has_open(self) -> bool:
+        return self.open_client is not None
+
+    def ensure_open_client(self) -> bool:
+        """按需延迟初始化官方 OpenAPI 客户端（同一会话内若初始化失败仅尝试一次，随后平稳降级为 Cookie）。"""
+        if self.open_client is not None:
+            return True
+        if self._open_init_attempted:
+            return False
+        if not self.cookie_path or not self.cookie_path.is_file():
+            return False
+        self._open_init_attempted = True
+        self.cookie_only = False
+        try:
+            self.open_client, self.open_auth_status = load_or_mint_open_client(
+                self.cookie_client,
+                self.open_token_path,
+                app_id=self.open_app_id,
+                gate=self.gate,
+                logger=self._log,
+            )
+        except BudgetExceededError:
+            return False
+        if self.open_client is not None and self.timeout is not None:
+            self.open_client.timeout = self.timeout
         return self.open_client is not None
 
     def _log(self, msg: str) -> None:
@@ -585,16 +616,160 @@ class P115ApiClient:
                 break
         return items
 
+    def list_dir_page(
+        self,
+        cid: str,
+        *,
+        offset: int = 0,
+        limit: int = 100,
+        order: str = "file_name",
+        asc: bool = True,
+        folders_first: bool = True,
+        dirs_only: bool = False,
+    ) -> dict[str, Any]:
+        """
+        单页按需列举目录直接子项（严格只发 1 次 API 请求，绝不循环翻页，专供大目录前端分页浏览）：
+          - 优先走官方 OpenAPI fs_files_open，回退 App Cookie 通道；
+          - 自动传 record_open_time=0 避免污染 115「最近打开」；
+          - 校验 verify_resp_cid 防止已删目录静默回退到根目录。
+        返回 {cid, count, path: [{cid, name}], items, offset, limit}。
+        """
+        cid_s = str(cid or "0").strip() or "0"
+        lim = max(1, min(int(limit or 100), 200))
+        off = max(0, int(offset or 0))
+        eff_order = str(order or "file_name").strip()
+        if eff_order not in ("file_name", "file_size", "user_utime", "file_type"):
+            eff_order = "file_name"
+        payload: dict[str, Any] = {
+            "cid": cid_s,
+            "limit": lim,
+            "offset": off,
+            "show_dir": 1,
+            "cur": 1,
+            "o": eff_order,
+            "asc": 1 if asc else 0,
+            "fc_mix": 0 if folders_first else 1,
+            "record_open_time": 0,
+        }
+        if dirs_only:
+            payload["nf"] = 1
+        if self.has_open:
+            resp = self._call_open("fs_files_open_page", lambda c: c.fs_files_open, payload)
+        else:
+            resp = self._call_cookie("fs_files_app_page", lambda c: c.fs_files_app, payload)
+        verify_resp_cid(resp, cid_s, "list_dir_page")
+
+        path_out: list[dict[str, str]] = []
+        for node in (resp.get("path") or []):
+            if not isinstance(node, Mapping):
+                continue
+            ncid = str(node.get("cid") or node.get("id") or node.get("file_id") or "").strip()
+            nname = str(node.get("name") or node.get("n") or "").strip()
+            if ncid and ncid != "0":
+                path_out.append({"cid": ncid, "name": nname})
+
+        items: list[dict[str, Any]] = []
+        for raw in (resp.get("data") or []):
+            if not isinstance(raw, Mapping):
+                continue
+            it = normalize_115_item(raw, self._normalize_attr)
+            if dirs_only and not it["is_dir"]:
+                continue
+            if it["id"] and it["name"]:
+                if it["pickcode"] and not self.cookie_client._stable_point:
+                    self.cookie_client.seed_stable_point(it["pickcode"])
+                items.append(it)
+
+        total = parse_int_safe(resp.get("count"), len(items))
+        return {
+            "cid": cid_s,
+            "count": total,
+            "path": path_out,
+            "items": items,
+            "offset": off,
+            "limit": lim,
+        }
+
+    def get_item_info(self, fid: str) -> dict[str, Any]:
+        """
+        单次请求获取单个文件夹或文件的详细统计信息（总大小、文件数、文件夹数、创建/修改/上次打开时间、路径链）。
+        优先走官方 OpenAPI fs_info_open（连 PB 级大目录也瞬时返回），无 OpenAPI 时回退 Cookie category/get。
+        """
+        fid_s = str(fid or "").strip()
+        if not fid_s or fid_s == "0":
+            raise ValueError("get_item_info 需要有效的文件或目录 ID")
+
+        if self.has_open:
+            resp = self._call_open("fs_info_open", lambda c: c.fs_info_open, {"file_id": fid_s})
+            d = resp.get("data") if isinstance(resp.get("data"), Mapping) else {}
+            if not d:
+                raise FileNotFoundError(f"云端未找到 ID={fid_s} 对应的文件或文件夹")
+            fc = str(d.get("file_category") if d.get("file_category") is not None else "0").strip()
+            is_dir = fc == "0"
+            paths_out: list[dict[str, str]] = []
+            for nd in (d.get("paths") or []):
+                if not isinstance(nd, Mapping):
+                    continue
+                ncid = str(nd.get("file_id") or nd.get("cid") or "").strip()
+                nname = str(nd.get("file_name") or nd.get("name") or "").strip()
+                if ncid and ncid != "0":
+                    paths_out.append({"cid": ncid, "name": nname})
+            return {
+                "id": str(d.get("file_id") or fid_s),
+                "name": str(d.get("file_name") or ""),
+                "is_dir": is_dir,
+                "size": max(0, parse_int_safe(d.get("size_byte"), 0)),
+                "size_text": str(d.get("size") or ""),
+                "file_count": max(0, parse_int_safe(d.get("count"), 0)),
+                "folder_count": max(0, parse_int_safe(d.get("folder_count"), 0)),
+                "ctime": max(0, parse_int_safe(d.get("ptime"), 0)),
+                "mtime": max(0, parse_int_safe(d.get("utime"), 0)),
+                "open_time": max(0, parse_int_safe(d.get("open_time"), 0)),
+                "play_long": max(0, parse_int_safe(d.get("play_long"), 0)),
+                "pickcode": str(d.get("pick_code") or "").strip(),
+                "sha1": str(d.get("sha1") or "").strip().upper(),
+                "paths": paths_out,
+            }
+
+        resp = self._call_cookie("fs_category_get", lambda c: c.fs_category_get, fid_s)
+        paths_out = []
+        for nd in (resp.get("paths") or []):
+            if not isinstance(nd, Mapping):
+                continue
+            ncid = str(nd.get("file_id") or nd.get("cid") or "").strip()
+            nname = str(nd.get("file_name") or nd.get("name") or "").strip()
+            if ncid and ncid != "0":
+                paths_out.append({"cid": ncid, "name": nname})
+        return {
+            "id": str(resp.get("file_id") or fid_s),
+            "name": str(resp.get("file_name") or ""),
+            "is_dir": str(resp.get("sha1") or "") == "",
+            "size": max(0, parse_int_safe(resp.get("size_byte") or resp.get("size"), 0)),
+            "size_text": str(resp.get("size") or ""),
+            "file_count": max(0, parse_int_safe(resp.get("count"), 0)),
+            "folder_count": max(0, parse_int_safe(resp.get("folder_count"), 0)),
+            "ctime": max(0, parse_int_safe(resp.get("ptime"), 0)),
+            "mtime": max(0, parse_int_safe(resp.get("utime"), 0)),
+            "open_time": max(0, parse_int_safe(resp.get("open_time"), 0)),
+            "play_long": max(0, parse_int_safe(resp.get("play_long"), 0)),
+            "pickcode": str(resp.get("pick_code") or "").strip(),
+            "sha1": str(resp.get("sha1") or "").strip().upper(),
+            "paths": paths_out,
+        }
+
     def list_files_flat(
         self,
         cid: str,
         *,
         page_size: int = DEFAULT_FILES_PAGE_SIZE,
         type_filter: int = 0,
+        page_sleep: float = 0.0,
+        should_abort: Optional[Callable[[], bool]] = None,
+        max_items: int = 0,
     ) -> tuple[list[dict[str, Any]], list[tuple[str, str]], int]:
         """
         平铺递归拉取 cid 子树下全部文件（show_dir=0, cur=0，默认 1,150 条/页，自带 SHA-1）。
-        优先走官方 OpenAPI fs_files_open；同时从首页返回中直接提取祖先链，零额外调用。
+        优先走官方 OpenAPI fs_files_open；支持 page_sleep 温和节流、should_abort 随时中断与 max_items 硬上限。
         返回 (files, root_ancestors, reported_count)。
         """
         cid_s = str(cid or "0").strip()
@@ -603,8 +778,12 @@ class P115ApiClient:
         ancestors: list[tuple[str, str]] = []
         reported_count = 0
         offset = 0
+        sleep_s = max(0.0, float(page_sleep or 0.0))
+        cap = max(0, int(max_items or 0))
 
         while True:
+            if should_abort is not None and should_abort():
+                break
             payload: dict[str, Any] = {
                 "cid": cid_s,
                 "limit": page_size,
@@ -629,6 +808,8 @@ class P115ApiClient:
                         nname = str(node.get("name") or node.get("n") or "").strip()
                         if ncid and ncid != "0":
                             ancestors.append((ncid, nname))
+                if cap > 0 and reported_count > cap:
+                    return [], ancestors, reported_count
 
             batch = resp.get("data") or []
             if not batch:
@@ -643,8 +824,12 @@ class P115ApiClient:
                         self.cookie_client.seed_stable_point(it["pickcode"])
                     files.append(it)
             offset += len(batch)
+            if cap > 0 and len(files) > cap:
+                break
             if (reported_count > 0 and offset >= reported_count) or (reported_count == 0 and len(batch) < page_size):
                 break
+            if sleep_s > 0.0:
+                time.sleep(sleep_s)
 
         return files, ancestors, reported_count
 
@@ -655,6 +840,9 @@ class P115ApiClient:
         root_cid: str,
         *,
         page_size: int = DEFAULT_FOLDERS_PAGE_SIZE,
+        page_sleep: float = 0.0,
+        should_abort: Optional[Callable[[], bool]] = None,
+        max_items: int = 0,
     ) -> list[dict[str, Any]]:
         """
         全量平铺拉取 root_cid 下全部子目录（返回 [{id, name, parent_id}, ...]）。
@@ -668,14 +856,28 @@ class P115ApiClient:
                 {"id": d["id"], "name": d["name"], "parent_id": "0"} for d in top_dirs
             ]
             for d in top_dirs:
-                out.extend(self.list_dirs_flat(d["id"], page_size=page_size))
+                if should_abort is not None and should_abort():
+                    break
+                out.extend(
+                    self.list_dirs_flat(
+                        d["id"],
+                        page_size=page_size,
+                        page_sleep=page_sleep,
+                        should_abort=should_abort,
+                        max_items=max_items,
+                    )
+                )
             return out
 
         pickcode = self.cookie_client.to_pickcode(int(cid_s))
         out_dirs: list[dict[str, Any]] = []
         seen: set[str] = set()
         page = 1
+        sleep_s = max(0.0, float(page_sleep or 0.0))
+        cap = max(0, int(max_items or 0))
         while True:
+            if should_abort is not None and should_abort():
+                break
             payload = {"pickcode": pickcode, "page": page, "per_page": page_size}
             resp = self._call_cookie(
                 "download_folders_app",
@@ -696,6 +898,8 @@ class P115ApiClient:
                 if did and dname and did not in seen:
                     seen.add(did)
                     out_dirs.append({"id": did, "name": dname, "parent_id": dpid})
+            if cap > 0 and len(out_dirs) > cap:
+                break
             has_next = bool(data.get("has_next_page")) if isinstance(data, Mapping) else False
             page_cnt = parse_int_safe(data.get("page_count"), 0) if isinstance(data, Mapping) else 0
             if page_cnt > 0:
@@ -704,6 +908,8 @@ class P115ApiClient:
             elif not has_next and len(lst) < page_size:
                 break
             page += 1
+            if sleep_s > 0.0:
+                time.sleep(sleep_s)
         return out_dirs
 
     # ---------------------------------------------------------------- 3. 高倍效接口 #2：多级建目录（深度>=2走 Cookie fs_makedirs_app，单级走 OpenAPI）
@@ -1017,28 +1223,39 @@ class P115ApiClient:
         chunks = 0
         with self.gate.lock:
             for part in chunked(ids, step):
-                try:
-                    self._call_open(
-                        "fs_delete_open",
-                        lambda c: c.fs_delete_open,
-                        {"file_ids": ",".join(part)},
-                        idempotent=False,
-                    )
-                except BudgetExceededError:
-                    raise
-                except Exception as exc:
-                    if deleted_fids:
-                        raise PartialBatchError(
-                            f"batch_delete(open) 第 {chunks + 1} 批失败（前 {len(deleted_fids)} 项已删除）: {exc}",
-                            partial_result={
-                                "requested": len(ids),
-                                "deleted": len(deleted_fids),
-                                "deleted_fids": deleted_fids,
-                                "chunks": chunks,
-                            },
-                            cause=exc,
-                        ) from exc
-                    raise
+                last_exc: Optional[Exception] = None
+                for del_try in range(4):
+                    try:
+                        self._call_open(
+                            "fs_delete_open",
+                            lambda c: c.fs_delete_open,
+                            {"file_ids": ",".join(part)},
+                            idempotent=False,
+                        )
+                        last_exc = None
+                        break
+                    except BudgetExceededError:
+                        raise
+                    except Exception as exc:
+                        # 115 OpenAPI 删除队列并发互斥码 990019（上一删除尚未完成）：短退避重试，避免残留空目录
+                        if ("990019" in str(exc) or "尚未执行完成" in str(exc)) and del_try < 3:
+                            last_exc = exc
+                            time.sleep(1.8 * (del_try + 1))
+                            continue
+                        if deleted_fids:
+                            raise PartialBatchError(
+                                f"batch_delete(open) 第 {chunks + 1} 批失败（前 {len(deleted_fids)} 项已删除）: {exc}",
+                                partial_result={
+                                    "requested": len(ids),
+                                    "deleted": len(deleted_fids),
+                                    "deleted_fids": deleted_fids,
+                                    "chunks": chunks,
+                                },
+                                cause=exc,
+                            ) from exc
+                        raise
+                if last_exc is not None:
+                    raise last_exc
                 deleted_fids.extend(part)
                 chunks += 1
                 if on_chunk_done is not None:
@@ -1190,24 +1407,27 @@ class P115ApiClient:
         pid: int | str = 0,
         read_range_fn=None,
         preid: str = "",
+        round_context_fn=None,
     ) -> dict[str, Any]:
         """
         经 P115Gate 分两段控频执行 115 4.0 秒传（纯标准库，不做 OSS 上传、不做分享兜底）：
           - 第一段：gate.call 保护下发 initupload#1 后立即释放目标号锁；
-          - 若返回 status == 7：完全在目标号 gate.lock 之外调用 read_range_fn(sign_check) 读取源号/CDN 校验字节
-            （彻底消除持目标号锁跨嵌套源号 I/O 导致的整号阻塞与死锁）；
+          - 若返回 status == 7：完全在目标号 gate.lock 与 round_context_fn 之外调用 read_range_fn(sign_check)
+            读取源号/外网云盘校验字节（彻底消除持账号锁跨慢速外部 I/O 导致的阻塞与死锁）；
           - 第二段：gate.call 保护下发 initupload#2；均设 idempotent=False 防止网络异常重发制造重复文件。
         """
-        res = self._call_cookie(
-            "rapid_upload_r1",
-            lambda c: c.rapid_upload_round,
-            filename=filename,
-            sha1=sha1,
-            filesize=int(filesize),
-            pid=pid,
-            preid=preid,
-            idempotent=False,
-        )
+        ctx_factory = round_context_fn if callable(round_context_fn) else nullcontext
+        with ctx_factory():
+            res = self._call_cookie(
+                "rapid_upload_r1",
+                lambda c: c.rapid_upload_round,
+                filename=filename,
+                sha1=sha1,
+                filesize=int(filesize),
+                pid=pid,
+                preid=preid,
+                idempotent=False,
+            )
         if int(res.get("status") or 0) == 7:
             sign_key = str(res.get("sign_key") or "").strip()
             sign_check = str(res.get("sign_check") or "").strip()
@@ -1217,19 +1437,132 @@ class P115ApiClient:
                 raise ValueError(f"文件 >= 1MB 需要二次区间校验 (sign_check={sign_check})，但未提供 read_range_fn")
             val = read_range_fn(sign_check)
             sign_val = val.strip().upper() if isinstance(val, str) else hashlib.sha1(bytes(val)).hexdigest().upper()
-            res = self._call_cookie(
-                "rapid_upload_r2",
-                lambda c: c.rapid_upload_round,
-                filename=filename,
-                sha1=sha1,
-                filesize=int(filesize),
-                pid=pid,
-                preid=preid,
-                sign_key=sign_key,
-                sign_val=sign_val,
-                idempotent=False,
-            )
+            with ctx_factory():
+                res = self._call_cookie(
+                    "rapid_upload_r2",
+                    lambda c: c.rapid_upload_round,
+                    filename=filename,
+                    sha1=sha1,
+                    filesize=int(filesize),
+                    pid=pid,
+                    preid=preid,
+                    sign_key=sign_key,
+                    sign_val=sign_val,
+                    idempotent=False,
+                )
         return res
+
+    def upload_init_full(
+        self,
+        *,
+        filename: str,
+        sha1: str,
+        filesize: int,
+        pid: int | str = 0,
+        read_range_fn=None,
+        preid: str = "",
+        round_context_fn=None,
+    ) -> dict[str, Any]:
+        """执行 115 4.0 初始化（status=2 秒传命中；status=1 返回完整 bucket/object/callback 供 OSS 实体分片上传）。"""
+        return self.rapid_upload(
+            filename=filename,
+            sha1=sha1,
+            filesize=filesize,
+            pid=pid,
+            read_range_fn=read_range_fn,
+            preid=preid,
+            round_context_fn=round_context_fn,
+        )
+
+    def get_upload_token(self, *, force_refresh: bool = False) -> OssToken:
+        """
+        获取 115 阿里云 OSS STS 临时上传凭据（进程内缓存，到期前 5 分钟自动续期）：
+          - 主通道：Cookie uplb.115.com/3.0/gettoken.php；
+          - 备用通道：OpenAPI /open/upload/get_token（自带 endpoint）。
+        """
+        if not force_refresh and self._oss_token is not None and not self._oss_token.is_expiring(300.0):
+            return self._oss_token
+        with self._oss_tok_lock:
+            if not force_refresh and self._oss_token is not None and not self._oss_token.is_expiring(300.0):
+                return self._oss_token
+
+            last_err: Optional[Exception] = None
+            data: dict[str, Any] = {}
+
+            # 1) Cookie 主通道
+            try:
+                raw = self._call_cookie("upload_get_token", lambda c: c.upload_get_token, idempotent=True)
+                if isinstance(raw, Mapping) and raw.get("AccessKeyId") and raw.get("AccessKeySecret") and raw.get("SecurityToken"):
+                    data = dict(raw)
+            except Exception as exc:
+                last_err = exc
+
+            # 2) OpenAPI 备用通道
+            if not data and self.has_open:
+                try:
+                    resp = self._call_open("upload_get_token_open", lambda c: c.upload_get_token_open, idempotent=True)
+                    d = resp.get("data") if isinstance(resp, Mapping) and isinstance(resp.get("data"), Mapping) else {}
+                    if d.get("AccessKeyId") and d.get("AccessKeySecret") and d.get("SecurityToken"):
+                        data = dict(d)
+                except Exception as exc:
+                    last_err = exc
+
+            if not data:
+                raise OssError(f"获取 115 OSS 上传临时凭据失败: {last_err or '响应缺少 STS 字段'}", status_code=403)
+
+            ep = normalize_oss_endpoint(str(data.get("endpoint") or DEFAULT_OSS_ENDPOINT))
+            tok = OssToken(
+                access_key_id=str(data["AccessKeyId"]).strip(),
+                access_key_secret=str(data["AccessKeySecret"]).strip(),
+                security_token=str(data["SecurityToken"]).strip(),
+                endpoint=ep,
+                expires_at=parse_oss_expiration(str(data.get("Expiration") or "")),
+            )
+            self._oss_token = tok
+            return tok
+
+    def search_page(
+        self,
+        keyword: str,
+        *,
+        cid: str = "0",
+        limit: int = 100,
+        offset: int = 0,
+        file_type: int = 0,
+    ) -> dict[str, Any]:
+        """在指定目录子树内按关键词分页搜索文件（官方 OpenAPI fs_search_open，返回总数与单页条目）。"""
+        kw = str(keyword or "").strip()
+        cid_s = str(cid or "0").strip() or "0"
+        lim = max(1, min(int(limit or 100), 200))
+        off = max(0, int(offset or 0))
+        if not kw:
+            return {"cid": cid_s, "keyword": "", "count": 0, "items": [], "offset": off, "limit": lim}
+        payload: dict[str, Any] = {
+            "search_value": kw,
+            "cid": cid_s,
+            "limit": lim,
+            "offset": off,
+        }
+        if file_type and int(file_type) > 0:
+            payload["type"] = int(file_type)
+        if not self.has_open:
+            raise BatchError("云端搜索需要 OpenAPI 可用状态（请先在「账号与缓存」点击验证主账号以签发 OpenAPI）")
+        resp = self._call_open("fs_search_open", lambda c: c.fs_search_open, payload)
+        items = [
+            normalize_115_item(raw, self._normalize_attr)
+            for raw in (resp.get("data") or [])
+            if isinstance(raw, Mapping)
+        ]
+        items = [it for it in items if it["id"] and it["name"]]
+        total = parse_int_safe(resp.get("count"), len(items))
+        return {
+            "cid": cid_s,
+            "keyword": kw,
+            "count": total,
+            "items": items,
+            "offset": off,
+            "limit": lim,
+        }
 
     def search_files(
         self,
@@ -1241,18 +1574,7 @@ class P115ApiClient:
         file_type: int = 0,
     ) -> list[dict[str, Any]]:
         """在指定目录子树内按关键词搜索文件（官方 OpenAPI fs_search_open）。"""
-        payload: dict[str, Any] = {
-            "search_value": str(keyword),
-            "cid": str(cid or "0"),
-            "limit": int(limit),
-            "offset": int(offset),
-        }
-        if file_type and int(file_type) > 0:
-            payload["type"] = int(file_type)
-        if not self.has_open:
-            raise BatchError("search_files 需要 OpenAPI 可用状态")
-        resp = self._call_open("fs_search_open", lambda c: c.fs_search_open, payload)
-        return [normalize_115_item(raw) for raw in (resp.get("data") or []) if isinstance(raw, Mapping)]
+        return self.search_page(keyword, cid=cid, limit=limit, offset=offset, file_type=file_type)["items"]
 
     def batch_copy(
         self,

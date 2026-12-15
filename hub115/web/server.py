@@ -48,12 +48,47 @@ from api115.client import P115ApiClient
 from api115.life import BEHAVIOR_TYPE_TO_NAME
 
 from .. import __version__
-from ..core.config import MAPPING_GROUPS, ConfigError, HubConfig, load_config
+from ..backup import (
+    BackupRuleError,
+    BackupScheduler,
+    abort_job_upload_sessions,
+    backup_rule_create,
+    backup_rule_delete,
+    backup_rule_get,
+    backup_rule_has_active_job,
+    backup_rule_list,
+    backup_rule_mark_triggered,
+    backup_rule_toggle,
+    backup_rule_update,
+    compute_next_run,
+    count_open_upload_sessions,
+    gc_orphan_upload_sessions,
+)
+from ..clouds import CloudRegistry, CloudRegistryError, ProxyError, ProxySpec, mask_client_id, parse_rclone_conf
+from ..clouds.gdrive import GDriveApiError, GDriveAuthError, GDriveBrowseService, GDriveServiceError, extract_gd_folder_id
+from ..core.config import HARD_MAX_DAILY_UPLOAD_BYTES, MAPPING_GROUPS, ConfigError, HubConfig, load_config
 from ..core.cronexpr import CronError, parse_cron
 from ..core.db import connect, get_status_summary, life_set_state, transaction, utc_now_iso
 from ..core.locks import AccountLockBusyError, LifeSingletonBusyError, WriteLockBusyError
+from ..drive import DirCachePolicyStore, DriveApplier, DriveError, DriveService
+from ..drive.scope import load_mapping_scopes
 from ..playback.accounts import AccountManager, mask_uid
 from ..proxy.emby import EmbyBridge
+from ..rapid import (
+    ACTIVE_JOB_STATES,
+    QuotaLedger,
+    RapidRunner,
+    rapid_job_active_transfers,
+    rapid_job_create,
+    rapid_job_delete,
+    rapid_job_export_csv,
+    rapid_job_get,
+    rapid_job_items_page,
+    rapid_job_list,
+    rapid_job_retry_items,
+    rapid_job_set_control,
+    resolve_master_uid,
+)
 from ..sync.life import LifeEngine, get_life_status_snapshot
 from ..sync.remote import tree_cache_mtime
 from ..vault import Vault
@@ -236,12 +271,440 @@ class WebApp:
             logger=self.log.info,
             on_applied=self._invalidate_summary,
         )
+        self.drive_applier = DriveApplier(
+            lambda: self.cfg,
+            REPO_ROOT,
+            logger=self.log.info,
+            on_applied=self._invalidate_summary,
+        )
+        self.dir_policies = DirCachePolicyStore(lambda: self.cfg)
+        self.drive = DriveService(
+            lambda: self.cfg,
+            logger=self.log.info,
+            on_local_op_queued=self.drive_applier.kick,
+            policy_store=self.dir_policies,
+        )
+        self.clouds = CloudRegistry(lambda: self.cfg, self.vault)
+        self.gdrive = GDriveBrowseService(self.clouds, logger=self.log.info, policy_store=self.dir_policies)
+        self.rapid_runner = RapidRunner(
+            lambda: self.cfg,
+            REPO_ROOT,
+            logger=self.log.info,
+            on_fs_ops=self.drive_applier.kick,
+            on_target_changed=self.drive.invalidate_target_dir,
+        )
+        self.backup_scheduler = BackupScheduler(
+            lambda: self.cfg,
+            self.backup_run_rule,
+            logger=self.log.info,
+        )
         self.sysmon = SysMonitor(cfg.db_path.parent)
         self.started_at = time.time()
+
+    def _expand_oauth_ticket(self, body: dict[str, Any], *, consume: bool) -> dict[str, Any]:
+        """若请求体携带服务端一次性 PKCE oauth_ticket，在服务端展开凭据（refresh_token 永不回传浏览器）。"""
+        out = dict(body)
+        auth = out.get("auth")
+        if isinstance(auth, dict) and auth.get("oauth_ticket"):
+            tid = str(auth.get("oauth_ticket") or "").strip()
+            cred = self.gdrive.oauth_pkce.consume_ticket(tid) if consume else self.gdrive.oauth_pkce.peek_ticket(tid)
+            if cred is None:
+                raise CloudRegistryError("网页授权票据已过期，请重新点击「网页授权」", status=400)
+            merged = dict(auth)
+            merged.update(cred)
+            out["auth"] = merged
+        return out
+
+    def rapid_preview(self, *, drive_id: int, ids: list[Any], dst_cid: str) -> dict[str, Any]:
+        did = int(drive_id)
+        rt = self.clouds.get_drive_runtime(did)
+        clean_ids = [extract_gd_folder_id(str(x)) for x in (ids or []) if str(x or "").strip()]
+        if not clean_ids:
+            raise ValueError("请至少选择一个 Google Drive 文件或文件夹")
+        if len(clean_ids) > 5000:
+            raise ValueError("单次最多选择 5000 个源条目")
+
+        dst_s = str(dst_cid or "0").strip() or "0"
+        if not dst_s.isdigit():
+            raise ValueError(f"非法的目标 115 目录 ID: {dst_s!r}")
+
+        # 复用 DriveService 单页目录读取（limit=1）同时校验目标存在性、路径面包屑与 Emby 受控范围
+        dst_page = self.drive.list_dir(dst_s, offset=0, limit=1, dirs_only=True)
+        path_nodes = dst_page.get("path") or []
+        dst_path = "/" + "/".join(str(n.get("name") or "") for n in path_nodes if n.get("name"))
+        if dst_path == "/":
+            dst_path = "/根目录"
+        scope = dst_page.get("scope") or {}
+        controlled = bool(scope.get("controlled"))
+        tmaps = [str(scope["mapping"])] if (controlled and scope.get("mapping")) else []
+        return {
+            "ok": True,
+            "drive_id": did,
+            "drive_name": rt.name,
+            "selected_count": len(clean_ids),
+            "dst_cid": dst_s,
+            "dst_path": dst_path,
+            "dst_scope": scope,
+            "need_lock": controlled,
+            "target_mappings": tmaps,
+            "defaults": {
+                "concurrency": self.cfg.rapid.concurrency,
+                "max_concurrency": self.cfg.rapid.max_concurrency,
+                "conflict": self.cfg.rapid.default_conflict,
+                "clean_empty_dirs": self.cfg.rapid.clean_empty_dirs,
+            },
+        }
+
+    def rapid_create_job(self, body: dict[str, Any]) -> dict[str, Any]:
+        did = int(body.get("drive_id") or 0)
+        ids = body.get("ids") or []
+        dst_cid = str(body.get("dst_cid") if body.get("dst_cid") is not None else "0").strip() or "0"
+        prev = self.rapid_preview(drive_id=did, ids=ids, dst_cid=dst_cid)
+
+        opts_in = body.get("options") if isinstance(body.get("options"), dict) else {}
+        conflict = str(opts_in.get("conflict") or self.cfg.rapid.default_conflict or "replace").strip().lower()
+        if conflict not in ("replace", "skip", "rename"):
+            conflict = "replace"
+        file_filter = str(opts_in.get("file_filter") or "all").strip().lower()
+        if file_filter not in ("all", "media"):
+            file_filter = "all"
+        max_c = max(1, min(5, int(self.cfg.rapid.max_concurrency or 5)))
+        try:
+            conc = int(opts_in.get("concurrency") or self.cfg.rapid.concurrency or 4)
+        except (TypeError, ValueError):
+            conc = self.cfg.rapid.concurrency
+        conc = max(1, min(max_c, conc))
+
+        clean_ids: list[str] = []
+        seen: set[str] = set()
+        for raw_id in ids:
+            gid = extract_gd_folder_id(str(raw_id))
+            if gid not in seen:
+                seen.add(gid)
+                clean_ids.append(gid)
+
+        dir_mode = str(opts_in.get("dir_mode") or "").strip().lower()
+        if dir_mode not in ("contents", "keep_root", "flatten"):
+            dir_mode = "keep_root" if bool(opts_in.get("preserve_structure", True)) else "flatten"
+        sync_mode = str(opts_in.get("sync_mode") or "copy").strip().lower()
+        if sync_mode not in ("copy", "sync"):
+            sync_mode = "copy"
+        if sync_mode == "sync" and str(prev["dst_cid"]) == "0":
+            raise ValueError("安全保护：禁止对 115 网盘根目录执行「镜像同步」（会清理根目录多余文件），请先进入具体目标子目录")
+        transfer_mode = str(opts_in.get("transfer_mode") or body.get("transfer_mode") or "rapid_only").strip().lower()
+        if transfer_mode not in ("rapid_only", "rapid_then_upload"):
+            transfer_mode = "rapid_only"
+        rule_id_raw = body.get("rule_id")
+        rule_id = int(rule_id_raw) if rule_id_raw not in (None, "", 0, "0") else None
+        options = {
+            "transfer_mode": transfer_mode,
+            "sync_mode": sync_mode,
+            "dir_mode": dir_mode,
+            "preserve_structure": dir_mode != "flatten",
+            "conflict": conflict,
+            "file_filter": file_filter,
+            "clean_empty_dirs": bool(opts_in.get("clean_empty_dirs", self.cfg.rapid.clean_empty_dirs)),
+            "concurrency": conc,
+        }
+        conn = connect(self.cfg.db_path, readonly=False)
+        try:
+            jid = rapid_job_create(
+                conn,
+                drive_id=did,
+                drive_name=str(prev["drive_name"]),
+                src_items=[{"id": gid} for gid in clean_ids],
+                dst_cid=str(prev["dst_cid"]),
+                dst_path=str(prev["dst_path"]),
+                options=options,
+                target_mappings=prev["target_mappings"],
+                rule_id=rule_id,
+            )
+            job = rapid_job_get(conn, jid)
+        finally:
+            conn.close()
+        self.rapid_runner.kick()
+        return {"ok": True, "job_id": jid, "job": job}
+
+    # ------------------------------------------------------------ 备份计划与 24h 实体上传配额
+
+    def _master_uid(self) -> str:
+        return resolve_master_uid(self.cfg)
+
+    def backup_limits_view(self) -> dict[str, Any]:
+        b = self.cfg.backup
+        return {
+            "daily_limit_bytes": int(b.daily_limit_bytes),
+            "daily_limit_gb": round(b.daily_limit_bytes / 1_000_000_000, 2),
+            "hard_max_bytes": HARD_MAX_DAILY_UPLOAD_BYTES,
+            "hard_max_gb": HARD_MAX_DAILY_UPLOAD_BYTES // 1_000_000_000,
+            "window_slack_min": int(b.window_slack_min),
+            "max_files": int(b.max_files),
+            "lanes_per_file": int(b.lanes_per_file),
+            "max_threads": int(b.max_threads),
+            "part_size_mb": int(b.part_size_mb),
+            "buffer_budget_mb": int(b.buffer_budget_mb),
+            "bwlimit_mbps": float(b.bwlimit_mbps),
+        }
+
+    def backup_save_limits(self, body: dict[str, Any]) -> dict[str, Any]:
+        b = self.cfg.backup
+        patch: dict[str, Any] = {}
+        if "daily_limit_gb" in body and body["daily_limit_gb"] not in (None, ""):
+            gb = float(body["daily_limit_gb"])
+            if gb < 10.0:
+                raise ValueError("24 小时非秒传上传上限不能低于 10 GB")
+            if gb > (HARD_MAX_DAILY_UPLOAD_BYTES / 1_000_000_000):
+                raise ValueError(
+                    f"安全红线：24 小时非秒传上传上限不得超过 {HARD_MAX_DAILY_UPLOAD_BYTES // 1_000_000_000} GB"
+                    "（115 超过 800 GB 会封禁上传功能 5 天）"
+                )
+            patch["daily_limit_bytes"] = int(round(gb * 1_000_000_000))
+        elif "daily_limit_bytes" in body and body["daily_limit_bytes"] not in (None, ""):
+            lim_b = int(body["daily_limit_bytes"])
+            if lim_b < 10_000_000_000 or lim_b > HARD_MAX_DAILY_UPLOAD_BYTES:
+                raise ValueError(
+                    f"24 小时上传上限必须在 10 GB ~ {HARD_MAX_DAILY_UPLOAD_BYTES // 1_000_000_000} GB 之间"
+                )
+            patch["daily_limit_bytes"] = lim_b
+        else:
+            patch["daily_limit_bytes"] = int(b.daily_limit_bytes)
+
+        max_files = int(body.get("max_files") if body.get("max_files") not in (None, "") else b.max_files)
+        lanes = int(body.get("lanes_per_file") if body.get("lanes_per_file") not in (None, "") else b.lanes_per_file)
+        max_threads = int(body.get("max_threads") if body.get("max_threads") not in (None, "") else b.max_threads)
+        part_mb = int(body.get("part_size_mb") if body.get("part_size_mb") not in (None, "") else b.part_size_mb)
+        buf_mb = int(body.get("buffer_budget_mb") if body.get("buffer_budget_mb") not in (None, "") else b.buffer_budget_mb)
+        bw = float(body.get("bwlimit_mbps") if body.get("bwlimit_mbps") not in (None, "") else b.bwlimit_mbps)
+        slack = int(body.get("window_slack_min") if body.get("window_slack_min") not in (None, "") else b.window_slack_min)
+
+        if not (1 <= max_files <= 5):
+            raise ValueError("同时实体上传文件数必须在 1 ~ 5 之间（防 115 触发风控）")
+        if not (1 <= lanes <= 2):
+            raise ValueError("单文件分片上传并发通道必须在 1 ~ 2 之间")
+        if not (2 <= max_threads <= 10):
+            raise ValueError("全局总传输连接上限必须在 2 ~ 10 之间")
+        if not (8 <= part_mb <= 64):
+            raise ValueError("OSS 分片大小必须在 8 ~ 64 MiB 之间")
+        if not (64 <= buf_mb <= 1024):
+            raise ValueError("内存缓冲池预算必须在 64 ~ 1024 MiB 之间")
+        if bw < 0:
+            raise ValueError("全局限速不能为负数（0 表示不限速）")
+        if not (0 <= slack <= 180):
+            raise ValueError("24h 窗口保守余量必须在 0 ~ 180 分钟之间")
+
+        patch.update(
+            {
+                "max_files": max_files,
+                "lanes_per_file": lanes,
+                "max_threads": max_threads,
+                "part_size_mb": part_mb,
+                "buffer_budget_mb": buf_mb,
+                "bwlimit_mbps": round(bw, 2),
+                "window_slack_min": slack,
+            }
+        )
+        cfg = self.store.save_settings({"backup": patch})
+        self.reload_cfg(cfg)
+        return {"ok": True, "limits": self.backup_limits_view(), "warnings": list(cfg.warnings)}
+
+    def backup_quota_view(self) -> dict[str, Any]:
+        uid = self._master_uid()
+        ledger = QuotaLedger(
+            daily_limit_bytes=self.cfg.backup.daily_limit_bytes,
+            window_slack_min=self.cfg.backup.window_slack_min,
+        )
+        if not self.cfg.db_path.is_file():
+            return {
+                "ok": True,
+                "uid": uid,
+                "limit_bytes": ledger.limit_bytes,
+                "hard_max_bytes": HARD_MAX_DAILY_UPLOAD_BYTES,
+                "window_slack_min": self.cfg.backup.window_slack_min,
+                "used_bytes": 0,
+                "reserved_bytes": 0,
+                "remaining_bytes": ledger.limit_bytes,
+                "pct": 0.0,
+                "used_pct": 0.0,
+                "next_release_at": 0,
+                "next_release_bytes": 0,
+                "hourly_24": [],
+                "recent_adjusts": [],
+                "server_ts": int(time.time()),
+                "limits": self.backup_limits_view(),
+            }
+        conn = connect(self.cfg.db_path, readonly=True)
+        try:
+            snap = ledger.get_snapshot(conn, uid)
+        finally:
+            conn.close()
+        return {"ok": True, **snap, "limits": self.backup_limits_view()}
+
+    def backup_quota_adjust(self, body: dict[str, Any]) -> dict[str, Any]:
+        uid = self._master_uid()
+        gb_raw = body.get("gb")
+        if gb_raw not in (None, ""):
+            bytes_added = int(round(float(gb_raw) * 1_000_000_000))
+        else:
+            bytes_added = int(body.get("bytes") or 0)
+        hours_ago = float(body.get("hours_ago") if body.get("hours_ago") not in (None, "") else 1.0)
+        note = str(body.get("note") or "").strip()
+        ledger = QuotaLedger(
+            daily_limit_bytes=self.cfg.backup.daily_limit_bytes,
+            window_slack_min=self.cfg.backup.window_slack_min,
+        )
+        conn = connect(self.cfg.db_path, readonly=False)
+        try:
+            snap = ledger.add_manual_adjust(conn, uid=uid, bytes_added=bytes_added, hours_ago=hours_ago, note=note)
+        finally:
+            conn.close()
+        self.log.info("[hub115-backup] 已手动校准 24h 上传配额: +%.2f GB (%.1fh 前) note=%s", bytes_added / 1e9, hours_ago, note)
+        return {"ok": True, **snap, "limits": self.backup_limits_view()}
+
+    def backup_list_rules(self) -> dict[str, Any]:
+        if not self.cfg.db_path.is_file():
+            return {"ok": True, "rules": []}
+        conn = connect(self.cfg.db_path, readonly=True)
+        try:
+            rules = backup_rule_list(conn)
+            scopes = load_mapping_scopes(conn, self.cfg)
+        finally:
+            conn.close()
+        enabled_scopes = [s for s in scopes if s.enabled]
+        for r in rules:
+            dp = str(r.get("dst_path") or "").rstrip("/")
+            dc = str(r.get("dst_cid") or "")
+            hit_map = ""
+            for s in enabled_scopes:
+                if (s.cloud_cid and dc == s.cloud_cid) or (
+                    s.cloud_path and s.cloud_path != "/" and (dp == s.cloud_path or dp.startswith(s.cloud_path + "/"))
+                ):
+                    hit_map = s.label or s.name
+                    break
+            r["emby_mapping"] = hit_map
+        return {"ok": True, "rules": rules}
+
+    def backup_save_rule(self, body: dict[str, Any], *, rule_id: Optional[int] = None) -> dict[str, Any]:
+        payload = dict(body)
+        if payload.get("drive_id") and not str(payload.get("drive_name") or "").strip():
+            try:
+                rt = self.clouds.get_drive_runtime(int(payload["drive_id"]))
+                payload["drive_name"] = rt.name
+            except Exception:
+                pass
+        dst_cid = str(payload.get("dst_cid") or "").strip()
+        if dst_cid and not str(payload.get("dst_path") or "").strip():
+            try:
+                pg = self.drive.list_dir(dst_cid, offset=0, limit=1, dirs_only=True)
+                pnodes = pg.get("path") or []
+                dp = "/" + "/".join(str(n.get("name") or "") for n in pnodes if n.get("name"))
+                payload["dst_path"] = dp if dp != "/" else "/根目录"
+            except Exception:
+                payload["dst_path"] = f"cid:{dst_cid}"
+        conn = connect(self.cfg.db_path, readonly=False)
+        try:
+            rule = backup_rule_update(conn, rule_id, payload) if rule_id is not None else backup_rule_create(conn, payload)
+        finally:
+            conn.close()
+        return {"ok": True, "rule": rule}
+
+    def backup_run_rule(self, rule_id: int) -> dict[str, Any]:
+        rid = int(rule_id)
+        conn = connect(self.cfg.db_path, readonly=False)
+        try:
+            rule = backup_rule_get(conn, rid)
+            if rule is None:
+                raise BackupRuleError(f"未找到备份计划 #{rid}", status=404)
+            act = backup_rule_has_active_job(conn, rid)
+            if act is not None:
+                raise BackupRuleError(f"该备份计划已有未完成任务 (#{act})，请在任务抽屉中查看或操作", status=409)
+        finally:
+            conn.close()
+
+        src_ids = [str(s.get("id") or "") for s in (rule.get("src") or []) if str(s.get("id") or "").strip()]
+        if not src_ids:
+            raise BackupRuleError("该备份计划缺少有效源目录 ID", status=400)
+        opts_r = rule.get("options") or {}
+        flt_r = rule.get("filters") or {}
+        res = self.rapid_create_job(
+            {
+                "drive_id": int(rule["drive_id"]),
+                "ids": src_ids,
+                "dst_cid": str(rule["dst_cid"]),
+                "rule_id": rid,
+                "options": {
+                    "transfer_mode": str(rule.get("transfer_mode") or "rapid_then_upload"),
+                    "sync_mode": str(rule.get("sync_mode") or "sync"),
+                    "dir_mode": str(rule.get("dir_mode") or "contents"),
+                    "conflict": str(rule.get("conflict") or "replace"),
+                    "file_filter": str(flt_r.get("file_filter") or "all"),
+                    "clean_empty_dirs": bool(opts_r.get("clean_empty_dirs", True)),
+                    "concurrency": int(opts_r.get("concurrency") or self.cfg.rapid.concurrency or 4),
+                },
+            }
+        )
+        jid = int(res["job_id"])
+        nxt = (
+            compute_next_run(str(rule["schedule_kind"]), str(rule["cron"]), int(rule["interval_min"]))
+            if rule.get("enabled")
+            else 0
+        )
+        conn2 = connect(self.cfg.db_path, readonly=False)
+        try:
+            backup_rule_mark_triggered(conn2, rid, jid, nxt)
+            updated_rule = backup_rule_get(conn2, rid)
+        finally:
+            conn2.close()
+        return {"ok": True, "job_id": jid, "job": res["job"], "rule": updated_rule}
+
+    def backup_transfers_view(self) -> dict[str, Any]:
+        if not self.cfg.db_path.is_file():
+            return {"ok": True, "transfers": [], "active_jobs": [], "quota": self.backup_quota_view()}
+        conn = connect(self.cfg.db_path, readonly=True)
+        try:
+            transfers = rapid_job_active_transfers(conn)
+            active_jobs = rapid_job_list(conn, active_only=True, limit=20)
+            uid = self._master_uid()
+            ledger = QuotaLedger(
+                daily_limit_bytes=self.cfg.backup.daily_limit_bytes,
+                window_slack_min=self.cfg.backup.window_slack_min,
+            )
+            quota = ledger.get_snapshot(conn, uid)
+        finally:
+            conn.close()
+        return {"ok": True, "transfers": transfers, "active_jobs": active_jobs, "quota": quota}
+
+    def backup_gc(self) -> dict[str, Any]:
+        cleaned_oss = gc_orphan_upload_sessions(self.cfg, max_age_hours=48, logger=self.log.info)
+        cleaned_res = 0
+        if self.cfg.db_path.is_file():
+            conn = connect(self.cfg.db_path, readonly=False)
+            try:
+                ledger = QuotaLedger(
+                    daily_limit_bytes=self.cfg.backup.daily_limit_bytes,
+                    window_slack_min=self.cfg.backup.window_slack_min,
+                )
+                cleaned_res = ledger.gc_stale(conn)
+            finally:
+                conn.close()
+        return {"ok": True, "aborted_oss_sessions": cleaned_oss, "released_stale_reservations": cleaned_res}
+
+    def rapid_list_jobs(self, *, active_only: bool = False, limit: int = 50) -> dict[str, Any]:
+        if not self.cfg.db_path.is_file():
+            return {"ok": True, "jobs": [], "active_count": 0}
+        conn = connect(self.cfg.db_path, readonly=True)
+        try:
+            jobs = rapid_job_list(conn, active_only=active_only, limit=limit)
+            active_jobs = jobs if active_only else [j for j in jobs if j.get("state") in ACTIVE_JOB_STATES]
+            return {"ok": True, "jobs": jobs, "active_count": len(active_jobs)}
+        finally:
+            conn.close()
 
     def _invalidate_summary(self) -> None:
         with self._summary_lock:
             self._summary_cache = (0.0, None)
+        # 外部生活事件 / 秒传备份写盘后同步失效 115 浏览缓存，避免面板 15 分钟内展示旧树
+        if getattr(self, "drive", None) is not None:
+            self.drive.invalidate_browse_caches()
 
     # ------------------------------------------------------------ 配置（加锁从最新磁盘重读防并发写回退）
     def reload_cfg(self, new_cfg: Optional[HubConfig] = None) -> HubConfig:
@@ -556,7 +1019,11 @@ class WebApp:
             out["live_error"] = "尚未配置主账号 Cookie"
             return out
 
-        gate = P115Gate(rate=min(2.5, max(0.5, float(self.cfg.account.rate or 2.5))))
+        shared_k = f"uid_{w['uid']}" if w.get("uid") else ""
+        gate = P115Gate(
+            rate=float(self.cfg.account.rate or 3.0),
+            shared_rate_key=shared_k,
+        )
         try:
             ck_str = work_p.read_text(encoding="utf-8").strip()
             cc = NativeCookieClient(ck_str, timeout=15.0)
@@ -656,6 +1123,8 @@ class WebApp:
             out["live_error"] = str(exc)
         finally:
             gate.close()
+        if out.get("live_ok") and hasattr(self, "drive"):
+            self.drive.reset()
         return out
 
     def save_master_cookie(
@@ -732,6 +1201,8 @@ class WebApp:
         if session_id:
             self.accounts.qr.discard(session_id)
         self.log.info("[hub115-web] 已通过网页保存主账号 Cookie: uid=%s app=%s -> %s", mask_uid(eff_uid), eff_app, work_p)
+        if hasattr(self, "drive"):
+            self.drive.reset()
         st = self.master_status(live=True)
         self.notify_proxy_reload(reset_master=True)
         return st
@@ -1778,6 +2249,7 @@ def effective_settings(app: WebApp) -> dict[str, Any]:
             "rate": cfg.account.rate,
             "lock_wait_seconds": cfg.account.lock_wait_seconds,
         },
+        "backup": app.backup_limits_view(),
     }
 
 
@@ -1877,11 +2349,36 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
         def do_HEAD(self) -> None:
             self.do_GET()
 
+        def _check_write_auth(self) -> bool:
+            if not self._authed():
+                self.close_connection = True
+                try:
+                    n = int(self.headers.get("Content-Length") or 0)
+                    if 0 < n <= 4096:
+                        self.rfile.read(n)
+                except Exception:
+                    pass
+                self._err(401, "未登录或会话已过期")
+                return False
+            if self.headers.get("X-Hub115") != "1":
+                self.close_connection = True
+                self._err(403, "缺少 X-Hub115 请求头")
+                return False
+            return True
+
         def do_GET(self) -> None:
             try:
                 self._route_get()
             except (BrokenPipeError, ConnectionResetError):
                 pass
+            except DriveError as exc:
+                self._json(exc.status, {"ok": False, "error": str(exc), **exc.extra})
+            except GDriveServiceError as exc:
+                self._json(exc.status, {"ok": False, "error": str(exc), **exc.extra})
+            except CloudRegistryError as exc:
+                self._json(exc.status, {"ok": False, "error": str(exc)})
+            except BackupRuleError as exc:
+                self._json(exc.status, {"ok": False, "error": str(exc)})
             except ValueError as exc:
                 self._err(400, str(exc))
             except Exception as exc:
@@ -1896,12 +2393,163 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 self._route_post()
             except (BrokenPipeError, ConnectionResetError):
                 pass
+            except DriveError as exc:
+                self._json(exc.status, {"ok": False, "error": str(exc), **exc.extra})
+            except GDriveServiceError as exc:
+                self._json(exc.status, {"ok": False, "error": str(exc), **exc.extra})
+            except CloudRegistryError as exc:
+                self._json(exc.status, {"ok": False, "error": str(exc)})
+            except BackupRuleError as exc:
+                self._json(exc.status, {"ok": False, "error": str(exc)})
+            except (GDriveAuthError, GDriveApiError) as exc:
+                self._err(400, str(exc))
+            except ProxyError as exc:
+                self._err(502, str(exc))
+            except KeyError as exc:
+                self._err(404, str(exc).strip("'\""))
             except ConfigError as exc:
                 self._err(400, str(exc))
             except ValueError as exc:
                 self._err(400, str(exc))
             except Exception as exc:
                 app.log.warning("[hub115-web] POST %s 异常: %s: %s", self.path, type(exc).__name__, exc)
+                try:
+                    self._err(500, f"{type(exc).__name__}: {exc}")
+                except Exception:
+                    pass
+
+        def do_PATCH(self) -> None:
+            try:
+                if not self._check_write_auth():
+                    return
+                path = urllib.parse.urlsplit(self.path).path
+                body = self._read_json()
+                if path.startswith("/api/clouds/"):
+                    cid_s = path[len("/api/clouds/") :].strip("/")
+                    if cid_s.isdigit():
+                        did = int(cid_s)
+                        expanded = app._expand_oauth_ticket(body, consume=True)
+                        drive = app.clouds.update_drive(did, expanded)
+                        app.gdrive.invalidate_drive(did)
+                        self._json(200, {"ok": True, "drive": drive})
+                        return
+                elif path.startswith("/api/backup/rules/"):
+                    rid_s = path[len("/api/backup/rules/") :].strip("/")
+                    if rid_s.isdigit():
+                        self._json(200, app.backup_save_rule(body, rule_id=int(rid_s)))
+                        return
+                self._err(404, "unknown api")
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except BackupRuleError as exc:
+                self._json(exc.status, {"ok": False, "error": str(exc)})
+            except CloudRegistryError as exc:
+                self._json(exc.status, {"ok": False, "error": str(exc)})
+            except GDriveServiceError as exc:
+                self._json(exc.status, {"ok": False, "error": str(exc), **exc.extra})
+            except ValueError as exc:
+                self._err(400, str(exc))
+            except Exception as exc:
+                app.log.warning("[hub115-web] PATCH %s 异常: %s: %s", self.path, type(exc).__name__, exc)
+                try:
+                    self._err(500, f"{type(exc).__name__}: {exc}")
+                except Exception:
+                    pass
+
+        def do_PUT(self) -> None:
+            try:
+                if not self._check_write_auth():
+                    return
+                path = urllib.parse.urlsplit(self.path).path
+                body = self._read_json()
+                if path == "/api/backup/limits":
+                    self._json(200, app.backup_save_limits(body))
+                    return
+                self._err(404, "unknown api")
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except BackupRuleError as exc:
+                self._json(exc.status, {"ok": False, "error": str(exc)})
+            except ConfigError as exc:
+                self._err(400, str(exc))
+            except ValueError as exc:
+                self._err(400, str(exc))
+            except Exception as exc:
+                app.log.warning("[hub115-web] PUT %s 异常: %s: %s", self.path, type(exc).__name__, exc)
+                try:
+                    self._err(500, f"{type(exc).__name__}: {exc}")
+                except Exception:
+                    pass
+
+        def do_DELETE(self) -> None:
+            try:
+                if not self._check_write_auth():
+                    return
+                path = urllib.parse.urlsplit(self.path).path
+                if path.startswith("/api/clouds/"):
+                    cid_s = path[len("/api/clouds/") :].strip("/")
+                    if cid_s.isdigit():
+                        did = int(cid_s)
+                        ok = app.clouds.delete_drive(did)
+                        app.gdrive.invalidate_drive(did)
+                        app.dir_policies.clear_provider(f"gd:{did}")
+                        self._json(200, {"ok": ok})
+                        return
+                elif path.startswith("/api/backup/rules/"):
+                    rid_s = path[len("/api/backup/rules/") :].strip("/")
+                    if rid_s.isdigit():
+                        conn = connect(app.cfg.db_path, readonly=False)
+                        try:
+                            ok = backup_rule_delete(conn, int(rid_s))
+                        finally:
+                            conn.close()
+                        self._json(200, {"ok": ok})
+                        return
+                elif path.startswith("/api/rapid/jobs/"):
+                    jid_s = path[len("/api/rapid/jobs/") :].strip("/")
+                    if jid_s.isdigit():
+                        jid = int(jid_s)
+                        conn_chk = connect(app.cfg.db_path, readonly=True)
+                        try:
+                            j_chk = rapid_job_get(conn_chk, jid)
+                        finally:
+                            conn_chk.close()
+                        if j_chk is not None and j_chk.get("state") in ACTIVE_JOB_STATES:
+                            self._err(409, "任务仍在运行或等待配额中，请先停止/取消后再删除")
+                            return
+                        try:
+                            abort_job_upload_sessions(app.cfg, jid, logger=app.log.info)
+                        except Exception as exc_ab:
+                            app.log.warning("[hub115-backup] 删除任务 #%d 前清理 OSS 分片会话告警: %s", jid, exc_ab)
+                        conn = connect(app.cfg.db_path, readonly=False)
+                        try:
+                            # P1-7: 若 OSS 会话仍未成功中止，拒绝删库避免丢失 uploadId 线索产生永久孤儿碎片
+                            open_left = count_open_upload_sessions(conn, jid)
+                            if open_left > 0:
+                                self._err(
+                                    409,
+                                    f"该任务仍有 {open_left} 个阿里云 OSS 分片会话未能成功中止，已拒绝删除以防产生计费孤儿，请稍后重试或点击「清理孤儿分片」",
+                                )
+                                return
+                            ok = rapid_job_delete(conn, jid)
+                        except RuntimeError as exc:
+                            self._err(409, str(exc))
+                            return
+                        finally:
+                            conn.close()
+                        self._json(200, {"ok": ok})
+                        return
+                self._err(404, "unknown api")
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except BackupRuleError as exc:
+                self._json(exc.status, {"ok": False, "error": str(exc)})
+            except CloudRegistryError as exc:
+                self._json(exc.status, {"ok": False, "error": str(exc)})
+            except ValueError as exc:
+                self._err(400, str(exc))
+            except Exception as exc:
+                app.log.warning("[hub115-web] DELETE %s 异常: %s: %s", self.path, type(exc).__name__, exc)
                 try:
                     self._err(500, f"{type(exc).__name__}: {exc}")
                 except Exception:
@@ -1971,6 +2619,164 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
             elif path == "/api/life/status":
                 lim = int((qs.get("limit") or ["50"])[0] or 50)
                 self._json(200, {"ok": True, **app.life_status_view(recent_limit=max(1, min(lim, 200)))})
+            elif path == "/api/clouds":
+                self._json(
+                    200,
+                    {
+                        "ok": True,
+                        "drives": app.clouds.list_drives(),
+                        "rapid_defaults": {
+                            "concurrency": app.cfg.rapid.concurrency,
+                            "max_concurrency": app.cfg.rapid.max_concurrency,
+                            "conflict": app.cfg.rapid.default_conflict,
+                            "clean_empty_dirs": app.cfg.rapid.clean_empty_dirs,
+                        },
+                    },
+                )
+            elif path.startswith("/api/gd/"):
+                parts = [p for p in path[len("/api/gd/") :].split("/") if p]
+                if len(parts) == 2 and parts[0].isdigit():
+                    did = int(parts[0])
+                    sub_ep = parts[1]
+                    if sub_ep == "roots":
+                        pt = (qs.get("page_token") or [""])[0]
+                        rf = (qs.get("refresh") or ["0"])[0].lower() in ("1", "true", "yes")
+                        self._json(200, {"ok": True, **app.gdrive.get_roots(did, page_token=pt, refresh=rf)})
+                        return
+                    if sub_ep == "list":
+                        folder = (qs.get("folder") or ["root"])[0]
+                        corpus = (qs.get("corpus") or ["my_drive"])[0]
+                        sdid = (qs.get("drive_id") or [""])[0]
+                        pt = (qs.get("page_token") or [""])[0]
+                        lim = int((qs.get("limit") or ["100"])[0] or 100)
+                        order = (qs.get("order") or ["name"])[0]
+                        asc = (qs.get("asc") or ["1"])[0].lower() not in ("0", "false", "no")
+                        rf = (qs.get("refresh") or ["0"])[0].lower() in ("1", "true", "yes")
+                        self._json(
+                            200,
+                            {
+                                "ok": True,
+                                **app.gdrive.list_dir(
+                                    did,
+                                    folder_id=folder,
+                                    corpus_kind=corpus,
+                                    shared_drive_id=sdid,
+                                    page_token=pt,
+                                    limit=lim,
+                                    order=order,
+                                    asc=asc,
+                                    refresh=rf,
+                                ),
+                            },
+                        )
+                        return
+                    if sub_ep == "info":
+                        fid = (qs.get("id") or [""])[0]
+                        if not fid:
+                            self._err(400, "缺少文件 ID")
+                            return
+                        rf = (qs.get("refresh") or ["0"])[0].lower() in ("1", "true", "yes")
+                        self._json(200, {"ok": True, "item": app.gdrive.get_item_info(did, fid, refresh=rf)})
+                        return
+                self._err(404, "unknown gd api")
+            elif path == "/api/rapid/jobs":
+                act = (qs.get("active") or ["0"])[0].lower() in ("1", "true", "yes")
+                lim = int((qs.get("limit") or ["50"])[0] or 50)
+                self._json(200, app.rapid_list_jobs(active_only=act, limit=lim))
+            elif path == "/api/backup/quota":
+                self._json(200, app.backup_quota_view())
+            elif path == "/api/backup/limits":
+                self._json(200, {"ok": True, "limits": app.backup_limits_view()})
+            elif path == "/api/backup/rules":
+                self._json(200, app.backup_list_rules())
+            elif path == "/api/backup/transfers":
+                self._json(200, app.backup_transfers_view())
+            elif path.startswith("/api/rapid/jobs/"):
+                parts = [p for p in path[len("/api/rapid/jobs/") :].split("/") if p]
+                if parts and parts[0].isdigit():
+                    jid = int(parts[0])
+                    if len(parts) == 1:
+                        conn = connect(app.cfg.db_path, readonly=True)
+                        try:
+                            job = rapid_job_get(conn, jid)
+                        finally:
+                            conn.close()
+                        if job is None:
+                            self._err(404, "未找到对应秒传任务")
+                            return
+                        self._json(200, {"ok": True, "job": job})
+                        return
+                    if len(parts) == 2 and parts[1] == "items":
+                        st_f = (qs.get("state") or [""])[0]
+                        q_f = (qs.get("q") or [""])[0]
+                        off = int((qs.get("offset") or ["0"])[0] or 0)
+                        lim = int((qs.get("limit") or ["100"])[0] or 100)
+                        conn = connect(app.cfg.db_path, readonly=True)
+                        try:
+                            data = rapid_job_items_page(conn, jid, state=st_f, q=q_f, offset=off, limit=lim)
+                        finally:
+                            conn.close()
+                        self._json(200, {"ok": True, **data})
+                        return
+                    if len(parts) == 2 and parts[1] == "export.csv":
+                        st_f = (qs.get("state") or [""])[0]
+                        conn = connect(app.cfg.db_path, readonly=True)
+                        try:
+                            csv_txt = rapid_job_export_csv(conn, jid, state=st_f)
+                        finally:
+                            conn.close()
+                        self._send_bytes(
+                            200,
+                            csv_txt.encode("utf-8"),
+                            "text/csv; charset=utf-8",
+                            extra={"Content-Disposition": f'attachment; filename="hub115_rapid_job_{jid}.csv"'},
+                        )
+                        return
+                self._err(404, "unknown rapid api")
+            elif path == "/api/drive/shortcuts":
+                self._json(200, {"ok": True, **app.drive.shortcuts(app.master_status(live=False))})
+            elif path == "/api/drive/list":
+                cid = (qs.get("cid") or ["0"])[0]
+                off = int((qs.get("offset") or ["0"])[0] or 0)
+                lim = int((qs.get("limit") or ["100"])[0] or 100)
+                order = (qs.get("o") or ["file_name"])[0]
+                asc_raw = (qs.get("asc") or ["1"])[0].lower()
+                asc = asc_raw not in ("0", "false", "no")
+                force = (qs.get("force") or ["0"])[0].lower() in ("1", "true", "yes")
+                self._json(
+                    200,
+                    {"ok": True, **app.drive.list_dir(cid, offset=off, limit=lim, order=order, asc=asc, dirs_only=False, force=force)},
+                )
+            elif path == "/api/drive/dirs":
+                cid = (qs.get("cid") or ["0"])[0]
+                off = int((qs.get("offset") or ["0"])[0] or 0)
+                lim = int((qs.get("limit") or ["100"])[0] or 100)
+                force = (qs.get("force") or ["0"])[0].lower() in ("1", "true", "yes")
+                self._json(
+                    200,
+                    {"ok": True, **app.drive.list_dir(cid, offset=off, limit=lim, order="file_name", asc=True, dirs_only=True, force=force)},
+                )
+            elif path == "/api/drive/search":
+                cid = (qs.get("cid") or ["0"])[0]
+                q = (qs.get("q") or [""])[0]
+                off = int((qs.get("offset") or ["0"])[0] or 0)
+                lim = int((qs.get("limit") or ["100"])[0] or 100)
+                force = (qs.get("force") or ["0"])[0].lower() in ("1", "true", "yes")
+                self._json(200, {"ok": True, **app.drive.search(cid, q, offset=off, limit=lim, force=force)})
+            elif path == "/api/drive/info":
+                fid = (qs.get("fid") or [""])[0]
+                force = (qs.get("force") or ["0"])[0].lower() in ("1", "true", "yes")
+                self._json(200, {"ok": True, **app.drive.get_item_info(fid, force=force)})
+            elif path.startswith("/api/drive/ops/"):
+                oid_s = path.rsplit("/", 1)[-1].strip()
+                if not oid_s.isdigit():
+                    self._err(400, "invalid op id")
+                    return
+                op_st = app.drive.get_op_status(int(oid_s))
+                if op_st is None:
+                    self._err(404, "未找到对应操作记录")
+                    return
+                self._json(200, {"ok": True, **op_st})
             elif path == "/api/tasks/stream":
                 self._sse(int((qs.get("since") or ["0"])[0] or 0))
             elif path.startswith("/api/tasks/log/"):
@@ -2134,6 +2940,214 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 if app.cfg.life.enabled:
                     app.life_runner.kick(force=True)
                 self._json(200, {"ok": True, "anchor": res, **app.life_status_view(recent_limit=20)})
+            elif path == "/api/clouds/gdrive":
+                expanded = app._expand_oauth_ticket(body, consume=True)
+                drive = app.clouds.create_gdrive(expanded)
+                self._json(200, {"ok": True, "drive": drive})
+            elif path == "/api/clouds/rclone/parse":
+                parsed = parse_rclone_conf(str(body.get("text") or ""))
+                safe_items = []
+                for it in parsed:
+                    has_cid = bool(it.get("client_id"))
+                    has_sec = bool(it.get("client_secret"))
+                    has_rt = bool(it.get("refresh_token"))
+                    ticket = ""
+                    if has_cid and has_sec and has_rt:
+                        ticket = app.gdrive.oauth_pkce.store_ticket(
+                            {
+                                "client_id": str(it["client_id"]),
+                                "client_secret": str(it["client_secret"]),
+                                "refresh_token": str(it["refresh_token"]),
+                            }
+                        )
+                    safe_items.append(
+                        {
+                            "name": it.get("name") or "GoogleDrive",
+                            "client_id_masked": mask_client_id(str(it.get("client_id") or "")),
+                            "has_client_id": has_cid,
+                            "has_secret": has_sec,
+                            "has_refresh_token": has_rt,
+                            "root_kind": it.get("root_kind") or "my_drive",
+                            "root_id": it.get("root_id") or "root",
+                            "warnings": list(it.get("warnings") or []),
+                            "oauth_ticket": ticket,
+                        }
+                    )
+                self._json(200, {"ok": True, "items": safe_items})
+            elif path == "/api/clouds/test":
+                expanded = app._expand_oauth_ticket(body, consume=False)
+                res = app.gdrive.test_connection(expanded)
+                self._json(200, res)
+            elif path == "/api/clouds/gdrive/oauth/start":
+                res = app.gdrive.oauth_pkce.start(
+                    client_id=str(body.get("client_id") or ""),
+                    client_secret=str(body.get("client_secret") or ""),
+                )
+                self._json(200, {"ok": True, **res})
+            elif path == "/api/clouds/gdrive/oauth/finish":
+                p_raw = body.get("proxy")
+                try:
+                    proxy = app.clouds._extract_proxy_from_payload(p_raw) if isinstance(p_raw, dict) else ProxySpec().validate()
+                except ProxyError as exc:
+                    raise CloudRegistryError(str(exc), status=400) from exc
+                exchanged = app.gdrive.oauth_pkce.finish(
+                    state=str(body.get("state") or ""),
+                    redirected_url=str(body.get("redirected_url") or ""),
+                    proxy=proxy,
+                )
+                ticket = app.gdrive.oauth_pkce.store_ticket(exchanged)
+                # 立即测试一次 about 获取邮箱和空间，绝不向前端回传 refresh_token 明文
+                probe = app.gdrive.test_connection(
+                    {
+                        "auth": {
+                            "client_id": exchanged["client_id"],
+                            "client_secret": exchanged["client_secret"],
+                            "refresh_token": exchanged["refresh_token"],
+                        },
+                        "proxy": {
+                            "type": proxy.type,
+                            "host": proxy.host,
+                            "port": proxy.port,
+                            "user": proxy.user,
+                            "password": proxy.password,
+                        },
+                    }
+                )
+                self._json(
+                    200,
+                    {
+                        "ok": True,
+                        "oauth_ticket": ticket,
+                        "client_id_masked": mask_client_id(exchanged["client_id"]),
+                        "email": probe.get("email") or "",
+                        "quota": probe.get("quota") or {},
+                        "stages": probe.get("stages") or {},
+                    },
+                )
+            elif path == "/api/rapid/preview":
+                res = app.rapid_preview(
+                    drive_id=int(body.get("drive_id") or 0),
+                    ids=body.get("ids") or [],
+                    dst_cid=str(body.get("dst_cid") if body.get("dst_cid") is not None else "0"),
+                )
+                self._json(200, res)
+            elif path == "/api/rapid/jobs":
+                self._json(200, app.rapid_create_job(body))
+            elif path == "/api/backup/quota/adjust":
+                self._json(200, app.backup_quota_adjust(body))
+            elif path == "/api/backup/limits":
+                self._json(200, app.backup_save_limits(body))
+            elif path == "/api/backup/rules":
+                self._json(200, app.backup_save_rule(body))
+            elif path == "/api/backup/gc":
+                self._json(200, app.backup_gc())
+            elif path.startswith("/api/backup/rules/"):
+                parts = [p for p in path[len("/api/backup/rules/") :].split("/") if p]
+                if len(parts) == 2 and parts[0].isdigit():
+                    rid = int(parts[0])
+                    act = parts[1].strip().lower()
+                    if act == "run":
+                        self._json(200, app.backup_run_rule(rid))
+                        return
+                    if act == "toggle":
+                        conn = connect(app.cfg.db_path, readonly=False)
+                        try:
+                            rule = backup_rule_toggle(conn, rid, bool(body.get("enabled")))
+                        finally:
+                            conn.close()
+                        self._json(200, {"ok": True, "rule": rule})
+                        return
+                self._err(404, "unknown backup rule action")
+            elif path.startswith("/api/rapid/jobs/"):
+                parts = [p for p in path[len("/api/rapid/jobs/") :].split("/") if p]
+                if len(parts) == 2 and parts[0].isdigit():
+                    jid = int(parts[0])
+                    act = parts[1].strip().lower()
+                    conn = connect(app.cfg.db_path, readonly=False)
+                    try:
+                        if act in ("pause", "resume", "cancel"):
+                            job = rapid_job_set_control(conn, jid, act)
+                            if act == "resume":
+                                app.rapid_runner.kick()
+                            elif act == "cancel" and job is not None and job.get("state") == "cancelled":
+                                # P1-5: 暂停/等待配额态直接取消时无运行中子进程，由面板补做 OSS 分片会话 Abort
+                                try:
+                                    abort_job_upload_sessions(app.cfg, jid, logger=app.log.info)
+                                except Exception as exc_ab:
+                                    app.log.warning("[hub115-backup] 取消任务 #%d 清理 OSS 会话告警: %s", jid, exc_ab)
+                            self._json(200, {"ok": True, "job": job})
+                            return
+                        if act == "retry_failed":
+                            try:
+                                cnt, job = rapid_job_retry_items(conn, jid, states=("failed", "uncertain"))
+                            except RuntimeError as exc:
+                                self._err(409, str(exc))
+                                return
+                            if cnt > 0:
+                                app.rapid_runner.kick()
+                            self._json(200, {"ok": True, "requeued": cnt, "job": job})
+                            return
+                        if act == "retry_miss":
+                            try:
+                                cnt, job = rapid_job_retry_items(conn, jid, states=("miss",))
+                            except RuntimeError as exc:
+                                self._err(409, str(exc))
+                                return
+                            if cnt > 0:
+                                app.rapid_runner.kick()
+                            self._json(200, {"ok": True, "requeued": cnt, "job": job})
+                            return
+                    finally:
+                        conn.close()
+                self._err(404, "unknown rapid action")
+            elif path == "/api/drive/cache-policy":
+                prov = str(body.get("provider") or "115").strip().lower()
+                fid = str(body.get("folder_id") if body.get("folder_id") is not None else "").strip()
+                raw_ttl = body.get("ttl_sec")
+                ttl_val: Optional[int] = None if (raw_ttl is None or str(raw_ttl).strip() == "") else int(raw_ttl)
+                if prov == "115":
+                    pol = app.drive.set_dir_cache_policy(fid or "0", ttl_val)
+                elif prov.startswith("gd:") and prov[3:].isdigit():
+                    pol = app.gdrive.set_dir_cache_policy(int(prov[3:]), fid or "root", ttl_val)
+                else:
+                    raise ValueError(f"不支持的云盘标识: {prov!r}")
+                self._json(200, {"ok": True, "policy": pol})
+            elif path == "/api/drive/preview":
+                res = app.drive.preview(
+                    op=str(body.get("op") or "delete"),
+                    fids=body.get("fids") or [],
+                    from_cid=str(body.get("from_cid") or "0"),
+                    dst_cid=str(body.get("dst_cid") or ""),
+                )
+                self._json(200, {"ok": True, **res})
+            elif path == "/api/drive/rename":
+                res = app.drive.rename(
+                    fid=str(body.get("fid") or ""),
+                    from_cid=str(body.get("from_cid") or "0"),
+                    new_name=str(body.get("name") or ""),
+                    allow_ext_change=bool(body.get("allow_ext_change", False)),
+                )
+                self._json(200, res)
+            elif path == "/api/drive/move":
+                raw_dst = body.get("dst_cid")
+                if raw_dst is None or str(raw_dst).strip() == "":
+                    raise DriveError("缺少目标目录 dst_cid", status=400)
+                res = app.drive.move(
+                    fids=body.get("fids") or [],
+                    from_cid=str(body.get("from_cid") or "0"),
+                    dst_cid=str(raw_dst),
+                    confirm_local=int(body.get("confirm_local") or 0),
+                    confirm_text=str(body.get("confirm_text") or ""),
+                )
+                self._json(200, res)
+            elif path == "/api/drive/delete":
+                res = app.drive.delete(
+                    fids=body.get("fids") or [],
+                    from_cid=str(body.get("from_cid") or "0"),
+                    confirm_local=int(body.get("confirm_local") or 0),
+                    confirm_text=str(body.get("confirm_text") or ""),
+                )
+                self._json(200, res)
             elif path == "/api/mappings/save":
                 orig_name = body.get("original_name") or None
                 mp_in = dict(body.get("mapping") or {})
@@ -2457,6 +3471,9 @@ def serve_web(cfg: HubConfig, *, host: Optional[str] = None, port: Optional[int]
 
     app.scheduler.start()
     app.life_runner.start()
+    app.drive_applier.start()
+    app.rapid_runner.start()
+    app.backup_scheduler.start()
     logger.info(
         "[hub115-web] 管理面板已启动: http://%s:%s | config=%s | 定时计划 %d 个 | 实时增量=%s",
         bind_host,
@@ -2468,6 +3485,11 @@ def serve_web(cfg: HubConfig, *, host: Optional[str] = None, port: Optional[int]
     try:
         httpd.serve_forever(poll_interval=0.5)
     finally:
+        app.backup_scheduler.stop()
+        app.rapid_runner.stop()
+        app.gdrive.close()
+        app.drive_applier.stop()
+        app.drive.close()
         app.life_runner.stop()
         app.scheduler.stop()
         app.tasks.shutdown()

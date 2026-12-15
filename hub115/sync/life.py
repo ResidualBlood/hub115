@@ -66,9 +66,8 @@ from ..core.locks import (
     hub_write_lock,
     life_singleton_lock,
 )
-from . import apply_trees_locked, catch_up_single_tree
+from . import apply_trees_locked, load_candidate_trees, run_subtitle_stage
 from .emby import EmbyQueue
-from .executor import execute_subtitles
 from .lifeapply import SNAPSHOT_SKEW_SECONDS, PullRequest, TreeIndex, row_to_life_event
 from .planner import PlanScope
 from .remote import (
@@ -492,7 +491,7 @@ class LifeEngine:
                     return rep
                 st = life_get_state(conn)
 
-            # ---- Stage N1 + N2：非阻塞获取 A 锁，执行拉取 + 到期补拉 + 未知父目录探测
+            # ---- Stage N1 + N2：非阻塞获取 A 锁；N1 生活事件拉取纯走 Cookie（延迟加载 OpenAPI，消除夜间空闲 90m 续期刷屏）
             is_flood = False
             dry_events: list[Any] = []
             deferred_probe_pids: set[str] = set()
@@ -503,7 +502,7 @@ class LifeEngine:
                     wait_seconds=0.0,
                     max_calls=self.cfg.life.budget_per_tick,
                     rate=3.0,
-                    cookie_only=self.cfg.account.cookie_only,
+                    cookie_only=True,
                     logger=self.logger,
                 ) as sess:
                     assert sess.api is not None and sess.gate is not None
@@ -592,9 +591,11 @@ class LifeEngine:
                             last_event_time=fetch_res.max_time,
                         )
 
-                    # ---- Stage N2a: 拉取到期 pending_pull
+                    # ---- Stage N2a: 拉取到期 pending_pull（仅实际存在到期补拉时才按需启用 OpenAPI）
                     if not dry_run and not is_flood:
                         due = pull_due(conn, now_ts=now, limit=20)
+                        if due and not self.cfg.account.cookie_only:
+                            sess.api.ensure_open_client()
                         for item in due:
                             if sess.gate.call_count >= max(10, self.cfg.life.budget_per_tick - 10):
                                 break
@@ -774,6 +775,8 @@ class LifeEngine:
                 continue
 
             probes_done += 1
+            if not self.cfg.account.cookie_only:
+                sess.api.ensure_open_client()
             try:
                 ancestors = sess.api.get_dir_ancestors(pid)
             except BudgetExceededError:
@@ -971,51 +974,13 @@ class LifeEngine:
             return None, [], False, False
 
         # 加载候选的已启用 Emby 映射目录树（不加载任何停用映射或未受影响映射）
-        loaded_trees: dict[str, RemoteTree] = {}
-        db_snapshots: dict[str, tuple[Optional[Any], dict[str, Any], dict[str, Any]]] = {}
-        rebuilt_from_db: set[str] = set()
-        catchup_pulls: list[PullRequest] = []
-        catchup_scopes: dict[str, PlanScope] = {}
-
-        for nm in sorted(cand_names):
-            mcfg = enabled_by_name[nm]
-            db_m = load_mapping_row(conn, nm)
-            if db_m is not None:
-                db_dirs = load_mapping_dirs(conn, db_m.id)
-                db_files = load_mapping_files(conn, db_m.id)
-            else:
-                db_dirs = {}
-                db_files = {}
-            db_snapshots[nm] = (db_m, db_dirs, db_files)
-            eff_s = self.cfg.subtitles.enabled if mcfg.subtitles is None else bool(mcfg.subtitles)
-            hit = load_tree_cache(
-                self.cfg,
-                mcfg,
-                expected_cid=db_m.cloud_cid if db_m is not None else "",
-                include_subtitles=eff_s,
-                logger=self.logger,
-            )
-            tree: Optional[RemoteTree] = None
-            if hit is not None:
-                tree = hit[0]
-                if db_m is not None and db_m.tree_life_id > 0 and tree.life_cursor == 0:
-                    tree.life_cursor = db_m.tree_life_id
-            else:
-                tree = build_tree_from_db(mcfg, db_m, db_dirs, db_files, self.cfg, include_subtitles=eff_s)
-                if tree is not None:
-                    if db_m is not None:
-                        tree.life_cursor = db_m.tree_life_id
-                    tree.snapshot_at = 0
-                    rebuilt_from_db.add(nm)
-            if tree is None:
-                continue
-            if cur_applied_id > tree.life_cursor:
-                cu_sc, pls = catch_up_single_tree(conn, tree, self.cfg, cur_applied_id)
-                if pls:
-                    catchup_pulls.extend(pls)
-                if cu_sc is not None:
-                    catchup_scopes[nm] = cu_sc
-            loaded_trees[nm] = tree
+        loaded_trees, db_snapshots, rebuilt_from_db, catchup_scopes, catchup_pulls = load_candidate_trees(
+            conn,
+            self.cfg,
+            sorted(cand_names),
+            cur_applied_id=cur_applied_id,
+            logger=self.logger,
+        )
 
         if not loaded_trees:
             purge_ids = [int(r["id"]) for r in new_rows]
@@ -1183,79 +1148,16 @@ class LifeEngine:
         run_id: int,
         rep: LifeTickReport,
     ) -> None:
-        emby_q = EmbyQueue(
-            self.cfg.emby,
-            delay_seconds=self.cfg.life.emby_delay,
-            max_items=self.cfg.life.emby_max_items,
+        rep.api_calls += run_subtitle_stage(
+            conn,
+            self.cfg,
+            pending_sub_tasks,
+            run_id=run_id,
+            wait_seconds=0.0,
+            max_calls=self.cfg.life.budget_per_tick,
+            log_prefix="[hub115-life]",
             logger=self.logger,
         )
-        try:
-            with SyncSession(
-                self.cfg,
-                enable_call_log=True,
-                wait_seconds=0.0,
-                max_calls=self.cfg.life.budget_per_tick,
-                rate=3.0,
-                cookie_only=self.cfg.account.cookie_only,
-                logger=self.logger,
-            ) as sess_sub:
-                assert sess_sub.api is not None and sess_sub.gate is not None
-                with hub_write_lock(self.cfg, wait_seconds=30.0, logger=self.logger):
-                    stats_summary: dict[str, Any] = {}
-                    any_err = False
-                    any_trip = False
-                    for mcfg, mapping_id, plan, exec_res, prev_cnt in pending_sub_tasks:
-                        execute_subtitles(
-                            exec_res.pending_sub_ops,
-                            mapping_cfg=mcfg,
-                            mapping_id=mapping_id,
-                            run_id=run_id,
-                            conn=conn,
-                            api=sess_sub.api,
-                            cfg=self.cfg,
-                            res=exec_res,
-                            logger=self.logger,
-                        )
-                        exec_res.pending_sub_ops.clear()
-                        if exec_res.errors:
-                            any_err = True
-                        if plan.tripped:
-                            any_trip = True
-                        mark_mapping_synced(
-                            conn,
-                            mapping_id,
-                            run_id,
-                            ok=(not plan.tripped and not exec_res.errors),
-                        )
-                        if self.cfg.emby.enabled and len(exec_res.emby_items) > prev_cnt:
-                            emby_q.enqueue_rel_items(
-                                conn,
-                                exec_res.emby_items[prev_cnt:],
-                                mapping_id=mapping_id,
-                                local_root=mcfg.local_root,
-                                emby_root=mcfg.emby_root,
-                            )
-                        stats_summary[mcfg.name] = dict(exec_res.stats)
-                    rep.api_calls += sess_sub.gate.call_count
-                    if run_id > 0:
-                        finish_sync_run(
-                            conn,
-                            run_id,
-                            status="tripped" if any_trip else ("partial" if any_err else "ok"),
-                            stats=stats_summary,
-                            api_calls=rep.api_calls,
-                        )
-        except (AccountLockBusyError, WriteLockBusyError, Exception) as exc:
-            self._log(f"[hub115-life] 字幕补齐暂缓，已转入延迟重列重试: {exc}")
-            retry_pids: set[str] = set()
-            for _, _, _, exec_res, _ in pending_sub_tasks:
-                for op in exec_res.pending_sub_ops:
-                    if op.remote_file is not None and op.remote_file.pid:
-                        retry_pids.add(op.remote_file.pid)
-            for pid in retry_pids:
-                pull_enqueue(conn, pid, kind="relist", reason="subs_retry", delay_sec=60)
-            if run_id > 0:
-                finish_sync_run(conn, run_id, status="partial", stats={}, api_calls=rep.api_calls, error=str(exc)[:300])
 
     def _flush_emby_stage(self, conn: sqlite3.Connection, rep: LifeTickReport) -> None:
         emby_q = EmbyQueue(

@@ -23,7 +23,7 @@ from typing import Any, Iterator, Optional
 
 from .contracts import MasterFileRef
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 6
 _VERIFIED_DB_KEYS: set[tuple[str, int]] = set()
 
 _MIGRATION_V1 = """
@@ -386,10 +386,296 @@ CREATE TABLE IF NOT EXISTS emby_pending (
 );
 """
 
+_MIGRATION_V4 = """
+-- ========== Phase 4：云盘文件面板写操作持久化台账（崩溃自动恢复 + 本地实时联动） ==========
+CREATE TABLE IF NOT EXISTS fs_ops (
+  id           INTEGER PRIMARY KEY,
+  created_at   INTEGER NOT NULL,
+  op           TEXT    NOT NULL CHECK (op IN ('rename','move','delete','mkdir')),
+  uid          TEXT    NOT NULL DEFAULT '',
+  payload      TEXT    NOT NULL,
+  cloud_state  TEXT    NOT NULL CHECK (cloud_state IN ('done','partial')),
+  cloud_detail TEXT    NOT NULL DEFAULT '',
+  local_state  TEXT    NOT NULL DEFAULT 'queued'
+               CHECK (local_state IN ('skipped_outside','queued','applying','applied','held','needs_sync','failed')),
+  local_detail TEXT    NOT NULL DEFAULT '',
+  mappings     TEXT    NOT NULL DEFAULT '',
+  attempts     INTEGER NOT NULL DEFAULT 0,
+  applied_at   INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_fs_ops_state ON fs_ops(local_state, id);
+"""
+
+_MIGRATION_V5 = """
+-- ========== Phase 5：多云存储注册表（Google Drive 等） + GD->115 纯秒传持久任务表 + fs_ops 扩展 upload ==========
+CREATE TABLE IF NOT EXISTS cloud_drives (
+  id              INTEGER PRIMARY KEY,
+  kind            TEXT    NOT NULL CHECK (kind IN ('gdrive')),
+  name            TEXT    NOT NULL UNIQUE,
+  auth_kind       TEXT    NOT NULL DEFAULT 'oauth' CHECK (auth_kind IN ('oauth','service_account')),
+  cred_secret_id  TEXT    NOT NULL DEFAULT '',
+  proxy_type      TEXT    NOT NULL DEFAULT 'direct' CHECK (proxy_type IN ('direct','http','https','socks5')),
+  proxy_host      TEXT    NOT NULL DEFAULT '',
+  proxy_port      INTEGER NOT NULL DEFAULT 0,
+  proxy_secret_id TEXT    NOT NULL DEFAULT '',
+  root_kind       TEXT    NOT NULL DEFAULT 'my_drive',
+  root_id         TEXT    NOT NULL DEFAULT 'root',
+  account_email   TEXT    NOT NULL DEFAULT '',
+  quota_json      TEXT    NOT NULL DEFAULT '{}',
+  status          TEXT    NOT NULL DEFAULT 'unknown',
+  last_error      TEXT    NOT NULL DEFAULT '',
+  rate            REAL    NOT NULL DEFAULT 5.0,
+  enabled         INTEGER NOT NULL DEFAULT 1,
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS rapid_jobs (
+  id              INTEGER PRIMARY KEY,
+  drive_id        INTEGER REFERENCES cloud_drives(id) ON DELETE SET NULL,
+  drive_name      TEXT    NOT NULL DEFAULT '',
+  created_at      INTEGER NOT NULL,
+  started_at      INTEGER,
+  finished_at     INTEGER,
+  src_json        TEXT    NOT NULL,
+  dst_cid         TEXT    NOT NULL,
+  dst_path        TEXT    NOT NULL DEFAULT '',
+  options_json    TEXT    NOT NULL DEFAULT '{}',
+  target_mappings TEXT    NOT NULL DEFAULT '',
+  state           TEXT    NOT NULL DEFAULT 'queued' CHECK (state IN
+                    ('queued','scanning','running','waiting_sync','paused','cancelling','cancelled','done','failed')),
+  control         TEXT    NOT NULL DEFAULT '' CHECK (control IN ('','pause','cancel')),
+  pid             INTEGER,
+  heartbeat_at    INTEGER,
+  cooldown_until  INTEGER NOT NULL DEFAULT 0,
+  n_total         INTEGER NOT NULL DEFAULT 0,
+  n_ok            INTEGER NOT NULL DEFAULT 0,
+  n_exists        INTEGER NOT NULL DEFAULT 0,
+  n_miss          INTEGER NOT NULL DEFAULT 0,
+  n_no_sha1       INTEGER NOT NULL DEFAULT 0,
+  n_filtered      INTEGER NOT NULL DEFAULT 0,
+  n_conflict      INTEGER NOT NULL DEFAULT 0,
+  n_failed        INTEGER NOT NULL DEFAULT 0,
+  bytes_ok        INTEGER NOT NULL DEFAULT 0,
+  scanned_dirs    INTEGER NOT NULL DEFAULT 0,
+  current_name    TEXT    NOT NULL DEFAULT '',
+  fs_ops_seq      INTEGER NOT NULL DEFAULT 0,
+  error           TEXT    NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_rjobs_state ON rapid_jobs(state, id);
+
+CREATE TABLE IF NOT EXISTS rapid_job_dirs (
+  job_id          INTEGER NOT NULL REFERENCES rapid_jobs(id) ON DELETE CASCADE,
+  gd_folder_id    TEXT    NOT NULL,
+  parent_gd_id    TEXT    NOT NULL DEFAULT '',
+  rel_dir         TEXT    NOT NULL,
+  depth           INTEGER NOT NULL DEFAULT 0,
+  scan_state      TEXT    NOT NULL DEFAULT 'pending' CHECK (scan_state IN ('pending','done')),
+  page_token      TEXT    NOT NULL DEFAULT '',
+  cid             TEXT    NOT NULL DEFAULT '',
+  created_by_job  INTEGER NOT NULL DEFAULT 0,
+  hit             INTEGER NOT NULL DEFAULT 0,
+  logged          INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (job_id, gd_folder_id)
+);
+CREATE INDEX IF NOT EXISTS idx_rjd_scan ON rapid_job_dirs(job_id, scan_state);
+CREATE INDEX IF NOT EXISTS idx_rjd_rel  ON rapid_job_dirs(job_id, rel_dir);
+
+CREATE TABLE IF NOT EXISTS rapid_job_items (
+  id              INTEGER PRIMARY KEY,
+  job_id          INTEGER NOT NULL REFERENCES rapid_jobs(id) ON DELETE CASCADE,
+  gd_id           TEXT    NOT NULL,
+  rel_dir         TEXT    NOT NULL,
+  name            TEXT    NOT NULL,
+  size            INTEGER NOT NULL DEFAULT 0,
+  sha1            TEXT    NOT NULL DEFAULT '',
+  mime            TEXT    NOT NULL DEFAULT '',
+  state           TEXT    NOT NULL DEFAULT 'pending' CHECK (state IN
+                    ('pending','ok','exists','miss','no_sha1','filtered','skipped','conflict','uncertain','failed')),
+  reason          TEXT    NOT NULL DEFAULT '',
+  fid             TEXT    NOT NULL DEFAULT '',
+  pickcode        TEXT    NOT NULL DEFAULT '',
+  dst_cid         TEXT    NOT NULL DEFAULT '',
+  attempts        INTEGER NOT NULL DEFAULT 0,
+  updated_at      INTEGER NOT NULL,
+  UNIQUE (job_id, gd_id, rel_dir)
+);
+CREATE INDEX IF NOT EXISTS idx_rji_state ON rapid_job_items(job_id, state, rel_dir, name);
+
+CREATE TABLE fs_ops_v5 (
+  id           INTEGER PRIMARY KEY,
+  created_at   INTEGER NOT NULL,
+  op           TEXT    NOT NULL CHECK (op IN ('rename','move','delete','mkdir','upload')),
+  uid          TEXT    NOT NULL DEFAULT '',
+  payload      TEXT    NOT NULL,
+  cloud_state  TEXT    NOT NULL CHECK (cloud_state IN ('done','partial')),
+  cloud_detail TEXT    NOT NULL DEFAULT '',
+  local_state  TEXT    NOT NULL DEFAULT 'queued'
+               CHECK (local_state IN ('skipped_outside','queued','applying','applied','held','needs_sync','failed')),
+  local_detail TEXT    NOT NULL DEFAULT '',
+  mappings     TEXT    NOT NULL DEFAULT '',
+  attempts     INTEGER NOT NULL DEFAULT 0,
+  applied_at   INTEGER
+);
+INSERT INTO fs_ops_v5(id, created_at, op, uid, payload, cloud_state, cloud_detail, local_state, local_detail, mappings, attempts, applied_at)
+SELECT id, created_at, op, uid, payload, cloud_state, cloud_detail, local_state, local_detail, mappings, attempts, applied_at FROM fs_ops;
+DROP TABLE fs_ops;
+ALTER TABLE fs_ops_v5 RENAME TO fs_ops;
+CREATE INDEX IF NOT EXISTS idx_fs_ops_state ON fs_ops(local_state, id);
+"""
+
+_MIGRATION_V6 = """
+-- ========== Phase 6：CD2 级备份计划 + 115 OSS 分片断点续传 + 24h 非秒传实体上传配额账本 ==========
+-- ① rapid_jobs 严禁 DROP/重建（子表有 ON DELETE CASCADE），仅用 ALTER TABLE 安全加列
+ALTER TABLE rapid_jobs ADD COLUMN rule_id        INTEGER;
+ALTER TABLE rapid_jobs ADD COLUMN wait_reason    TEXT    NOT NULL DEFAULT '';
+ALTER TABLE rapid_jobs ADD COLUMN n_uploaded     INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE rapid_jobs ADD COLUMN n_deferred     INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE rapid_jobs ADD COLUMN bytes_uploaded INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_rjobs_rule ON rapid_jobs(rule_id, id);
+
+-- ② rapid_job_items（子表无外键依赖，安全重建以扩展 state CHECK 与实体上传字段）
+CREATE TABLE rapid_job_items_v6 (
+  id              INTEGER PRIMARY KEY,
+  job_id          INTEGER NOT NULL REFERENCES rapid_jobs(id) ON DELETE CASCADE,
+  gd_id           TEXT    NOT NULL,
+  rel_dir         TEXT    NOT NULL,
+  name            TEXT    NOT NULL,
+  size            INTEGER NOT NULL DEFAULT 0,
+  sha1            TEXT    NOT NULL DEFAULT '',
+  mime            TEXT    NOT NULL DEFAULT '',
+  state           TEXT    NOT NULL DEFAULT 'pending' CHECK (state IN (
+                    'pending','ok','exists','miss','no_sha1','filtered','skipped','conflict','uncertain','failed',
+                    'need_upload','uploading','quota_deferred','too_large'
+                  )),
+  reason          TEXT    NOT NULL DEFAULT '',
+  fid             TEXT    NOT NULL DEFAULT '',
+  pickcode        TEXT    NOT NULL DEFAULT '',
+  dst_cid         TEXT    NOT NULL DEFAULT '',
+  via             TEXT    NOT NULL DEFAULT '',
+  defer_until     INTEGER NOT NULL DEFAULT 0,
+  bytes_sent      INTEGER NOT NULL DEFAULT 0,
+  attempts        INTEGER NOT NULL DEFAULT 0,
+  updated_at      INTEGER NOT NULL,
+  UNIQUE (job_id, gd_id, rel_dir)
+);
+INSERT INTO rapid_job_items_v6(
+  id, job_id, gd_id, rel_dir, name, size, sha1, mime, state, reason, fid, pickcode, dst_cid, attempts, updated_at
+)
+SELECT id, job_id, gd_id, rel_dir, name, size, sha1, mime, state, reason, fid, pickcode, dst_cid, attempts, updated_at
+FROM rapid_job_items;
+DROP TABLE rapid_job_items;
+ALTER TABLE rapid_job_items_v6 RENAME TO rapid_job_items;
+CREATE INDEX IF NOT EXISTS idx_rji_state ON rapid_job_items(job_id, state, rel_dir, name);
+
+-- ③ 持久化备份计划规则（对标 CD2 备份）
+CREATE TABLE IF NOT EXISTS backup_rules (
+  id               INTEGER PRIMARY KEY,
+  name             TEXT    NOT NULL UNIQUE,
+  enabled          INTEGER NOT NULL DEFAULT 1,
+  drive_id         INTEGER REFERENCES cloud_drives(id) ON DELETE SET NULL,
+  drive_name       TEXT    NOT NULL DEFAULT '',
+  src_json         TEXT    NOT NULL,
+  src_path         TEXT    NOT NULL DEFAULT '',
+  dst_cid          TEXT    NOT NULL,
+  dst_path         TEXT    NOT NULL DEFAULT '',
+  transfer_mode    TEXT    NOT NULL DEFAULT 'rapid_then_upload'
+                   CHECK (transfer_mode IN ('rapid_only','rapid_then_upload')),
+  sync_mode        TEXT    NOT NULL DEFAULT 'sync' CHECK (sync_mode IN ('copy','sync')),
+  conflict         TEXT    NOT NULL DEFAULT 'replace' CHECK (conflict IN ('replace','skip','rename')),
+  dir_mode         TEXT    NOT NULL DEFAULT 'contents' CHECK (dir_mode IN ('contents','keep_root','flatten')),
+  filter_json      TEXT    NOT NULL DEFAULT '{}',
+  schedule_kind    TEXT    NOT NULL DEFAULT 'manual' CHECK (schedule_kind IN ('manual','cron','interval')),
+  cron             TEXT    NOT NULL DEFAULT '',
+  interval_min     INTEGER NOT NULL DEFAULT 60,
+  next_run_at      INTEGER NOT NULL DEFAULT 0,
+  last_job_id      INTEGER,
+  last_run_at      INTEGER NOT NULL DEFAULT 0,
+  last_result_json TEXT    NOT NULL DEFAULT '{}',
+  options_json     TEXT    NOT NULL DEFAULT '{}',
+  created_at       INTEGER NOT NULL,
+  updated_at       INTEGER NOT NULL
+);
+
+-- ④ 阿里云 OSS 分片断点续传会话与已落盘分片台账
+CREATE TABLE IF NOT EXISTS upload_sessions (
+  id            INTEGER PRIMARY KEY,
+  uid           TEXT    NOT NULL DEFAULT '',
+  job_id        INTEGER NOT NULL REFERENCES rapid_jobs(id) ON DELETE CASCADE,
+  item_id       INTEGER NOT NULL REFERENCES rapid_job_items(id) ON DELETE CASCADE,
+  bucket        TEXT    NOT NULL,
+  object        TEXT    NOT NULL,
+  upload_id     TEXT    NOT NULL DEFAULT '',
+  callback_json TEXT    NOT NULL DEFAULT '{}',
+  part_size     INTEGER NOT NULL,
+  size          INTEGER NOT NULL,
+  sha1          TEXT    NOT NULL DEFAULT '',
+  bytes_done    INTEGER NOT NULL DEFAULT 0,
+  state         TEXT    NOT NULL DEFAULT 'active'
+                CHECK (state IN ('active','completing','done','aborted','orphan')),
+  created_at    INTEGER NOT NULL,
+  updated_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_usess_job  ON upload_sessions(job_id, state);
+CREATE INDEX IF NOT EXISTS idx_usess_item ON upload_sessions(item_id, state);
+
+CREATE TABLE IF NOT EXISTS upload_parts (
+  session_id INTEGER NOT NULL REFERENCES upload_sessions(id) ON DELETE CASCADE,
+  part_no    INTEGER NOT NULL,
+  etag       TEXT    NOT NULL,
+  size       INTEGER NOT NULL,
+  md5        TEXT    NOT NULL DEFAULT '',
+  done_at    INTEGER NOT NULL,
+  PRIMARY KEY (session_id, part_no)
+) WITHOUT ROWID;
+
+-- ⑤ 24 小时滚动非秒传实体上传配额账本（按 115 uid 隔离，分钟聚合 + 活跃预占 + 手动校准审计）
+CREATE TABLE IF NOT EXISTS upload_quota_buckets (
+  uid       TEXT    NOT NULL,
+  minute_ts INTEGER NOT NULL,
+  bytes     INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (uid, minute_ts)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS upload_quota_reservations (
+  id              INTEGER PRIMARY KEY,
+  uid             TEXT    NOT NULL,
+  job_id          INTEGER NOT NULL,
+  item_id         INTEGER NOT NULL,
+  bytes_total     INTEGER NOT NULL,
+  bytes_remaining INTEGER NOT NULL,
+  owner_pid       INTEGER NOT NULL,
+  heartbeat_at    INTEGER NOT NULL,
+  created_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_uqres_uid ON upload_quota_reservations(uid);
+
+CREATE TABLE IF NOT EXISTS upload_quota_adjust (
+  id         INTEGER PRIMARY KEY,
+  uid        TEXT    NOT NULL,
+  bytes      INTEGER NOT NULL,
+  hours_ago  REAL    NOT NULL DEFAULT 0,
+  note       TEXT    NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL
+);
+
+-- ⑥ 目录自定义缓存策略（支持 115 与 Google Drive；ttl_sec=0 表示永久缓存直至手动强制刷新，子目录自动继承）
+CREATE TABLE IF NOT EXISTS dir_cache_policies (
+  provider   TEXT    NOT NULL,
+  folder_id  TEXT    NOT NULL,
+  ttl_sec    INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (provider, folder_id)
+) WITHOUT ROWID;
+"""
+
 MIGRATIONS: list[tuple[int, str]] = [
     (1, _MIGRATION_V1),
     (2, _MIGRATION_V2),
     (3, _MIGRATION_V3),
+    (4, _MIGRATION_V4),
+    (5, _MIGRATION_V5),
+    (6, _MIGRATION_V6),
 ]
 
 
@@ -1472,11 +1758,15 @@ def lookup_master_owners(
 ) -> tuple[dict[str, str], dict[str, str]]:
     """通过索引表快速反查一批 fid/cid 所属的 mapping 名称（仅扫描主键索引，零全表扫描）。"""
     id_to_name = {int(r["id"]): str(r["name"]) for r in conn.execute("SELECT id, name FROM mappings").fetchall()}
+    c_req = {str(c) for c in cids if c}
     cid_owner: dict[str, str] = {}
-    for r in conn.execute("SELECT id, cloud_cid FROM mappings").fetchall():
-        cid_owner[str(r["cloud_cid"])] = id_to_name[int(r["id"])]
+    if c_req:
+        for r in conn.execute("SELECT id, cloud_cid FROM mappings").fetchall():
+            ccid = str(r["cloud_cid"])
+            if ccid in c_req:
+                cid_owner[ccid] = id_to_name[int(r["id"])]
 
-    c_list = sorted({str(c) for c in cids if c and str(c) not in cid_owner})
+    c_list = sorted(c_req - set(cid_owner.keys()))
     for i in range(0, len(c_list), 400):
         part = c_list[i : i + 400]
         ph = ",".join("?" for _ in part)
@@ -1495,6 +1785,123 @@ def lookup_master_owners(
             if nm:
                 fid_owner[str(r["fid"])] = nm
     return fid_owner, cid_owner
+
+
+# ---- fs_ops 云盘面板写操作持久台账 DAO
+
+def fs_ops_add(
+    conn: sqlite3.Connection,
+    *,
+    op: str,
+    uid: str,
+    payload: Mapping[str, Any],
+    cloud_state: str = "done",
+    cloud_detail: Any = "",
+    local_state: str = "queued",
+) -> int:
+    now = int(time.time())
+    detail_s = cloud_detail if isinstance(cloud_detail, str) else json.dumps(cloud_detail, ensure_ascii=False)
+    with transaction(conn):
+        cur = conn.execute(
+            "INSERT INTO fs_ops(created_at, op, uid, payload, cloud_state, cloud_detail, local_state) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                now,
+                str(op),
+                str(uid or ""),
+                json.dumps(payload, ensure_ascii=False),
+                "partial" if cloud_state == "partial" else "done",
+                detail_s,
+                str(local_state),
+            ),
+        )
+        return int(cur.lastrowid)
+
+
+def fs_ops_get(conn: sqlite3.Connection, op_id: int) -> Optional[dict[str, Any]]:
+    try:
+        row = conn.execute("SELECT * FROM fs_ops WHERE id = ?", (int(op_id),)).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    if row is None:
+        return None
+    d = dict(row)
+    for k in ("payload", "cloud_detail", "local_detail"):
+        v = d.get(k)
+        if isinstance(v, str) and v.startswith(("{", "[")):
+            try:
+                d[k] = json.loads(v)
+            except Exception:
+                pass
+    return d
+
+
+def fs_ops_list_pending(conn: sqlite3.Connection, *, limit: int = 50) -> list[dict[str, Any]]:
+    """加载所有 queued / applying（含进程崩溃中断）的面板写操作，按 id 升序执行。"""
+    try:
+        rows = conn.execute(
+            "SELECT * FROM fs_ops WHERE local_state IN ('queued', 'applying') ORDER BY id ASC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        d = dict(r)
+        try:
+            d["payload"] = json.loads(d["payload"]) if isinstance(d["payload"], str) else d["payload"]
+        except Exception:
+            d["payload"] = {}
+        out.append(d)
+    return out
+
+
+def fs_ops_has_pending(conn: sqlite3.Connection) -> bool:
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM fs_ops WHERE local_state IN ('queued', 'applying') LIMIT 1"
+        ).fetchone()
+        return row is not None
+    except sqlite3.OperationalError:
+        return False
+
+
+def fs_ops_mark_applying(conn: sqlite3.Connection, op_id: int) -> None:
+    with transaction(conn):
+        conn.execute(
+            "UPDATE fs_ops SET local_state = 'applying', attempts = attempts + 1 WHERE id = ?",
+            (int(op_id),),
+        )
+
+
+def fs_ops_finish(
+    conn: sqlite3.Connection,
+    op_id: int,
+    *,
+    local_state: str,
+    local_detail: Any = "",
+    mappings: Sequence[str] = (),
+) -> None:
+    now = int(time.time())
+    detail_s = local_detail if isinstance(local_detail, str) else json.dumps(local_detail, ensure_ascii=False)
+    m_str = ",".join(str(x) for x in mappings if x)
+    with transaction(conn):
+        conn.execute(
+            "UPDATE fs_ops SET local_state = ?, local_detail = ?, mappings = ?, applied_at = ? WHERE id = ?",
+            (str(local_state), detail_s, m_str, now, int(op_id)),
+        )
+
+
+def fs_ops_cleanup(conn: sqlite3.Connection, *, keep_days: int = 30) -> int:
+    cutoff = int(time.time()) - max(1, int(keep_days)) * 86400
+    try:
+        with transaction(conn):
+            return conn.execute(
+                "DELETE FROM fs_ops WHERE local_state NOT IN ('queued', 'applying') AND created_at < ?",
+                (cutoff,),
+            ).rowcount
+    except sqlite3.OperationalError:
+        return 0
 
 
 __all__ = [
@@ -1543,4 +1950,11 @@ __all__ = [
     "emby_delete_paths",
     "emby_count_pending",
     "lookup_master_owners",
+    "fs_ops_add",
+    "fs_ops_get",
+    "fs_ops_list_pending",
+    "fs_ops_has_pending",
+    "fs_ops_mark_applying",
+    "fs_ops_finish",
+    "fs_ops_cleanup",
 ]

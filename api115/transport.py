@@ -855,6 +855,10 @@ class NativeOpenClient:
         """POST https://proapi.115.com/open/upload/init（官方 OpenAPI 上传初始化 / 秒传）。"""
         return self.request_open("/open/upload/init", method="POST", data=dict(payload))
 
+    def upload_get_token_open(self) -> dict[str, Any]:
+        """GET https://proapi.115.com/open/upload/get_token（官方 OpenAPI 获取阿里云 OSS STS 上传凭据）。"""
+        return self.request_open("/open/upload/get_token", method="GET")
+
 
 # ---------------------------------------------------------------- 2. Cookie 端原生客户端
 
@@ -1447,6 +1451,11 @@ class NativeCookieClient:
             body.update(dict(payload))
         return self._request(url, method="POST", data=body)
 
+    def fs_category_get(self, cid: int | str) -> dict[str, Any]:
+        """GET https://webapi.115.com/category/get（Cookie 端获取单个目录统计信息：总大小/文件数/目录数/时间）。"""
+        url = _build_url(WEB_BASE_URL, "/category/get")
+        return self._request(url, method="GET", params={"aid": 1, "cid": str(cid or "0")})
+
     def fs_shasearch(self, sha1: str) -> dict[str, Any]:
         """
         GET https://webapi.115.com/files/shasearch?sha1=<40位大写SHA1>
@@ -1584,6 +1593,8 @@ class NativeCookieClient:
         # status == 1（未命中需实体上传）、status == 2（秒传成功）、status == 7（需二次校验）均为接口本身正常响应，
         # 将 state 设为 True 以避免 _call_cookie 误把 status=1 当成异常而吞掉 reuse=False 语义
         ok_state = reuse or status in (1, 7)
+        cb_raw = resp.get("callback")
+        cb_dict = dict(cb_raw) if isinstance(cb_raw, Mapping) else {}
         return {
             "reuse": reuse,
             "state": ok_state,
@@ -1594,8 +1605,18 @@ class NativeCookieClient:
             "sign_check": str(resp.get("sign_check") or "").strip(),
             "pickcode": pc,
             "file_id": fid,
+            "bucket": str(resp.get("bucket") or "").strip(),
+            "object": str(resp.get("object") or "").strip(),
+            "callback": {
+                "callback": str(cb_dict.get("callback") or ""),
+                "callback_var": str(cb_dict.get("callback_var") or ""),
+            } if cb_dict else {},
             "raw": resp,
         }
+
+    def upload_get_token(self, *, base_url: str = UPLB_BASE_URL) -> dict[str, Any]:
+        """GET https://uplb.115.com/3.0/gettoken.php（Cookie 通道获取阿里云 OSS STS 上传凭据）。"""
+        return self._request(_build_url(base_url, "/3.0/gettoken.php"), method="GET")
 
     def rapid_upload_round(
         self,

@@ -238,6 +238,35 @@ class LifeCfg:
 
 
 @dataclass(frozen=True, slots=True)
+class RapidCfg:
+    """跨云（GD -> 115）纯秒传默认参数（115 全局频控仍受 account.rate 与跨进程 P115Gate 统一约束）。"""
+
+    concurrency: int = 4                # 默认秒传工作线程数（1..5）
+    max_concurrency: int = 5            # 并发上限（超过自动排队）
+    gd_rate: float = 5.0                # 单个 GD 盘默认 API 速率（次/秒）
+    default_conflict: str = "replace"   # replace（谷歌为主先验秒传再删旧） | skip | rename
+    clean_empty_dirs: bool = True       # 自动清理因未命中产生的空目录
+
+
+DEFAULT_DAILY_UPLOAD_BYTES = 750_000_000_000  # 750 GB（十进制 10^9 ≈ 698.5 GiB，远离 800 GB 封禁红线）
+HARD_MAX_DAILY_UPLOAD_BYTES = 790_000_000_000 # 790 GB 硬上限，禁止调高超过此红线
+
+
+@dataclass(frozen=True, slots=True)
+class BackupCfg:
+    """GD -> 115 备份与 24h 非秒传实体上传配额硬熔断配置。"""
+
+    daily_limit_bytes: int = DEFAULT_DAILY_UPLOAD_BYTES
+    window_slack_min: int = 30          # 滚动 24h 窗口保守余量（分钟）
+    max_files: int = 3                  # 同时实体上传文件数上限（1..5）
+    lanes_per_file: int = 2             # 单文件 OSS 并发分片上传通道（1..2）
+    max_threads: int = 10               # 全局活跃传输总连接上限（<=10 硬限）
+    part_size_mb: int = 16              # OSS 默认分片大小（MiB，动态放大保障 <=9500 片）
+    buffer_budget_mb: int = 256         # 流式内存缓冲池总预算（MiB）
+    bwlimit_mbps: float = 0.0           # 全局下载/上传带宽限速（MB/s，0=不限）
+
+
+@dataclass(frozen=True, slots=True)
 class HubConfig:
     config_path: Path
     base_url: str
@@ -253,6 +282,8 @@ class HubConfig:
     proxy: ProxyCfg = ProxyCfg()
     web: WebCfg = WebCfg()
     life: LifeCfg = LifeCfg()
+    rapid: RapidCfg = RapidCfg()
+    backup: BackupCfg = BackupCfg()
     warnings: tuple[str, ...] = ()
 
 
@@ -726,6 +757,54 @@ def load_config(config_path: str | Path = "") -> HubConfig:
         emby_max_items=max(50, _as_int(life_raw.get("emby_max_items"), 1000, "life.emby_max_items")),
     )
 
+    # ---- rapid (GD -> 115 纯秒传)
+    rap_raw = raw.get("rapid") or {}
+    if not isinstance(rap_raw, dict):
+        raise ConfigError("rapid 字段必须为对象")
+    rap_max_c = max(1, min(5, _as_int(rap_raw.get("max_concurrency"), 5, "rapid.max_concurrency")))
+    rap_c = max(1, min(rap_max_c, _as_int(rap_raw.get("concurrency"), min(4, rap_max_c), "rapid.concurrency")))
+    rap_gd_rate = max(0.5, min(20.0, _as_float(rap_raw.get("gd_rate"), 5.0, "rapid.gd_rate")))
+    rap_conflict = str(rap_raw.get("default_conflict") or "replace").strip().lower()
+    if rap_conflict not in ("replace", "skip", "rename"):
+        raise ConfigError(f"rapid.default_conflict 非法（仅支持 replace / skip / rename）: {rap_conflict!r}")
+    rapid = RapidCfg(
+        concurrency=rap_c,
+        max_concurrency=rap_max_c,
+        gd_rate=rap_gd_rate,
+        default_conflict=rap_conflict,
+        clean_empty_dirs=bool(rap_raw.get("clean_empty_dirs", True)),
+    )
+
+    # ---- backup (GD -> 115 备份与 24h 非秒传实体上传配额硬熔断)
+    bk_raw = raw.get("backup") or {}
+    if not isinstance(bk_raw, dict):
+        raise ConfigError("backup 字段必须为对象")
+    bk_limit = _as_int(bk_raw.get("daily_limit_bytes"), DEFAULT_DAILY_UPLOAD_BYTES, "backup.daily_limit_bytes")
+    if bk_limit < 10_000_000_000:
+        bk_limit = 10_000_000_000
+    if bk_limit > HARD_MAX_DAILY_UPLOAD_BYTES:
+        warnings.append(
+            f"backup.daily_limit_bytes 超过安全红线 {HARD_MAX_DAILY_UPLOAD_BYTES // 1_000_000_000} GB，已自动钳制。"
+        )
+        bk_limit = HARD_MAX_DAILY_UPLOAD_BYTES
+    bk_max_f = max(1, min(5, _as_int(bk_raw.get("max_files"), 3, "backup.max_files")))
+    bk_lanes = max(1, min(2, _as_int(bk_raw.get("lanes_per_file"), 2, "backup.lanes_per_file")))
+    bk_max_t = max(2, min(10, _as_int(bk_raw.get("max_threads"), 10, "backup.max_threads")))
+    bk_part = max(8, min(64, _as_int(bk_raw.get("part_size_mb"), 16, "backup.part_size_mb")))
+    bk_buf = max(64, min(1024, _as_int(bk_raw.get("buffer_budget_mb"), 256, "backup.buffer_budget_mb")))
+    bk_bw = max(0.0, _as_float(bk_raw.get("bwlimit_mbps"), 0.0, "backup.bwlimit_mbps"))
+    bk_slack = max(0, min(180, _as_int(bk_raw.get("window_slack_min"), 30, "backup.window_slack_min")))
+    backup = BackupCfg(
+        daily_limit_bytes=bk_limit,
+        window_slack_min=bk_slack,
+        max_files=bk_max_f,
+        lanes_per_file=bk_lanes,
+        max_threads=bk_max_t,
+        part_size_mb=bk_part,
+        buffer_budget_mb=bk_buf,
+        bwlimit_mbps=bk_bw,
+    )
+
     return HubConfig(
         config_path=path,
         base_url=base_url,
@@ -741,6 +820,8 @@ def load_config(config_path: str | Path = "") -> HubConfig:
         proxy=proxy,
         web=web,
         life=life,
+        rapid=rapid,
+        backup=backup,
         warnings=tuple(warnings),
     )
 
@@ -750,6 +831,8 @@ __all__ = [
     "DEFAULT_SUBTITLE_EXTS",
     "DEFAULT_EXCLUDE_DIRS",
     "DEFAULT_EXCLUDE_REGEX",
+    "DEFAULT_DAILY_UPLOAD_BYTES",
+    "HARD_MAX_DAILY_UPLOAD_BYTES",
     "ConfigError",
     "AccountCfg",
     "FilterCfg",
@@ -764,6 +847,8 @@ __all__ = [
     "WebCfg",
     "EmbyCfg",
     "LifeCfg",
+    "RapidCfg",
+    "BackupCfg",
     "HubConfig",
     "resolve_config_path",
     "load_config",

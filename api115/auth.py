@@ -30,7 +30,7 @@ from .transport import NativeCookieClient, NativeOpenClient
 
 P115CLIENT_PIN = "native-stdlib"
 DEFAULT_OPEN_APP_ID = 100195125
-OPEN_TOKEN_SAFE_TTL = 5400  # access_token 有效期约 7200s，提前 30 分钟触发 refresh
+OPEN_TOKEN_SAFE_TTL = 6600  # access_token 有效期约 7200s，提前 10 分钟触发 refresh（避免频繁无效续期）
 
 _XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
 # api115 专属独立凭证目录（彻底脱离其他项目，默认 ~/.config/115_api）

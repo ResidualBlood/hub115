@@ -7,6 +7,7 @@ hub115 极简命令行入口：
   python3 -m hub115 [-c CONFIG] proxy  [--host H] [--port P]
   python3 -m hub115 [-c CONFIG] web    [--host H] [--port P] [--reset-password]
   python3 -m hub115 [-c CONFIG] life   {status|once|run|anchor|resume|pause}
+  python3 -m hub115 [-c CONFIG] drive-apply [--once] [-v]
 
 退出码约定（多状态并存按严重度：5 > 3 > 4 > 0）：
   0  成功（含 dry-run 存在待执行变更）
@@ -467,6 +468,130 @@ def _cmd_life(args: argparse.Namespace) -> int:
     return int(rep.exit_code)
 
 
+def _cmd_drive_apply(args: argparse.Namespace) -> int:
+    from .drive.linkage import apply_pending_fs_ops
+
+    cfg = load_config(args.config)
+    log = _setup_logger(cfg, enable_file=True, verbose=bool(getattr(args, "verbose", False)), file_name="life.log")
+    res = apply_pending_fs_ops(cfg, logger=log.info)
+    if res.get("processed", 0) > 0:
+        print(
+            f"[hub115 drive-apply] processed={res['processed']} applied={res['applied']} "
+            f"held={res['held']} needs_sync={res['needs_sync']} failed={res['failed']} emby={res['emby_sent']}"
+        )
+    return int(res.get("exit_code") or 0)
+
+
+def _cmd_gd_rapid(args: argparse.Namespace) -> int:
+    from .rapid import RapidEngine, rapid_job_list
+
+    cfg = load_config(args.config)
+    action = str(getattr(args, "rapid_action", "") or "list").strip().lower()
+    if action == "run":
+        jid = int(getattr(args, "job", 0) or 0)
+        if jid <= 0:
+            raise ConfigError("请指定有效的 --job 任务 ID")
+        log = _setup_logger(cfg, enable_file=True, verbose=bool(getattr(args, "verbose", False)), file_name="rapid.log")
+        return RapidEngine(cfg, jid, logger=log.info).run()
+
+    # list
+    if not cfg.db_path.is_file():
+        print("[]" if getattr(args, "json", False) else "[hub115 gd-rapid] 数据库尚未初始化")
+        return 0
+    conn = connect(cfg.db_path, readonly=True)
+    try:
+        jobs = rapid_job_list(conn, active_only=bool(getattr(args, "active", False)), limit=50)
+    finally:
+        conn.close()
+    if getattr(args, "json", False):
+        print(json.dumps(jobs, ensure_ascii=False, indent=2))
+        return 0
+    if not jobs:
+        print("[hub115 gd-rapid] 暂无秒传任务")
+        return 0
+    for j in jobs:
+        print(
+            f"  #{j['id']} [{j['state']}] {j.get('drive_name') or j.get('drive_id')} -> {j.get('dst_path') or j.get('dst_cid')} | "
+            f"{j['n_done']}/{j['n_total']} (ok={j['n_ok']} exists={j['n_exists']} miss={j['n_miss']} fail={j['n_failed']})"
+        )
+    return 0
+
+
+def _cmd_gd(args: argparse.Namespace) -> int:
+    from .clouds.gdrive import GDriveBrowseService
+    from .clouds.registry import CloudRegistry
+
+    cfg = load_config(args.config)
+    action = str(getattr(args, "gd_action", "") or "test").strip().lower()
+    if action == "test":
+        did = int(getattr(args, "drive", 0) or 0)
+        if did <= 0:
+            raise ConfigError("请通过 --drive 指定要测试的 Google Drive ID")
+        reg = CloudRegistry(lambda: cfg)
+        svc = GDriveBrowseService(reg)
+        try:
+            res = svc.test_connection({"id": did})
+        finally:
+            svc.close()
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+    return 0
+
+
+def _cmd_backup(args: argparse.Namespace) -> int:
+    from .backup import gc_orphan_upload_sessions
+    from .rapid.quota import QuotaLedger, resolve_master_uid
+
+    cfg = load_config(args.config)
+    action = str(getattr(args, "backup_action", "") or "quota").strip().lower()
+    uid = resolve_master_uid(cfg)
+    ledger = QuotaLedger(
+        daily_limit_bytes=cfg.backup.daily_limit_bytes,
+        window_slack_min=cfg.backup.window_slack_min,
+    )
+    if action == "gc":
+        log = _setup_logger(cfg, enable_file=False, verbose=bool(getattr(args, "verbose", False)))
+        raw_h = int(getattr(args, "max_age_hours", 48) or 48)
+        eff_h = max(24, raw_h)
+        n_oss = gc_orphan_upload_sessions(cfg, max_age_hours=eff_h, logger=log.info)
+        n_res = 0
+        if cfg.db_path.is_file():
+            conn = connect(cfg.db_path, readonly=False)
+            try:
+                n_res = ledger.gc_stale(conn)
+            finally:
+                conn.close()
+        print(f"[hub115 backup gc] 已清理残留 OSS 分片会话: {n_oss} 个 | 回收失效配额预占: {n_res} 条")
+        return 0
+
+    # quota
+    if not cfg.db_path.is_file():
+        print("{}" if getattr(args, "json", False) else "[hub115 backup quota] 数据库尚未初始化")
+        return 0
+    conn = connect(cfg.db_path, readonly=True)
+    try:
+        snap = ledger.get_snapshot(conn, uid)
+    finally:
+        conn.close()
+    if getattr(args, "json", False):
+        print(json.dumps(snap, ensure_ascii=False, indent=2))
+        return 0
+    used_gb = snap["used_bytes"] / 1e9
+    res_gb = snap["reserved_bytes"] / 1e9
+    lim_gb = snap["limit_bytes"] / 1e9
+    rem_gb = snap["remaining_bytes"] / 1e9
+    print(
+        f"[hub115 backup quota] uid={snap['uid']} | 24h 非秒传实体上传配额: "
+        f"已用 {used_gb:.2f} GB + 预占 {res_gb:.2f} GB / 上限 {lim_gb:.0f} GB (剩余 {rem_gb:.2f} GB, {snap['pct']}%)"
+    )
+    if snap.get("next_release_at"):
+        from datetime import datetime
+
+        rel_str = datetime.fromtimestamp(int(snap["next_release_at"])).strftime("%Y-%m-%d %H:%M:%S")
+        print(f"  最早释放窗口: {rel_str} (释放约 {snap['next_release_bytes'] / 1e9:.2f} GB)")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="python3 -m hub115",
@@ -556,10 +681,45 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_life.set_defaults(func=_cmd_life, life_action="status", json=False, limit=20)
 
+    p_da = sub.add_parser("drive-apply", help="将云盘面板写操作持久化台账（fs_ops）实时联动至本地 STRM 与 Emby")
+    p_da.add_argument("--once", action="store_true", help="消费当前全部待处理操作后立即退出（默认行为）")
+    p_da.add_argument("-v", "--verbose", action="store_true", help="打印详细日志")
+    p_da.set_defaults(func=_cmd_drive_apply)
+
+    p_gr = sub.add_parser("gd-rapid", help="Google Drive -> 115 纯 4.0 秒传任务执行与查询")
+    gr_sub = p_gr.add_subparsers(dest="rapid_action")
+    p_gr_run = gr_sub.add_parser("run", help="执行指定 ID 的跨云秒传任务")
+    p_gr_run.add_argument("--job", type=int, required=True, help="秒传任务 ID")
+    p_gr_run.add_argument("-v", "--verbose", action="store_true", help="打印详细日志")
+    p_gr_run.set_defaults(func=_cmd_gd_rapid)
+    p_gr_ls = gr_sub.add_parser("list", help="列出历史与活跃的跨云秒传任务")
+    p_gr_ls.add_argument("--active", action="store_true", help="仅显示活跃任务")
+    p_gr_ls.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+    p_gr_ls.set_defaults(func=_cmd_gd_rapid)
+    p_gr.set_defaults(func=_cmd_gd_rapid, rapid_action="list", active=False, json=False)
+
+    p_gd = sub.add_parser("gd", help="Google Drive 连通性诊断工具")
+    gd_sub = p_gd.add_subparsers(dest="gd_action")
+    p_gd_t = gd_sub.add_parser("test", help="分阶段测试指定 Google Drive 连接与代理延迟")
+    p_gd_t.add_argument("--drive", type=int, required=True, help="cloud_drives 表中的云盘 ID")
+    p_gd_t.set_defaults(func=_cmd_gd)
+    p_gd.set_defaults(func=_cmd_gd, gd_action="test", drive=0)
+
+    p_bk = sub.add_parser("backup", help="GD -> 115 备份 24h 实体上传配额查看与 OSS 孤儿分片回收")
+    bk_sub = p_bk.add_subparsers(dest="backup_action")
+    p_bk_q = bk_sub.add_parser("quota", help="查看当前滚动 24 小时非秒传实体上传配额与释放预测")
+    p_bk_q.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+    p_bk_q.set_defaults(func=_cmd_backup)
+    p_bk_gc = bk_sub.add_parser("gc", help="清理已终止/失败/超期任务的阿里云 OSS 孤儿分片会话与僵尸预占")
+    p_bk_gc.add_argument("--max-age-hours", type=int, default=48, help="超期孤儿会话小时阈值（默认 48，最小 24）")
+    p_bk_gc.add_argument("-v", "--verbose", action="store_true", help="打印详细日志")
+    p_bk_gc.set_defaults(func=_cmd_backup)
+    p_bk.set_defaults(func=_cmd_backup, backup_action="quota", json=False)
+
     return ap
 
 
-_SUBCOMMANDS = frozenset({"sync", "status", "serve", "proxy", "web", "life"})
+_SUBCOMMANDS = frozenset({"sync", "status", "serve", "proxy", "web", "life", "drive-apply", "gd-rapid", "gd", "backup"})
 
 
 def _configure_stdio_safe() -> None:

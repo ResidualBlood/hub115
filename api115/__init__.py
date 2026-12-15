@@ -93,6 +93,15 @@ from .life import (
     fetch_life_events,
     normalize_life_event,
 )
+from .oss import (
+    DEFAULT_OSS_ENDPOINT,
+    MIN_PART_SIZE,
+    SIMPLE_PUT_THRESHOLD,
+    OssError,
+    OssMultipartClient,
+    OssToken,
+    compute_part_size,
+)
 from .pickcode import (
     get_stable_point,
     id_to_pickcode,

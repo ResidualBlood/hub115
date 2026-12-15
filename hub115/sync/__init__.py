@@ -160,6 +160,176 @@ def catch_up_single_tree(
     return scope, pulls
 
 
+def load_candidate_trees(
+    conn: sqlite3.Connection,
+    cfg: HubConfig,
+    candidate_names: Sequence[str],
+    *,
+    cur_applied_id: int,
+    logger: Optional[LogFn] = None,
+) -> tuple[
+    dict[str, RemoteTree],
+    dict[str, tuple[Optional[MappingRow], dict[str, Any], dict[str, Any]]],
+    set[str],
+    dict[str, PlanScope],
+    list[PullRequest],
+]:
+    """
+    公共候选目录树加载器（LifeEngine 与云盘面板 drive-apply 共用，在 W 锁内调用）：
+      - 仅加载传入的已启用候选 mapping，绝不碰停用或无关大树；
+      - 优先读 tree_cache v2，缺失时从 DB 回退重建并记录 rebuilt_from_db；
+      - 若 life_cursor 落后于 cur_applied_id，自动执行 catch_up_single_tree 并收集脏范围与补拉请求。
+    """
+    enabled_by_name = {m.name: m for m in cfg.mappings if m.enabled}
+    loaded_trees: dict[str, RemoteTree] = {}
+    db_snapshots: dict[str, tuple[Optional[MappingRow], dict[str, Any], dict[str, Any]]] = {}
+    rebuilt_from_db: set[str] = set()
+    catchup_scopes: dict[str, PlanScope] = {}
+    catchup_pulls: list[PullRequest] = []
+
+    for nm in sorted(set(candidate_names)):
+        mcfg = enabled_by_name.get(nm)
+        if mcfg is None:
+            continue
+        db_m = load_mapping_row(conn, nm)
+        if db_m is not None:
+            db_dirs = load_mapping_dirs(conn, db_m.id)
+            db_files = load_mapping_files(conn, db_m.id)
+        else:
+            db_dirs = {}
+            db_files = {}
+        db_snapshots[nm] = (db_m, db_dirs, db_files)
+        eff_s = cfg.subtitles.enabled if mcfg.subtitles is None else bool(mcfg.subtitles)
+        hit = load_tree_cache(
+            cfg,
+            mcfg,
+            expected_cid=db_m.cloud_cid if db_m is not None else "",
+            include_subtitles=eff_s,
+            logger=logger,
+        )
+        tree: Optional[RemoteTree] = None
+        if hit is not None:
+            tree = hit[0]
+            if db_m is not None and db_m.tree_life_id > 0 and tree.life_cursor == 0:
+                tree.life_cursor = db_m.tree_life_id
+        else:
+            tree = build_tree_from_db(mcfg, db_m, db_dirs, db_files, cfg, include_subtitles=eff_s)
+            if tree is not None:
+                if db_m is not None:
+                    tree.life_cursor = db_m.tree_life_id
+                tree.snapshot_at = 0
+                rebuilt_from_db.add(nm)
+        if tree is None:
+            continue
+        if cur_applied_id > tree.life_cursor:
+            cu_sc, pls = catch_up_single_tree(conn, tree, cfg, cur_applied_id)
+            if pls:
+                catchup_pulls.extend(pls)
+            if cu_sc is not None:
+                catchup_scopes[nm] = cu_sc
+        loaded_trees[nm] = tree
+
+    return loaded_trees, db_snapshots, rebuilt_from_db, catchup_scopes, catchup_pulls
+
+
+def run_subtitle_stage(
+    conn: sqlite3.Connection,
+    cfg: HubConfig,
+    pending_sub_tasks: Sequence[tuple[MappingCfg, int, SyncPlan, ExecResult, int]],
+    *,
+    run_id: int = 0,
+    wait_seconds: float = 0.0,
+    max_calls: Optional[int] = None,
+    log_prefix: str = "[hub115-life]",
+    logger: Optional[LogFn] = None,
+) -> int:
+    """
+    公共外挂字幕补齐阶段（LifeEngine Stage S 与 drive-apply 共用，严格遵守 A -> W 锁序）：
+      - 非阻塞/限时尝试 A -> W，下载字幕并入队 Emby；
+      - 锁忙或失败时自动为未完成字幕的父目录登记 relist 延迟重试，绝不丢字幕。
+    返回消耗的 API 调用数。
+    """
+    if not pending_sub_tasks:
+        return 0
+    emby_q = EmbyQueue(
+        cfg.emby,
+        delay_seconds=cfg.life.emby_delay,
+        max_items=cfg.life.emby_max_items,
+        logger=logger,
+    )
+    api_calls = 0
+    try:
+        with SyncSession(
+            cfg,
+            enable_call_log=True,
+            wait_seconds=wait_seconds,
+            max_calls=cfg.life.budget_per_tick if max_calls is None else int(max_calls),
+            rate=3.0,
+            cookie_only=cfg.account.cookie_only,
+            logger=logger,
+        ) as sess_sub:
+            assert sess_sub.api is not None and sess_sub.gate is not None
+            with hub_write_lock(cfg, wait_seconds=30.0, logger=logger):
+                stats_summary: dict[str, Any] = {}
+                any_err = False
+                any_trip = False
+                for mcfg, mapping_id, plan, exec_res, prev_cnt in pending_sub_tasks:
+                    execute_subtitles(
+                        exec_res.pending_sub_ops,
+                        mapping_cfg=mcfg,
+                        mapping_id=mapping_id,
+                        run_id=run_id,
+                        conn=conn,
+                        api=sess_sub.api,
+                        cfg=cfg,
+                        res=exec_res,
+                        logger=logger,
+                    )
+                    exec_res.pending_sub_ops.clear()
+                    if exec_res.errors:
+                        any_err = True
+                    if plan.tripped:
+                        any_trip = True
+                    if run_id > 0:
+                        mark_mapping_synced(
+                            conn,
+                            mapping_id,
+                            run_id,
+                            ok=(not plan.tripped and not exec_res.errors),
+                        )
+                    if cfg.emby.enabled and len(exec_res.emby_items) > prev_cnt:
+                        emby_q.enqueue_rel_items(
+                            conn,
+                            exec_res.emby_items[prev_cnt:],
+                            mapping_id=mapping_id,
+                            local_root=mcfg.local_root,
+                            emby_root=mcfg.emby_root,
+                        )
+                    stats_summary[mcfg.name] = dict(exec_res.stats)
+                api_calls += sess_sub.gate.call_count
+                if run_id > 0:
+                    finish_sync_run(
+                        conn,
+                        run_id,
+                        status="tripped" if any_trip else ("partial" if any_err else "ok"),
+                        stats=stats_summary,
+                        api_calls=api_calls,
+                    )
+    except (AccountLockBusyError, WriteLockBusyError, Exception) as exc:
+        if logger:
+            logger(f"{log_prefix} 字幕补齐暂缓，已转入延迟重列重试: {exc}")
+        retry_pids: set[str] = set()
+        for _, _, _, exec_res, _ in pending_sub_tasks:
+            for op in exec_res.pending_sub_ops:
+                if op.remote_file is not None and op.remote_file.pid:
+                    retry_pids.add(op.remote_file.pid)
+        for pid in retry_pids:
+            pull_enqueue(conn, pid, kind="relist", reason="subs_retry", delay_sec=60)
+        if run_id > 0:
+            finish_sync_run(conn, run_id, status="partial", stats={}, api_calls=api_calls, error=str(exc)[:300])
+    return api_calls
+
+
 def apply_trees_locked(
     cfg: HubConfig,
     conn: sqlite3.Connection,
@@ -741,6 +911,8 @@ __all__ = [
     "MappingReport",
     "SyncRunReport",
     "catch_up_single_tree",
+    "load_candidate_trees",
+    "run_subtitle_stage",
     "apply_trees_locked",
     "run_sync",
 ]

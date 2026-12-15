@@ -1,0 +1,833 @@
+# -*- coding: utf-8 -*-
+"""
+Google Drive 面板浏览与连通性测试服务（GDriveBrowseService）：
+  - 按 drive_id 复用隔离的 GDriveClient 与 PageCache（key 前缀与 115 完全隔离）；
+  - 提供分阶段计时「测试连接」（proxy_ms / tls_ms / oauth_ms / api_ms + email + quota，绝不回显响应体）；
+  - 统一处理多空间（我的云端硬盘 / 共享云端硬盘 / 与我共享 / 已加星标 / 按文件夹 ID 或链接直达）与游标分页。
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections import OrderedDict
+from collections.abc import Callable, Mapping
+from typing import Any, Optional
+
+from ...drive.cache import PageCache
+from ...drive.policy import DirCachePolicyStore
+from ..net.proxy import ProxyError
+from ..registry import CloudRegistry, CloudRegistryError, DriveRuntimeConfig
+from .api import GDriveApiError, GDriveClient, extract_gd_folder_id
+from .auth import GDriveAuthError, OAuthPKCEStore
+from .tree_cache import SubtreeCache, SubtreeSnapshot
+
+LogFn = Callable[[str], None]
+
+_ORDER_MAP: dict[tuple[str, bool], str] = {
+    ("name", True): "folder,name_natural",
+    ("name", False): "folder,name_natural desc",
+    ("time", True): "folder,modifiedTime",
+    ("time", False): "folder,modifiedTime desc",
+    ("size", True): "folder,quotaBytesUsed",
+    ("size", False): "folder,quotaBytesUsed desc",
+    ("type", True): "folder,name_natural",
+    ("type", False): "folder,name_natural desc",
+}
+
+
+class GDriveServiceError(RuntimeError):
+    status: int = 400
+    extra: dict[str, Any]
+
+    def __init__(self, msg: str, *, status: int = 400, extra: Optional[dict[str, Any]] = None):
+        super().__init__(msg)
+        self.status = int(status)
+        self.extra = dict(extra or {})
+
+
+class GDriveBrowseService:
+    """多盘 Google Drive 只读浏览、连接诊断与 PKCE 网页授权服务。"""
+
+    def __init__(
+        self,
+        registry: CloudRegistry,
+        *,
+        logger: Optional[LogFn] = None,
+        policy_store: Optional[DirCachePolicyStore] = None,
+    ):
+        self._registry = registry
+        self._logger = logger
+        self.policies = policy_store
+        self._lock = threading.Lock()
+        self._clients: dict[int, tuple[GDriveClient, DriveRuntimeConfig]] = {}
+        # GD 为只读浏览，分页缓存 320 页 / 10 分钟（手动刷新按钮带 refresh=1 绕过）
+        self.cache = PageCache(max_entries=320, list_ttl=600.0, search_ttl=120.0)
+        self._drive_name_cache: dict[tuple[int, str], tuple[str, float]] = {}
+        # (drive_id, file_or_folder_id) -> (normalized_item_dict, monotonic_ts)，支撑 0-API 面包屑与详情秒开
+        self._item_cache: OrderedDict[tuple[int, str], tuple[dict[str, Any], float]] = OrderedDict()
+        self._item_cache_max = 30000
+        self._item_cache_ttl = 600.0
+        # 子目录按需轻量内存树缓存（点进非根目录子文件夹后后台 6 线程建树，0ms 瞬开 + 文件夹递归大小）
+        self.tree_cache = SubtreeCache(ttl=900.0, max_subtrees=12)
+        # 文件夹按需统计缓存 (drive_id, folder_id) -> (stats_dict, monotonic_ts)
+        self._folder_stat_cache: OrderedDict[tuple[int, str], tuple[dict[str, Any], float]] = OrderedDict()
+        self.oauth_pkce = OAuthPKCEStore()
+
+    def _log(self, msg: str) -> None:
+        if self._logger:
+            self._logger(msg)
+
+    def invalidate_drive(self, drive_id: int) -> None:
+        """修改或删除云盘配置后立即关闭旧连接池并清理对应缓存。"""
+        did = int(drive_id)
+        with self._lock:
+            pair = self._clients.pop(did, None)
+            for k in [k for k in self._drive_name_cache if k[0] == did]:
+                self._drive_name_cache.pop(k, None)
+            for k in [k for k in self._item_cache if k[0] == did]:
+                self._item_cache.pop(k, None)
+            for k in [k for k in self._folder_stat_cache if k[0] == did]:
+                self._folder_stat_cache.pop(k, None)
+        if pair is not None:
+            try:
+                pair[0].close()
+            except Exception:
+                pass
+        self.tree_cache.invalidate(did)
+        self.cache.clear()
+
+    def close(self) -> None:
+        with self._lock:
+            pairs = list(self._clients.values())
+            self._clients.clear()
+            self._drive_name_cache.clear()
+            self._item_cache.clear()
+            self._folder_stat_cache.clear()
+        for cli, _ in pairs:
+            try:
+                cli.close()
+            except Exception:
+                pass
+        self.tree_cache.clear()
+        self.cache.clear()
+
+    def _remember_items(self, did: int, items: list[dict[str, Any]]) -> None:
+        if not items:
+            return
+        now = time.monotonic()
+        with self._lock:
+            for it in items:
+                fid = str(it.get("id") or "").strip()
+                if not fid:
+                    continue
+                key = (did, fid)
+                self._item_cache[key] = (dict(it), now)
+                self._item_cache.move_to_end(key)
+            while len(self._item_cache) > self._item_cache_max:
+                self._item_cache.popitem(last=False)
+
+    def _get_cached_item(self, did: int, fid: str) -> Optional[dict[str, Any]]:
+        key = (did, str(fid or "").strip())
+        now = time.monotonic()
+        with self._lock:
+            hit = self._item_cache.get(key)
+            if hit is None:
+                return None
+            data, ts = hit
+            if (now - ts) > self._item_cache_ttl:
+                self._item_cache.pop(key, None)
+                return None
+            self._item_cache.move_to_end(key)
+            return dict(data)
+
+    def _build_ancestors_fast(
+        self,
+        did: int,
+        cli: GDriveClient,
+        folder_id: str,
+        *,
+        corpus_kind: str = "my_drive",
+        drive_id: str = "",
+        drive_name: str = "",
+        max_depth: int = 24,
+    ) -> list[dict[str, str]]:
+        """优先纯内存拼接面包屑（0 API）；仅在跳转未知深层链接时按需补查缺失的父节点并写入缓存。"""
+        ck = str(corpus_kind or "my_drive").strip()
+        if ck == "shared_with_me" and folder_id in ("root", "__shared_with_me__"):
+            return [{"id": "__shared_with_me__", "name": "与我共享"}]
+        if ck == "starred" and folder_id in ("root", "__starred__"):
+            return [{"id": "__starred__", "name": "已加星标"}]
+        if ck == "my_drive" and folder_id == "root":
+            return [{"id": "root", "name": "我的云端硬盘"}]
+        if ck == "shared_drive" and drive_id and folder_id == drive_id:
+            return [{"id": drive_id, "name": drive_name or "共享云端硬盘"}]
+
+        chain: list[dict[str, str]] = []
+        visited: set[str] = set()
+        cur = str(folder_id)
+        for _ in range(max(1, int(max_depth))):
+            if not cur or cur in visited:
+                break
+            visited.add(cur)
+            if cur == "root":
+                chain.append({"id": "root", "name": "我的云端硬盘"})
+                break
+            if drive_id and cur == drive_id:
+                chain.append({"id": drive_id, "name": drive_name or "共享云端硬盘"})
+                break
+            info = self._get_cached_item(did, cur)
+            if info is None:
+                try:
+                    info = cli.get_file(cur)
+                    self._remember_items(did, [info])
+                except Exception:
+                    chain.append({"id": cur, "name": cur})
+                    break
+            if drive_id and info.get("id") == drive_id:
+                chain.append({"id": drive_id, "name": drive_name or info.get("name") or "共享云端硬盘"})
+                break
+            chain.append({"id": str(info.get("id") or cur), "name": str(info.get("name") or cur)})
+            parents = info.get("parents") or []
+            if not parents:
+                if ck == "shared_with_me":
+                    chain.append({"id": "__shared_with_me__", "name": "与我共享"})
+                elif ck == "starred":
+                    chain.append({"id": "__starred__", "name": "已加星标"})
+                elif ck == "my_drive":
+                    chain.append({"id": "root", "name": "我的云端硬盘"})
+                break
+            cur = str(parents[0])
+        chain.reverse()
+        return chain
+
+    def _get_client(self, drive_id: int) -> tuple[GDriveClient, DriveRuntimeConfig]:
+        did = int(drive_id)
+        with self._lock:
+            hit = self._clients.get(did)
+            if hit is not None:
+                return hit
+        try:
+            rt = self._registry.get_drive_runtime(did)
+        except (CloudRegistryError, ProxyError) as exc:
+            raise self._wrap_exc(exc) from exc
+
+        def _on_rotated(new_rt: str) -> None:
+            self._registry.update_refresh_token(did, new_rt)
+
+        def _on_expired(err_msg: str) -> None:
+            self._registry.update_status(did, status="auth_expired", last_error=err_msg)
+
+        cli = GDriveClient(
+            client_id=rt.client_id,
+            client_secret=rt.client_secret,
+            refresh_token=rt.refresh_token,
+            proxy=rt.proxy,
+            rate=rt.rate,
+            on_refresh_token_rotated=_on_rotated,
+            on_auth_expired=_on_expired,
+        )
+        with self._lock:
+            self._clients[did] = (cli, rt)
+        return cli, rt
+
+    def _wrap_exc(self, exc: Exception) -> GDriveServiceError:
+        if isinstance(exc, GDriveServiceError):
+            return exc
+        if isinstance(exc, CloudRegistryError):
+            return GDriveServiceError(str(exc), status=exc.status)
+        if isinstance(exc, ProxyError):
+            return GDriveServiceError(str(exc), status=502, extra={"stage": exc.stage})
+        if isinstance(exc, GDriveAuthError):
+            return GDriveServiceError(
+                str(exc),
+                status=424 if exc.invalid_grant else 400,
+                extra={"auth_expired": exc.invalid_grant, "stage": exc.stage},
+            )
+        if isinstance(exc, GDriveApiError):
+            st = 424 if exc.status_code == 401 else (exc.status_code if exc.status_code in (400, 403, 404, 429) else 502)
+            return GDriveServiceError(str(exc), status=st, extra={"reason": exc.reason, "stage": exc.stage})
+        return GDriveServiceError(str(exc), status=500)
+
+    def test_connection(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """
+        分阶段测试 Google Drive 连通性（支持已保存云盘 id 或未保存表单草稿）。
+        绝不回显原始响应体，仅返回结构化耗时、账号邮箱、空间配额与精确出错阶段。
+        """
+        try:
+            rt = self._registry.build_draft_runtime(payload)
+        except CloudRegistryError as exc:
+            return {
+                "ok": False,
+                "stages": {},
+                "error_stage": "config",
+                "error": str(exc),
+            }
+
+        stages: dict[str, float] = {}
+        cli = GDriveClient(
+            client_id=rt.client_id,
+            client_secret=rt.client_secret,
+            refresh_token=rt.refresh_token,
+            proxy=rt.proxy,
+            rate=rt.rate,
+            timeout=18.0,
+        )
+        try:
+            cli.auth.get_token(force_refresh=True, fresh_conn=True, timing_sink=stages)
+            info = cli.about(fresh_conn=False, timing_sink=stages)
+            if rt.id > 0:
+                self._registry.update_status(
+                    rt.id,
+                    status="ok",
+                    last_error="",
+                    email=info.get("email", ""),
+                    quota=info.get("quota") or {},
+                )
+                self.invalidate_drive(rt.id)
+            return {
+                "ok": True,
+                "stages": {
+                    "proxy_ms": stages.get("proxy_ms", 0.0),
+                    "tls_ms": stages.get("tls_ms", 0.0),
+                    "oauth_ms": stages.get("oauth_ms", 0.0),
+                    "api_ms": stages.get("api_ms", 0.0),
+                },
+                "proxy": rt.proxy.safe_summary(),
+                "email": info.get("email", ""),
+                "display_name": info.get("display_name", ""),
+                "quota": info.get("quota") or {},
+                "error_stage": "",
+                "error": "",
+            }
+        except ProxyError as exc:
+            if rt.id > 0:
+                self._registry.update_status(rt.id, status="error", last_error=str(exc))
+            return {
+                "ok": False,
+                "stages": stages,
+                "proxy": rt.proxy.safe_summary(),
+                "error_stage": exc.stage,
+                "error": str(exc),
+            }
+        except GDriveAuthError as exc:
+            if rt.id > 0:
+                self._registry.update_status(
+                    rt.id,
+                    status="auth_expired" if exc.invalid_grant else "error",
+                    last_error=str(exc),
+                )
+            return {
+                "ok": False,
+                "stages": stages,
+                "proxy": rt.proxy.safe_summary(),
+                "error_stage": "oauth",
+                "error": str(exc),
+            }
+        except GDriveApiError as exc:
+            if rt.id > 0:
+                self._registry.update_status(rt.id, status="error", last_error=str(exc))
+            return {
+                "ok": False,
+                "stages": stages,
+                "proxy": rt.proxy.safe_summary(),
+                "error_stage": "api",
+                "error": str(exc),
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "stages": stages,
+                "proxy": rt.proxy.safe_summary(),
+                "error_stage": "api",
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        finally:
+            cli.close()
+
+    def get_roots(self, drive_id: int, *, page_token: str = "", refresh: bool = False) -> dict[str, Any]:
+        """获取该 Google Drive 账号的全部入口空间（我的云端硬盘 + 分页共享云端硬盘 + 与我共享 + 已加星标）。"""
+        did = int(drive_id)
+        key = ("gd_roots", did, str(page_token or ""))
+        owner_cid = f"gd:{did}:roots"
+        cli, rt = self._get_client(did)
+
+        def _fetch() -> dict[str, Any]:
+            try:
+                sd = cli.list_shared_drives(page_token=page_token, page_size=100)
+                now = time.monotonic()
+                with self._lock:
+                    for d in sd["drives"]:
+                        self._drive_name_cache[(did, d["id"])] = (d["name"], now)
+                return {
+                    "drive_id": did,
+                    "drive_name": rt.name,
+                    "email": rt.account_email,
+                    "quota": rt.quota,
+                    "default_root": {"kind": rt.root_kind, "id": rt.root_id},
+                    "my_drive": {"id": "root", "name": "我的云端硬盘"},
+                    "shared_drives": sd["drives"],
+                    "next_page_token": sd["next_page_token"],
+                    "shared_with_me": {"id": "__shared_with_me__", "name": "与我共享"},
+                    "starred": {"id": "__starred__", "name": "已加星标"},
+                }
+            except Exception as exc:
+                raise self._wrap_exc(exc) from exc
+
+        res, cached = self.cache.get_or_fetch(
+            key,
+            ttl=600.0,
+            force=bool(refresh),
+            owner_cid=owner_cid,
+            fetch_fn=_fetch,
+        )
+        res["cached"] = cached
+        return res
+
+    def _resolve_shared_drive_name(self, did: int, cli: GDriveClient, shared_drive_id: str) -> str:
+        if not shared_drive_id:
+            return ""
+        now = time.monotonic()
+        with self._lock:
+            hit = self._drive_name_cache.get((did, shared_drive_id))
+            if hit and (now - hit[1]) < 600.0:
+                return hit[0]
+        try:
+            meta = cli.get_drive_meta(shared_drive_id)
+            nm = str(meta.get("name") or shared_drive_id)
+            with self._lock:
+                self._drive_name_cache[(did, shared_drive_id)] = (nm, now)
+            return nm
+        except Exception:
+            return shared_drive_id
+
+    def _resolve_cache_policy(
+        self,
+        did: int,
+        folder_id: str,
+        path_nodes: Optional[list[dict[str, str]]] = None,
+    ) -> dict[str, Any]:
+        if self.policies is None:
+            return {
+                "effective_ttl": int(self.tree_cache._ttl),
+                "is_permanent": False,
+                "source": "default",
+                "own_ttl": None,
+                "inherited_from": "",
+                "inherited_name": "",
+                "default_ttl": int(self.tree_cache._ttl),
+            }
+        return self.policies.resolve(
+            f"gd:{int(did)}",
+            str(folder_id),
+            path_nodes,
+            default_ttl=int(self.tree_cache._ttl),
+        )
+
+    def set_dir_cache_policy(self, drive_id: int, folder_id: str, ttl_sec: Optional[int]) -> dict[str, Any]:
+        """设置或重置（ttl_sec=None）Google Drive 文件夹自定义缓存秒数（0 = 永久缓存，仅手动强制刷新失效）。"""
+        did = int(drive_id)
+        try:
+            fid = extract_gd_folder_id(folder_id)
+        except GDriveApiError as exc:
+            raise GDriveServiceError(str(exc), status=400) from exc
+        if self.policies is None:
+            raise GDriveServiceError("未启用目录缓存策略存储", status=500)
+        prov = f"gd:{did}"
+        eff_own = self.policies.set_policy(prov, fid, ttl_sec)
+        if eff_own == 0:
+            self.tree_cache.clear_oversized(did, fid)
+        pol = self._resolve_cache_policy(did, fid)
+        tree = self.tree_cache.update_ttl_for_folder(did, fid, float(pol["effective_ttl"]))
+        if tree is not None:
+            if DirCachePolicyStore.should_persist_disk(pol["effective_ttl"], pol["source"]):
+                self.policies.save_disk_snapshot(prov, tree.root_folder_id, tree.to_disk_dict())
+            elif eff_own is None:
+                self.policies.delete_disk_snapshot(prov, tree.root_folder_id)
+        if eff_own is None or eff_own > 0:
+            self.cache.clear()
+        return pol
+
+    def list_dir(
+        self,
+        drive_id: int,
+        *,
+        folder_id: str = "root",
+        corpus_kind: str = "my_drive",
+        shared_drive_id: str = "",
+        page_token: str = "",
+        limit: int = 100,
+        order: str = "name",
+        asc: bool = True,
+        refresh: bool = False,
+    ) -> dict[str, Any]:
+        did = int(drive_id)
+        try:
+            fid = extract_gd_folder_id(folder_id)
+            sdid = extract_gd_folder_id(shared_drive_id) if str(shared_drive_id or "").strip() else ""
+        except GDriveApiError as exc:
+            raise GDriveServiceError(str(exc), status=400) from exc
+
+        ck = str(corpus_kind or "my_drive").strip()
+        if ck not in ("my_drive", "shared_drive", "shared_with_me", "starred", "folder"):
+            ck = "my_drive"
+        if fid == "__shared_with_me__":
+            ck = "shared_with_me"
+        elif fid == "__starred__":
+            ck = "starred"
+        elif ck == "shared_drive" and not sdid and fid != "root":
+            sdid = fid
+
+        lim = max(20, min(200, int(limit or 100)))
+        ord_key = str(order or "name").strip().lower()
+        order_by = _ORDER_MAP.get((ord_key, bool(asc)), "folder,name_natural")
+        ptok = str(page_token or "").strip()
+
+        cli, rt = self._get_client(did)
+        prov = f"gd:{did}"
+        pol = self._resolve_cache_policy(did, fid)
+
+        # 1) 若目标文件夹已被内存或磁盘持久化子树缓存覆盖（且非强制刷新），直接 0-API / 0ms 返回（自带全量文件夹递归大小）
+        if refresh:
+            del_ids: set[str] = {fid}
+            hit_old = self.tree_cache.find_tree_for_folder(did, fid)
+            if hit_old is not None:
+                del_ids.add(hit_old.root_folder_id)
+                for nd in (hit_old.root_path or ()):
+                    if nd.get("id"):
+                        del_ids.add(str(nd["id"]))
+            if pol.get("inherited_from"):
+                del_ids.add(str(pol["inherited_from"]))
+            if self.policies is not None:
+                self.policies.delete_disk_snapshots(prov, del_ids)
+            self.tree_cache.invalidate(did, fid)
+        else:
+            hit_tree = self.tree_cache.find_tree_for_folder(did, fid)
+            if (
+                hit_tree is None
+                and self.policies is not None
+                and DirCachePolicyStore.should_persist_disk(pol["effective_ttl"], pol["source"])
+            ):
+                for cand_id in (fid, pol.get("inherited_from") or ""):
+                    if not cand_id:
+                        continue
+                    disk_hit = self.policies.load_disk_snapshot(prov, cand_id, effective_ttl=pol["effective_ttl"])
+                    if disk_hit is not None:
+                        snap_disk = SubtreeSnapshot.from_disk_dict(
+                            disk_hit[0], ttl=float(pol["effective_ttl"]), age_sec=disk_hit[1]
+                        )
+                        if fid in snap_disk.folder_ids:
+                            self.tree_cache.put_loaded_snapshot(did, snap_disk.root_folder_id, snap_disk)
+                            hit_tree = snap_disk
+                            break
+            if hit_tree is not None:
+                mem_off = 0
+                if ptok.startswith("mem:") and ptok[4:].isdigit():
+                    mem_off = int(ptok[4:])
+                pg = hit_tree.list_folder(fid, offset=mem_off, limit=lim, order=ord_key, asc=bool(asc))
+                pol = self._resolve_cache_policy(did, fid, pg["path"])
+                rem_tree = hit_tree.remaining_ttl()
+                exp_ts = int(time.time() + rem_tree) if rem_tree > 0.0 else 0
+                return {
+                    "drive_id": did,
+                    "drive_name": rt.name,
+                    "corpus_kind": "shared_drive" if hit_tree.shared_drive_id else ck,
+                    "shared_drive_id": hit_tree.shared_drive_id or sdid,
+                    "folder_id": fid,
+                    "path": pg["path"],
+                    "items": pg["items"],
+                    "total": pg["total"],
+                    "next_page_token": pg["next_page_token"],
+                    "limit": lim,
+                    "cached": True,
+                    "tree_cached": True,
+                    "tree_warming": False,
+                    "cache_policy": pol,
+                    "cache_expires_at": exp_ts,
+                }
+
+        cache_cid = f"gd:{did}:{ck}:{sdid}:{fid}"
+        key = ("gd_list", did, ck, sdid, fid, ptok, lim, order_by)
+
+        def _fetch() -> dict[str, Any]:
+            try:
+                eff_ck = ck
+                eff_sdid = sdid
+                # 按文件夹 ID/链接直达时自动识别其所属团队盘（如有）
+                if ck == "folder" and fid not in ("root", "__shared_with_me__", "__starred__") and not eff_sdid:
+                    fmeta = self._get_cached_item(did, fid)
+                    if fmeta is None:
+                        try:
+                            fmeta = cli.get_file(fid)
+                            self._remember_items(did, [fmeta])
+                        except Exception:
+                            fmeta = None
+                    if fmeta and fmeta.get("drive_id"):
+                        eff_sdid = str(fmeta["drive_id"])
+                        eff_ck = "shared_drive"
+
+                page = cli.list_folder(
+                    fid,
+                    drive_id=eff_sdid,
+                    corpus_kind=eff_ck,
+                    page_token=ptok,
+                    page_size=lim,
+                    order_by=order_by,
+                )
+                self._remember_items(did, page["items"])
+                sd_name = self._resolve_shared_drive_name(did, cli, eff_sdid) if eff_sdid else ""
+                path = self._build_ancestors_fast(
+                    did,
+                    cli,
+                    fid,
+                    corpus_kind=eff_ck,
+                    drive_id=eff_sdid,
+                    drive_name=sd_name,
+                )
+                return {
+                    "drive_id": did,
+                    "drive_name": rt.name,
+                    "corpus_kind": eff_ck,
+                    "shared_drive_id": eff_sdid,
+                    "folder_id": fid,
+                    "path": path,
+                    "items": page["items"],
+                    "next_page_token": page["next_page_token"],
+                    "limit": lim,
+                }
+            except Exception as exc:
+                raise self._wrap_exc(exc) from exc
+
+        page_ttl = (
+            0.0
+            if pol["is_permanent"]
+            else (float(pol["effective_ttl"]) if pol["source"] != "default" else self.cache.list_ttl)
+        )
+        res, cached = self.cache.get_or_fetch(
+            key,
+            ttl=page_ttl,
+            force=bool(refresh),
+            owner_cid=cache_cid,
+            fetch_fn=_fetch,
+        )
+        path_out_resolved = res.get("path") or []
+        pol = self._resolve_cache_policy(did, fid, path_out_resolved)
+        # 若该目录已有按需统计缓存，或某子文件夹已在子树缓存中，直接回填精确大小
+        now_m = time.monotonic()
+        with self._lock:
+            for it in res.get("items") or []:
+                if it.get("is_dir") and not it.get("size_ready"):
+                    sub_id = str(it.get("id") or "")
+                    st_hit = self._folder_stat_cache.get((did, sub_id))
+                    if st_hit is not None and (now_m - st_hit[1]) <= self._item_cache_ttl:
+                        it.update(st_hit[0])
+        for it in res.get("items") or []:
+            if it.get("is_dir") and not it.get("size_ready"):
+                th = self.tree_cache.find_item(did, str(it.get("id") or ""))
+                if th is not None and th.get("size_ready"):
+                    it["size"] = th["size"]
+                    it["file_count"] = th["file_count"]
+                    it["folder_count"] = th["folder_count"]
+                    it["size_ready"] = True
+                    it["size_partial"] = False
+
+        # 2) 仅在点进具体子目录（非共享盘根目录、非我的云端硬盘 root、非虚拟视图）且是首页时，
+        #    后台异步用 6 线程预热「当前子目录」的轻量子树，绝不在根目录全量扫 50W 文件的大盘！
+        eff_sdid_out = str(res.get("shared_drive_id") or "")
+        is_drive_root = (
+            fid in ("root", "__shared_with_me__", "__starred__")
+            or (bool(eff_sdid_out) and fid == eff_sdid_out)
+        )
+        warming = False
+        if not is_drive_root and not ptok:
+            path_out = res.get("path") or []
+            rname = str(path_out[-1]["name"]) if path_out else fid
+            sd_nm = self._resolve_shared_drive_name(did, cli, eff_sdid_out) if eff_sdid_out else ""
+
+            def _save_partial(d_id: int, f_id: str, st_dict: dict[str, Any]) -> None:
+                with self._lock:
+                    self._folder_stat_cache[(d_id, f_id)] = (dict(st_dict), time.monotonic())
+                    self._folder_stat_cache.move_to_end((d_id, f_id))
+                    while len(self._folder_stat_cache) > 500:
+                        self._folder_stat_cache.popitem(last=False)
+
+            def _on_gd_tree_stored(snap: SubtreeSnapshot) -> None:
+                if self.policies is not None and DirCachePolicyStore.should_persist_disk(pol["effective_ttl"], pol["source"]):
+                    self.policies.save_disk_snapshot(prov, snap.root_folder_id, snap.to_disk_dict())
+
+            warming = self.tree_cache.trigger_warmup(
+                did,
+                fid,
+                rname,
+                path_out,
+                eff_sdid_out,
+                sd_nm,
+                cli,
+                initial_items=res.get("items") or [],
+                initial_complete=not bool(res.get("next_page_token")),
+                on_partial_stats=_save_partial,
+                ttl=float(pol["effective_ttl"]),
+                on_stored=_on_gd_tree_stored,
+            )
+
+        rem_pg = self.cache.get_remaining_ttl(key)
+        res["cached"] = cached
+        res["tree_cached"] = False
+        res["tree_warming"] = warming
+        res["cache_policy"] = pol
+        res["cache_expires_at"] = int(time.time() + rem_pg) if (rem_pg is not None and rem_pg > 0.0 and not pol["is_permanent"]) else 0
+        return res
+
+    def _compute_folder_stats_bounded(
+        self,
+        did: int,
+        cli: GDriveClient,
+        folder_id: str,
+        *,
+        shared_drive_id: str = "",
+        max_dirs: int = 80,
+        timeout_sec: float = 4.5,
+    ) -> dict[str, Any]:
+        """对单个文件夹（兼容共享盘与我的云端硬盘，正确透传 drive_id）执行 6 线程有界 BFS 快速统计大小与数量。"""
+        from collections import deque
+        from concurrent.futures import ThreadPoolExecutor
+
+        t0 = time.monotonic()
+        corpus = "shared_drive" if shared_drive_id else "my_drive"
+        q: deque[str] = deque([folder_id])
+        seen: set[str] = {folder_id}
+        tot_bytes = 0
+        tot_files = 0
+        tot_dirs = 0
+        scanned = 0
+        partial = False
+
+        def _scan_one(cid_c: str) -> tuple[int, int, int, list[str], bool]:
+            b = f = d = 0
+            subs: list[str] = []
+            part = False
+            pt = ""
+            while True:
+                pg = cli.list_folder(
+                    cid_c,
+                    drive_id=shared_drive_id,
+                    corpus_kind=corpus,
+                    page_token=pt,
+                    page_size=1000,
+                    order_by="",
+                )
+                for it in pg["items"]:
+                    if it.get("trashed"):
+                        continue
+                    if it.get("is_dir"):
+                        d += 1
+                        subs.append(str(it["id"]))
+                    else:
+                        f += 1
+                        b += max(0, int(it.get("size") or 0))
+                pt = str(pg.get("next_page_token") or "")
+                if not pt:
+                    break
+                if (time.monotonic() - t0) > timeout_sec:
+                    part = True
+                    break
+            return b, f, d, subs, part
+
+        with ThreadPoolExecutor(max_workers=6, thread_name_prefix=f"hub115-gdstat-{did}") as pool:
+            while q:
+                if scanned >= max_dirs or (time.monotonic() - t0) > timeout_sec:
+                    partial = True
+                    break
+                batch: list[str] = []
+                while q and len(batch) < 6 and (scanned + len(batch)) < max_dirs:
+                    batch.append(q.popleft())
+                if not batch:
+                    break
+                scanned += len(batch)
+                futs = [pool.submit(_scan_one, c) for c in batch]
+                for fut in futs:
+                    b, f, d, subs, part = fut.result()
+                    tot_bytes += b
+                    tot_files += f
+                    tot_dirs += d
+                    if part:
+                        partial = True
+                    for sid in subs:
+                        if sid not in seen:
+                            seen.add(sid)
+                            q.append(sid)
+
+        stats = {
+            "size": tot_bytes,
+            "file_count": tot_files,
+            "folder_count": tot_dirs,
+            "size_ready": True,
+            "size_partial": partial,
+        }
+        with self._lock:
+            self._folder_stat_cache[(did, folder_id)] = (dict(stats), time.monotonic())
+            self._folder_stat_cache.move_to_end((did, folder_id))
+            while len(self._folder_stat_cache) > 500:
+                self._folder_stat_cache.popitem(last=False)
+        return stats
+
+    def get_item_info(self, drive_id: int, file_id: str, *, refresh: bool = False) -> dict[str, Any]:
+        did = int(drive_id)
+        try:
+            fid = extract_gd_folder_id(file_id)
+        except GDriveApiError as exc:
+            raise GDriveServiceError(str(exc), status=400) from exc
+        cli, rt = self._get_client(did)
+        try:
+            # 1) 优先零开销命中已缓存的子目录树（自带精确递归总大小、文件数、目录数与完整面包屑）
+            if not refresh:
+                thit = self.tree_cache.find_item(did, fid)
+                if thit is not None:
+                    thit["drive_name"] = rt.name
+                    thit["cached"] = True
+                    if thit.get("is_dir"):
+                        thit["cache_policy"] = self._resolve_cache_policy(did, fid, thit.get("path") or [])
+                    return thit
+
+            info = None if refresh else self._get_cached_item(did, fid)
+            from_cache = info is not None
+            if info is None:
+                info = cli.get_file(fid)
+                self._remember_items(did, [info])
+            sdid = str(info.get("drive_id") or "")
+            sd_name = self._resolve_shared_drive_name(did, cli, sdid) if sdid else ""
+
+            # 2) 选中文件夹（无论是共享盘还是我的云端硬盘）按需 6 线程快速统计大小并缓存，供表格回填与详情展示
+            if info.get("is_dir") and not info.get("size_ready"):
+                st_cached = None
+                if not refresh:
+                    with self._lock:
+                        h = self._folder_stat_cache.get((did, fid))
+                        if h is not None and (time.monotonic() - h[1]) <= self._item_cache_ttl:
+                            st_cached = dict(h[0])
+                stats = (
+                    st_cached
+                    if st_cached is not None
+                    else self._compute_folder_stats_bounded(did, cli, fid, shared_drive_id=sdid)
+                )
+                info.update(stats)
+
+            path = self._build_ancestors_fast(
+                did,
+                cli,
+                fid,
+                corpus_kind="shared_drive" if sdid else "my_drive",
+                drive_id=sdid,
+                drive_name=sd_name,
+            )
+            info["path"] = path
+            info["drive_name"] = rt.name
+            info["cached"] = from_cache
+            if info.get("is_dir"):
+                info["cache_policy"] = self._resolve_cache_policy(did, fid, path)
+            return info
+        except Exception as exc:
+            raise self._wrap_exc(exc) from exc
+
+
+__all__ = ["GDriveBrowseService", "GDriveServiceError"]

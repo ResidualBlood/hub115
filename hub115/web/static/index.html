@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>hub115</title>
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-    <link rel="stylesheet" href="/static/app.css?v=20261214p17">
+    <link rel="stylesheet" href="/static/app.css?v=20261215bk3">
     <script>
         (function () {
             var t = localStorage.getItem("hub115_theme") || "dark";
@@ -26,6 +26,8 @@
     <ul class="nav" id="nav">
         <li data-page="dashboard" class="active"><i data-ic="grid"></i><span>控制台</span></li>
         <li data-page="sync"><i data-ic="folders"></i><span>STRM 同步</span><span class="nav-dot" id="syncNavDot"></span></li>
+        <li data-page="drive"><i data-ic="cloud"></i><span>云盘文件</span></li>
+        <li data-page="backup"><i data-ic="upload"></i><span>备份计划</span></li>
         <li data-page="users"><i data-ic="users"></i><span>用户管理</span></li>
         <li data-page="pool"><i data-ic="server"></i><span>账号与缓存</span></li>
         <li data-page="logs"><i data-ic="file"></i><span>系统日志</span></li>
@@ -48,6 +50,7 @@
         <h1 id="pageTitle">控制台</h1>
         <div class="spacer"></div>
         <button class="pill-run" id="taskPill"><i data-ic="refresh" class="spin"></i><span id="taskPillText">同步运行中</span></button>
+        <button class="pill-rapid" id="rapidPill" type="button" title="查看 GD → 115 秒传任务队列"><i data-ic="zap"></i><span>秒传</span><b id="rapidPillCnt">0</b></button>
         <div class="seg" id="dashRangeSeg">
             <button class="on" data-v="24h">24h</button>
             <button data-v="7d">7d</button>
@@ -237,6 +240,215 @@
                 <div class="table-wrap" id="syncHistTable"></div>
             </div>
         </div>
+    </section>
+
+    <!-- ======== 2.5 云盘文件（多云存储管理：115 主账号实时联动 + Google Drive 浏览与纯秒传） ======== -->
+    <section class="page" id="page-drive">
+        <div class="drive-shell" id="drvShell">
+            <!-- 左侧多云切换与快捷导航栏 -->
+            <aside class="drive-rail card" id="drvRail">
+                <div class="drv-cloud-head">
+                    <span>云存储</span>
+                    <button class="drv-add-mini" id="drvAddCloudBtn" type="button" title="添加新的云存储（如 Google Drive）"><i data-ic="plus"></i>添加</button>
+                </div>
+                <div class="drv-cloud-list" id="drvCloudList"></div>
+
+                <!-- 115 专属导航区 -->
+                <div class="drv-subnav" id="drv115Nav">
+                    <button class="drv-prov" id="drvProvBtn" type="button" title="点击查看 115 主账号详情、VIP 与快捷操作">
+                        <div class="drv-prov-ic p115-ic"><img src="/static/icon-115.svg?v=1" alt="115" class="p115-logo"></div>
+                        <div class="drv-prov-info">
+                            <div class="drv-prov-row">
+                                <b id="drvProvName">115 网盘</b>
+                                <span class="drv-vip-mini" id="drvVipMini" style="display:none">VIP</span>
+                            </div>
+                            <span id="drvProvSub">主账号冷库</span>
+                        </div>
+                    </button>
+                    <div class="drv-acc-pop" id="drvAccPop"></div>
+                    <div class="drv-nav-grp">
+                        <button class="drv-nav-item on" id="drvRootShortcut" type="button" data-cid="0">
+                            <i data-ic="home"></i><span>全部文件</span>
+                        </button>
+                    </div>
+                    <button class="drv-rail-sec collapsed" id="drvMapsToggle" type="button" aria-expanded="false" title="点击展开或折叠 Emby 映射目录">
+                        <span class="drv-sec-l"><i data-ic="chevron" class="drv-chev"></i><span>Emby 映射目录</span></span>
+                        <span class="hint" id="drvMapCnt">0</span>
+                    </button>
+                    <div class="drv-map-list collapsed" id="drvMapList"></div>
+                    <div class="drv-space" id="drvSpaceBox" style="display:none">
+                        <div class="drv-space-h"><span>云盘空间</span><b id="drvSpacePct">0%</b></div>
+                        <div class="bar"><i id="drvSpaceBar" style="width:0%"></i></div>
+                        <div class="drv-space-sub" id="drvSpaceSub"></div>
+                    </div>
+                </div>
+
+                <!-- Google Drive 专属导航区 -->
+                <div class="drv-subnav" id="drvGdNav" style="display:none">
+                    <div class="drv-gd-head" id="drvGdHead"></div>
+                    <div class="drv-nav-grp" id="drvGdSpaces">
+                        <button class="drv-nav-item on" type="button" data-gdspace="my_drive"><i data-ic="home"></i><span>我的云端硬盘</span></button>
+                        <button class="drv-nav-item" type="button" data-gdspace="shared_with_me"><i data-ic="users"></i><span>与我共享</span></button>
+                        <button class="drv-nav-item" type="button" data-gdspace="starred"><i data-ic="zap"></i><span>已加星标</span></button>
+                    </div>
+                    <button class="drv-rail-sec" id="drvGdSharedToggle" type="button" aria-expanded="true" title="展开/折叠共享云端硬盘（团队盘）">
+                        <span class="drv-sec-l"><i data-ic="chevron" class="drv-chev"></i><span>共享云端硬盘</span></span>
+                        <span class="hint" id="drvGdSharedCnt">0</span>
+                    </button>
+                    <div class="drv-map-list" id="drvGdSharedList"></div>
+                    <div class="drv-gd-jump">
+                        <input class="input" id="drvGdJumpInp" placeholder="粘贴文件夹 ID 或链接直达…" autocomplete="off">
+                        <button class="btn btn-ghost btn-xs" id="drvGdJumpBtn" type="button">打开</button>
+                    </div>
+                    <div class="drv-space" id="drvGdSpaceBox" style="display:none">
+                        <div class="drv-space-h"><span>GD 空间</span><b id="drvGdSpacePct">0%</b></div>
+                        <div class="bar"><i id="drvGdSpaceBar" style="width:0%"></i></div>
+                        <div class="drv-space-sub" id="drvGdSpaceSub"></div>
+                    </div>
+                </div>
+            </aside>
+
+            <!-- 右侧主文件区 -->
+            <div class="drive-main card">
+                <div class="drv-top">
+                    <button class="icon-btn drv-rail-btn" id="drvRailToggle" type="button" title="展开/收起快捷目录"><i data-ic="folders"></i></button>
+                    <nav class="drv-crumb" id="drvCrumb" aria-label="目录路径"></nav>
+                    <div class="drv-tools">
+                        <div class="drv-search-box">
+                            <i data-ic="search"></i>
+                            <input class="drv-search-inp" id="drvSearchInp" placeholder="过滤当前页 · 回车云端搜索…" autocomplete="off">
+                            <button class="drv-search-clr" id="drvSearchClr" type="button" style="display:none" title="清除">✕</button>
+                        </div>
+                        <button class="btn btn-ghost btn-sm" id="drvCloudSearchBtn" type="button" title="在当前目录子树中调用 115 云端搜索">云端搜索</button>
+                        <button class="btn btn-primary btn-sm" id="drvGdRapidCurBtn" type="button" style="display:none" title="将当前整个 Google Drive 目录（含全部翻页）一键镜像同步到 115 目标目录"><i data-ic="refresh"></i>镜像同步当前目录</button>
+                        <button class="btn btn-ghost btn-sm" id="drvRapidDrawerBtn" type="button" title="打开 GD → 115 秒传任务抽屉"><i data-ic="zap"></i>秒传任务</button>
+                        <button class="icon-btn" id="drvInfoToggleBtn" type="button" title="展开/收起右侧文件与文件夹详情"><i data-ic="info"></i></button>
+                        <button class="icon-btn" id="drvRefreshBtn" type="button" title="强制刷新当前页（绕过缓存）"><i data-ic="refresh"></i></button>
+                    </div>
+                </div>
+
+                <div class="drv-banner emby" id="drvScopeBanner" style="display:none"></div>
+                <div class="drv-banner search" id="drvSearchBanner" style="display:none"></div>
+                <div class="drv-banner warn" id="drvCooldownBanner" style="display:none"></div>
+
+                <div class="drv-tbl-wrap">
+                    <table class="tbl drv-tbl">
+                        <thead>
+                            <tr>
+                                <th class="drv-col-chk"><input type="checkbox" id="drvChkAll" title="全选当前页"></th>
+                                <th class="drv-col-name drv-sort" data-sort="file_name">名称 <span class="drv-sort-ic" data-si="file_name">▲</span><span class="drv-head-stat" id="drvHeadStat"></span></th>
+                                <th class="drv-col-rapid nowrap" title="是否具备 40 位 SHA-1 支持 115 纯秒传">秒传</th>
+                                <th class="drv-col-size drv-sort num" data-sort="file_size">大小 <span class="drv-sort-ic" data-si="file_size"></span></th>
+                                <th class="drv-col-type drv-sort nowrap" data-sort="file_type">类型 <span class="drv-sort-ic" data-si="file_type"></span></th>
+                                <th class="drv-col-time drv-sort nowrap" data-sort="user_utime">修改时间 <span class="drv-sort-ic" data-si="user_utime"></span></th>
+                                <th class="drv-col-act"></th>
+                            </tr>
+                        </thead>
+                        <tbody id="drvTbody"></tbody>
+                    </table>
+                </div>
+
+                <div class="drv-pager" id="drvPager">
+                    <div class="drv-pager-l">
+                        <span id="drvTotalText">共 0 项</span>
+                        <select class="input drv-psize" id="drvPageSize" title="每页显示条数">
+                            <option value="50">50 条/页</option>
+                            <option value="100" selected>100 条/页</option>
+                            <option value="200">200 条/页</option>
+                        </select>
+                        <span class="drv-cache-tag" id="drvCacheTag"></span>
+                    </div>
+                    <div class="drv-pager-r">
+                        <div class="drv-pages" id="drvPages"></div>
+                        <div class="drv-jump" id="drvJumpBox">
+                            <span class="hint">跳至</span>
+                            <input class="input drv-jump-inp" id="drvJumpInp" type="number" min="1" placeholder="页">
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- 底部浮动多选操作条 -->
+        <div class="drv-float" id="drvFloatBar">
+            <span class="drv-float-cnt">已选 <b id="drvSelCount">0</b> 项</span>
+            <button class="btn btn-primary btn-sm" id="drvActSync" type="button" style="display:none" title="镜像同步（rclone sync）：新增纯秒传、改名移动批量复用、清理目标多余文件与空目录"><i data-ic="refresh"></i>镜像同步到 115…</button>
+            <button class="btn btn-ghost btn-sm" id="drvActRapid" type="button" style="display:none" title="增量复制（rclone copy）：仅纯秒传新增/变更文件，不删目标已有文件"><i data-ic="zap"></i>秒传复制到 115…</button>
+            <button class="btn btn-ghost btn-sm" id="drvActRename" type="button"><i data-ic="edit"></i>重命名</button>
+            <button class="btn btn-primary btn-sm" id="drvActMove" type="button"><i data-ic="move"></i>移动到</button>
+            <button class="btn btn-soft-danger btn-sm" id="drvActDelete" type="button"><i data-ic="trash"></i>删除</button>
+            <button class="icon-btn" id="drvSelClear" type="button" title="取消选择"><i data-ic="x"></i></button>
+        </div>
+
+        <!-- 右侧悬浮详情与文件夹统计卡片（选中单项自动弹出，不挤占主表格空间） -->
+        <aside class="drv-inspector" id="drvInspector" aria-label="文件详情">
+            <div class="drv-ins-h">
+                <span class="drv-ins-ic" id="drvInsIcon"></span>
+                <b class="drv-ins-title" id="drvInsTitle">详情</b>
+                <button class="icon-btn" id="drvInsRefresh" type="button" title="刷新统计" style="width:28px;height:28px"><i data-ic="refresh"></i></button>
+                <button class="icon-btn" id="drvInsClose" type="button" title="关闭详情" style="width:28px;height:28px"><i data-ic="x"></i></button>
+            </div>
+            <div class="drv-ins-body" id="drvInsBody"></div>
+        </aside>
+
+        <!-- 右键 / 行尾统一上下文菜单 -->
+        <div class="drv-menu" id="drvCtxMenu"></div>
+    </section>
+
+    <!-- ======== 2.5 备份计划（对标 CD2 备份 + 24h 非秒传实体上传 800GB 熔断保护） ======== -->
+    <section class="page" id="page-backup">
+        <!-- 1. 滚动 24 小时非秒传实体上传配额仪表盘 -->
+        <div class="card bk-quota-card">
+            <div class="card-h" style="margin-bottom:10px">
+                <h3>
+                    <span class="h-ic blue"><i data-ic="shield"></i></span>
+                    <span>24h 非秒传实体上传配额</span>
+                    <span class="badge b-green" id="bkQuotaPct" style="margin-left:4px">0%</span>
+                </h3>
+                <div class="right" style="gap:6px">
+                    <button class="btn btn-ghost btn-sm" id="bkAdjustBtn" type="button" title="若今日曾通过 CD2 或 115 官方客户端上传，可手动补录已用额度防止误触 800 GB 红线"><i data-ic="edit"></i>手动校准</button>
+                    <button class="btn btn-ghost btn-sm" id="bkGcBtn" type="button" title="清理已终止/超期任务的阿里云 OSS 孤儿分片会话与僵尸预占"><i data-ic="trash"></i>清理孤儿分片</button>
+                    <button class="btn btn-primary btn-sm" id="bkAddRuleBtn" type="button"><i data-ic="plus"></i>新建备份计划</button>
+                </div>
+            </div>
+            <div class="bk-quota-nums">
+                <div class="bk-quota-main" id="bkQuotaBig">已用 <b>0.00 GB</b> / 上限 <b>750 GB</b>（剩余 750.00 GB）</div>
+                <div class="bk-quota-rel" id="bkQuotaRelease">秒传命中不消耗配额 · 115 超过 800 GB/24h 将封禁上传 5 天</div>
+            </div>
+            <div class="bk-meter" id="bkQuotaMeter" title="实色：24h 已实体上传 · 斜纹：当前在途文件预占">
+                <i class="bk-m-used" id="bkBarUsed" style="width:0%"></i>
+                <i class="bk-m-res" id="bkBarRes" style="width:0%"></i>
+            </div>
+            <div class="bk-hourly-wrap">
+                <div class="bk-hourly-lbl"><span>近 24 小时实体上传分布（十进制 GB，秒传不计入）</span><span class="mono hint" id="bkHourlyPeak"></span></div>
+                <div class="bk-hourly" id="bkHourlyChart"></div>
+            </div>
+        </div>
+
+        <!-- 2. 资源与并发限制摘要条 -->
+        <div class="card bk-limits-bar mt">
+            <div class="bk-limits-l">
+                <i data-ic="settings"></i>
+                <span class="bk-limits-title">备份资源限制</span>
+                <span class="bk-limits-txt" id="bkLimitsSummary">加载中…</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px">
+                <button class="btn btn-ghost btn-xs" id="bkOpenDrawerBtn" type="button"><i data-ic="zap"></i>任务队列</button>
+                <button class="btn btn-ghost btn-xs" id="bkEditLimitsBtn" type="button"><i data-ic="edit"></i>编辑限制</button>
+            </div>
+        </div>
+
+        <!-- 3. 实时活跃实体传输区（无活跃传输时自动隐藏） -->
+        <div class="card mt" id="bkActiveWrap" style="display:none">
+            <div class="card-h" style="margin-bottom:8px">
+                <h3><span class="h-ic violet"><i data-ic="upload"></i></span>实时实体分片上传 <span class="badge b-blue" id="bkActiveCnt">0</span></h3>
+                <div class="right"><span class="hint mono" id="bkActiveSpeed"></span></div>
+            </div>
+            <div class="bk-active-list" id="bkActiveList"></div>
+        </div>
+
+        <!-- 4. 备份计划规则卡片区 -->
+        <div class="bk-rules-grid mt" id="bkRulesGrid"></div>
     </section>
 
     <!-- ======== 3. 用户管理（NextEmby 风格） ======== -->
@@ -862,6 +1074,481 @@
     </div>
 </div>
 
+<!-- ================= 云盘：重命名弹窗 ================= -->
+<div class="modal" id="drvRenameModal">
+    <div class="modal-box" style="max-width:460px">
+        <div class="modal-h"><h3>重命名</h3><button class="icon-btn x" data-close><i data-ic="x"></i></button></div>
+        <div class="modal-b">
+            <div class="field">
+                <label id="drvRenLabel">新名称</label>
+                <input class="input" id="drvRenInput" autocomplete="off">
+            </div>
+            <div class="hint" id="drvRenScopeHint" style="margin-top:8px"></div>
+            <div id="drvRenExtWarn" style="display:none;margin-top:10px;padding:10px 12px;border-radius:10px;background:var(--warn-soft);border:1px solid rgba(245,158,11,.35);font-size:12.5px">
+                <label class="check"><input type="checkbox" id="drvRenExtConfirm"><span>确认修改文件扩展名（原扩展名：<b id="drvRenOldExt"></b>）</span></label>
+            </div>
+        </div>
+        <div class="modal-f">
+            <button class="btn btn-ghost" data-close>取消</button>
+            <button class="btn btn-primary" id="drvRenSubmit"><i data-ic="check"></i>确认重命名</button>
+        </div>
+    </div>
+</div>
+
+<!-- ================= 云盘：移动到目录选择器弹窗 ================= -->
+<div class="modal" id="drvMoveModal">
+    <div class="modal-box" style="max-width:600px">
+        <div class="modal-h"><h3 id="drvMoveTitle">移动到…</h3><button class="icon-btn x" data-close><i data-ic="x"></i></button></div>
+        <div class="modal-b" style="padding-top:14px">
+            <div class="drv-mv-quick" id="drvMoveQuick"></div>
+            <nav class="drv-crumb drv-mv-crumb" id="drvMoveCrumb"></nav>
+            <div class="drv-mv-list" id="drvMoveList"></div>
+            <div class="drv-mv-pager" id="drvMovePager" style="display:none"></div>
+            <div class="drv-mv-hint" id="drvMoveHint"></div>
+        </div>
+        <div class="modal-f">
+            <button class="btn btn-ghost" data-close>取消</button>
+            <button class="btn btn-primary" id="drvMoveSubmit"><i data-ic="move"></i>移动到此处</button>
+        </div>
+    </div>
+</div>
+
+<!-- ================= 云盘：删除确认与影响预览弹窗 ================= -->
+<div class="modal" id="drvDeleteModal">
+    <div class="modal-box" style="max-width:480px">
+        <div class="modal-h"><h3 id="drvDelTitle" style="color:var(--danger)">确认删除</h3><button class="icon-btn x" data-close><i data-ic="x"></i></button></div>
+        <div class="modal-b">
+            <div id="drvDelSummary" style="line-height:1.7;color:var(--text-2)"></div>
+            <div id="drvDelImpact" style="display:none;margin-top:12px;padding:11px 13px;border-radius:10px;background:var(--warn-soft);border:1px solid rgba(245,158,11,.35);font-size:12.5px"></div>
+            <div id="drvDelTypedBox" style="display:none;margin-top:12px">
+                <div class="field">
+                    <label id="drvDelTypedLabel">删除数量较大，请输入确认词后继续</label>
+                    <input class="input" id="drvDelTypedInput" autocomplete="off">
+                </div>
+            </div>
+        </div>
+        <div class="modal-f">
+            <button class="btn btn-ghost" data-close>取消</button>
+            <button class="btn btn-danger" id="drvDelSubmit"><i data-ic="trash"></i>移入 115 回收站</button>
+        </div>
+    </div>
+</div>
+
+<!-- ================= 云存储：添加存储卡片选择器 ================= -->
+<div class="modal" id="clPickerModal">
+    <div class="modal-box" style="max-width:560px">
+        <div class="modal-h"><h3>添加云存储</h3><button class="icon-btn x" data-close><i data-ic="x"></i></button></div>
+        <div class="modal-b">
+            <div class="cl-sec-title">云存储</div>
+            <div class="cl-grid" id="clPickerGrid">
+                <button class="cl-card" type="button" data-provider="gdrive">
+                    <div class="cl-card-ic gd">
+                        <svg viewBox="0 0 24 24" fill="none"><path d="M8.6 3.5h6.8l6.3 11H14.9L8.6 3.5Z" fill="#fbbc04"/><path d="M2.3 14.5 8.6 3.5l3.4 5.9-6.3 11-3.4-5.9Z" fill="#34a853"/><path d="M5.7 20.4h12.6l3.4-5.9H9.1l-3.4 5.9Z" fill="#4285f4"/></svg>
+                    </div>
+                    <div class="cl-card-name">Google Drive</div>
+                    <div class="cl-card-sub">支持团队盘 · 隔离代理 · 秒传到 115</div>
+                </button>
+                <button class="cl-card" type="button" data-provider="115">
+                    <div class="cl-card-ic p115"><img src="/static/icon-115.svg?v=1" alt="115" class="p115-logo"></div>
+                    <div class="cl-card-name">115 网盘</div>
+                    <div class="cl-card-sub">主账号扫码登录 / 续登母端</div>
+                </button>
+                <div class="cl-card disabled" title="敬请期待">
+                    <div class="cl-card-ic muted"><i data-ic="cloud"></i></div>
+                    <div class="cl-card-name">OneDrive</div>
+                    <div class="cl-card-sub">即将支持</div>
+                </div>
+                <div class="cl-card disabled" title="敬请期待">
+                    <div class="cl-card-ic muted"><i data-ic="server"></i></div>
+                    <div class="cl-card-name">WebDAV / Alist</div>
+                    <div class="cl-card-sub">即将支持</div>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- ================= Google Drive 配置与代理弹窗 ================= -->
+<div class="modal" id="gdCfgModal">
+    <div class="modal-box" style="max-width:600px">
+        <div class="modal-h"><h3 id="gdCfgTitle">添加 Google Drive</h3><button class="icon-btn x" data-close><i data-ic="x"></i></button></div>
+        <div class="modal-b" style="padding-top:14px">
+            <div class="field" style="margin-bottom:12px">
+                <label>云盘名称（显示在左侧列表）</label>
+                <input class="input" id="gdName" placeholder="例如 GoogleDrive 或 GD·团队盘">
+            </div>
+            <div class="u-seg-full" id="gdCfgTabs" style="margin-bottom:14px">
+                <button type="button" class="on" data-tab="cred">凭据认证</button>
+                <button type="button" data-tab="proxy">代理设置</button>
+                <button type="button" data-tab="space">空间与速率</button>
+            </div>
+
+            <!-- Tab 1: 凭据认证 -->
+            <div id="gdPaneCred">
+                <div class="gd-edit-hint" id="gdCredEditHint" style="display:none"></div>
+                <div class="seg" id="gdCredSeg" style="margin-bottom:12px">
+                    <button type="button" class="on" data-cm="direct">直接填写 OAuth</button>
+                    <button type="button" data-cm="rclone">粘贴 rclone.conf</button>
+                    <button type="button" data-cm="oauth">网页授权 (PKCE)</button>
+                </div>
+
+                <div id="gdCredDirect">
+                    <div class="set-grid">
+                        <div class="field full"><label>Client ID</label><input class="input mono" id="gdClientId" placeholder="xxxx.apps.googleusercontent.com" autocomplete="off"></div>
+                        <div class="field full"><label>Client Secret</label><input class="input mono" type="password" id="gdClientSecret" placeholder="GOCSPX-..." autocomplete="new-password"></div>
+                        <div class="field full"><label>Refresh Token</label><textarea class="input mono" id="gdRefreshToken" rows="2" placeholder="1//09..."></textarea></div>
+                    </div>
+                    <div class="hint" style="margin-top:8px">所有凭据经 Vault (ChaCha20-Poly1305) 加密保存，绝不明文落盘或回传前端。若 GCP OAuth 同意屏幕处于 Testing 状态，refresh_token 将在 7 天后过期，建议发布至 <b>In production</b>。</div>
+                </div>
+
+                <div id="gdCredRclone" style="display:none">
+                    <div class="field">
+                        <label>粘贴 rclone.conf 中的 Google Drive 配置段（自动提取 client_id / secret / refresh_token / team_drive）</label>
+                        <textarea class="input mono" id="gdRcloneText" rows="6" placeholder="[GoogleDrive]&#10;type = drive&#10;client_id = ...&#10;client_secret = ...&#10;token = {&quot;refresh_token&quot;:&quot;...&quot;}"></textarea>
+                    </div>
+                    <div style="margin-top:8px;display:flex;justify-content:flex-end">
+                        <button class="btn btn-primary btn-sm" id="gdRcloneParseBtn" type="button"><i data-ic="zap"></i>解析并自动填充</button>
+                    </div>
+                    <div class="gd-parse-msg" id="gdRcloneMsg" style="display:none"></div>
+                </div>
+
+                <div id="gdCredOauth" style="display:none">
+                    <div class="set-grid">
+                        <div class="field full"><label>自有 OAuth Client ID（需在 GCP 启用 Drive API，重定向 URI 添加 <code>http://127.0.0.1:53682/</code>）</label><input class="input mono" id="gdOauthCid" placeholder="xxxx.apps.googleusercontent.com"></div>
+                        <div class="field full"><label>自有 OAuth Client Secret</label><input class="input mono" type="password" id="gdOauthCsec" placeholder="GOCSPX-..." autocomplete="new-password"></div>
+                    </div>
+                    <div style="margin-top:10px">
+                        <button class="btn btn-primary btn-sm" id="gdOauthStartBtn" type="button"><i data-ic="link"></i>1. 生成 Google 授权链接 (只读权限)</button>
+                    </div>
+                    <div class="gd-oauth-box" id="gdOauthUrlWrap" style="display:none">
+                        <div class="hint" style="margin-bottom:6px">在浏览器打开下方链接完成登录授权；授权后浏览器会跳到一个打不开的 <code>127.0.0.1:53682</code> 地址，复制地址栏完整 URL 粘到下方即可：</div>
+                        <div class="input-group" style="margin-bottom:8px">
+                            <input class="input mono" id="gdOauthUrlOut" readonly>
+                            <button class="btn btn-ghost btn-sm" id="gdOauthCopyBtn" type="button">复制</button>
+                            <a class="btn btn-ghost btn-sm" id="gdOauthOpenLink" target="_blank" rel="noopener">打开</a>
+                        </div>
+                        <div class="input-group">
+                            <input class="input mono" id="gdOauthRedirect" placeholder="粘贴浏览器地址栏 http://127.0.0.1:53682/?state=...&code=...">
+                            <button class="btn btn-primary btn-sm" id="gdOauthFinishBtn" type="button">2. 换取令牌</button>
+                        </div>
+                        <div class="hint" style="margin-top:6px">提示：换取令牌需联网访问 Google，如服务器需走代理请先在「代理设置」填好代理地址。</div>
+                    </div>
+                    <div class="gd-parse-msg ok" id="gdOauthDoneTip" style="display:none"></div>
+                </div>
+            </div>
+
+            <!-- Tab 2: 代理设置（完全隔离，仅作用于当前 GD） -->
+            <div id="gdPaneProxy" style="display:none">
+                <div class="gd-proxy-card">
+                    <div class="gd-proxy-title"><i data-ic="shield"></i><span>API 代理（仅作用于当前 Google Drive，不影响 115 与 Emby）</span></div>
+                    <div class="field" style="margin-bottom:12px">
+                        <label>代理类型</label>
+                        <div class="seg" id="gdProxySeg">
+                            <button type="button" data-pt="direct">直连</button>
+                            <button type="button" class="on" data-pt="http">HTTP</button>
+                            <button type="button" data-pt="socks5">SOCKS5</button>
+                            <button type="button" data-pt="https" disabled title="HTTPS 代理（TLS-in-TLS）即将支持；Clash/Mihomo 请选 HTTP 或 SOCKS5">HTTPS (即将支持)</button>
+                        </div>
+                    </div>
+                    <div id="gdProxyFields">
+                        <div class="set-grid">
+                            <div class="field"><label>主机</label><input class="input mono" id="gdProxyHost" placeholder="127.0.0.1"></div>
+                            <div class="field"><label>端口</label><input class="input mono" id="gdProxyPort" type="number" min="1" max="65535" placeholder="7890"></div>
+                            <div class="field"><label>用户名（可选）</label><input class="input" id="gdProxyUser" placeholder="留空表示无需认证" autocomplete="off"></div>
+                            <div class="field"><label>密码（可选）</label><input class="input" type="password" id="gdProxyPass" placeholder="留空表示无密码" autocomplete="new-password"></div>
+                        </div>
+                        <label class="check" id="gdProxyClearWrap" style="display:none;margin-top:8px">
+                            <input type="checkbox" id="gdProxyClearAuth">清除已保存的代理用户名与密码
+                        </label>
+                    </div>
+                    <div class="hint" style="margin-top:10px;line-height:1.6">
+                        • 本机运行 Clash / Mihomo / V2rayN：HTTP 默认 <code>127.0.0.1:7890</code>，SOCKS5（远端解析 DNS）默认 <code>127.0.0.1:7891</code>。<br>
+                        • Docker <code>network_mode: host</code> 可直接填 <code>127.0.0.1</code>；若使用 bridge 网络请填宿主机局域网 IP 或 <code>172.17.0.1</code>。
+                    </div>
+                </div>
+            </div>
+
+            <!-- Tab 3: 空间与速率 -->
+            <div id="gdPaneSpace" style="display:none">
+                <div class="set-grid">
+                    <div class="field"><label>默认打开空间</label>
+                        <select class="input" id="gdRootKind">
+                            <option value="my_drive">我的云端硬盘 (My Drive)</option>
+                            <option value="shared_drive">指定共享云端硬盘 (Team Drive)</option>
+                            <option value="folder">指定文件夹 ID</option>
+                            <option value="shared_with_me">与我共享</option>
+                            <option value="starred">已加星标</option>
+                        </select>
+                    </div>
+                    <div class="field"><label>Google API 速率上限（次/秒）</label>
+                        <input class="input mono" id="gdRate" type="number" min="0.5" max="20" step="0.5" value="5">
+                    </div>
+                    <div class="field full" id="gdRootIdWrap" style="display:none">
+                        <label>默认团队盘或文件夹 ID</label>
+                        <input class="input mono" id="gdRootId" placeholder="例如 0Axxxxxxxxx 或粘贴文件夹链接">
+                    </div>
+                </div>
+            </div>
+
+            <div class="gd-test-box" id="gdTestResult" style="display:none"></div>
+        </div>
+        <div class="modal-f">
+            <button class="btn btn-soft-danger btn-sm" id="gdCfgDeleteBtn" type="button" style="display:none;margin-right:auto"><i data-ic="trash"></i>移除</button>
+            <button class="btn btn-ghost" id="gdCfgTestBtn" type="button"><i data-ic="zap"></i>测试连接</button>
+            <button class="btn btn-ghost" data-close>取消</button>
+            <button class="btn btn-primary" id="gdCfgSaveBtn" type="button"><i data-ic="check"></i>保存</button>
+        </div>
+    </div>
+</div>
+
+<!-- ================= GD -> 115 秒传 / 备份创建任务弹窗 ================= -->
+<div class="modal" id="rpCreateModal">
+    <div class="modal-box" style="max-width:620px">
+        <div class="modal-h"><h3 id="rpCreateTitle">秒传到 115…</h3><button class="icon-btn x" data-close><i data-ic="x"></i></button></div>
+        <div class="modal-b" style="padding-top:12px">
+            <div class="rp-pure-note" id="rpModeNote"><i data-ic="zap"></i><span><b>纯秒传模式</b>：仅调用 115 4.0 秒传与极小 Range 校验，未命中直接跳过，<b>绝不下载或上传实体文件</b>。</span></div>
+
+            <div class="field" style="margin-top:10px">
+                <label>选择 115 目标保存目录</label>
+                <div class="drv-mv-quick" id="rpDstQuick"></div>
+                <nav class="drv-crumb drv-mv-crumb" id="rpDstCrumb"></nav>
+                <div class="drv-mv-list" id="rpDstList" style="max-height:200px"></div>
+                <div class="drv-mv-pager" id="rpDstPager" style="display:none"></div>
+                <div class="rp-scope-hint" id="rpDstScopeHint"></div>
+            </div>
+
+            <div class="rp-opts">
+                <div class="field full">
+                    <label>传输模式（实体上传受 24h 配额硬熔断保护，避免触发 115 800 GB 封禁）</label>
+                    <div class="seg" id="rpOptTransMode" data-val="rapid_only">
+                        <button type="button" class="on" data-tm="rapid_only" title="仅走 115 4.0 纯秒传，未命中直接跳过，0 下载 0 上传">仅纯秒传 (0 上传)</button>
+                        <button type="button" data-tm="rapid_then_upload" title="先尝试 115 4.0 秒传，未命中自动流式下载 GD 分片直传 115 OSS（受 24h 750GB 配额硬限保护）">秒传优先 + 实体上传兜底</button>
+                    </div>
+                </div>
+                <div class="field full">
+                    <label>同步模式</label>
+                    <div class="seg" id="rpOptSyncMode" data-val="sync">
+                        <button type="button" class="on" data-sm="sync" title="类似 rclone sync：新增/洗版同步，改名/移动批量复用，并批量清理 115 中源已删除的多余文件与空目录，保证镜像一致">镜像同步 (rclone sync)</button>
+                        <button type="button" data-sm="copy" title="类似 rclone copy：仅新增或覆盖变更文件，保留 115 中已有额外文件">增量复制 (rclone copy)</button>
+                    </div>
+                </div>
+                <div class="field full" id="rpDirModeField">
+                    <label>目录层级策略（决定是否保留所选外层目录）</label>
+                    <div class="seg" id="rpOptDirMode" data-val="keep_root">
+                        <button type="button" data-dm="contents" title="像 rclone copy src/ dst/ 一样，不套外层目录，直接把内部子目录和文件对齐同步到目标目录">仅同步目录内容 (对齐目标)</button>
+                        <button type="button" class="on" data-dm="keep_root" title="在目标目录下先创建所选外层目录，再同步内部子目录和文件">保留外层目录</button>
+                        <button type="button" data-dm="flatten" title="忽略所有子目录，将全部文件直接放到目标目录">展平全部文件</button>
+                    </div>
+                </div>
+                <div class="rp-preview-box full" id="rpPathPreview"></div>
+                <div class="field">
+                    <label>同名不同 SHA-1 冲突策略</label>
+                    <select class="input" id="rpOptConflict">
+                        <option value="replace">覆盖（谷歌为主 · 先验命中再删旧）</option>
+                        <option value="skip">跳过（保留 115 原文件）</option>
+                        <option value="rename">自动改名（追加 (2) 后缀）</option>
+                    </select>
+                </div>
+                <div class="field">
+                    <label>文件类型过滤</label>
+                    <select class="input" id="rpOptFilter">
+                        <option value="all">全部可秒传文件</option>
+                        <option value="media">仅视频 + 字幕（Emby 映射可 0-API 对比）</option>
+                    </select>
+                </div>
+                <div class="field full">
+                    <label>秒传并发线程数（3–5 线程安全并发，115 全局频控仍由 API115 统一约束，超限自动排队）</label>
+                    <div class="seg" id="rpOptConc" data-val="4">
+                        <button type="button" data-c="1">1 线程</button>
+                        <button type="button" data-c="2">2 线程</button>
+                        <button type="button" data-c="3">3 线程</button>
+                        <button type="button" class="on" data-c="4">4 线程 (推荐)</button>
+                        <button type="button" data-c="5">5 线程</button>
+                    </div>
+                </div>
+                <label class="check full"><input type="checkbox" id="rpOptClean" checked>自动清理因未命中产生的空目录（原本存在的目录绝不触碰）</label>
+            </div>
+        </div>
+        <div class="modal-f">
+            <button class="btn btn-ghost" data-close>取消</button>
+            <button class="btn btn-primary" id="rpCreateSubmit" type="button"><i data-ic="zap"></i>开始秒传</button>
+        </div>
+    </div>
+</div>
+
+<!-- ================= 右侧持久化秒传任务抽屉 ================= -->
+<div class="rp-drawer-mask" id="rpDrawerMask"></div>
+<aside class="rp-drawer" id="rpDrawer" aria-label="GD 秒传任务">
+    <div class="rp-drawer-h">
+        <div style="display:flex;align-items:center;gap:8px">
+            <span class="h-ic blue"><i data-ic="zap"></i></span>
+            <h3>GD → 115 秒传与备份任务</h3>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px">
+            <button class="icon-btn" id="rpDrawerRefresh" type="button" title="刷新任务列表"><i data-ic="refresh"></i></button>
+            <button class="icon-btn" id="rpDrawerClose" type="button" title="关闭"><i data-ic="x"></i></button>
+        </div>
+    </div>
+    <div class="rp-drawer-body" id="rpDrawerBody"></div>
+</aside>
+
+<!-- ================= 备份资源与 24h 配额限制弹窗 ================= -->
+<div class="modal" id="bkLimitsModal">
+    <div class="modal-box" style="max-width:540px">
+        <div class="modal-h"><h3>备份资源与 24h 上传限制</h3><button class="icon-btn x" data-close><i data-ic="x"></i></button></div>
+        <div class="modal-b">
+            <div class="rp-pure-note" style="margin-bottom:12px"><i data-ic="shield"></i><span>115 滚动 24 小时非秒传实体上传超过 <b>800 GB</b> 将封禁上传功能 5 天。程序强制硬红线 ≤ <b>790 GB</b>，推荐保持 <b>750 GB</b>（十进制 GB）。</span></div>
+            <div class="set-grid">
+                <div class="field"><label>24h 实体上传上限（GB，10–790）</label><input class="input mono" id="bkLimDailyGb" type="number" min="10" max="790" step="10"></div>
+                <div class="field"><label>24h 窗口保守余量（分钟，0–180）</label><input class="input mono" id="bkLimSlackMin" type="number" min="0" max="180" step="5"></div>
+                <div class="field"><label>同时实体上传文件数（1–5）</label><input class="input mono" id="bkLimMaxFiles" type="number" min="1" max="5" step="1"></div>
+                <div class="field"><label>单文件 OSS 并发通道（1–2）</label><input class="input mono" id="bkLimLanes" type="number" min="1" max="2" step="1"></div>
+                <div class="field"><label>全局最大传输连接数（2–10）</label><input class="input mono" id="bkLimMaxThreads" type="number" min="2" max="10" step="1"></div>
+                <div class="field"><label>全局带宽限速（MB/s，0 = 不限）</label><input class="input mono" id="bkLimBw" type="number" min="0" max="10000" step="1"></div>
+                <div class="field"><label>OSS 分片大小（MiB，8–64）</label><input class="input mono" id="bkLimPartMb" type="number" min="8" max="64" step="8"></div>
+                <div class="field"><label>流式内存缓冲池上限（MiB，64–1024）</label><input class="input mono" id="bkLimBufMb" type="number" min="64" max="1024" step="32"></div>
+            </div>
+            <div class="hint" style="margin-top:10px;line-height:1.55">
+                • 流式直传架构：GD 单文件单条连续 HTTP 流直接喂给 1–2 个阿里云 OSS 分片通道，<b>零本地大盘临时文件</b>，不触发 GD API 频控。<br>
+                • 仅秒传未命中进入 OSS 实体上传的文件计入 24h 配额；纯秒传命中与已存在文件 0 消耗。
+            </div>
+        </div>
+        <div class="modal-f">
+            <button class="btn btn-ghost" data-close>取消</button>
+            <button class="btn btn-primary" id="bkLimitsSaveBtn" type="button"><i data-ic="check"></i>保存限制</button>
+        </div>
+    </div>
+</div>
+
+<!-- ================= 24h 配额手动校准弹窗 ================= -->
+<div class="modal" id="bkAdjustModal">
+    <div class="modal-box" style="max-width:480px">
+        <div class="modal-h"><h3>24h 实体上传配额手动校准</h3><button class="icon-btn x" data-close><i data-ic="x"></i></button></div>
+        <div class="modal-b">
+            <div class="hint" style="margin-bottom:10px;line-height:1.55">如果你刚刚通过 CD2 或 115 官方客户端做过非秒传上传，可在此补录对应的上传量，让 hub115 提前计入 24h 窗口避免撞线封禁。</div>
+            <div class="set-grid">
+                <div class="field"><label>补录已上传量（GB）</label><input class="input mono" id="bkAdjGb" type="number" min="0.1" max="790" step="1" placeholder="例如 120"></div>
+                <div class="field"><label>大约发生在几小时前（0–23.5）</label><input class="input mono" id="bkAdjHours" type="number" min="0" max="23.5" step="0.5" value="1"></div>
+                <div class="field full"><label>备注（可选）</label><input class="input" id="bkAdjNote" placeholder="例如 CD2 今日凌晨备份上传"></div>
+            </div>
+            <div style="margin-top:12px">
+                <div class="hint" style="margin-bottom:6px">最近校准记录</div>
+                <div class="bk-adj-list" id="bkAdjustList"></div>
+            </div>
+        </div>
+        <div class="modal-f">
+            <button class="btn btn-ghost" data-close>取消</button>
+            <button class="btn btn-primary" id="bkAdjustSaveBtn" type="button"><i data-ic="check"></i>记入配额</button>
+        </div>
+    </div>
+</div>
+
+<!-- ================= 新建 / 编辑备份计划规则弹窗 ================= -->
+<div class="modal" id="bkRuleModal">
+    <div class="modal-box" style="max-width:720px">
+        <div class="modal-h"><h3 id="bkRuleTitle">新建备份计划</h3><button class="icon-btn x" data-close><i data-ic="x"></i></button></div>
+        <div class="modal-b" style="padding-top:12px">
+            <div class="set-grid" style="margin-bottom:12px">
+                <div class="field"><label>计划名称</label><input class="input" id="bkRName" placeholder="例如：热门剧集镜像备份"></div>
+                <div class="field"><label>源 Google Drive 云盘</label><select class="input" id="bkRDrive"></select></div>
+            </div>
+
+            <!-- 双目录选择器：左/上 GD 源目录，右/下 115 目标目录 -->
+            <div class="bk-pick-grid">
+                <div class="bk-pick-pane">
+                    <div class="bk-pick-h">
+                        <span>1. 选择 Google Drive 源目录</span>
+                        <select class="input bk-mini-sel" id="bkRGdSpace"></select>
+                    </div>
+                    <nav class="drv-crumb drv-mv-crumb" id="bkRGdCrumb"></nav>
+                    <div class="drv-mv-list bk-pick-list" id="bkRGdList"></div>
+                    <div class="bk-sel-bar" id="bkRGdSelBox">当前选择：根目录</div>
+                </div>
+                <div class="bk-pick-pane">
+                    <div class="bk-pick-h">
+                        <span>2. 选择 115 目标保存目录</span>
+                    </div>
+                    <div class="drv-mv-quick" id="bkRDstQuick" style="margin-bottom:6px"></div>
+                    <nav class="drv-crumb drv-mv-crumb" id="bkRDstCrumb"></nav>
+                    <div class="drv-mv-list bk-pick-list" id="bkRDstList"></div>
+                    <div class="drv-mv-pager" id="bkRDstPager" style="display:none"></div>
+                    <div class="rp-scope-hint" id="bkRDstScopeHint"></div>
+                </div>
+            </div>
+
+            <div class="rp-opts" style="margin-top:12px">
+                <div class="field full">
+                    <label>传输模式</label>
+                    <div class="seg" id="bkRTransMode" data-val="rapid_then_upload">
+                        <button type="button" class="on" data-tm="rapid_then_upload">秒传优先 + 实体上传兜底（受 24h 配额保护）</button>
+                        <button type="button" data-tm="rapid_only">仅纯秒传（未命中直接跳过，0 上传）</button>
+                    </div>
+                </div>
+                <div class="field">
+                    <label>同步模式</label>
+                    <div class="seg" id="bkRSyncMode" data-val="sync">
+                        <button type="button" class="on" data-sm="sync">镜像同步 (sync)</button>
+                        <button type="button" data-sm="copy">增量复制 (copy)</button>
+                    </div>
+                </div>
+                <div class="field">
+                    <label>目录层级</label>
+                    <div class="seg" id="bkRDirMode" data-val="contents">
+                        <button type="button" class="on" data-dm="contents">对齐目录内容</button>
+                        <button type="button" data-dm="keep_root">保留外层目录</button>
+                        <button type="button" data-dm="flatten">展平</button>
+                    </div>
+                </div>
+                <div class="field">
+                    <label>同名不同 SHA-1 冲突</label>
+                    <select class="input" id="bkRConflict">
+                        <option value="replace">覆盖（谷歌为主）</option>
+                        <option value="skip">跳过（保留 115）</option>
+                        <option value="rename">自动改名</option>
+                    </select>
+                </div>
+                <div class="field">
+                    <label>文件过滤</label>
+                    <select class="input" id="bkRFilter">
+                        <option value="all">全部文件</option>
+                        <option value="media">仅视频 + 字幕（Emby 0-API 对比）</option>
+                    </select>
+                </div>
+                <div class="field">
+                    <label>定时触发方式</label>
+                    <select class="input" id="bkRSchedKind">
+                        <option value="manual">仅手动触发</option>
+                        <option value="cron">Cron 定时计划</option>
+                        <option value="interval">固定间隔（分钟）</option>
+                    </select>
+                </div>
+                <div class="field">
+                    <label>秒传探测并发（1–5）</label>
+                    <input class="input mono" id="bkRConc" type="number" min="1" max="5" value="4">
+                </div>
+                <div class="field full" id="bkRCronWrap" style="display:none">
+                    <label>Cron 表达式（分 时 日 月 周，例如 <code>0 3 * * *</code> 表示每天凌晨 3 点）</label>
+                    <input class="input mono" id="bkRCron" placeholder="0 3 * * *">
+                    <div class="hint" id="bkRCronPreview" style="margin-top:4px"></div>
+                </div>
+                <div class="field full" id="bkRIntWrap" style="display:none">
+                    <label>间隔分钟数（5–10080，例如 360 = 每 6 小时）</label>
+                    <input class="input mono" id="bkRInterval" type="number" min="5" max="10080" value="360">
+                </div>
+                <div class="field full" style="display:flex;gap:18px;flex-wrap:wrap">
+                    <label class="check"><input type="checkbox" id="bkREnabled" checked>启用此备份计划</label>
+                    <label class="check"><input type="checkbox" id="bkRClean" checked>清理空目录</label>
+                </div>
+                <div class="rp-preview-warn full" id="bkRSyncWarn" style="display:none"></div>
+            </div>
+        </div>
+        <div class="modal-f">
+            <button class="btn btn-ghost" data-close>取消</button>
+            <button class="btn btn-primary" id="bkRuleSaveBtn" type="button"><i data-ic="check"></i>保存备份计划</button>
+        </div>
+    </div>
+</div>
+
 <!-- ================= 通用确认弹窗 ================= -->
 <div class="modal" id="confirmModal">
     <div class="modal-box" style="max-width:440px">
@@ -872,6 +1559,10 @@
 </div>
 
 <div class="toasts" id="toasts"></div>
-<script src="/static/app.js?v=20261214p18"></script>
+<script src="/static/app.js?v=20261215bk2"></script>
+<script src="/static/clouds.js?v=20261215gd10"></script>
+<script src="/static/rapid.js?v=20261215bk2"></script>
+<script src="/static/drive.js?v=20261215bk7"></script>
+<script src="/static/backup.js?v=20261215bk2"></script>
 </body>
 </html>
