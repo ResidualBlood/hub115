@@ -473,6 +473,8 @@
         const nUploading = Number(j.n_uploading || 0);
         const nNeedUp = Number(j.n_need_upload || 0);
         const nQuotaDef = Number(j.n_quota_deferred || 0);
+        const nUncertain = Number(j.n_uncertain || 0);
+        const nRetryFail = Number(j.n_failed || 0) + nUncertain;
         const nDeferred = (nUploading + nNeedUp + nQuotaDef) || Number(j.n_deferred || 0);
         const bytesUp = Number(j.bytes_uploaded || 0);
         const hasSyncBar = isSync && (ss.moved || ss.renamed || ss.pruned_files || ss.pruned_dirs || ss.prune_held);
@@ -509,8 +511,8 @@
                 acts.push(`<button class="btn btn-soft-danger btn-xs" type="button" data-rpact="cancel" data-jid="${j.id}">终止</button>`);
             }
         }
-        if (!isActive && j.n_failed > 0) {
-            acts.push(`<button class="btn btn-ghost btn-xs" type="button" data-rpact="retry_failed" data-jid="${j.id}">重试失败 (${j.n_failed})</button>`);
+        if (!isActive && nRetryFail > 0) {
+            acts.push(`<button class="btn btn-primary btn-xs" type="button" data-rpact="retry_failed" data-jid="${j.id}">重试失败/待核对 (${nRetryFail})</button>`);
         }
         if (!isActive && j.n_miss > 0) {
             acts.push(`<button class="btn btn-ghost btn-xs" type="button" data-rpact="retry_miss" data-jid="${j.id}" title="115 秒传库会动态扩容，过一段时间再试可能命中">重试未命中 (${j.n_miss})</button>`);
@@ -553,6 +555,7 @@
                 ${j.n_miss ? `<span class="st-ms">未命中 <b>${fmtNum(j.n_miss)}</b></span>` : ""}
                 ${j.n_conflict ? `<span class="st-cf">冲突 <b>${fmtNum(j.n_conflict)}</b></span>` : ""}
                 ${(j.n_no_sha1 + j.n_filtered) ? `<span class="st-sk">跳过 <b>${fmtNum(j.n_no_sha1 + j.n_filtered)}</b></span>` : ""}
+                ${nUncertain ? `<span class="st-ms">待核对 <b>${fmtNum(nUncertain)}</b></span>` : ""}
                 ${j.n_failed ? `<span class="st-er">失败 <b>${fmtNum(j.n_failed)}</b></span>` : ""}
                 <span class="mono hint" style="margin-left:auto">${fmtNum(j.n_done)}/${fmtNum(j.n_total)}${j.bytes_ok ? ` · ${fmtBytes(j.bytes_ok)}` : ""}</span>
             </div>

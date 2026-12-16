@@ -17,15 +17,15 @@ from typing import Optional
 class TransferBudget:
     """
     统一按 115 OSS 上传连接数约束实体上传并发（Google Drive 下载流独立不占 115 配额）：
-      - max_files     : 同时处于实体上传阶段的文件数（1..5，默认 3）
-      - lanes_per_file: 单文件 OSS 并发分片上传通道（1..2，默认 2）
-      - max_threads   : 全局 115 OSS 并发上传通道总数硬上限（<= 10，5 文件 × 2 通道 = 10 满载）
+      - max_files     : 同时处于实体上传阶段的文件数（1..10，默认 5；sequential 模式下通过多文件并行拉满带宽）
+      - lanes_per_file: 单文件 OSS 上传通道（sequential + x-oss-enable-sha1 模式下强制单通道顺序上传）
+      - max_threads   : 全局 115 OSS 并发上传通道总数上限（1..16，默认 10）
     """
 
-    def __init__(self, *, max_files: int = 3, lanes_per_file: int = 2, max_threads: int = 10):
-        self.max_files = max(1, min(5, int(max_files or 3)))
-        self.lanes_per_file = max(1, min(2, int(lanes_per_file or 2)))
-        self.max_threads = max(1, min(10, int(max_threads or 10)))
+    def __init__(self, *, max_files: int = 5, lanes_per_file: int = 1, max_threads: int = 10):
+        self.max_files = max(1, min(10, int(max_files or 5)))
+        self.lanes_per_file = max(1, min(2, int(lanes_per_file or 1)))
+        self.max_threads = max(1, min(16, int(max_threads or 10)))
 
         self._conn_lock = threading.Condition(threading.Lock())
         self._files_active = 0
@@ -43,11 +43,11 @@ class TransferBudget:
         """运行时热更新并发限制，立刻唤醒等待中的上传槽位并触发多余额外通道在分片边界优雅让渡。"""
         with self._conn_lock:
             if max_files is not None:
-                self.max_files = max(1, min(5, int(max_files or 3)))
+                self.max_files = max(1, min(10, int(max_files or 5)))
             if lanes_per_file is not None:
-                self.lanes_per_file = max(1, min(2, int(lanes_per_file or 2)))
+                self.lanes_per_file = max(1, min(2, int(lanes_per_file or 1)))
             if max_threads is not None:
-                self.max_threads = max(1, min(10, int(max_threads or 10)))
+                self.max_threads = max(1, min(16, int(max_threads or 10)))
             self._conn_lock.notify_all()
             return {
                 "max_files": self.max_files,

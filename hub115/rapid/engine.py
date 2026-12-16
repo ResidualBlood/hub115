@@ -1380,8 +1380,8 @@ class RapidEngine:
                     window_slack_min=bk.window_slack_min,
                 )
             self._log(
-                f"[hub115-upload] 检测到资源限制更新，已实时热生效: 并发文件={bk.max_files}/5 | "
-                f"单文件通道={bk.lanes_per_file} | 总连接<={bk.max_threads} | "
+                f"[hub115-upload] 检测到资源限制更新，已实时热生效: 并发文件={bk.max_files}/10 | "
+                f"单文件顺序通道=1 | OSS连接上限={bk.max_threads} | "
                 f"限速={'不限' if bk.bwlimit_mbps <= 0 else f'{bk.bwlimit_mbps}MB/s'} | "
                 f"24h上限={bk.daily_limit_bytes / 1e9:.0f}GB"
             )
@@ -2588,12 +2588,12 @@ class RapidEngine:
                     dst_path=str(job.get("dst_path") or self._dst_cid),
                     logger=self._logger,
                 )
-                # 线程池固定 5 worker，实际并发上限完全由 TransferBudget.max_files(1..5) 动态热控制
-                self._upload_pool = ThreadPoolExecutor(max_workers=5, thread_name_prefix="hub115-ossup")
+                # 线程池固定 10 worker，实际并发上限完全由 TransferBudget.max_files(1..10) 动态热控制
+                self._upload_pool = ThreadPoolExecutor(max_workers=10, thread_name_prefix="hub115-ossup")
                 self._log(
-                    f"[hub115-upload] 已启用实体分片上传兜底: 24h上限={bk.daily_limit_bytes / 1e9:.0f}GB | "
-                    f"并发文件={bk.max_files} | 单文件通道={bk.lanes_per_file} | 总线程<={bk.max_threads} | "
-                    f"限速={'不限' if bk.bwlimit_mbps <= 0 else f'{bk.bwlimit_mbps}MB/s'}"
+                    f"[hub115-upload] 已启用实体分片上传兜底 (sequential+sha1): 24h上限={bk.daily_limit_bytes / 1e9:.0f}GB | "
+                    f"并发文件={bk.max_files} | 单文件顺序通道=1 | 分片={bk.part_size_mb}MiB | "
+                    f"缓冲池={bk.buffer_budget_mb}MiB | 限速={'不限' if bk.bwlimit_mbps <= 0 else f'{bk.bwlimit_mbps}MB/s'}"
                 )
 
             worker_unhandled_err = False

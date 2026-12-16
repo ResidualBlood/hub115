@@ -256,16 +256,21 @@ class P115ApiClient:
             return False
         cur_at, cur_rt = extract_open_tokens(self.open_client)
         with open_token_file_lock(self.open_token_path):
-            # 若已有其他进程刚刚完成刷新并落盘，直接复用磁盘上的新 token，避免重复刷新作废 refresh_token
-            from .auth import read_open_token_file
+            # 若已有其他进程刚刚完成刷新并落盘，且磁盘 token 仍在安全有效期内才直接复用；
+            # 若磁盘 token 也已超期（例如隔夜重启前其他进程更新过），则取磁盘最新 refresh_token 立即续期！
+            from .auth import OPEN_TOKEN_SAFE_TTL, read_open_token_file
             saved = read_open_token_file(self.open_token_path)
             if saved:
                 disk_at = str(saved.get("access_token") or "").strip()
                 disk_rt = str(saved.get("refresh_token") or "").strip()
-                if disk_at and disk_at != cur_at:
+                disk_ts = int(saved.get("updated_at") or 0)
+                disk_fresh = bool(disk_ts > 0 and (time.time() - disk_ts) < OPEN_TOKEN_SAFE_TTL)
+                if disk_at and disk_at != cur_at and disk_fresh:
                     self.open_client = self._P115OpenClient(disk_at, disk_rt or cur_rt, app_id=self.open_app_id)
                     self._log("[p115-open] 检测到磁盘 token 已由其他实例更新，直接复用")
                     return True
+                if disk_rt and disk_rt != cur_rt:
+                    cur_rt = disk_rt
             if cur_rt:
                 fresh_oc = None
                 new_at = new_rt = ""

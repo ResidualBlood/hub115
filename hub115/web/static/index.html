@@ -434,21 +434,12 @@
                 <span class="bk-limits-txt" id="bkLimitsSummary">加载中…</span>
             </div>
             <div style="display:flex;align-items:center;gap:8px">
-                <button class="btn btn-ghost btn-xs" id="bkOpenDrawerBtn" type="button"><i data-ic="zap"></i>任务队列</button>
+                <button class="btn btn-ghost btn-xs" id="bkOpenDrawerBtn" type="button"><i data-ic="list"></i><span>任务中心</span><b class="mono" id="bkActiveMiniCnt" style="display:none;margin-left:4px;color:var(--primary-2)"></b></button>
                 <button class="btn btn-ghost btn-xs" id="bkEditLimitsBtn" type="button"><i data-ic="edit"></i>编辑限制</button>
             </div>
         </div>
 
-        <!-- 3. 实时活跃实体传输区（无活跃传输时自动隐藏） -->
-        <div class="card mt" id="bkActiveWrap" style="display:none">
-            <div class="card-h" style="margin-bottom:8px">
-                <h3><span class="h-ic violet"><i data-ic="upload"></i></span>实时实体分片上传 <span class="badge b-blue" id="bkActiveCnt">0</span></h3>
-                <div class="right"><span class="hint mono" id="bkActiveSpeed"></span></div>
-            </div>
-            <div class="bk-active-list" id="bkActiveList"></div>
-        </div>
-
-        <!-- 4. 备份计划规则卡片区 -->
+        <!-- 3. 备份计划规则卡片区 -->
         <div class="bk-rules-grid mt" id="bkRulesGrid"></div>
     </section>
 
@@ -1441,16 +1432,16 @@
             <div class="set-grid">
                 <div class="field"><label>24h 实体上传上限（GB，10–790）</label><input class="input mono" id="bkLimDailyGb" type="number" min="10" max="790" step="10"></div>
                 <div class="field"><label>24h 窗口保守余量（分钟，0–180）</label><input class="input mono" id="bkLimSlackMin" type="number" min="0" max="180" step="5"></div>
-                <div class="field"><label>同时实体上传文件数（1–5）</label><input class="input mono" id="bkLimMaxFiles" type="number" min="1" max="5" step="1"></div>
-                <div class="field"><label>单文件 OSS 并发通道（1–2）</label><input class="input mono" id="bkLimLanes" type="number" min="1" max="2" step="1"></div>
-                <div class="field"><label>全局最大传输连接数（2–10）</label><input class="input mono" id="bkLimMaxThreads" type="number" min="2" max="10" step="1"></div>
+                <div class="field"><label>同时实体上传文件数（1–10，提速推荐 8–10）</label><input class="input mono" id="bkLimMaxFiles" type="number" min="1" max="10" step="1"></div>
+                <div class="field"><label>单文件 OSS 通道（sequential 顺序 1 通道）</label><input class="input mono" id="bkLimLanes" type="number" min="1" max="2" step="1"></div>
+                <div class="field"><label>115 OSS 最大上传连接数（1–16）</label><input class="input mono" id="bkLimMaxThreads" type="number" min="1" max="16" step="1"></div>
                 <div class="field"><label>全局带宽限速（MB/s，0 = 不限）</label><input class="input mono" id="bkLimBw" type="number" min="0" max="10000" step="1"></div>
-                <div class="field"><label>OSS 分片大小（MiB，8–64）</label><input class="input mono" id="bkLimPartMb" type="number" min="8" max="64" step="8"></div>
-                <div class="field"><label>流式内存缓冲池上限（MiB，64–1024）</label><input class="input mono" id="bkLimBufMb" type="number" min="64" max="1024" step="32"></div>
+                <div class="field"><label>OSS 分片大小（MiB，8–128，跨境推荐 32–64）</label><input class="input mono" id="bkLimPartMb" type="number" min="8" max="128" step="8"></div>
+                <div class="field"><label>流式内存缓冲池上限（MiB，64–2048）</label><input class="input mono" id="bkLimBufMb" type="number" min="64" max="2048" step="64"></div>
             </div>
             <div class="hint" style="margin-top:10px;line-height:1.55">
-                • 流式直传架构：GD 单文件单条连续 HTTP 流直接喂给 1–2 个阿里云 OSS 分片通道，<b>零本地大盘临时文件</b>，不触发 GD API 频控。<br>
-                • 仅秒传未命中进入 OSS 实体上传的文件计入 24h 配额；纯秒传命中与已存在文件 0 消耗。
+                • 流式直传架构：115 强制要求 OSS 开启 <code>sequential + x-oss-enable-sha1</code> 计算整文件校验和，因此单文件固定走 <b>1 条顺序长连接</b> + GD 异步双缓冲预读，<b>零本地大盘临时文件</b>。<br>
+                • <b>提速建议</b>：跨境高延迟机推荐将「同时上传文件数」调至 <b>8–10</b>、分片调至 <b>32–64 MiB</b>、缓冲池调至 <b>512–1024 MiB</b>，用多文件并行吃满出口带宽；运行中修改并发数/限速 2 秒热生效。
             </div>
         </div>
         <div class="modal-f">
@@ -1601,9 +1592,9 @@
 <div class="toasts" id="toasts"></div>
 <script src="/static/app.js?v=20261215tk1"></script>
 <script src="/static/clouds.js?v=20261215gd11"></script>
-<script src="/static/rapid.js?v=20261215tk1"></script>
+<script src="/static/rapid.js?v=20261216tk4"></script>
 <script src="/static/drive.js?v=20261215bk8"></script>
-<script src="/static/backup.js?v=20261215tk3"></script>
-<script src="/static/tasks.js?v=20261215tk3"></script>
+<script src="/static/backup.js?v=20261216tk7"></script>
+<script src="/static/tasks.js?v=20261216tk6"></script>
 </body>
 </html>

@@ -367,7 +367,7 @@ def rapid_job_items_page(
         if st == "filtered":
             where.append("state IN ('filtered','skipped')")
         elif st == "failed":
-            where.append("state IN ('failed','too_large')")
+            where.append("state IN ('failed','too_large','uncertain')")
         elif st == "deferred":
             where.append("state IN ('quota_deferred','need_upload','uploading')")
         elif st == "rapid_ok":
@@ -397,7 +397,6 @@ def rapid_job_items_page(
         f"WHEN 'uncertain' THEN 4 "
         f"WHEN 'pending' THEN 5 "
         f"ELSE 6 END ASC, "
-        f"CASE WHEN state = 'uploading' THEN bytes_sent ELSE 0 END DESC, "
         f"id ASC LIMIT ? OFFSET ?",
         (*args, lim, off),
     ).fetchall()
@@ -411,7 +410,7 @@ def rapid_job_items_page(
 
 
 def rapid_job_enrich_upload_breakdown(conn: sqlite3.Connection, jobs: Sequence[dict[str, Any]]) -> None:
-    """一次聚合查询为任务列表精准拆分 n_uploading / n_need_upload / n_quota_deferred（避免待传误标成配额延后）。"""
+    """一次聚合查询为任务列表精准拆分 n_uploading / n_need_upload / n_quota_deferred / n_uncertain。"""
     ids = [int(j["id"]) for j in jobs if isinstance(j, dict) and j.get("id")]
     if not ids:
         return
@@ -421,11 +420,12 @@ def rapid_job_enrich_upload_breakdown(conn: sqlite3.Connection, jobs: Sequence[d
             j.setdefault("n_need_upload", 0)
             j.setdefault("n_quota_deferred", 0)
             j.setdefault("n_upload_queue", 0)
+            j.setdefault("n_uncertain", 0)
     try:
         ph = ",".join("?" for _ in ids)
         rows = conn.execute(
             f"SELECT job_id, state, COUNT(*) AS cnt FROM rapid_job_items "
-            f"WHERE job_id IN ({ph}) AND state IN ('uploading','need_upload','quota_deferred') "
+            f"WHERE job_id IN ({ph}) AND state IN ('uploading','need_upload','quota_deferred','uncertain') "
             f"GROUP BY job_id, state",
             ids,
         ).fetchall()
@@ -443,10 +443,12 @@ def rapid_job_enrich_upload_breakdown(conn: sqlite3.Connection, jobs: Sequence[d
         n_up = int(m.get("uploading", 0))
         n_need = int(m.get("need_upload", 0))
         n_qdef = int(m.get("quota_deferred", 0))
+        n_unc = int(m.get("uncertain", 0))
         j["n_uploading"] = n_up
         j["n_need_upload"] = n_need
         j["n_quota_deferred"] = n_qdef
         j["n_upload_queue"] = n_up + n_need
+        j["n_uncertain"] = n_unc
 
 
 def rapid_job_active_transfers(
@@ -583,7 +585,8 @@ def rapid_job_active_transfers(
             }
         )
 
-    out.sort(key=lambda x: (-int(x.get("up_bps") or 0) - int(x.get("dl_bps") or 0), -float(x.get("up_pct") or 0.0), int(x.get("item_id") or 0)))
+    # 按任务与启动先后固定排序，避免每 2 秒因瞬时速率波动导致列表行上下跳动
+    out.sort(key=lambda x: (int(x.get("job_id") or 0), int(x.get("created_at") or 0), int(x.get("item_id") or 0)))
     return out
 
 
@@ -709,7 +712,6 @@ def tasks_items_page(
             "WHEN 'too_large' THEN 3 "
             "WHEN 'uncertain' THEN 4 "
             "ELSE 5 END ASC, "
-            "CASE WHEN i.state = 'uploading' THEN i.bytes_sent ELSE 0 END DESC, "
             "i.id ASC"
         )
     )

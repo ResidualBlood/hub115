@@ -15,9 +15,9 @@
         drives: [],
         shortcuts: null,
         pollTimer: null,
+        pollInFlight: false,
         tickTimer: null,
         active: false,
-        speedMap: new Map(), // item_id -> { ts, bytes, mbps }
 
         // 规则弹窗状态
         editRuleId: null,
@@ -78,18 +78,20 @@
 
         renderQuota();
         renderLimitsBar();
-        renderActiveTransfers();
+        renderActiveBadge();
         renderRules();
         startTimers();
     }
 
     async function pollLive() {
-        if (document.hidden) return;
+        if (document.hidden || B.pollInFlight) return;
+        B.pollInFlight = true;
         try {
             const [tRes, rRes] = await Promise.all([
                 api("/api/backup/transfers"),
                 api("/api/backup/rules"),
             ]);
+            if (!B.active) return;
             B.transfers = tRes.transfers || [];
             B.liveSummary = tRes.live_summary || null;
             B.activeJobs = tRes.active_jobs || [];
@@ -98,9 +100,12 @@
             }
             B.rules = rRes.rules || [];
             renderQuota();
-            renderActiveTransfers();
+            renderActiveBadge();
             renderRules();
-        } catch (_) {}
+        } catch (_) {
+        } finally {
+            B.pollInFlight = false;
+        }
     }
 
     function startTimers() {
@@ -196,126 +201,30 @@
         const bwTxt = Number(l.bwlimit_mbps || 0) > 0 ? `${Number(l.bwlimit_mbps)} MB/s` : "不限";
         $("#bkLimitsSummary").innerHTML =
             `24h 上限 <b>${Number(l.daily_limit_gb || 750).toFixed(0)} GB</b> · ` +
-            `同时上传文件 <b>${l.max_files}/5</b> · 单文件 <b>${l.lanes_per_file}</b> 通道 · ` +
-            `115 上传连接 ≤ <b>${l.max_threads}</b> · 分片 <b>${l.part_size_mb} MiB</b> · 限速 <b>${esc(bwTxt)}</b>`;
+            `同时上传 <b>${l.max_files}/10</b> 文件 · 顺序单通道 · ` +
+            `OSS 连接 ≤ <b>${l.max_threads}</b> · 分片 <b>${l.part_size_mb} MiB</b> · 缓冲 <b>${l.buffer_budget_mb || 512} MiB</b> · 限速 <b>${esc(bwTxt)}</b>`;
     }
 
-    // ============================================================ 3. 实时活跃实体传输区（双向：GD 图标下载 + 115 图标上传）
-    const GD_MINI_SVG = `<svg class="spd-ic" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M8.6 3.5h6.8l6.3 11H14.9L8.6 3.5Z" fill="#fbbc04"/><path d="M2.3 14.5 8.6 3.5l3.4 5.9-6.3 11-3.4-5.9Z" fill="#34a853"/><path d="M5.7 20.4h12.6l3.4-5.9H9.1l-3.4 5.9Z" fill="#4285f4"/></svg>`;
-    const P115_MINI_IMG = `<img class="spd-ic" src="/static/icon-115.svg?v=1" alt="115">`;
-    const PHASE_BADGE = {
-        verifying: `<span class="badge b-cyan" style="font-size:10px;padding:1px 6px">校验断点</span>`,
-        completing: `<span class="badge b-amber" style="font-size:10px;padding:1px 6px">合并提交</span>`,
-        init: `<span class="badge b-gray" style="font-size:10px;padding:1px 6px">初始化</span>`,
-    };
-
-    function fmtRateBps(bps) {
-        const v = Number(bps || 0);
-        if (v <= 0) return "0 MB/s";
-        if (v >= 1048576) return (v / 1048576).toFixed(1) + " MB/s";
-        if (v >= 1024) return (v / 1024).toFixed(0) + " KB/s";
-        return v + " B/s";
-    }
-
-    function renderRatePill(kind, bps, opts) {
-        const v = Number(bps || 0);
-        const buffered = !!(opts && opts.buffered);
-        if (kind === "gd") {
-            if (v <= 0 && buffered) {
-                return `<span class="spd-pill gd" title="Google Drive 已提前拉满内存分片缓冲，等待 115 上传消费">${GD_MINI_SVG}<b>缓冲满</b></span>`;
+    // ============================================================ 3. 任务中心快捷计数角标（实时传输列表已统一归口「任务中心」）
+    function renderActiveBadge() {
+        const el = $("#bkActiveMiniCnt");
+        const navBadge = $("#tasksNavBadge");
+        const n = (B.transfers || []).length || (B.activeJobs || []).length;
+        if (el) {
+            if (n > 0) {
+                el.textContent = `(${n})`;
+                el.style.display = "";
+            } else {
+                el.style.display = "none";
             }
-            const idle = v <= 0 ? " idle" : "";
-            return `<span class="spd-pill gd${idle}" title="Google Drive 实时下载速度">${GD_MINI_SVG}<span class="spd-arr">↓</span><b>${esc(fmtRateBps(v))}</b></span>`;
         }
-        const idle = v <= 0 ? " idle" : "";
-        return `<span class="spd-pill p115${idle}" title="115 实时上传速度">${P115_MINI_IMG}<span class="spd-arr">↑</span><b>${esc(fmtRateBps(v))}</b></span>`;
-    }
-
-    function renderActiveTransfers() {
-        const wrap = $("#bkActiveWrap");
-        const list = B.transfers || [];
-        if (!list.length) {
-            wrap.style.display = "none";
-            B.speedMap.clear();
-            return;
-        }
-        wrap.style.display = "";
-        $("#bkActiveCnt").textContent = String(list.length);
-        const now = Date.now();
-        let sumDlBps = 0;
-        let sumUpBps = 0;
-
-        const html = list.map((t) => {
-            const id = Number(t.item_id);
-            const sz = Math.max(1, Number(t.size || 0));
-            const upDone = Math.min(sz, Math.max(0, Number(t.up_bytes ?? t.bytes_done ?? 0)));
-            const dlDone = Math.min(sz, Math.max(upDone, Number(t.dl_bytes ?? upDone)));
-            const upPct = Math.min(100, Number(t.up_pct ?? ((upDone / sz) * 100)));
-            const dlPct = Math.min(100, Math.max(upPct, Number(t.dl_pct ?? ((dlDone / sz) * 100))));
-
-            let upBps = Number(t.up_bps ?? 0);
-            const dlBps = Number(t.dl_bps ?? 0);
-            if (!t.live) {
-                const prev = B.speedMap.get(id);
-                let mbps = prev ? prev.mbps : 0;
-                if (prev && now > prev.ts + 500) {
-                    const dt = (now - prev.ts) / 1000;
-                    const db = upDone - prev.bytes;
-                    if (db >= 0) {
-                        const inst = (db / 1048576) / dt;
-                        mbps = prev.mbps > 0 ? (prev.mbps * 0.6 + inst * 0.4) : inst;
-                    }
-                    B.speedMap.set(id, { ts: now, bytes: upDone, mbps });
-                } else if (!prev) {
-                    B.speedMap.set(id, { ts: now, bytes: upDone, mbps: 0 });
-                }
-                if (mbps > 0.01) upBps = Math.round(mbps * 1048576);
+        if (navBadge) {
+            if (n > 0) {
+                navBadge.textContent = String(n);
+                navBadge.style.display = "";
+            } else {
+                navBadge.style.display = "none";
             }
-            sumDlBps += dlBps;
-            sumUpBps += upBps;
-
-            const etaSec = Number(t.eta_sec || 0) || (upBps > 4096 ? Math.round((sz - upDone) / upBps) : 0);
-            const etaStr = t.phase === "verifying"
-                ? "校验断点…"
-                : (t.phase === "completing"
-                    ? "合并中…"
-                    : (etaSec > 0
-                        ? (etaSec >= 3600 ? `${Math.floor(etaSec / 3600)}h${Math.floor((etaSec % 3600) / 60)}m` : (etaSec >= 60 ? `${Math.floor(etaSec / 60)}m${etaSec % 60}s` : `${etaSec}s`))
-                        : "计算中…"));
-            const partsStr = t.total_parts ? `${t.done_parts || 0}/${t.total_parts}片` : "";
-            const phaseTag = PHASE_BADGE[t.phase] || "";
-            const laneTag = t.lanes ? `<span class="badge b-gray" style="font-size:10px;padding:1px 5px">${t.lanes}通道</span>` : "";
-            return `<div class="bk-tr-row">
-                <div class="bk-tr-top">
-                    <div class="bk-tr-name" title="${esc((t.rel_dir ? t.rel_dir + "/" : "") + t.name)}">
-                        <span class="mono hint">#${t.job_id}</span>
-                        <b>${esc(t.name)}</b>
-                        ${phaseTag}
-                        ${laneTag}
-                    </div>
-                    <div class="bk-tr-meta mono">
-                        <span class="spd-group">${renderRatePill("gd", dlBps, { buffered: !!t.dl_buffered })}${renderRatePill("115", upBps)}</span>
-                        <span>${fmtBytes(upDone)} / ${fmtBytes(sz)} (${upPct.toFixed(1)}%)</span>
-                        ${partsStr ? `<span class="hint">${esc(partsStr)}</span>` : ""}
-                        <span class="hint">${t.phase === "verifying" || t.phase === "completing" ? esc(etaStr) : "ETA " + esc(etaStr)}</span>
-                        <button class="btn btn-ghost btn-xs" type="button" data-bkjob="${t.job_id}">详情</button>
-                    </div>
-                </div>
-                <div class="tk-dual-bar" title="浅蓝：GD 下载缓冲 (${dlPct.toFixed(1)}%) · 亮条：115 上传 (${upPct.toFixed(1)}%)">
-                    <i class="b-dl" style="width:${dlPct.toFixed(1)}%"></i>
-                    <i class="b-up" style="width:${upPct.toFixed(1)}%"></i>
-                </div>
-            </div>`;
-        }).join("");
-
-        const sumEl = $("#bkActiveSpeed");
-        const effDl = Number((B.liveSummary && B.liveSummary.total_dl_bps) || sumDlBps);
-        const effUp = Number((B.liveSummary && B.liveSummary.total_up_bps) || sumUpBps);
-        $("#bkActiveList").innerHTML = html;
-        if (effDl > 0 || effUp > 0) {
-            sumEl.innerHTML = `<span class="spd-group">${renderRatePill("gd", effDl)}${renderRatePill("115", effUp)}</span>`;
-        } else {
-            sumEl.textContent = "分片准备中…";
         }
     }
 
@@ -441,12 +350,12 @@
         const l = B.limits || {};
         $("#bkLimDailyGb").value = Number(l.daily_limit_gb || 750);
         $("#bkLimSlackMin").value = Number(l.window_slack_min ?? 30);
-        $("#bkLimMaxFiles").value = Number(l.max_files || 3);
-        $("#bkLimLanes").value = Number(l.lanes_per_file || 2);
+        $("#bkLimMaxFiles").value = Number(l.max_files || 5);
+        $("#bkLimLanes").value = Number(l.lanes_per_file || 1);
         $("#bkLimMaxThreads").value = Number(l.max_threads || 10);
         $("#bkLimBw").value = Number(l.bwlimit_mbps || 0);
-        $("#bkLimPartMb").value = Number(l.part_size_mb || 16);
-        $("#bkLimBufMb").value = Number(l.buffer_budget_mb || 256);
+        $("#bkLimPartMb").value = Number(l.part_size_mb || 32);
+        $("#bkLimBufMb").value = Number(l.buffer_budget_mb || 512);
         $("#bkLimitsModal").classList.add("show");
     }
 
@@ -886,11 +795,6 @@
                 cb.checked = !cb.checked;
                 toast(e.message, "err");
             }
-        });
-
-        $("#bkActiveList").addEventListener("click", (ev) => {
-            const jb = ev.target.closest("button[data-bkjob]");
-            if (jb) go("tasks/" + Number(jb.dataset.bkjob));
         });
 
         // 规则弹窗内选择器事件

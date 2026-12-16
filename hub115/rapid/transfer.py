@@ -39,7 +39,7 @@ from .telemetry import TransferTelemetry
 
 LogFn = Callable[[str], None]
 _STALL_TIMEOUT_SEC = 60.0
-_READ_CHUNK_BYTES = 256 * 1024  # 256 KiB 内层读取块，兼顾高吞吐与低停滞/暂停延迟
+_READ_CHUNK_BYTES = 1024 * 1024  # 1 MiB 零拷贝读取块，降低大文件流式下载 CPU/GC 开销
 
 
 class _QuotaGateStop(Exception):
@@ -98,8 +98,8 @@ class StreamingUploader:
         self._rate = rate_limiter
         self._uid = str(uid or "default")
         self._job_id = int(job_id)
-        self._pref_part_mb = max(8, min(64, int(preferred_part_mb or 16)))
-        self._buf_budget_bytes = max(64, int(buffer_budget_mb or 256)) * 1024 * 1024
+        self._pref_part_mb = max(8, min(128, int(preferred_part_mb or 32)))
+        self._buf_budget_bytes = max(64, int(buffer_budget_mb or 512)) * 1024 * 1024
         self._round_ctx = round_context_fn
         self._stop = stop_event
         self._read_ctrl = read_control_fn
@@ -108,9 +108,9 @@ class StreamingUploader:
         self._dst_path = str(dst_path or "")
         self._logger = logger
 
-        # 按默认分片大小建共享全局缓冲池（256 MiB / 16 MiB = 16 槽，充分喂饱 5 文件 × 2 通道 = 10 条 OSS 流水线）
+        # 按默认分片大小建共享全局缓冲池（512 MiB / 32 MiB = 16 槽，充分支撑最高 10 文件双缓冲流水线）
         default_ps = self._pref_part_mb * 1024 * 1024
-        max_slots = max(10, min(24, self._buf_budget_bytes // default_ps))
+        max_slots = max(12, min(32, self._buf_budget_bytes // default_ps))
         self._default_pool = BufferPool(default_ps, max_slots)
         if self._telemetry is not None:
             self._telemetry.set_buffer_stats_fn(self._default_pool.usage)
@@ -157,7 +157,13 @@ class StreamingUploader:
                 stream_holder[0] = stream
             step = min(_READ_CHUNK_BYTES, want_bytes - got)
             try:
-                chunk = stream.read(step)
+                if hasattr(stream, "readinto"):
+                    n = int(stream.readinto(mv[got : got + step]) or 0)
+                else:
+                    chunk = stream.read(step)
+                    n = len(chunk) if chunk else 0
+                    if n > 0:
+                        mv[got : got + n] = chunk
             except Exception as exc:
                 try:
                     stream.abort()
@@ -169,7 +175,7 @@ class StreamingUploader:
                     raise GDriveApiError(f"GD 下载流多次中断: {exc}", retryable=True) from exc
                 time.sleep(min(10.0, 0.8 * (2 ** (retries - 1))))
                 continue
-            if not chunk:
+            if n <= 0:
                 try:
                     stream.abort()
                 except Exception:
@@ -183,8 +189,6 @@ class StreamingUploader:
                     )
                 time.sleep(1.0)
                 continue
-            n = len(chunk)
-            mv[got : got + n] = chunk
             got += n
             if on_bytes is not None:
                 on_bytes(n)
@@ -345,8 +349,14 @@ class StreamingUploader:
         if existing_sess is not None:
             sess_sha1 = str(existing_sess.get("sha1") or "").strip().upper()
             sess_size = int(existing_sess.get("size") or 0)
-            if sess_size != sz or (sha1_u and sess_sha1 and sess_sha1 != sha1_u):
-                # GD 源文件在等待期间发生变化 -> Abort 旧会话重新开始，绝不拼接损坏文件
+            sess_cb_ok = False
+            try:
+                _cb_chk = json.loads(existing_sess.get("callback_json") or "{}")
+                sess_cb_ok = bool(isinstance(_cb_chk, dict) and _cb_chk.get("_oss_seq_sha1"))
+            except Exception:
+                sess_cb_ok = False
+            if sess_size != sz or (sha1_u and sess_sha1 and sess_sha1 != sha1_u) or not sess_cb_ok:
+                # GD 源文件变化，或旧版未开启 sequential+x-oss-enable-sha1 的遗留会话 -> Abort 重新干净发起，杜绝 10002
                 self._oss.abort(
                     str(existing_sess["bucket"]),
                     str(existing_sess["object"]),
@@ -566,15 +576,17 @@ class StreamingUploader:
                     reason="实体上传完成 (OSS Simple PUT)",
                 )
 
-            # 5) 大文件分片上传
+            # 5) 大文件分片上传（开启 sequential + x-oss-enable-sha1，确保 OSS 服务端计算 ${sha1} 100% 通过 115 回调校验）
             if existing_sess is None:
-                upload_id = self._oss.initiate(bucket, obj_key)
+                upload_id = self._oss.initiate(bucket, obj_key, enable_sha1=True, sequential=True)
+                cb_save = dict(cb_dict)
+                cb_save["_oss_seq_sha1"] = True
                 session_id = self._create_session_row(
                     item_id=item_id,
                     bucket=bucket,
                     obj_key=obj_key,
                     upload_id=upload_id,
-                    callback=cb_dict,
+                    callback=cb_save,
                     part_size=part_size,
                     size=sz,
                     sha1=sha1_u,
@@ -615,18 +627,16 @@ class StreamingUploader:
                         reason="断点续传校验发现 GD 源文件内容已变更（分片 MD5 与 OSS 不一致），已中止旧会话，重试将重新上传",
                     )
 
-            # 5b) 若仍有剩余分片需上传，启动 1~2 条 OSS 上传通道并发分片上传（支持运行时动态让渡第 2 通道）
+            # 5b) 若仍有剩余分片需上传，使用严格顺序单通道持久 OSS 连接 + 独立 GD 异步双缓冲预读队列（maxsize=2）
+            #     既 100% 满足 sequential+x-oss-enable-sha1 顺序要求，又让 GD 下载与哈希和 OSS 发送完全重叠 0 气泡！
             if resume_offset < sz:
                 buf_pool = self._default_pool if part_size == self._default_pool.slot_size else BufferPool(part_size, 3)
-                got_extra = self._budget.try_acquire_extra_lane()
-                with extra_lane_lock:
-                    extra_lane_held[0] = got_extra
-                num_lanes = 2 if got_extra else 1
+                num_lanes = 1
                 if telem is not None:
                     telem.set_phase(item_id, "transferring")
                     telem.set_lanes(item_id, num_lanes)
 
-                part_q: queue.Queue[tuple[int, bytearray, int, str]] = queue.Queue(maxsize=num_lanes)
+                part_q: queue.Queue[tuple[int, bytearray, int, str]] = queue.Queue(maxsize=2)
                 parts_lock = threading.Lock()
                 pipe_stop = threading.Event()
                 producer_done = threading.Event()

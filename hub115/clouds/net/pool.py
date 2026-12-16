@@ -92,6 +92,15 @@ class StreamResponse:
             self._drained = True
         return data
 
+    def readinto(self, buf: Any) -> int:
+        """零拷贝直接从底层 TLS/HTTP 流读入预分配 memoryview，大幅降低大文件流式下载 GC 与 CPU 开销。"""
+        if self._closed:
+            return 0
+        n = int(self._raw.readinto(buf) or 0)
+        if n <= 0:
+            self._drained = True
+        return n
+
     def read_exact(self, want: int, *, hard_cap: Optional[int] = None) -> bytes:
         cap = int(want if hard_cap is None else min(want, hard_cap))
         if cap < 0:

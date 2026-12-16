@@ -74,6 +74,7 @@
         filterState: "all",
 
         overview: null,         // { live_summary, transfers, jobs, counts, quota, limits }
+        ovInFlight: false,
         itemsData: { total: 0, offset: 0, limit: 60, items: [] },
         itemsPage: 1,
         itemsSeq: 0,
@@ -134,6 +135,8 @@
     // ============================================================ 数据加载与轮询
     async function load(sub) {
         T.active = true;
+        T.itemsUserBusy = false;
+        T.jobDetailUserBusy = false;
         if (Array.isArray(sub) && sub.length) {
             if (["jobs", "download", "upload", "queue", "history"].includes(sub[0])) {
                 T.tab = sub[0];
@@ -149,64 +152,91 @@
                 T.jobDetailPage = 1;
             }
         }
-        await refreshAll({ firstLoad: true });
-        restartTimer();
+        // 0ms 秒出：若有上次缓存立即先渲染，否则展示轻量加载态避免干等白屏
+        if (T.overview) {
+            renderHeaderRates();
+            renderKpiCards();
+            syncFilterBar();
+            renderBody();
+        } else {
+            const box = $("#tkContent");
+            if (box) box.innerHTML = `<div class="tk-empty"><div class="tk-empty-t">正在加载任务数据…</div></div>`;
+        }
+        try {
+            await refreshAll({ firstLoad: true });
+        } finally {
+            restartTimer();
+        }
     }
 
     function onLeave() {
         T.active = false;
+        T.itemsUserBusy = false;
+        T.jobDetailUserBusy = false;
+        if (T.itemsAbort) { try { T.itemsAbort.abort(); } catch (_) {} T.itemsAbort = null; }
+        if (T.jobDetailAbort) { try { T.jobDetailAbort.abort(); } catch (_) {} T.jobDetailAbort = null; }
         stopTimer();
     }
 
     function stopTimer() {
-        if (T.pollTimer) { clearInterval(T.pollTimer); T.pollTimer = null; }
+        if (T.pollTimer) { clearTimeout(T.pollTimer); T.pollTimer = null; }
     }
 
     function restartTimer() {
         stopTimer();
         if (!T.active || T.paused) return;
-        T.pollTimer = setInterval(() => {
-            if (!T.active || T.paused || document.hidden) return;
-            refreshAll({ silent: true }).catch(() => {});
+        T.pollTimer = setTimeout(async () => {
+            T.pollTimer = null;
+            if (!T.active || T.paused) return;
+            if (!document.hidden) {
+                try { await refreshAll({ silent: true }); } catch (_) {}
+            }
+            restartTimer();
         }, T.intervalMs);
     }
 
     async function refreshAll(opts) {
         opts = opts || {};
-        const ov = await api("/api/tasks/overview?limit=40");
-        if (!T.active) return;
-        T.overview = ov;
-        updateNavBadge(ov);
+        if (opts.silent && T.ovInFlight) return;
+        T.ovInFlight = true;
+        try {
+            const ov = await api("/api/tasks/overview?limit=40");
+            if (!T.active) return;
+            T.overview = ov;
+            updateNavBadge(ov);
 
-        // 首次进入且未指定 tab 时：有活跃传输优先看「115 上传」，有任务但无实传则看「任务队列」
-        if (opts.firstLoad && !T.autoTabDone) {
-            const c = ov.counts || {};
-            if (Number(c.up_active || 0) > 0) T.tab = "upload";
-            else if (Number(c.jobs_total || 0) > 0) T.tab = "jobs";
-            else T.tab = "upload";
-            T.autoTabDone = true;
-        }
-
-        renderHeaderRates();
-        renderKpiCards();
-        syncFilterBar();
-
-        if (T.tab === "queue" || T.tab === "history") {
-            if (!opts.silent || !T.itemsUserBusy) {
-                await loadCrossItems({ silent: opts.silent });
+            // 首次进入且未指定 tab 时：有活跃传输优先看「115 上传」，有任务但无实传则看「任务队列」
+            if (opts.firstLoad && !T.autoTabDone) {
+                const c = ov.counts || {};
+                if (Number(c.up_active || 0) > 0) T.tab = "upload";
+                else if (Number(c.jobs_total || 0) > 0) T.tab = "jobs";
+                else T.tab = "upload";
+                T.autoTabDone = true;
             }
-        } else if (T.tab === "jobs") {
-            const typingInDet = document.activeElement && document.activeElement.id === "tkJdSearch";
-            if (!opts.silent || (!typingInDet && !T.openJobId)) {
+
+            renderHeaderRates();
+            renderKpiCards();
+            syncFilterBar();
+
+            if (T.tab === "queue" || T.tab === "history") {
+                if (!opts.silent || !T.itemsUserBusy) {
+                    await loadCrossItems({ silent: opts.silent });
+                }
+            } else if (T.tab === "jobs") {
+                const typingInDet = document.activeElement && document.activeElement.id === "tkJdSearch";
+                if (!opts.silent || (!typingInDet && !T.openJobId)) {
+                    renderBody();
+                } else if (T.openJobId) {
+                    updateOpenJobHeaderInPlace();
+                }
+                if (T.openJobId && (!opts.silent || !T.jobDetailUserBusy)) {
+                    await loadJobInlineItems({ inPlace: true, silent: !!opts.silent });
+                }
+            } else {
                 renderBody();
-            } else if (T.openJobId) {
-                updateOpenJobHeaderInPlace();
             }
-            if (T.openJobId && (!opts.silent || !T.jobDetailUserBusy)) {
-                await loadJobInlineItems({ inPlace: true, silent: !!opts.silent });
-            }
-        } else {
-            renderBody();
+        } finally {
+            T.ovInFlight = false;
         }
     }
 
@@ -451,10 +481,15 @@
                 String(t.dst_path || "").toLowerCase().includes(kw)
             );
         }
+        list.sort((a, b) =>
+            (Number(a.job_id || 0) - Number(b.job_id || 0)) ||
+            (Number(a.created_at || 0) - Number(b.created_at || 0)) ||
+            (Number(a.item_id || 0) - Number(b.item_id || 0))
+        );
 
         const capTip = `<div class="tk-stream-bar">
-            <span>当前并发限制：同时上传 <b>${lim.max_files || 3}/5</b> 文件 · 单文件 <b>${lim.lanes_per_file || 2}</b> 通道 · 115 上传连接 ≤ <b>${lim.max_threads || 10}</b> · 限速 <b>${Number(lim.bwlimit_mbps || 0) > 0 ? lim.bwlimit_mbps + " MB/s" : "不限"}</b></span>
-            <button class="btn btn-ghost btn-xs" type="button" id="tkGoLimitsBtn">${ic("settings")}调整并发/限速（热生效）</button>
+            <span>当前并发限制：同时上传 <b>${lim.max_files || 5}/10</b> 文件 · 单文件顺序单通道 · 分片 <b>${lim.part_size_mb || 32} MiB</b> · 115 上传连接 ≤ <b>${lim.max_threads || 10}</b> · 限速 <b>${Number(lim.bwlimit_mbps || 0) > 0 ? lim.bwlimit_mbps + " MB/s" : "不限"}</b></span>
+            <button class="btn btn-ghost btn-xs" type="button" id="tkGoLimitsBtn">${ic("settings")}调整并发/分片（热生效）</button>
         </div>`;
 
         if (!list.length) {
@@ -597,6 +632,8 @@
         const nUploading = Number(j.n_uploading || 0);
         const nNeedUp = Number(j.n_need_upload || 0);
         const nQuotaDef = Number(j.n_quota_deferred || 0);
+        const nUncertain = Number(j.n_uncertain || 0);
+        const nRetryableFail = Number(j.n_failed || 0) + nUncertain;
         const nDefTotal = nUploading + nNeedUp + nQuotaDef || Number(j.n_deferred || 0);
 
         const segBar = j.n_total > 0
@@ -638,7 +675,7 @@
             acts.push(`<button class="btn btn-primary btn-xs" type="button" data-tkact="resume" data-jid="${j.id}">继续</button>`);
             if (j.state === "paused") acts.push(`<button class="btn btn-soft-danger btn-xs" type="button" data-tkact="cancel" data-jid="${j.id}">终止</button>`);
         }
-        if (!isActive && j.n_failed > 0) acts.push(`<button class="btn btn-ghost btn-xs" type="button" data-tkact="retry_failed" data-jid="${j.id}">重试失败 (${j.n_failed})</button>`);
+        if (!isActive && nRetryableFail > 0) acts.push(`<button class="btn btn-primary btn-xs" type="button" data-tkact="retry_failed" data-jid="${j.id}">重试失败/待核对 (${nRetryableFail})</button>`);
         if (!isActive && j.n_miss > 0) acts.push(`<button class="btn btn-ghost btn-xs" type="button" data-tkact="retry_miss" data-jid="${j.id}">重试未命中 (${j.n_miss})</button>`);
         const isDet = Number(T.openJobId) === Number(j.id);
         acts.push(`<button class="btn ${isDet ? "btn-primary" : "btn-ghost"} btn-xs" type="button" data-tkact="detail" data-jid="${j.id}">${isDet ? "收起明细" : "展开明细"}</button>`);
@@ -674,6 +711,7 @@
                 ${j.n_miss ? `<span class="st-ms">未命中 <b>${fmtNum(j.n_miss)}</b></span>` : ""}
                 ${j.n_conflict ? `<span class="st-cf">冲突 <b>${fmtNum(j.n_conflict)}</b></span>` : ""}
                 ${(j.n_no_sha1 + j.n_filtered) ? `<span class="st-sk">跳过 <b>${fmtNum(j.n_no_sha1 + j.n_filtered)}</b></span>` : ""}
+                ${nUncertain ? `<span class="st-ms">待核对 <b>${fmtNum(nUncertain)}</b></span>` : ""}
                 ${j.n_failed ? `<span class="st-er">失败 <b>${fmtNum(j.n_failed)}</b></span>` : ""}
                 <span class="mono hint" style="margin-left:auto">${fmtNum(j.n_done)}/${fmtNum(j.n_total)}${j.bytes_ok ? ` · ${fmtBytes(j.bytes_ok)}` : ""}</span>
             </div>
@@ -1012,9 +1050,8 @@
                         await api(`/api/rapid/jobs/${jid}/resume`, { body: {} });
                         toast(`任务 #${jid} 已重新入队续跑`, "ok");
                     } else if (act === "retry_failed" || act === "retry_miss") {
-                        const scope = act === "retry_failed" ? "failed" : "miss";
-                        const r = await api(`/api/rapid/jobs/${jid}/retry`, { body: { scope } });
-                        toast(`已重置 ${r.reset_count || 0} 个文件并重新排队`, "ok");
+                        const r = await api(`/api/rapid/jobs/${jid}/${act}`, { body: {} });
+                        toast(`已重置 ${r.requeued || 0} 个文件并重新排队`, "ok");
                     } else if (act === "delete") {
                         const ok = await confirmDlg(`删除任务 #${jid}`, "仅删除任务历史记录与明细，不会删除 115 云端已成功的文件。", { danger: true, ok: "删除记录" });
                         if (!ok) return;
@@ -1038,4 +1075,8 @@
         openJob: (jid) => go(`tasks/${jid}`),
         openTab: (tab) => go(`tasks/${tab}`),
     };
+    // 兜底：若页面刷新时初始 hash 已指向 #tasks（app.js 先于本脚本执行），加载完毕立即触发首屏拉取
+    if (location.hash.startsWith("#tasks")) {
+        load(location.hash.slice(1).split("/").slice(1)).catch((e) => toast(e.message, "err"));
+    }
 })();

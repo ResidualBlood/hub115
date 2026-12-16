@@ -258,11 +258,11 @@ class BackupCfg:
 
     daily_limit_bytes: int = DEFAULT_DAILY_UPLOAD_BYTES
     window_slack_min: int = 30          # 滚动 24h 窗口保守余量（分钟）
-    max_files: int = 3                  # 同时实体上传文件数上限（1..5）
-    lanes_per_file: int = 2             # 单文件 OSS 并发分片上传通道（1..2）
-    max_threads: int = 10               # 全局活跃传输总连接上限（<=10 硬限）
-    part_size_mb: int = 16              # OSS 默认分片大小（MiB，动态放大保障 <=9500 片）
-    buffer_budget_mb: int = 256         # 流式内存缓冲池总预算（MiB）
+    max_files: int = 5                  # 同时实体上传文件数上限（1..10，单文件 sequential 顺序传，靠多文件并行满载带宽）
+    lanes_per_file: int = 1             # 单文件 OSS 上传通道（因 115 强校验 ${sha1} 固定为 1 顺序通道）
+    max_threads: int = 10               # 全局 115 OSS 上传连接总数上限（1..16）
+    part_size_mb: int = 32              # OSS 默认分片大小（MiB，8..128，跨境高 RTT 推荐 32~64 MiB）
+    buffer_budget_mb: int = 512         # 流式内存缓冲池总预算（MiB，64..2048）
     bwlimit_mbps: float = 0.0           # 全局下载/上传带宽限速（MB/s，0=不限）
 
 
@@ -789,11 +789,11 @@ def load_config(config_path: str | Path = "") -> HubConfig:
             f"backup.daily_limit_bytes 超过安全红线 {HARD_MAX_DAILY_UPLOAD_BYTES // 1_000_000_000} GB，已自动钳制。"
         )
         bk_limit = HARD_MAX_DAILY_UPLOAD_BYTES
-    bk_max_f = max(1, min(5, _as_int(bk_raw.get("max_files"), 3, "backup.max_files")))
-    bk_lanes = max(1, min(2, _as_int(bk_raw.get("lanes_per_file"), 2, "backup.lanes_per_file")))
-    bk_max_t = max(2, min(10, _as_int(bk_raw.get("max_threads"), 10, "backup.max_threads")))
-    bk_part = max(8, min(64, _as_int(bk_raw.get("part_size_mb"), 16, "backup.part_size_mb")))
-    bk_buf = max(64, min(1024, _as_int(bk_raw.get("buffer_budget_mb"), 256, "backup.buffer_budget_mb")))
+    bk_max_f = max(1, min(10, _as_int(bk_raw.get("max_files"), 5, "backup.max_files")))
+    bk_lanes = max(1, min(2, _as_int(bk_raw.get("lanes_per_file"), 1, "backup.lanes_per_file")))
+    bk_max_t = max(1, min(16, _as_int(bk_raw.get("max_threads"), 10, "backup.max_threads")))
+    bk_part = max(8, min(128, _as_int(bk_raw.get("part_size_mb"), 32, "backup.part_size_mb")))
+    bk_buf = max(64, min(2048, _as_int(bk_raw.get("buffer_budget_mb"), 512, "backup.buffer_budget_mb")))
     bk_bw = max(0.0, _as_float(bk_raw.get("bwlimit_mbps"), 0.0, "backup.bwlimit_mbps"))
     bk_slack = max(0, min(180, _as_int(bk_raw.get("window_slack_min"), 30, "backup.window_slack_min")))
     backup = BackupCfg(

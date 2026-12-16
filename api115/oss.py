@@ -18,6 +18,7 @@ import http.client
 import json
 import math
 import random
+import socket
 import ssl
 import threading
 import time
@@ -57,6 +58,7 @@ _OSS_SIGNED_SUBRESOURCES = frozenset(
         "response-expires",
         "restore",
         "security-token",
+        "sequential",
         "tagging",
         "torrent",
         "uploadId",
@@ -65,6 +67,10 @@ _OSS_SIGNED_SUBRESOURCES = frozenset(
         "versioning",
         "versions",
         "website",
+        "withHashContext",
+        "x-oss-enable-md5",
+        "x-oss-enable-sha1",
+        "x-oss-enable-sha256",
     }
 )
 
@@ -126,10 +132,10 @@ def parse_oss_expiration(raw: str) -> float:
         return time.time() + 3000.0
 
 
-def compute_part_size(filesize: int, preferred_mb: int = 16) -> int:
-    """动态计算分片大小（向上取整到 MiB，保证超大 115GB 文件仍 <= 9,500 片）。"""
+def compute_part_size(filesize: int, preferred_mb: int = 32) -> int:
+    """动态计算分片大小（向上取整到 MiB，支持 4~128 MiB，保证超大文件仍 <= 9,500 片）。"""
     sz = max(0, int(filesize or 0))
-    pref = max(4, min(64, int(preferred_mb or 16))) * 1024 * 1024
+    pref = max(4, min(128, int(preferred_mb or 32))) * 1024 * 1024
     if sz <= 0:
         return pref
     min_needed = math.ceil(sz / MAX_OSS_PARTS)
@@ -244,6 +250,20 @@ class OssMultipartClient:
             except Exception:
                 pass
 
+    @staticmethod
+    def _tune_socket(conn: http.client.HTTPSConnection) -> None:
+        sock = getattr(conn, "sock", None)
+        if sock is None:
+            return
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
+        except OSError:
+            pass
+
     def _get_conn(self, host: str, timeout: float) -> tuple[http.client.HTTPSConnection, bool]:
         cur: Optional[tuple[str, http.client.HTTPSConnection]] = getattr(self._local, "conn_pair", None)
         if cur is not None:
@@ -338,7 +358,7 @@ class OssMultipartClient:
             req_hdrs["Date"] = self._http_date()
             req_hdrs["x-oss-security-token"] = tok.security_token
             req_hdrs.setdefault("Connection", "keep-alive")
-            req_hdrs.setdefault("User-Agent", "hub115-oss/1.0")
+            req_hdrs.setdefault("User-Agent", "aliyun-sdk-python/2.18.6")
             if body is not None:
                 req_hdrs["Content-Length"] = str(len(body))
             else:
@@ -360,12 +380,15 @@ class OssMultipartClient:
             conn, reused = self._get_conn(host, eff_timeout)
             try:
                 if on_progress is not None and body is not None and len(body) > 0:
+                    if conn.sock is None:
+                        conn.connect()
+                        self._tune_socket(conn)
                     conn.putrequest(method.upper(), encoded_path, skip_host=True, skip_accept_encoding=True)
                     for hk, hv in req_hdrs.items():
                         conn.putheader(hk, hv)
                     conn.endheaders()
                     mv_body = memoryview(body)
-                    chunk_sz = 256 * 1024
+                    chunk_sz = 1024 * 1024  # 1 MiB 大块发送，减少用户态循环与锁争用
                     off_b = 0
                     tot_b = len(mv_body)
                     while off_b < tot_b:
@@ -375,6 +398,9 @@ class OssMultipartClient:
                         off_b += n_sent
                         on_progress(n_sent)
                 else:
+                    if conn.sock is None:
+                        conn.connect()
+                        self._tune_socket(conn)
                     conn.request(method.upper(), encoded_path, body=body, headers=req_hdrs)
                 raw_resp = conn.getresponse()
                 status = int(raw_resp.status)
@@ -430,13 +456,30 @@ class OssMultipartClient:
 
         raise OssError(f"OSS {method} 重试次数耗尽: {last_exc}", status_code=0, retryable=True)
 
-    def initiate(self, bucket: str, object_key: str, *, content_type: str = "application/octet-stream") -> str:
-        """发起分片上传会话，返回 uploadId。"""
+    def initiate(
+        self,
+        bucket: str,
+        object_key: str,
+        *,
+        content_type: str = "application/octet-stream",
+        enable_sha1: bool = True,
+        sequential: bool = True,
+    ) -> str:
+        """
+        发起分片上传会话，返回 uploadId。
+        115 回调 completeupload.php 依赖阿里云 OSS 服务端回传 sha1=${sha1}，
+        因此默认开启 sequential + x-oss-enable-sha1（开启后单文件分片须按序上传）。
+        """
+        qp: dict[str, str] = {"uploads": ""}
+        if sequential:
+            qp["sequential"] = ""
+        if enable_sha1:
+            qp["x-oss-enable-sha1"] = ""
         _st, _hdrs, body = self._request(
             "POST",
             bucket,
             object_key,
-            query_params={"uploads": ""},
+            query_params=qp,
             headers={"Content-Type": content_type},
             max_retries=4,
         )

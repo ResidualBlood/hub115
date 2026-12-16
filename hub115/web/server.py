@@ -481,16 +481,16 @@ class WebApp:
         bw = float(body.get("bwlimit_mbps") if body.get("bwlimit_mbps") not in (None, "") else b.bwlimit_mbps)
         slack = int(body.get("window_slack_min") if body.get("window_slack_min") not in (None, "") else b.window_slack_min)
 
-        if not (1 <= max_files <= 5):
-            raise ValueError("同时实体上传文件数必须在 1 ~ 5 之间（防 115 触发风控）")
+        if not (1 <= max_files <= 10):
+            raise ValueError("同时实体上传文件数必须在 1 ~ 10 之间（推荐 5~10）")
         if not (1 <= lanes <= 2):
-            raise ValueError("单文件分片上传并发通道必须在 1 ~ 2 之间")
-        if not (2 <= max_threads <= 10):
-            raise ValueError("全局总传输连接上限必须在 2 ~ 10 之间")
-        if not (8 <= part_mb <= 64):
-            raise ValueError("OSS 分片大小必须在 8 ~ 64 MiB 之间")
-        if not (64 <= buf_mb <= 1024):
-            raise ValueError("内存缓冲池预算必须在 64 ~ 1024 MiB 之间")
+            raise ValueError("单文件分片上传通道必须在 1 ~ 2 之间")
+        if not (1 <= max_threads <= 16):
+            raise ValueError("115 OSS 上传连接上限必须在 1 ~ 16 之间")
+        if not (8 <= part_mb <= 128):
+            raise ValueError("OSS 分片大小必须在 8 ~ 128 MiB 之间（跨境高延迟推荐 32~64 MiB）")
+        if not (64 <= buf_mb <= 2048):
+            raise ValueError("内存缓冲池预算必须在 64 ~ 2048 MiB 之间")
         if bw < 0:
             raise ValueError("全局限速不能为负数（0 表示不限速）")
         if not (0 <= slack <= 180):
