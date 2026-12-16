@@ -14,6 +14,20 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+# 集成官方 MediaArea 最新版 MediaInfo CLI（支持 amd64/arm64 与 libcurl Range 零全量下载探测；传 --build-arg WITH_MEDIAINFO=0 可构建精简版）
+ARG WITH_MEDIAINFO=1
+ARG MEDIAAREA_REPO_DEB=https://mediaarea.net/repo/deb/repo-mediaarea_1.0-27_all.deb
+ARG MEDIAAREA_REPO_SHA256=b0a5cf749d9e3cdc57eb8ecced1df5d1771281369cb8199e6b98a445b6ff0f9f
+RUN if [ "$WITH_MEDIAINFO" = "1" ]; then set -eux; \
+      test -n "$MEDIAAREA_REPO_SHA256"; \
+      python3 -c "import urllib.request,sys;urllib.request.urlretrieve(sys.argv[1],'/tmp/ma.deb')" "$MEDIAAREA_REPO_DEB"; \
+      echo "$MEDIAAREA_REPO_SHA256  /tmp/ma.deb" | sha256sum -c -; \
+      apt-get update && apt-get install -y --no-install-recommends ca-certificates /tmp/ma.deb; \
+      apt-get update && apt-get install -y --no-install-recommends mediainfo; \
+      rm -rf /var/lib/apt/lists/* /tmp/ma.deb; \
+      mediainfo --Version; \
+    fi
+
 # 仅拷贝纯源码，绝不包含任何本地配置/Cookie/数据库（配合 .dockerignore 双重兜底）
 COPY api115/ /app/api115/
 COPY hub115/ /app/hub115/

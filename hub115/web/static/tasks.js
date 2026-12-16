@@ -46,19 +46,32 @@
 
     const GD_MINI_SVG = `<svg class="spd-ic" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M8.6 3.5h6.8l6.3 11H14.9L8.6 3.5Z" fill="#fbbc04"/><path d="M2.3 14.5 8.6 3.5l3.4 5.9-6.3 11-3.4-5.9Z" fill="#34a853"/><path d="M5.7 20.4h12.6l3.4-5.9H9.1l-3.4 5.9Z" fill="#4285f4"/></svg>`;
     const P115_MINI_IMG = `<img class="spd-ic" src="/static/icon-115.svg?v=1" alt="115">`;
+    const LOCAL_MINI_SVG = `<svg class="spd-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="3" y1="14" x2="21" y2="14"/><circle cx="7" cy="17" r="1" fill="currentColor"/></svg>`;
+
+    function kindIcon(kind) {
+        if (kind === "115") return P115_MINI_IMG;
+        if (kind === "local") return LOCAL_MINI_SVG;
+        return GD_MINI_SVG;
+    }
+
+    function kindLabel(kind) {
+        if (kind === "115") return "115";
+        if (kind === "local") return "本机";
+        return "Google Drive";
+    }
 
     function renderRatePill(kind, bps, opts) {
         const v = Number(bps || 0);
         const buffered = !!(opts && opts.buffered);
-        if (kind === "gd") {
-            if (v <= 0 && buffered) {
-                return `<span class="spd-pill gd" title="Google Drive 已提前拉满内存分片缓冲，等待 115 上传消费">${GD_MINI_SVG}<b>缓冲满</b></span>`;
-            }
-            const idle = v <= 0 ? " idle" : "";
-            return `<span class="spd-pill gd${idle}" title="Google Drive 实时下载速度">${GD_MINI_SVG}<span class="spd-arr">↓</span><b>${esc(fmtRate(v))}</b></span>`;
+        const dir = (opts && opts.dir) || (kind === "115" ? "up" : "dl");
+        const arr = dir === "up" ? "↑" : "↓";
+        const cls = kind === "115" ? "p115" : (kind === "local" ? "local" : "gd");
+        const kLbl = kindLabel(kind);
+        if (dir === "dl" && v <= 0 && buffered) {
+            return `<span class="spd-pill ${cls}" title="${kLbl} 已提前拉满内存分片缓冲，等待目标端写入">${kindIcon(kind)}<b>缓冲满</b></span>`;
         }
         const idle = v <= 0 ? " idle" : "";
-        return `<span class="spd-pill p115${idle}" title="115 实时上传速度">${P115_MINI_IMG}<span class="spd-arr">↑</span><b>${esc(fmtRate(v))}</b></span>`;
+        return `<span class="spd-pill ${cls}${idle}" title="${kLbl} 实时${dir === "up" ? "写入/上传" : "读取/下载"}速度">${kindIcon(kind)}<span class="spd-arr">${arr}</span><b>${esc(fmtRate(v))}</b></span>`;
     }
 
     const T = {
@@ -91,6 +104,7 @@
         jobDetailSeq: 0,
         jobDetailAbort: null,
         jobDetailUserBusy: false,
+        jobDetailCache: new Map(), // jid -> { sig, full: boolean, items: [], pages: Map(key -> { total, items, ts }) }
     };
 
     function fmtRate(bps) {
@@ -185,6 +199,10 @@
     function restartTimer() {
         stopTimer();
         if (!T.active || T.paused) return;
+        // 无任何活跃任务或上传流时自动降频到 15s，避免空闲状态每 2s 跨洲轮询挤占代理连接池
+        const c = (T.overview && T.overview.counts) || {};
+        const hasLive = Number(c.jobs_active || 0) > 0 || Number(c.up_active || 0) > 0;
+        const delayMs = hasLive ? T.intervalMs : Math.max(T.intervalMs, 15000);
         T.pollTimer = setTimeout(async () => {
             T.pollTimer = null;
             if (!T.active || T.paused) return;
@@ -192,7 +210,7 @@
                 try { await refreshAll({ silent: true }); } catch (_) {}
             }
             restartTimer();
-        }, T.intervalMs);
+        }, delayMs);
     }
 
     async function refreshAll(opts) {
@@ -230,7 +248,14 @@
                     updateOpenJobHeaderInPlace();
                 }
                 if (T.openJobId && (!opts.silent || !T.jobDetailUserBusy)) {
-                    await loadJobInlineItems({ inPlace: true, silent: !!opts.silent });
+                    const oj = (ov.jobs || []).find((x) => Number(x.id) === Number(T.openJobId));
+                    const ojSig = oj ? `${oj.state}:${oj.n_done}:${oj.n_total}:${oj.n_uploaded}:${oj.n_uploading}` : "";
+                    const cached = T.jobDetailCache.get(Number(T.openJobId));
+                    // 任务处于终态且本地已缓存当前签名数据时，静默轮询跳过重复拉取！
+                    const skipStatic = !!(opts.silent && oj && !ACTIVE_JOB_STATES.has(oj.state) && cached && cached.sig === ojSig);
+                    if (!skipStatic) {
+                        await loadJobInlineItems({ inPlace: true, silent: !!opts.silent });
+                    }
                 }
             } else {
                 renderBody();
@@ -240,28 +265,90 @@
         }
     }
 
+    function updateJobDetailTabsInPlace(j) {
+        const box = $("#tkJobDetailBox");
+        if (!box || !j) return;
+        const nRapidOk = Math.max(0, Number(j.n_ok || 0) - Number(j.n_uploaded || 0));
+        const nFailTot = Number(j.n_failed || 0) + Number(j.n_uncertain || 0);
+        const tabCounts = {
+            all: ["全部", Number(j.n_total || 0)],
+            uploading: ["正在上传", Number(j.n_uploading || 0)],
+            need_upload: ["待实体上传", Number(j.n_need_upload || 0)],
+            quota_deferred: ["配额延后", Number(j.n_quota_deferred || 0)],
+            rapid_ok: ["秒传成功", nRapidOk],
+            uploaded_ok: ["实体上传完成", Number(j.n_uploaded || 0)],
+            exists: ["已存在", Number(j.n_exists || 0)],
+            miss: ["未命中", Number(j.n_miss || 0)],
+            failed: ["失败", nFailTot],
+        };
+        $$("[data-tkjdst]", box).forEach((btn) => {
+            const k = btn.dataset.tkjdst;
+            const meta = tabCounts[k];
+            if (!meta) return;
+            const [lbl, cnt] = meta;
+            const html = cnt > 0 ? `${lbl} <span class="mono" style="opacity:.78">${fmtNum(cnt)}</span>` : lbl;
+            if (btn.innerHTML !== html) btn.innerHTML = html;
+        });
+    }
+
     function updateOpenJobHeaderInPlace() {
-        // 静默轮询时若明细已展开，跳过整块重绘以免吞掉标签点击或重置滚动条
-        const jobs = (T.overview && T.overview.jobs) || [];
+        // 静默轮询时若明细已展开，就地刷新计数、进度条、实时速率与明细标签数字，避免整块重绘吞掉点击或重置滚动条
+        const ov = T.overview || {};
+        const jobs = ov.jobs || [];
         const j = jobs.find((x) => Number(x.id) === Number(T.openJobId));
         if (!j) return;
+        const nUp = Number(j.n_uploaded || 0);
+        const nRapid = Math.max(0, Number(j.n_ok || 0) - nUp);
+        const nUploading = Number(j.n_uploading || 0);
+        const nNeedUp = Number(j.n_need_upload || 0);
+        const nQdef = Number(j.n_quota_deferred || 0);
+        const nUncertain = Number(j.n_uncertain || 0);
+        const nDefTotal = nUploading + nNeedUp + nQdef || Number(j.n_deferred || 0);
+        const bytesUp = Number(j.bytes_uploaded || 0) || (nUp > 0 && nRapid === 0 ? Number(j.bytes_ok || 0) : 0);
         const statEl = $(`[data-tkjstat="${j.id}"]`);
         if (statEl) {
-            const nUp = Number(j.n_uploaded || 0);
-            const nRapid = Math.max(0, Number(j.n_ok || 0) - nUp);
-            const nUploading = Number(j.n_uploading || 0);
-            const nNeedUp = Number(j.n_need_upload || 0);
-            const nQdef = Number(j.n_quota_deferred || 0);
             statEl.innerHTML = `<span class="st-ok">秒传 <b>${fmtNum(nRapid)}</b></span>`
-                + (nUp ? `<span class="st-up">实体上传完成 <b>${fmtNum(nUp)}</b> (${(Number(j.bytes_uploaded || 0) / 1e9).toFixed(2)} GB)</span>` : "")
+                + (nUp ? `<span class="st-up">实体上传完成 <b>${fmtNum(nUp)}</b> (${(bytesUp / 1e9).toFixed(2)} GB)</span>` : "")
                 + (j.n_exists ? `<span class="st-ex">已存在 <b>${fmtNum(j.n_exists)}</b></span>` : "")
                 + (nUploading ? `<span class="st-up">正在上传 <b>${fmtNum(nUploading)}</b></span>` : "")
                 + (nNeedUp ? `<span style="color:var(--primary-2)">待上传 <b>${fmtNum(nNeedUp)}</b></span>` : "")
                 + (nQdef ? `<span class="st-ms">配额延后 <b>${fmtNum(nQdef)}</b></span>` : "")
                 + (j.n_miss ? `<span class="st-ms">未命中 <b>${fmtNum(j.n_miss)}</b></span>` : "")
+                + (j.n_conflict ? `<span class="st-cf">冲突 <b>${fmtNum(j.n_conflict)}</b></span>` : "")
+                + ((j.n_no_sha1 + j.n_filtered) ? `<span class="st-sk">跳过 <b>${fmtNum(j.n_no_sha1 + j.n_filtered)}</b></span>` : "")
+                + (nUncertain ? `<span class="st-ms">待核对 <b>${fmtNum(nUncertain)}</b></span>` : "")
                 + (j.n_failed ? `<span class="st-er">失败 <b>${fmtNum(j.n_failed)}</b></span>` : "")
                 + `<span class="mono hint" style="margin-left:auto">${fmtNum(j.n_done)}/${fmtNum(j.n_total)}${j.bytes_ok ? ` · ${fmtBytes(j.bytes_ok)}` : ""}</span>`;
         }
+        const barEl = $(`[data-tkjbar="${j.id}"]`);
+        if (barEl && Number(j.n_total || 0) > 0) {
+            const tot = Math.max(1, Number(j.n_total || 0));
+            const pct = (n) => ((Number(n || 0) / tot) * 100).toFixed(2) + "%";
+            const setW = (sel, v) => { const el = $(sel, barEl); if (el) el.style.width = pct(v); };
+            setW(".s-ok", nRapid);
+            setW(".s-up", nUp);
+            setW(".s-ex", j.n_exists);
+            setW(".s-df", nDefTotal);
+            setW(".s-ms", j.n_miss);
+            setW(".s-cf", j.n_conflict);
+            setW(".s-sk", Number(j.n_no_sha1 || 0) + Number(j.n_filtered || 0));
+            setW(".s-er", Number(j.n_failed || 0) + nUncertain);
+        }
+        const rateEl = $(`[data-tkjrate="${j.id}"]`);
+        if (rateEl) {
+            let dl = 0, up = 0, cnt = 0;
+            for (const tr of (ov.transfers || [])) {
+                if (Number(tr.job_id || 0) === Number(j.id)) {
+                    dl += Number(tr.dl_bps || 0);
+                    up += Number(tr.up_bps || 0);
+                    cnt += 1;
+                }
+            }
+            rateEl.innerHTML = (dl > 0 || up > 0 || cnt > 0)
+                ? `<span class="spd-group">${renderRatePill(j.src_kind || "gdrive", dl, { dir: "dl" })}${renderRatePill(j.dst_kind || "115", up, { dir: "up" })}<span class="hint mono" style="font-size:11px">(${cnt} 文件)</span></span>`
+                : "";
+        }
+        updateJobDetailTabsInPlace(j);
     }
 
     async function loadCrossItems(opts) {
@@ -299,34 +386,101 @@
         }
     }
 
+    function matchDetailItemState(it, st) {
+        if (!st || st === "all") return true;
+        if (st === "rapid_ok") return it.state === "ok" && String(it.via || "") !== "upload";
+        if (st === "uploaded_ok") return it.state === "ok" && String(it.via || "") === "upload";
+        if (st === "failed") return ["failed", "too_large", "uncertain"].includes(it.state);
+        if (st === "deferred") return ["uploading", "need_upload", "quota_deferred"].includes(it.state);
+        if (st === "filtered") return ["filtered", "skipped"].includes(it.state);
+        return it.state === st;
+    }
+
+    function applyLocalJobDetailSlice(fullItems, inPlace) {
+        const st = T.jobDetailState || "all";
+        const kw = (T.jobDetailQ || "").trim().toLowerCase();
+        const filtered = fullItems.filter((it) => {
+            if (!matchDetailItemState(it, st)) return false;
+            if (!kw) return true;
+            return String(it.name || "").toLowerCase().includes(kw) ||
+                String(it.rel_dir || "").toLowerCase().includes(kw) ||
+                String(it.reason || "").toLowerCase().includes(kw);
+        });
+        T.jobDetailTotal = filtered.length;
+        const totalPages = Math.max(1, Math.ceil(filtered.length / 50));
+        if (T.jobDetailPage > totalPages) T.jobDetailPage = totalPages;
+        const start = (Math.max(1, T.jobDetailPage) - 1) * 50;
+        T.jobDetailItems = filtered.slice(start, start + 50);
+        renderJobInlineDetail(!!inPlace);
+    }
+
     async function loadJobInlineItems(opts) {
         opts = opts || {};
         if (!T.openJobId) return;
+        const jid = Number(T.openJobId);
+        const oj = ((T.overview && T.overview.jobs) || []).find((x) => Number(x.id) === jid);
+        const ojSig = oj ? `${oj.state}:${oj.n_done}:${oj.n_total}:${oj.n_uploaded}:${oj.n_uploading}` : "";
+        const isTerminal = !!(oj && !ACTIVE_JOB_STATES.has(oj.state));
+        const totalEst = oj ? Number(oj.n_total || 0) : 0;
+        const canCacheFull = totalEst > 0 && totalEst <= 2000;
+
+        // 1) 命中本地全量缓存：0ms 纯本地瞬切（全部状态标签、翻页、关键词搜索均 0 网络请求！）
+        let ent = T.jobDetailCache.get(jid);
+        if (ent && ent.full && ent.sig === ojSig && !opts.force) {
+            applyLocalJobDetailSlice(ent.items, !!opts.inPlace);
+            return;
+        }
+        // 2) 若有旧缓存快照，先 0ms 乐观回显（stale-while-revalidate），再在后台刷新
+        const pageKey = `${T.jobDetailState || "all"}|${T.jobDetailPage}|${T.jobDetailQ || ""}`;
+        if (!opts.silent && ent) {
+            if (ent.full) {
+                applyLocalJobDetailSlice(ent.items, !!opts.inPlace);
+            } else {
+                const hitPg = ent.pages && ent.pages.get(pageKey);
+                if (hitPg) {
+                    T.jobDetailTotal = hitPg.total;
+                    T.jobDetailItems = hitPg.items;
+                    renderJobInlineDetail(!!opts.inPlace);
+                    if (isTerminal && ent.sig === ojSig && !opts.force) return;
+                }
+            }
+        }
+
         if (!opts.silent) {
             T.jobDetailUserBusy = true;
             if (T.jobDetailAbort) { try { T.jobDetailAbort.abort(); } catch (_) {} }
             const listEl = $("#tkJobDetailList");
-            if (listEl) listEl.style.opacity = "0.55";
+            if (listEl && !(ent && ent.full)) listEl.style.opacity = "0.55";
         }
         const ctrl = new AbortController();
         if (!opts.silent) T.jobDetailAbort = ctrl;
         const seq = ++T.jobDetailSeq;
-        const jid = T.openJobId;
-        const off = (Math.max(1, T.jobDetailPage) - 1) * 50;
-        const p = new URLSearchParams({
-            state: T.jobDetailState || "all",
-            q: T.jobDetailQ || "",
-            offset: String(off),
-            limit: "50",
-        });
+        const fetchFull = canCacheFull;
+        const off = fetchFull ? 0 : (Math.max(1, T.jobDetailPage) - 1) * 50;
+        const p = new URLSearchParams(
+            fetchFull
+                ? { state: "all", q: "", offset: "0", limit: "2000" }
+                : { state: T.jobDetailState || "all", q: T.jobDetailQ || "", offset: String(off), limit: "50" }
+        );
         try {
             const r = await fetch(`/api/rapid/jobs/${jid}/items?${p.toString()}`, { credentials: "same-origin", signal: ctrl.signal });
             if (r.status === 401) { location.href = "/login"; return; }
             const d = await r.json().catch(() => ({}));
-            if (!T.active || seq !== T.jobDetailSeq || T.openJobId !== jid) return;
-            T.jobDetailTotal = Number(d.total || 0);
-            T.jobDetailItems = d.items || [];
-            renderJobInlineDetail(!!opts.inPlace);
+            if (!T.active || seq !== T.jobDetailSeq || Number(T.openJobId) !== jid) return;
+            const items = d.items || [];
+            if (fetchFull && Number(d.total || items.length) <= 2000) {
+                T.jobDetailCache.set(jid, { sig: ojSig, full: true, items, pages: new Map() });
+                applyLocalJobDetailSlice(items, !!opts.inPlace);
+            } else {
+                if (!ent || ent.sig !== ojSig || ent.full) {
+                    ent = { sig: ojSig, full: false, items: [], pages: new Map() };
+                    T.jobDetailCache.set(jid, ent);
+                }
+                ent.pages.set(pageKey, { total: Number(d.total || 0), items, ts: Date.now() });
+                T.jobDetailTotal = Number(d.total || 0);
+                T.jobDetailItems = items;
+                renderJobInlineDetail(!!opts.inPlace);
+            }
         } catch (err) {
             if (err && err.name === "AbortError") return;
         } finally {
@@ -345,8 +499,11 @@
         const pill = $("#tkLiveRates");
         if (!pill) return;
         if (dlBps > 0 || upBps > 0 || Number(c.up_active || 0) > 0) {
+            const tr0 = (ov.transfers && ov.transfers[0]) || {};
+            const sk = tr0.src_kind || "gdrive";
+            const dk = tr0.dst_kind || "115";
             pill.style.display = "inline-flex";
-            pill.innerHTML = `${renderRatePill("gd", dlBps)}${renderRatePill("115", upBps)}`;
+            pill.innerHTML = `${renderRatePill(sk, dlBps, { dir: "dl" })}${renderRatePill(dk, upBps, { dir: "up" })}`;
         } else {
             pill.style.display = "none";
         }
@@ -379,10 +536,13 @@
             ? `秒传 ${fmtNum(c.done_rapid)} · 实传 ${fmtNum(c.done_uploaded)} · 失败 ${c.failed}`
             : `秒传 ${fmtNum(c.done_rapid)} · 实传 ${fmtNum(c.done_uploaded)}`;
 
+        const tr0 = (ov.transfers && ov.transfers[0]) || {};
+        const sk0 = tr0.src_kind || "gdrive";
+        const dk0 = tr0.dst_kind || "115";
         const cards = [
-            { id: "jobs", cls: "c-jobs", iconHtml: ic("zap"), title: "备份 / 秒传任务", val: c.jobs_active > 0 ? c.jobs_active : c.jobs_total, sub: jobsSub },
-            { id: "download", cls: "c-dl", iconHtml: GD_MINI_SVG, title: "Google Drive 下载", val: c.dl_active || 0, sub: dlSub, live: c.total_dl_bps > 0 },
-            { id: "upload", cls: "c-up", iconHtml: P115_MINI_IMG, title: "115 分片上传", val: c.up_active || 0, sub: upSub, live: c.total_up_bps > 0 },
+            { id: "jobs", cls: "c-jobs", iconHtml: ic("zap"), title: "备份 / 同步任务", val: c.jobs_active > 0 ? c.jobs_active : c.jobs_total, sub: jobsSub },
+            { id: "download", cls: "c-dl", iconHtml: kindIcon(sk0), title: "源端读取 / 下载", val: c.dl_active || 0, sub: dlSub, live: c.total_dl_bps > 0 },
+            { id: "upload", cls: "c-up", iconHtml: kindIcon(dk0), title: "目标写入 / 上传", val: c.up_active || 0, sub: upSub, live: c.total_up_bps > 0 },
             { id: "queue", cls: "c-q", iconHtml: ic("clock"), title: "待上传 / 配额延后", val: c.queue_total || 0, sub: queueSub },
             { id: "history", cls: "c-hist", iconHtml: ic("checkc"), title: "已完成 / 异常", val: c.done_ok || 0, sub: histSub, warn: c.failed > 0 },
         ];
@@ -530,7 +690,7 @@
                         <i class="b-up" style="width:${upPct.toFixed(1)}%"></i>
                     </div>
                     <div class="tk-prog-meta mono">
-                        <span class="spd-group">${renderRatePill("gd", dlBps, { buffered: !!t.dl_buffered })}${renderRatePill("115", upBps)}</span>
+                        <span class="spd-group">${renderRatePill(t.src_kind || "gdrive", dlBps, { dir: "dl", buffered: !!t.dl_buffered })}${renderRatePill(t.dst_kind || "115", upBps, { dir: "up" })}</span>
                         <span class="hint">${fmtBytes(upB)} / ${fmtBytes(sz)} (${upPct.toFixed(1)}%)</span>
                         ${partsStr ? `<span class="hint">${esc(partsStr)}</span>` : ""}
                     </div>
@@ -628,7 +788,7 @@
         const ss = j.sync_stats || {};
         const nUploaded = Number(j.n_uploaded || 0);
         const nRapidOk = Math.max(0, Number(j.n_ok || 0) - nUploaded);
-        const bytesUp = Number(j.bytes_uploaded || 0);
+        const bytesUp = Number(j.bytes_uploaded || 0) || (nUploaded > 0 && nRapidOk === 0 ? Number(j.bytes_ok || 0) : 0);
         const nUploading = Number(j.n_uploading || 0);
         const nNeedUp = Number(j.n_need_upload || 0);
         const nQuotaDef = Number(j.n_quota_deferred || 0);
@@ -637,7 +797,7 @@
         const nDefTotal = nUploading + nNeedUp + nQuotaDef || Number(j.n_deferred || 0);
 
         const segBar = j.n_total > 0
-            ? `<div class="rp-segbar" title="秒传 ${nRapidOk} · 实体上传 ${nUploaded} · 已存在 ${j.n_exists} · 上传中/待传 ${nUploading + nNeedUp} · 配额延后 ${nQuotaDef} · 未命中 ${j.n_miss} · 失败 ${j.n_failed}">
+            ? `<div class="rp-segbar" data-tkjbar="${j.id}" title="秒传 ${nRapidOk} · 实体上传 ${nUploaded} · 已存在 ${j.n_exists} · 上传中/待传 ${nUploading + nNeedUp} · 配额延后 ${nQuotaDef} · 未命中 ${j.n_miss} · 失败 ${nRetryableFail}">
                 <i class="s-ok" style="width:${pct(nRapidOk)}%"></i>
                 <i class="s-up" style="width:${pct(nUploaded)}%"></i>
                 <i class="s-ex" style="width:${pct(j.n_exists)}%"></i>
@@ -645,17 +805,17 @@
                 <i class="s-ms" style="width:${pct(j.n_miss)}%"></i>
                 <i class="s-cf" style="width:${pct(j.n_conflict)}%"></i>
                 <i class="s-sk" style="width:${pct(j.n_no_sha1 + j.n_filtered)}%"></i>
-                <i class="s-er" style="width:${pct(j.n_failed)}%"></i>
+                <i class="s-er" style="width:${pct(nRetryableFail)}%"></i>
             </div>`
-            : `<div class="rp-segbar"><i class="s-scan" style="width:${j.state === "scanning" ? "35%" : (j.state === "done" ? "100%" : "0%")}"></i></div>`;
+            : `<div class="rp-segbar" data-tkjbar="${j.id}"><i class="s-scan" style="width:${j.state === "scanning" ? "35%" : (j.state === "done" ? "100%" : "0%")}"></i></div>`;
 
-        const liveHtml = liveRate && (liveRate.dl > 0 || liveRate.up > 0 || liveRate.cnt > 0)
+        const liveHtml = `<span data-tkjrate="${j.id}">${liveRate && (liveRate.dl > 0 || liveRate.up > 0 || liveRate.cnt > 0)
             ? `<span class="spd-group">
-                ${renderRatePill("gd", liveRate.dl)}
-                ${renderRatePill("115", liveRate.up)}
+                ${renderRatePill(j.src_kind || "gdrive", liveRate.dl, { dir: "dl" })}
+                ${renderRatePill(j.dst_kind || "115", liveRate.up, { dir: "up" })}
                 <span class="hint mono" style="font-size:11px">(${liveRate.cnt} 文件)</span>
                </span>`
-            : "";
+            : ""}</span>`;
 
         const hasSyncBar = isSync && (ss.moved || ss.renamed || ss.pruned_files || ss.pruned_dirs || ss.prune_held);
         const syncBarHtml = hasSyncBar
@@ -741,7 +901,7 @@
                     const sz = Math.max(1, Number(lv.size || it.size || 0));
                     const upB = Number(lv.up_bytes ?? lv.bytes_done ?? 0);
                     const upPct = Math.min(100, Number(lv.up_pct ?? ((upB / sz) * 100)));
-                    liveSub = `${renderRatePill("gd", lv.dl_bps, { buffered: !!lv.dl_buffered })} ${renderRatePill("115", lv.up_bps)} · ${fmtBytes(upB)}/${fmtBytes(sz)} (${upPct.toFixed(1)}%)`;
+                    liveSub = `${renderRatePill(lv.src_kind || "gdrive", lv.dl_bps, { dir: "dl", buffered: !!lv.dl_buffered })} ${renderRatePill(lv.dst_kind || "115", lv.up_bps, { dir: "up" })} · ${fmtBytes(upB)}/${fmtBytes(sz)} (${upPct.toFixed(1)}%)`;
                 } else if (it.state === "uploading" && Number(it.size || 0) > 0) {
                     const p = Math.min(100, Math.round((Number(it.bytes_sent || 0) / Number(it.size)) * 100));
                     liveSub = `${fmtBytes(it.bytes_sent || 0)}/${fmtBytes(it.size)} (${p}%)`;
@@ -764,10 +924,12 @@
             : `<div class="hint" style="text-align:center;padding:18px 0">当前筛选下无明细记录</div>`;
 
         const totalPages = Math.max(1, Math.ceil(T.jobDetailTotal / 50));
+        const oj = ((T.overview && T.overview.jobs) || []).find((x) => Number(x.id) === Number(T.openJobId));
         if (inPlace) {
             const listEl = $("#tkJobDetailList");
             const pgEl = $("#tkJobDetailPg");
             if (listEl && pgEl) {
+                updateJobDetailTabsInPlace(oj);
                 listEl.innerHTML = rowsHtml;
                 pgEl.innerHTML = `<span class="hint">共 ${fmtNum(T.jobDetailTotal)} 条 · 第 ${T.jobDetailPage}/${totalPages} 页</span>
                     <div style="display:flex;gap:6px">
@@ -778,21 +940,23 @@
                 return;
             }
         }
-
+        const nRapidOk = oj ? Math.max(0, Number(oj.n_ok || 0) - Number(oj.n_uploaded || 0)) : 0;
+        const nFailTot = oj ? (Number(oj.n_failed || 0) + Number(oj.n_uncertain || 0)) : 0;
+        const cntOf = (n) => (oj && n > 0 ? ` <span class="mono" style="opacity:.78">${fmtNum(n)}</span>` : "");
         const tabs = [
-            ["all", "全部"],
-            ["uploading", "正在上传"],
-            ["need_upload", "待实体上传"],
-            ["quota_deferred", "配额延后"],
-            ["rapid_ok", "秒传成功"],
-            ["uploaded_ok", "实体上传完成"],
-            ["exists", "已存在"],
-            ["miss", "未命中"],
-            ["failed", "失败"],
+            ["all", "全部", oj ? Number(oj.n_total || 0) : 0],
+            ["uploading", "正在上传", oj ? Number(oj.n_uploading || 0) : 0],
+            ["need_upload", "待实体上传", oj ? Number(oj.n_need_upload || 0) : 0],
+            ["quota_deferred", "配额延后", oj ? Number(oj.n_quota_deferred || 0) : 0],
+            ["rapid_ok", "秒传成功", nRapidOk],
+            ["uploaded_ok", "实体上传完成", oj ? Number(oj.n_uploaded || 0) : 0],
+            ["exists", "已存在", oj ? Number(oj.n_exists || 0) : 0],
+            ["miss", "未命中", oj ? Number(oj.n_miss || 0) : 0],
+            ["failed", "失败", nFailTot],
         ];
         box.innerHTML = `
             <div class="rp-det-tabs">
-                ${tabs.map(([k, l]) => `<button type="button" class="${T.jobDetailState === k ? "on" : ""}" data-tkjdst="${k}">${l}</button>`).join("")}
+                ${tabs.map(([k, l, cnt]) => `<button type="button" class="${T.jobDetailState === k ? "on" : ""}" data-tkjdst="${k}">${l}${cntOf(cnt)}</button>`).join("")}
             </div>
             <div class="rp-det-search">
                 <input class="input" id="tkJdSearch" placeholder="按文件名、目录或原因筛选…" value="${esc(T.jobDetailQ)}">
@@ -810,8 +974,8 @@
 
     function bindJobDetailPager(totalPages) {
         const bp = $("#tkJdPrev"), bn = $("#tkJdNext");
-        if (bp) bp.onclick = () => { if (T.jobDetailPage > 1) { T.jobDetailPage--; loadJobInlineItems().catch(() => {}); } };
-        if (bn) bn.onclick = () => { if (T.jobDetailPage < totalPages) { T.jobDetailPage++; loadJobInlineItems().catch(() => {}); } };
+        if (bp) bp.onclick = () => { if (T.jobDetailPage > 1) { T.jobDetailPage--; loadJobInlineItems({ inPlace: true }).catch(() => {}); } };
+        if (bn) bn.onclick = () => { if (T.jobDetailPage < totalPages) { T.jobDetailPage++; loadJobInlineItems({ inPlace: true }).catch(() => {}); } };
     }
 
     function bindJobDetailEvents(totalPages) {
@@ -819,7 +983,7 @@
         if (!box) return;
         $$("[data-tkjdst]", box).forEach((b) => {
             b.onclick = () => {
-                // 0ms 乐观高亮切换，不等待网络往返
+                // 0ms 乐观高亮切换，命中本地缓存直接 0ms 瞬切无网络等待
                 T.jobDetailState = b.dataset.tkjdst;
                 T.jobDetailPage = 1;
                 $$("[data-tkjdst]", box).forEach((x) => x.classList.toggle("on", x === b));
@@ -831,10 +995,17 @@
             let tm = null;
             si.oninput = () => {
                 clearTimeout(tm);
+                const ent = T.jobDetailCache.get(Number(T.openJobId));
+                if (ent && ent.full) {
+                    T.jobDetailQ = si.value.trim();
+                    T.jobDetailPage = 1;
+                    applyLocalJobDetailSlice(ent.items, true);
+                    return;
+                }
                 tm = setTimeout(() => {
                     T.jobDetailQ = si.value.trim();
                     T.jobDetailPage = 1;
-                    loadJobInlineItems().catch(() => {});
+                    loadJobInlineItems({ inPlace: true }).catch(() => {});
                 }, 220);
             };
         }
@@ -872,7 +1043,7 @@
                 const sz = Math.max(1, Number(lv.size || it.size || 0));
                 const upB = Number(lv.up_bytes ?? lv.bytes_done ?? 0);
                 const upPct = Math.min(100, Number(lv.up_pct ?? ((upB / sz) * 100)));
-                detailLine = `<span class="spd-group">${renderRatePill("gd", lv.dl_bps, { buffered: !!lv.dl_buffered })}${renderRatePill("115", lv.up_bps)}</span> <span>${fmtBytes(upB)}/${fmtBytes(sz)} (${upPct.toFixed(1)}%)</span>`;
+                detailLine = `<span class="spd-group">${renderRatePill(lv.src_kind || "gdrive", lv.dl_bps, { dir: "dl", buffered: !!lv.dl_buffered })}${renderRatePill(lv.dst_kind || "115", lv.up_bps, { dir: "up" })}</span> <span>${fmtBytes(upB)}/${fmtBytes(sz)} (${upPct.toFixed(1)}%)</span>`;
             } else {
                 const defTxt = (it.state === "quota_deferred" && Number(it.defer_until || 0) > 0)
                     ? `（约 ${fmtCountdown(it.defer_until)} 后自动续传）`

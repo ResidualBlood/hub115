@@ -8,9 +8,10 @@ Google Drive 面板浏览与连通性测试服务（GDriveBrowseService）：
 
 from __future__ import annotations
 
+import secrets
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping
 from typing import Any, Optional
 
@@ -63,6 +64,10 @@ class GDriveBrowseService:
         self._clients: dict[int, tuple[GDriveClient, DriveRuntimeConfig]] = {}
         # GD 为只读浏览，分页缓存 320 页 / 10 分钟（手动刷新按钮带 refresh=1 绕过）
         self.cache = PageCache(max_entries=320, list_ttl=600.0, search_ttl=120.0)
+        self._dl_lock = threading.Lock()
+        self._dl_tokens: dict[str, dict[str, Any]] = {}
+        self._dl_hits: deque[float] = deque()
+        self._dl_sem = threading.BoundedSemaphore(3)
         self._drive_name_cache: dict[tuple[int, str], tuple[str, float]] = {}
         # (drive_id, file_or_folder_id) -> (normalized_item_dict, monotonic_ts)，支撑 0-API 面包屑与详情秒开
         self._item_cache: OrderedDict[tuple[int, str], tuple[dict[str, Any], float]] = OrderedDict()
@@ -436,7 +441,8 @@ class GDriveBrowseService:
         prov = f"gd:{did}"
         eff_own = self.policies.set_policy(prov, fid, ttl_sec)
         if eff_own == 0:
-            self.tree_cache.clear_oversized(did, fid)
+            # 清除该盘所有 oversized 黑名单，允许按永久缓存大盘上限（25 万项）重建完整树并落盘
+            self.tree_cache.clear_oversized(did)
         pol = self._resolve_cache_policy(did, fid)
         tree = self.tree_cache.update_ttl_for_folder(did, fid, float(pol["effective_ttl"]))
         if tree is not None:
@@ -542,6 +548,7 @@ class GDriveBrowseService:
                     "cached": True,
                     "tree_cached": True,
                     "tree_warming": False,
+                    "tree_oversized": False,
                     "cache_policy": pol,
                     "cache_expires_at": exp_ts,
                 }
@@ -612,17 +619,17 @@ class GDriveBrowseService:
         )
         path_out_resolved = res.get("path") or []
         pol = self._resolve_cache_policy(did, fid, path_out_resolved)
-        # 若该目录已有按需统计缓存，或某子文件夹已在子树缓存中，直接回填精确大小
+        # 若该目录已有按需统计缓存，或某子文件夹已在子树缓存中，直接回填精确大小（支持用更新/精确结果覆盖旧 partial）
         now_m = time.monotonic()
         with self._lock:
             for it in res.get("items") or []:
-                if it.get("is_dir") and not it.get("size_ready"):
+                if it.get("is_dir") and (not it.get("size_ready") or it.get("size_partial")):
                     sub_id = str(it.get("id") or "")
                     st_hit = self._folder_stat_cache.get((did, sub_id))
                     if st_hit is not None and (now_m - st_hit[1]) <= self._item_cache_ttl:
                         it.update(st_hit[0])
         for it in res.get("items") or []:
-            if it.get("is_dir") and not it.get("size_ready"):
+            if it.get("is_dir") and (not it.get("size_ready") or it.get("size_partial")):
                 th = self.tree_cache.find_item(did, str(it.get("id") or ""))
                 if th is not None and th.get("size_ready"):
                     it["size"] = th["size"]
@@ -674,6 +681,7 @@ class GDriveBrowseService:
         res["cached"] = cached
         res["tree_cached"] = False
         res["tree_warming"] = warming
+        res["tree_oversized"] = (not warming) and self.tree_cache.is_oversized(did, fid, eff_sdid_out)
         res["cache_policy"] = pol
         res["cache_expires_at"] = int(time.time() + rem_pg) if (rem_pg is not None and rem_pg > 0.0 and not pol["is_permanent"]) else 0
         return res
@@ -828,6 +836,106 @@ class GDriveBrowseService:
             return info
         except Exception as exc:
             raise self._wrap_exc(exc) from exc
+
+    def media_source(self, drive_id: int, file_id: str) -> tuple[GDriveClient, dict[str, Any]]:
+        """返回供 MediaInfo 探测或流式下载使用的 (GDriveClient, 文件元数据)。"""
+        did = int(drive_id)
+        try:
+            fid = extract_gd_folder_id(file_id)
+        except GDriveApiError as exc:
+            raise GDriveServiceError(str(exc), status=400) from exc
+        cli, rt = self._get_client(did)
+        try:
+            info = self.tree_cache.find_item(did, fid) or self._get_cached_item(did, fid)
+            if info is None or (not info.get("is_dir") and int(info.get("size") or 0) <= 0 and not info.get("sha1")):
+                info = cli.get_file(fid)
+                self._remember_items(did, [info])
+            if info.get("is_dir"):
+                raise GDriveServiceError("文件夹不支持此操作，请选择单个文件", status=400)
+            if info.get("is_native_doc") or str(info.get("mime") or "").startswith("application/vnd.google-apps."):
+                raise GDriveServiceError("Google 在线文档（Docs/Sheets/快捷方式）不支持二进制流读取", status=400)
+            sdid = str(info.get("drive_id") or "")
+            path_nodes = info.get("path")
+            if not path_nodes:
+                sd_name = self._resolve_shared_drive_name(did, cli, sdid) if sdid else ""
+                path_nodes = self._build_ancestors_fast(
+                    did,
+                    cli,
+                    fid,
+                    corpus_kind="shared_drive" if sdid else "my_drive",
+                    drive_id=sdid,
+                    drive_name=sd_name,
+                )
+            full_p = "/" + "/".join(str(n.get("name") or "") for n in (path_nodes or []) if n.get("name"))
+            if not full_p.endswith("/" + str(info.get("name") or "")):
+                full_p = (full_p.rstrip("/") + "/" + str(info.get("name") or "")).replace("//", "/")
+            meta = {
+                "id": fid,
+                "drive_id": did,
+                "drive_name": rt.name,
+                "name": str(info.get("name") or fid),
+                "size": max(0, int(info.get("size") or 0)),
+                "sha1": str(info.get("sha1") or "").strip().upper(),
+                "md5": str(info.get("md5") or "").strip().lower(),
+                "mtime": max(0, int(info.get("mtime") or 0)),
+                "mime": str(info.get("mime") or "application/octet-stream"),
+                "path": full_p,
+            }
+            return cli, meta
+        except GDriveServiceError:
+            raise
+        except Exception as exc:
+            raise self._wrap_exc(exc) from exc
+
+    def make_download_link(self, *, drive_id: int, file_id: str) -> dict[str, Any]:
+        """签发 Google Drive 浏览器流式下载短期令牌（弹出系统保存路径对话框，TTL 120s，限速 15 次/分钟）。"""
+        now = time.monotonic()
+        with self._dl_lock:
+            while self._dl_hits and (now - self._dl_hits[0]) > 60.0:
+                self._dl_hits.popleft()
+            if len(self._dl_hits) >= 15:
+                raise GDriveServiceError("Google Drive 下载请求过于频繁（上限 15 次/分钟），请稍候重试", status=429)
+            self._dl_hits.append(now)
+
+        _cli, meta = self.media_source(drive_id, file_id)
+        tok = secrets.token_urlsafe(24)
+        exp = time.monotonic() + 120.0
+        with self._dl_lock:
+            for k in [k for k, v in self._dl_tokens.items() if v["exp"] < now]:
+                self._dl_tokens.pop(k, None)
+            self._dl_tokens[tok] = {
+                "drive_id": int(drive_id),
+                "file_id": meta["id"],
+                "name": meta["name"],
+                "size": meta["size"],
+                "mime": meta["mime"],
+                "exp": exp,
+            }
+        return {"url": f"/api/gd/dl/{tok}", "name": meta["name"], "size": meta["size"]}
+
+    def resolve_download_token(self, token: str) -> Optional[tuple[GDriveClient, dict[str, Any]]]:
+        """校验 GD 短期下载令牌（TTL 内允许浏览器发 Range 续传请求）并返回 (GDriveClient, meta)。"""
+        tok = str(token or "").strip()
+        if not tok:
+            return None
+        now = time.monotonic()
+        with self._dl_lock:
+            rec = self._dl_tokens.get(tok)
+            if rec is None or rec["exp"] < now:
+                self._dl_tokens.pop(tok, None)
+                return None
+            rec_copy = dict(rec)
+        cli, _rt = self._get_client(int(rec_copy["drive_id"]))
+        return cli, rec_copy
+
+    def acquire_download_slot(self, timeout: float = 5.0) -> bool:
+        return self._dl_sem.acquire(timeout=timeout)
+
+    def release_download_slot(self) -> None:
+        try:
+            self._dl_sem.release()
+        except ValueError:
+            pass
 
 
 __all__ = ["GDriveBrowseService", "GDriveServiceError"]

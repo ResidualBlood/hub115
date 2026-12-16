@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>hub115</title>
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-    <link rel="stylesheet" href="/static/app.css?v=20261215tk3">
+    <link rel="stylesheet" href="/static/app.css?v=20261216m1">
     <script>
         (function () {
             var t = localStorage.getItem("hub115_theme") || "dark";
@@ -254,6 +254,15 @@
                 </div>
                 <div class="drv-cloud-list" id="drvCloudList"></div>
 
+                <!-- 跨云快捷入口（SQLite 持久化） -->
+                <div class="drv-pins-wrap" id="drvPinsWrap" style="display:none">
+                    <div class="drv-rail-sec-static">
+                        <span><i data-ic="pin"></i>快捷入口</span>
+                        <span class="hint" id="drvPinCnt">0</span>
+                    </div>
+                    <div class="drv-pin-list" id="drvPinList"></div>
+                </div>
+
                 <!-- 115 专属导航区 -->
                 <div class="drv-subnav" id="drv115Nav">
                     <button class="drv-prov" id="drvProvBtn" type="button" title="点击查看 115 主账号详情、VIP 与快捷操作">
@@ -309,8 +318,16 @@
                 </div>
             </aside>
 
-            <!-- 右侧主文件区 -->
+            <!-- 右侧主文件区（三层结构：多目录标签页 + 常驻基础操作栏 + 面包屑与搜索栏） -->
             <div class="drive-main card">
+                <div class="drv-tabs-bar" id="drvTabsBar">
+                    <div class="drv-tabs-scroll" id="drvTabs"></div>
+                    <button class="drv-tab-add" id="drvTabAddBtn" type="button" title="新建标签页 (Alt+T)"><i data-ic="plus"></i></button>
+                    <button class="icon-btn drv-keys-btn" id="drvKeysBtn" type="button" title="键盘快捷键速查 (?)"><i data-ic="keyboard"></i></button>
+                </div>
+
+                <div class="drv-act-bar" id="drvActBar" aria-label="基础操作栏"></div>
+
                 <div class="drv-top">
                     <button class="icon-btn drv-rail-btn" id="drvRailToggle" type="button" title="展开/收起快捷目录"><i data-ic="folders"></i></button>
                     <nav class="drv-crumb" id="drvCrumb" aria-label="目录路径"></nav>
@@ -323,7 +340,7 @@
                         <button class="btn btn-ghost btn-sm" id="drvCloudSearchBtn" type="button" title="在当前目录子树中调用 115 云端搜索">云端搜索</button>
                         <button class="btn btn-primary btn-sm" id="drvGdRapidCurBtn" type="button" style="display:none" title="将当前整个 Google Drive 目录（含全部翻页）一键镜像同步到 115 目标目录"><i data-ic="refresh"></i>镜像同步当前目录</button>
                         <button class="btn btn-ghost btn-sm" id="drvRapidDrawerBtn" type="button" title="打开 GD → 115 秒传任务抽屉"><i data-ic="zap"></i>秒传任务</button>
-                        <button class="icon-btn" id="drvInfoToggleBtn" type="button" title="展开/收起右侧文件与文件夹详情"><i data-ic="info"></i></button>
+                        <button class="icon-btn" id="drvInfoToggleBtn" type="button" title="展开/收起右侧文件与文件夹详情 (I)"><i data-ic="info"></i></button>
                         <button class="icon-btn" id="drvRefreshBtn" type="button" title="强制刷新当前页（绕过缓存）"><i data-ic="refresh"></i></button>
                     </div>
                 </div>
@@ -370,16 +387,9 @@
             </div>
         </div>
 
-        <!-- 底部浮动多选操作条 -->
-        <div class="drv-float" id="drvFloatBar">
-            <span class="drv-float-cnt">已选 <b id="drvSelCount">0</b> 项</span>
-            <button class="btn btn-primary btn-sm" id="drvActSync" type="button" style="display:none" title="镜像同步（rclone sync）：新增纯秒传、改名移动批量复用、清理目标多余文件与空目录"><i data-ic="refresh"></i>镜像同步到 115…</button>
-            <button class="btn btn-ghost btn-sm" id="drvActRapid" type="button" style="display:none" title="增量复制（rclone copy）：仅纯秒传新增/变更文件，不删目标已有文件"><i data-ic="zap"></i>秒传复制到 115…</button>
-            <button class="btn btn-ghost btn-sm" id="drvActRename" type="button"><i data-ic="edit"></i>重命名</button>
-            <button class="btn btn-primary btn-sm" id="drvActMove" type="button"><i data-ic="move"></i>移动到</button>
-            <button class="btn btn-soft-danger btn-sm" id="drvActDelete" type="button"><i data-ic="trash"></i>删除</button>
-            <button class="icon-btn" id="drvSelClear" type="button" title="取消选择"><i data-ic="x"></i></button>
-        </div>
+        <!-- 操作栏「更多」下拉菜单 & 标签页右键菜单 -->
+        <div class="drv-ctx" id="drvMoreMenu" role="menu"></div>
+        <div class="drv-ctx" id="drvTabCtxMenu" role="menu"></div>
 
         <!-- 右侧悬浮详情与文件夹统计卡片（选中单项自动弹出，不挤占主表格空间） -->
         <aside class="drv-inspector" id="drvInspector" aria-label="文件详情">
@@ -559,6 +569,7 @@
                 <button class="on" data-v="all">全部</button>
                 <button data-v="play">播放</button>
                 <button data-v="mediainfo">MediaInfo</button>
+                <button data-v="media">媒体探测</button>
                 <button data-v="sync">同步</button>
                 <button data-v="web">面板</button>
                 <button data-v="error">异常</button>
@@ -724,6 +735,33 @@
                 </div>
                 <div id="schedList"></div>
                 <div class="set-foot"><button class="btn btn-primary btn-block" id="schedSaveBtn">保存定时计划</button></div>
+            </div>
+
+            <!-- 卡片 4.5：官方 MediaInfo CLI 洗版探测 -->
+            <div class="card">
+                <div class="card-h">
+                    <h3><span class="h-ic cyan"><i data-ic="film"></i></span>MediaInfo 媒体探测（官方 CLI）</h3>
+                    <span class="badge b-gray" id="setMiStatusBadge">检测中…</span>
+                </div>
+                <div class="hint" id="setMiInstallHint" style="margin-bottom:12px;line-height:1.55">基于本机 127.0.0.1 一次性 Range 回环代理零落盘探测，115 与 Google Drive 跨云共享 SHA-1 缓存。</div>
+                <div class="set-grid">
+                    <div class="field full"><label>自定义 <code>mediainfo</code> 可执行路径（留空自动查找系统 PATH）</label><input class="input mono" data-k="mediainfo.bin" placeholder="留空自动使用 /usr/bin/mediainfo"></div>
+                    <div class="field"><label>并发探测上限 (1–4)</label><input class="input mono" type="number" min="1" max="4" data-k="mediainfo.max_concurrency"></div>
+                    <div class="field"><label>单次超时时间 (秒，10–120)</label><input class="input mono" type="number" min="10" max="120" data-k="mediainfo.timeout_sec"></div>
+                    <div class="field"><label>单次上游拉流上限 (MiB，8–256)</label><input class="input mono" type="number" min="8" max="256" data-k="mediainfo.max_bytes_mb"></div>
+                    <div class="field"><label>115 每小时探测上限 (1–300)</label><input class="input mono" type="number" min="1" max="300" data-k="mediainfo.p115_probes_per_hour"></div>
+                    <div class="field"><label>解析速度 (<code>--ParseSpeed</code>)</label>
+                        <select class="input" data-k="mediainfo.parse_speed">
+                            <option value="0">0（云端推荐，仅读头尾 1~2 MiB）</option>
+                            <option value="0.5">0.5（官方标准，多字幕可能拉流较大）</option>
+                            <option value="1">1（全文件扫描，耗流量）</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="set-toggles">
+                    <label class="check"><input type="checkbox" data-k="mediainfo.enabled">启用云盘文件 MediaInfo 媒体探测与洗版对比</label>
+                </div>
+                <div class="set-foot"><button class="btn btn-primary btn-block" data-saveset>保存探测配置</button></div>
             </div>
 
             <!-- 卡片 5：管理员密码 -->
@@ -1143,6 +1181,80 @@
     </div>
 </div>
 
+<!-- ================= 云盘：新建文件夹 / 移入新建文件夹弹窗 ================= -->
+<div class="modal" id="drvMkdirModal">
+    <div class="modal-box" style="max-width:440px">
+        <div class="modal-h"><h3 id="drvMkdirTitle">新建文件夹</h3><button class="icon-btn x" data-close><i data-ic="x"></i></button></div>
+        <div class="modal-b">
+            <div class="field">
+                <label id="drvMkdirLabel">文件夹名称</label>
+                <input class="input" id="drvMkdirInput" placeholder="输入新文件夹名称…" autocomplete="off">
+            </div>
+            <div class="hint" id="drvMkdirHint" style="margin-top:8px"></div>
+        </div>
+        <div class="modal-f">
+            <button class="btn btn-ghost" data-close>取消</button>
+            <button class="btn btn-primary" id="drvMkdirSubmit" type="button"><i data-ic="folder_plus"></i>创建</button>
+        </div>
+    </div>
+</div>
+
+<!-- ================= 媒体信息：官方 MediaInfo CLI 洗版弹窗 ================= -->
+<div class="modal" id="mediaModal">
+    <div class="modal-box" style="max-width:900px">
+        <div class="modal-h">
+            <h3 id="miModalTitle" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:60%">媒体信息</h3>
+            <div style="display:flex;align-items:center;gap:6px;margin-left:auto">
+                <button class="btn btn-ghost btn-xs" id="miAddCmpBtn" type="button"><i data-ic="compare"></i>加入对比 (0/2)</button>
+                <button class="btn btn-ghost btn-xs" id="miReprobeBtn" type="button" title="绕过缓存强制重新探测"><i data-ic="refresh"></i>重新探测</button>
+                <button class="icon-btn x" data-close><i data-ic="x"></i></button>
+            </div>
+        </div>
+        <div class="modal-b" id="miModalBody" style="max-height:76vh;overflow-y:auto"></div>
+    </div>
+</div>
+
+<!-- ================= 媒体信息：跨云双栏洗版对比弹窗 ================= -->
+<div class="modal" id="mediaCompareModal">
+    <div class="modal-box" style="max-width:1060px">
+        <div class="modal-h">
+            <h3><i data-ic="compare" style="vertical-align:-3px;margin-right:6px"></i>洗版 MediaInfo 双栏对比</h3>
+            <div style="display:flex;align-items:center;gap:6px;margin-left:auto">
+                <button class="btn btn-ghost btn-xs" id="miCmpClearBtn" type="button">清空对比篮</button>
+                <button class="icon-btn x" data-close><i data-ic="x"></i></button>
+            </div>
+        </div>
+        <div class="modal-b" id="miCmpBody" style="max-height:78vh;overflow-y:auto"></div>
+    </div>
+</div>
+
+<!-- ================= 云盘快捷键速查弹窗 ================= -->
+<div class="modal" id="drvKeysModal">
+    <div class="modal-box" style="max-width:520px">
+        <div class="modal-h"><h3>云盘文件快捷键</h3><button class="icon-btn x" data-close><i data-ic="x"></i></button></div>
+        <div class="modal-b">
+            <div class="drv-keys-grid">
+                <div><span>打开选中文件夹</span><kbd>Enter</kbd></div>
+                <div><span>返回上级目录</span><kbd>Backspace</kbd></div>
+                <div><span>上下移动焦点行</span><kbd>↑ / ↓</kbd></div>
+                <div><span>全选当前页</span><kbd>Ctrl+A</kbd></div>
+                <div><span>多选 / 范围选</span><kbd>Ctrl/Shift+单击</kbd></div>
+                <div><span>新标签页打开文件夹</span><kbd>中键 / Ctrl+单击</kbd></div>
+                <div><span>查看详情属性</span><kbd>I</kbd></div>
+                <div><span>媒体信息 (MediaInfo)</span><kbd>M</kbd></div>
+                <div><span>加入 / 发起洗版对比</span><kbd>Shift+M</kbd></div>
+                <div><span>新建文件夹 (115)</span><kbd>Shift+N</kbd></div>
+                <div><span>重命名 (115)</span><kbd>F2</kbd></div>
+                <div><span>删除 (115)</span><kbd>Delete</kbd></div>
+                <div><span>复制 / 剪切 / 粘贴 (115)</span><kbd>Ctrl+C / X / V</kbd></div>
+                <div><span>新建 / 关闭标签页</span><kbd>Alt+T / Alt+W</kbd></div>
+                <div><span>切换第 1–9 个标签页</span><kbd>Alt+1…9</kbd></div>
+                <div><span>取消选择 / 关闭菜单</span><kbd>Esc</kbd></div>
+            </div>
+        </div>
+    </div>
+</div>
+
 <!-- ================= 云盘：删除确认与影响预览弹窗 ================= -->
 <div class="modal" id="drvDeleteModal">
     <div class="modal-box" style="max-width:480px">
@@ -1474,108 +1586,246 @@
     </div>
 </div>
 
-<!-- ================= 新建 / 编辑备份计划规则弹窗 ================= -->
+<!-- ================= 新建 / 编辑备份计划 · 4 步向导弹窗 ================= -->
 <div class="modal" id="bkRuleModal">
-    <div class="modal-box" style="max-width:720px">
-        <div class="modal-h"><h3 id="bkRuleTitle">新建备份计划</h3><button class="icon-btn x" data-close><i data-ic="x"></i></button></div>
+    <div class="modal-box" style="max-width:740px">
+        <div class="modal-h">
+            <h3 id="bkRuleTitle">添加新备份 - 第 1 步</h3>
+            <button class="icon-btn x" data-close><i data-ic="x"></i></button>
+        </div>
+        <div class="bk-steps" id="bkWizSteps">
+            <button type="button" class="bk-step on" data-step="1"><i>1</i><span>基本设置</span></button>
+            <button type="button" class="bk-step" data-step="2"><i>2</i><span>备份规则</span></button>
+            <button type="button" class="bk-step" data-step="3"><i>3</i><span>扫描与定时</span></button>
+            <button type="button" class="bk-step" data-step="4"><i>4</i><span>文件筛选规则</span></button>
+        </div>
+        <div class="modal-b" style="padding-top:14px">
+            <!-- 第 1 步：基本设置（源存储/路径 + 目标存储/路径 + 名称） -->
+            <div class="bk-wiz-pane" data-wizpane="1">
+                <div class="field" style="margin-bottom:14px">
+                    <label>计划名称</label>
+                    <input class="input" id="bkRName" placeholder="例如：热门剧集镜像备份 / 本机媒体传 115 / 115 备至谷歌">
+                </div>
+
+                <div class="bk-ep-block">
+                    <div class="bk-ep-label">
+                        <span>源路径（备份来源）</span>
+                        <span class="bk-ep-kind-tag" id="bkSrcKindTag">Google Drive</span>
+                    </div>
+                    <div class="bk-ep-row">
+                        <select class="input bk-ep-prov" id="bkSrcProv" title="选择源存储类型">
+                            <option value="gdrive">Google Drive</option>
+                            <option value="115">115 主账号</option>
+                            <option value="local">本机目录</option>
+                        </select>
+                        <select class="input bk-ep-gd" id="bkSrcGdSel" style="display:none" title="选择 Google Drive 账号"></select>
+                        <input class="input mono bk-ep-path" id="bkSrcPathInp" placeholder="点击右侧文件夹图标选择要备份的目录…" readonly>
+                        <button class="btn btn-ghost bk-ep-browse" id="bkSrcBrowseBtn" type="button" title="浏览并选择源文件夹"><i data-ic="folder"></i></button>
+                    </div>
+                    <div class="hint" id="bkSrcHint">支持 Google Drive（含共享团队盘）、115 主账号或宿主机任意非系统本机目录。</div>
+                </div>
+
+                <div class="bk-ep-swap-row">
+                    <button class="btn btn-ghost btn-xs" id="bkSwapEpBtn" type="button" title="互换源与目标存储和路径">⇅ 互换源与目标</button>
+                </div>
+
+                <div class="bk-ep-block">
+                    <div class="bk-ep-label">
+                        <span>目标路径（备份保存到）</span>
+                        <span class="bk-ep-kind-tag p115" id="bkDstKindTag">115 主账号</span>
+                    </div>
+                    <div class="bk-ep-row">
+                        <select class="input bk-ep-prov" id="bkDstProv" title="选择目标存储类型">
+                            <option value="115">115 主账号</option>
+                            <option value="gdrive">Google Drive</option>
+                            <option value="local">本机目录</option>
+                        </select>
+                        <select class="input bk-ep-gd" id="bkDstGdSel" style="display:none" title="选择目标 Google Drive 账号"></select>
+                        <input class="input mono bk-ep-path" id="bkDstPathInp" placeholder="点击右侧文件夹图标选择目标保存目录…" readonly>
+                        <button class="btn btn-ghost bk-ep-browse" id="bkDstBrowseBtn" type="button" title="浏览并选择目标文件夹"><i data-ic="folder"></i></button>
+                    </div>
+                    <div class="hint" id="bkDstHint"></div>
+                </div>
+
+                <div class="bk-route-preview" id="bkRoutePreview"></div>
+            </div>
+
+            <!-- 第 2 步：备份规则 -->
+            <div class="bk-wiz-pane" data-wizpane="2" style="display:none">
+                <div class="rp-opts">
+                    <div class="field full" id="bkRTransModeWrap">
+                        <label>传输模式（目标为 115 时支持 4.0 秒传）</label>
+                        <div class="seg" id="bkRTransMode" data-val="rapid_then_upload">
+                            <button type="button" class="on" data-tm="rapid_then_upload">秒传优先 + 实体上传兜底（受 24h 配额保护）</button>
+                            <button type="button" data-tm="rapid_only">仅纯秒传（未命中直接跳过，0 上传）</button>
+                        </div>
+                    </div>
+                    <div class="field full" id="bkRDirectNote" style="display:none">
+                        <div class="rp-pure-note"><i data-ic="zap"></i><span id="bkRDirectNoteTxt">流式直传模式：自动对比目标同名同哈希/大小文件跳过，其余走零落盘高并发分片直传。</span></div>
+                    </div>
+                    <div class="field">
+                        <label>同步模式</label>
+                        <div class="seg" id="bkRSyncMode" data-val="sync">
+                            <button type="button" class="on" data-sm="sync">镜像同步 (sync)</button>
+                            <button type="button" data-sm="copy">增量复制 (copy)</button>
+                        </div>
+                    </div>
+                    <div class="field">
+                        <label>目录层级</label>
+                        <div class="seg" id="bkRDirMode" data-val="contents">
+                            <button type="button" class="on" data-dm="contents">对齐目录内容</button>
+                            <button type="button" data-dm="keep_root">保留外层目录</button>
+                            <button type="button" data-dm="flatten">展平</button>
+                        </div>
+                    </div>
+                    <div class="field">
+                        <label>同名不同内容冲突</label>
+                        <select class="input" id="bkRConflict">
+                            <option value="replace">覆盖目标（以源端为主）</option>
+                            <option value="skip">跳过（保留目标已有）</option>
+                            <option value="rename">自动改名保留两份</option>
+                        </select>
+                    </div>
+                    <div class="field">
+                        <label>探测 / 扫描并发（1–10）</label>
+                        <input class="input mono" id="bkRConc" type="number" min="1" max="10" value="4">
+                    </div>
+                    <div class="field full" style="display:flex;gap:18px;flex-wrap:wrap">
+                        <label class="check"><input type="checkbox" id="bkRClean" checked>镜像同步时清理目标空目录</label>
+                    </div>
+                    <div class="rp-preview-warn full" id="bkRSyncWarn" style="display:none"></div>
+                </div>
+            </div>
+
+            <!-- 第 3 步：扫描与定时规则 -->
+            <div class="bk-wiz-pane" data-wizpane="3" style="display:none">
+                <div class="set-grid">
+                    <div class="field">
+                        <label>调度触发方式</label>
+                        <select class="input" id="bkRSchedKind">
+                            <option value="manual">仅手动触发</option>
+                            <option value="cron">Cron 定时计划</option>
+                            <option value="interval">固定间隔（分钟）</option>
+                        </select>
+                    </div>
+                    <div class="field" style="display:flex;align-items:flex-end;padding-bottom:6px">
+                        <label class="check"><input type="checkbox" id="bkREnabled" checked>保存后启用此备份计划</label>
+                    </div>
+                    <div class="field full" id="bkRCronWrap" style="display:none">
+                        <label>Cron 表达式（分 时 日 月 周，例如 <code>0 3 * * *</code> 每天凌晨 3 点，<code>0 */6 * * *</code> 每 6 小时）</label>
+                        <input class="input mono" id="bkRCron" placeholder="0 3 * * *">
+                        <div class="hint mono" id="bkRCronPreview" style="margin-top:6px"></div>
+                    </div>
+                    <div class="field full" id="bkRIntWrap" style="display:none">
+                        <label>间隔分钟数（5–10080，例如 360 = 每 6 小时，1440 = 每天）</label>
+                        <input class="input mono" id="bkRInterval" type="number" min="5" max="10080" value="360">
+                    </div>
+                    <div class="field full">
+                        <label class="check"><input type="checkbox" id="bkRSkipRunning" checked>上一次任务尚未结束时跳过本次定时触发（防重复并发）</label>
+                    </div>
+                    <div class="field full">
+                        <div class="rp-pure-note">
+                            <i data-ic="shield"></i>
+                            <span>每次执行会自动先完成源/目标全量差异比对（若目标为 Emby 映射库则 0-API 直读本地 SQLite），同名同哈希自动秒过；若中途触发 24h 配额上限将优雅挂起到点自动续传。</span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 第 4 步：文件筛选规则 -->
+            <div class="bk-wiz-pane" data-wizpane="4" style="display:none">
+                <div class="set-grid">
+                    <div class="field full">
+                        <label>快速预设</label>
+                        <div class="seg" id="bkRFltPreset" data-val="all">
+                            <button type="button" class="on" data-fp="all">全部文件</button>
+                            <button type="button" data-fp="media">仅视频 + 字幕</button>
+                            <button type="button" data-fp="video">仅视频文件</button>
+                            <button type="button" data-fp="custom">自定义高级筛选</button>
+                        </div>
+                    </div>
+                    <div class="field full" style="display:flex;gap:18px;flex-wrap:wrap;align-items:center">
+                        <label class="check"><input type="checkbox" id="bkRFltSkipTmp" checked>自动跳过下载临时文件（<code>.!qB / .part / .tmp / .aria2 / .crdownload</code>）</label>
+                    </div>
+                    <div class="field">
+                        <label>最小文件体积（MB，0 = 不限）</label>
+                        <input class="input mono" id="bkRFltMinMb" type="number" min="0" step="1" value="0" placeholder="例如 50">
+                    </div>
+                    <div class="field">
+                        <label>最大文件体积（MB，0 = 不限）</label>
+                        <input class="input mono" id="bkRFltMaxMb" type="number" min="0" step="10" value="0" placeholder="0 表示不限">
+                    </div>
+                    <div class="field">
+                        <label>扩展名白名单（仅包含，逗号分隔，留空不限）</label>
+                        <input class="input mono" id="bkRFltIncExt" placeholder="例如 .mkv, .mp4, .srt, .ass">
+                    </div>
+                    <div class="field">
+                        <label>扩展名黑名单（排除，逗号分隔）</label>
+                        <input class="input mono" id="bkRFltExcExt" placeholder="例如 .nfo, .jpg, .txt, .url">
+                    </div>
+                    <div class="field">
+                        <label>排除目录名（逗号分隔，忽略大小写）</label>
+                        <input class="input mono" id="bkRFltExcDir" value="@eaDir, #recycle, .deletedByTMM, .DS_Store">
+                    </div>
+                    <div class="field">
+                        <label>文件写入静置保护（秒，0 = 关闭）</label>
+                        <input class="input mono" id="bkRFltMinAge" type="number" min="0" max="604800" step="10" value="0" placeholder="本机写入防抢读，如 60">
+                    </div>
+                    <div class="field">
+                        <label>自定义包含规则（每行一条，支持通配符或 <code>re:</code> 正则）</label>
+                        <textarea class="input mono" id="bkRFltIncPat" rows="3" placeholder="留空表示不限制&#10;例如：*2160p*&#10;re:\.S\d+E\d+\."></textarea>
+                    </div>
+                    <div class="field">
+                        <label>自定义排除规则（每行一条，支持通配符或 <code>re:</code> 正则）</label>
+                        <textarea class="input mono" id="bkRFltExcPat" rows="3" placeholder="例如：*sample*&#10;*trailer*&#10;re:(?i)extras/"></textarea>
+                    </div>
+                </div>
+
+                <!-- 在线规则即时测试器 -->
+                <div class="bk-flt-test">
+                    <div class="bk-flt-test-h"><i data-ic="zap"></i><span>规则即时测试器</span></div>
+                    <div class="bk-flt-test-row">
+                        <input class="input mono" id="bkRFltTestPath" placeholder="输入测试相对路径，如 Movie/Sample/test.mkv 或 demo.mp4.!qB">
+                        <input class="input mono" id="bkRFltTestMb" type="number" min="0" step="1" value="500" style="width:92px;flex:none" title="模拟文件体积 (MB)">
+                        <span class="hint" style="flex:none">MB</span>
+                        <button class="btn btn-ghost btn-sm" id="bkRFltTestBtn" type="button">测试</button>
+                    </div>
+                    <div class="bk-flt-test-out" id="bkRFltTestOut" style="display:none"></div>
+                </div>
+            </div>
+        </div>
+        <div class="modal-f bk-wiz-foot">
+            <button class="btn btn-ghost" data-close>取消</button>
+            <div style="margin-left:auto;display:flex;gap:8px">
+                <button class="btn btn-ghost" id="bkWizPrevBtn" type="button" style="display:none">← 上一步</button>
+                <button class="btn btn-primary" id="bkWizNextBtn" type="button">下一步 →</button>
+                <button class="btn btn-primary" id="bkRuleSaveBtn" type="button" style="display:none"><i data-ic="check"></i>保存备份计划</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- ================= 统一多存储目录选择器子弹窗（GD / 115 / 本机） ================= -->
+<div class="modal" id="bkDirPickerModal">
+    <div class="modal-box" style="max-width:600px">
+        <div class="modal-h">
+            <h3 id="bkDpTitle">选择目录</h3>
+            <button class="icon-btn x" data-close><i data-ic="x"></i></button>
+        </div>
         <div class="modal-b" style="padding-top:12px">
-            <div class="set-grid" style="margin-bottom:12px">
-                <div class="field"><label>计划名称</label><input class="input" id="bkRName" placeholder="例如：热门剧集镜像备份"></div>
-                <div class="field"><label>源 Google Drive 云盘</label><select class="input" id="bkRDrive"></select></div>
+            <div class="bk-dp-bar">
+                <div class="drv-mv-quick" id="bkDpQuick"></div>
+                <select class="input bk-mini-sel" id="bkDpGdSpace" style="display:none"></select>
+                <button class="btn btn-ghost btn-xs" id="bkDpMkdirBtn" type="button" style="margin-left:auto;display:none"><i data-ic="plus"></i>新建目录</button>
             </div>
-
-            <!-- 双目录选择器：左/上 GD 源目录，右/下 115 目标目录 -->
-            <div class="bk-pick-grid">
-                <div class="bk-pick-pane">
-                    <div class="bk-pick-h">
-                        <span>1. 选择 Google Drive 源目录</span>
-                        <select class="input bk-mini-sel" id="bkRGdSpace"></select>
-                    </div>
-                    <nav class="drv-crumb drv-mv-crumb" id="bkRGdCrumb"></nav>
-                    <div class="drv-mv-list bk-pick-list" id="bkRGdList"></div>
-                    <div class="bk-sel-bar" id="bkRGdSelBox">当前选择：根目录</div>
-                </div>
-                <div class="bk-pick-pane">
-                    <div class="bk-pick-h">
-                        <span>2. 选择 115 目标保存目录</span>
-                    </div>
-                    <div class="drv-mv-quick" id="bkRDstQuick" style="margin-bottom:6px"></div>
-                    <nav class="drv-crumb drv-mv-crumb" id="bkRDstCrumb"></nav>
-                    <div class="drv-mv-list bk-pick-list" id="bkRDstList"></div>
-                    <div class="drv-mv-pager" id="bkRDstPager" style="display:none"></div>
-                    <div class="rp-scope-hint" id="bkRDstScopeHint"></div>
-                </div>
-            </div>
-
-            <div class="rp-opts" style="margin-top:12px">
-                <div class="field full">
-                    <label>传输模式</label>
-                    <div class="seg" id="bkRTransMode" data-val="rapid_then_upload">
-                        <button type="button" class="on" data-tm="rapid_then_upload">秒传优先 + 实体上传兜底（受 24h 配额保护）</button>
-                        <button type="button" data-tm="rapid_only">仅纯秒传（未命中直接跳过，0 上传）</button>
-                    </div>
-                </div>
-                <div class="field">
-                    <label>同步模式</label>
-                    <div class="seg" id="bkRSyncMode" data-val="sync">
-                        <button type="button" class="on" data-sm="sync">镜像同步 (sync)</button>
-                        <button type="button" data-sm="copy">增量复制 (copy)</button>
-                    </div>
-                </div>
-                <div class="field">
-                    <label>目录层级</label>
-                    <div class="seg" id="bkRDirMode" data-val="contents">
-                        <button type="button" class="on" data-dm="contents">对齐目录内容</button>
-                        <button type="button" data-dm="keep_root">保留外层目录</button>
-                        <button type="button" data-dm="flatten">展平</button>
-                    </div>
-                </div>
-                <div class="field">
-                    <label>同名不同 SHA-1 冲突</label>
-                    <select class="input" id="bkRConflict">
-                        <option value="replace">覆盖（谷歌为主）</option>
-                        <option value="skip">跳过（保留 115）</option>
-                        <option value="rename">自动改名</option>
-                    </select>
-                </div>
-                <div class="field">
-                    <label>文件过滤</label>
-                    <select class="input" id="bkRFilter">
-                        <option value="all">全部文件</option>
-                        <option value="media">仅视频 + 字幕（Emby 0-API 对比）</option>
-                    </select>
-                </div>
-                <div class="field">
-                    <label>定时触发方式</label>
-                    <select class="input" id="bkRSchedKind">
-                        <option value="manual">仅手动触发</option>
-                        <option value="cron">Cron 定时计划</option>
-                        <option value="interval">固定间隔（分钟）</option>
-                    </select>
-                </div>
-                <div class="field">
-                    <label>秒传探测并发（1–5）</label>
-                    <input class="input mono" id="bkRConc" type="number" min="1" max="5" value="4">
-                </div>
-                <div class="field full" id="bkRCronWrap" style="display:none">
-                    <label>Cron 表达式（分 时 日 月 周，例如 <code>0 3 * * *</code> 表示每天凌晨 3 点）</label>
-                    <input class="input mono" id="bkRCron" placeholder="0 3 * * *">
-                    <div class="hint" id="bkRCronPreview" style="margin-top:4px"></div>
-                </div>
-                <div class="field full" id="bkRIntWrap" style="display:none">
-                    <label>间隔分钟数（5–10080，例如 360 = 每 6 小时）</label>
-                    <input class="input mono" id="bkRInterval" type="number" min="5" max="10080" value="360">
-                </div>
-                <div class="field full" style="display:flex;gap:18px;flex-wrap:wrap">
-                    <label class="check"><input type="checkbox" id="bkREnabled" checked>启用此备份计划</label>
-                    <label class="check"><input type="checkbox" id="bkRClean" checked>清理空目录</label>
-                </div>
-                <div class="rp-preview-warn full" id="bkRSyncWarn" style="display:none"></div>
-            </div>
+            <nav class="drv-crumb drv-mv-crumb" id="bkDpCrumb"></nav>
+            <div class="drv-mv-list bk-dp-list" id="bkDpList"></div>
+            <div class="drv-mv-pager" id="bkDpPager" style="display:none"></div>
+            <div class="bk-sel-bar mono" id="bkDpCurBar">当前目录：/</div>
         </div>
         <div class="modal-f">
             <button class="btn btn-ghost" data-close>取消</button>
-            <button class="btn btn-primary" id="bkRuleSaveBtn" type="button"><i data-ic="check"></i>保存备份计划</button>
+            <button class="btn btn-primary" id="bkDpConfirmBtn" type="button"><i data-ic="check"></i>选择此目录</button>
         </div>
     </div>
 </div>
@@ -1590,11 +1840,12 @@
 </div>
 
 <div class="toasts" id="toasts"></div>
-<script src="/static/app.js?v=20261215tk1"></script>
+<script src="/static/app.js?v=20261216m1"></script>
 <script src="/static/clouds.js?v=20261215gd11"></script>
 <script src="/static/rapid.js?v=20261216tk4"></script>
-<script src="/static/drive.js?v=20261215bk8"></script>
-<script src="/static/backup.js?v=20261216tk7"></script>
-<script src="/static/tasks.js?v=20261216tk6"></script>
+<script src="/static/media.js?v=20261216m1"></script>
+<script src="/static/drive.js?v=20261216m1"></script>
+<script src="/static/backup.js?v=20261216w1"></script>
+<script src="/static/tasks.js?v=20261216w2"></script>
 </body>
 </html>

@@ -4,6 +4,41 @@
 
 ---
 
+## [v0.4.0] - 2026-12-16
+
+### 核心亮点：官方 MediaInfo CLI 洗版探测与跨云对比、全能多存储互备矩阵（GD ↔ 115 ↔ 本机）与桌面级多标签云盘面板
+
+面向多云管理与高阶影音洗版场景迎来重磅升级：集成 **官方 MediaArea 最新版 MediaInfo CLI** 打造 1~2 MiB 头尾零落盘洗版探测与跨云双栏对比；将备份引擎升级为 **`Google Drive ↔ 115 ↔ 本机目录` 全矩阵自由互备 + 4 步向导与完整文件过滤规则**；并全面重构云盘页为 **多目录标签页 + 常驻基础操作顶栏 + 分组右键菜单 + 完整快捷键**。
+
+> **升级提示（SQLite Schema v6 → v7）**：本版本新增 `media_probes`（MediaInfo 跨云缓存）与 `drive_pins`（跨云快捷入口）表，并扩展 `fs_ops` 支持 `copy` 操作；升级前建议先停服备份 `hub115.db`。
+
+### 新增功能 (Added)
+
+- **官方最新 MediaInfo CLI 洗版探测与跨云双栏对比 (`hub115/media/`、`hub115/web/static/media.js`、`Dockerfile`)**
+  - **独立 `127.0.0.1:0` 一次性回环 Range 代理 (`hub115/media/loopback.py`、`sources.py`)**：不挂在 `0.0.0.0:8115`、彻底隔离于 `:8098` Emby 网关，空闲 5 分钟自动释放；单次探测签发 32 字节一次性高熵令牌，`mediainfo` 子进程 `argv` 零凭据/零代理密码泄露并强制清空外部代理环境变量（`NO_PROXY=*`、`shell=False`）。
+  - **1~2 MiB 极速头尾拉流 + 1 次拉流 3 份官方输出**：默认采用官方 `--ParseSpeed=0` 搭配 `256 KiB` 精细分块缓存与原子 `max_bytes` 并发硬上限，对 4K Blu-ray Remux 或 43 条内封字幕的 Apple TV+ WEB-DL 仅需拉取头尾 ~1–2 MiB（避免多字幕文件扫描数十 MiB 截断）；单会话顺序运行 `--Output=JSON --Full`、标准报告、`--Full` 完整报告，后两次 100% 命中本地块缓存（0 额外云端流量）。
+  - **洗版核心摘要 + 跨云双栏对比**：自动提取分辨率/帧率、视频编码+位深、**Dolby Vision Profile (P7 FEL / P8.1) / HDR10+ / HDR10 / HLG**、总/视频码率、**TrueHD Atmos / DTS-HD MA / DTS:X 无损音轨**与**内封中文字幕**；全局 2 槽对比篮支持同目录或**跨标签、跨云盘（如 115 旧版 vs GD 新 Remux）**并排高亮对比差异；以 `sha1:<SHA1>:<size>` 跨云共享 SQLite LRU 缓存（最多 5000 条），同一片源秒开。
+  - **Dockerfile 内置官方 MediaArea 最新源**：多架构（`amd64` / `arm64`）镜像默认通过 SHA256 强校验安装官方 MediaArea 最新 `mediainfo` CLI（传 `--build-arg WITH_MEDIAINFO=0` 可构建无 CLI 精简版）；设置页支持自定义白名单路径、动态热调并发数与每小时 115 探测配额，系统日志新增独立 **「媒体探测」** 分类。
+
+- **全能多存储互备引擎（GD ↔ 115 ↔ 本机）与 4 步可视化向导 (`hub115/backup/`、`hub115/clouds/gdrive/upload.py`、`backup.js`)**
+  - **全矩阵自由组合**：源端与目标端不再写死，全面支持 `Google Drive ↔ 115`、`本机目录 ↔ 115`、`本机目录 ↔ Google Drive`、`115 ↔ 115`、`GD ↔ GD`；新增纯标准库 Google Drive Resumable 分片上传（`GDriveWriter`）、115 CDN 流式 Range 读取器（`P115StreamReader`）、本机目录安全浏览器（拦截 `/proc` `/sys` `/etc` 与 config/db/secret 目录）及零落盘 `UniversalTransferEngine`（下载至本机走原子 `.hub115.part` + SHA-1 校验 + 保留 `mtime`）。
+  - **4 步备份向导 + 统一多存储目录选择器 + 完整文件过滤引擎 (`hub115/backup/filters.py`)**：支持预设模板（全部/影音/仅视频/自定义）、自动跳过下载器临时文件（`.!qB`/`.part`/`.aria2` 等）、最小/最大体积、包含/排除扩展名、排除目录名、最小静止时间防抢读、通配符与 `re:` 正则，并内置**规则即时测试器**与 Cron 未来 5 次运行预览。
+
+- **云盘文件页三层桌面级交互重构 (`hub115/web/static/drive.js`、`index.html`、`app.css`、`hub115/drive/service.py`)**
+  - **多目录标签页（最多 10 个）**：支持 115 与 Google Drive 跨盘并开、中键 / `Ctrl+单击` / 右键「新标签页打开」、切页 0ms 还原内存列表与滚动位置、`localStorage` 持久还原。
+  - **常驻基础操作顶栏 & 统一动作注册表**：单击行即聚焦点亮按钮，桌面端取消底部浮条、窄屏（`≤760px`）操作栏自动吸底复用同一 DOM；支持 **115 新建文件夹（严格防重名）**、**复制到（OpenAPI + 防自包含/重名跳过/空间预检/Emby 联动）**、**移入新建文件夹**、**导出 SHA-1 清单**与**跨云持久化快捷入口 (`drive_pins`)**。
+  - **双云浏览器原生下载**：115 走一次性 60s 令牌 + 302 跳转（10 次/分防风控 + 防头注入校验）；Google Drive 走后端流式代理（`Content-Disposition: attachment` + `Range` 支持，直接弹出浏览器保存路径对话框，零临时盘占用）。
+  - **增强分组右键菜单 + 快捷键系统**：区分文件/文件夹/空白处右键菜单并带 `<kbd>` 快捷键提示，支持 `F2`/`Delete`/`Enter`/`Backspace`/`I`/`M`/`Shift+M`/`Shift+N`/`Ctrl+A`/`Ctrl+C/X/V` 跨标签粘贴/`Alt+1..9/T/W` 与 `?` 快捷键速查弹窗。
+
+### 性能优化与缺陷修复 (Improved & Fixed)
+
+- **高并发小文件 115 回调保护 (`api115/oss.py`、`hub115/rapid/engine.py`)**：`OssMultipartClient` 提交回调前增加 `0.25s` 平滑节流（≤4 次/秒），消除万级 16 MB 小文件 8 线程并发集中回调触发的 `HTTP 203 CallbackFailed (-1)`；对 `≤ 256 MiB` 文件遇到 `203` 拒连或 115 服务端 `curl exec failed "Timeout was reached"` 瞬时异常自动按 `3s → 8s → 15s` 退避重试最多 3 次（重传前二次对账防白传）。
+- **任务中心 0ms 瞬切标签与实时数字同步 (`server.py`、`dao.py`、`tasks.js`、`engine.py`)**：API JSON 响应启用紧凑编码 + `gzip` 自动压缩；≤2000 条明细的任务全量缓存在前端内存实现 0ms 切换状态/翻页/搜索；修复展开明细时下方标签页数字不随轮询刷新及进行中「实体上传完成」显示 `0.00 GB` 的问题；空闲轮询自动降频至 15s。
+- **Google Drive 百 TB 超大团队盘目录缓存与大小回显优化 (`clouds/gdrive/tree_cache.py`、`service.py`、`drive.js`)**：放宽 `fast-list` 上限至 10 万项（永久缓存 25 万项），超限熔断时以当前目录为根汇总并回填全部直接子目录已扫描大小（带 `+` 号）并重置回退 BFS 计时；延长前端预热轮询并在状态栏清晰提示。
+- **修复备份模块循环导入**：解耦 `hub115.backup` 与 `hub115.rapid.scanner` 顶层导入依赖，采用 CLI 延迟加载 `UniversalTransferEngine`。
+
+---
+
 ## [v0.3.2] - 2026-12-16
 
 ### 核心亮点：彻底根治 115 大文件上传 `code: 10002`、跨境极速 80+ MB/s 实传优化与任务中心稳定性打磨

@@ -141,6 +141,9 @@ def _collect_candidate_mappings(
 
     fids: list[str] = []
     cids: set[str] = set()
+    dst_top = str(payload.get("dst_cid") or "").strip()
+    if dst_top and dst_top != "0":
+        cids.add(dst_top)
     for it in (payload.get("items") or []):
         if not isinstance(it, Mapping):
             continue
@@ -245,6 +248,38 @@ def apply_pending_fs_ops(cfg: HubConfig, *, logger: Optional[LogFn] = None) -> d
                                     local_state="skipped_outside",
                                     local_detail={"message": "操作不在已启用 Emby 映射范围内"},
                                 )
+                            continue
+
+                        # 115 batch_copy 不返回新文件 ID：受控目标目录转为 life_pending_pull 排队补拉，未开 life 则提示手动同步
+                        if op_kind == "copy":
+                            dst_c = str(payload.get("dst_cid") or "").strip()
+                            has_dirs = bool(payload.get("has_dirs"))
+                            if dst_c and cfg.life.enabled:
+                                pull_kind = "subtree" if has_dirs else "relist"
+                                pull_enqueue(conn, dst_c, kind=pull_kind, reason="panel_copy", event_id=0, delay_sec=5)
+                                fs_ops_finish(
+                                    conn,
+                                    op_id,
+                                    local_state="applied",
+                                    local_detail={"pulls": 1, "dst_cid": dst_c, "kind": pull_kind},
+                                    mappings=sorted(cand_names),
+                                )
+                                summary["applied"] += 1
+                                if logger:
+                                    logger(
+                                        f"[hub115-drive] op#{op_id} (copy) 已登记受控目录 {dst_c} ({pull_kind}) 补拉联动"
+                                    )
+                            else:
+                                fs_ops_finish(
+                                    conn,
+                                    op_id,
+                                    local_state="needs_sync",
+                                    local_detail={
+                                        "message": "云端复制已受理；因未启用生活事件实时增量，请手动触发同步或等待夜间全量对账"
+                                    },
+                                    mappings=sorted(cand_names),
+                                )
+                                summary["needs_sync"] += 1
                             continue
 
                         loaded_trees, db_snapshots, rebuilt_from_db, catchup_scopes, catchup_pulls = load_candidate_trees(

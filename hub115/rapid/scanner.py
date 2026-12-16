@@ -23,6 +23,7 @@ from typing import Any, Optional
 
 from api115.utils import extract_file_ext
 
+from ..backup.filters import BackupFileFilter
 from ..clouds.gdrive.api import GDriveClient
 from ..core.config import HubConfig
 from ..core.db import transaction
@@ -104,6 +105,14 @@ class RapidScanner:
             self._dir_mode = "keep_root" if bool(self._options.get("preserve_structure", True)) else "flatten"
         self._file_filter = str(self._options.get("file_filter") or "all").strip().lower()
         self._media_exts = self._cfg.filters.video_exts | self._cfg.subtitles.exts
+        filt_raw = self._options.get("filters") if isinstance(self._options.get("filters"), Mapping) else {}
+        if not filt_raw and self._file_filter != "all":
+            filt_raw = {"preset": self._file_filter}
+        self._filter = BackupFileFilter(
+            filt_raw,
+            video_exts=self._cfg.filters.video_exts,
+            sub_exts=self._cfg.subtitles.exts,
+        )
         self._folder_drive_id: dict[str, str] = {}
         self._fast_listed_drives: set[str] = set()
 
@@ -111,7 +120,7 @@ class RapidScanner:
         if self._logger:
             self._logger(msg)
 
-    def _classify_file(self, item: Mapping[str, Any]) -> tuple[str, str]:
+    def _classify_file(self, item: Mapping[str, Any], *, rel_dir: str = "") -> tuple[str, str]:
         if item.get("is_native_doc"):
             return "no_sha1", "Google 原生文档（不支持秒传）"
         if item.get("is_shortcut"):
@@ -122,10 +131,14 @@ class RapidScanner:
             return "no_sha1", "空文件 (0 B)"
         if len(sha1) != 40:
             return "no_sha1", "GD 未提供 SHA-1 校验和"
-        if self._file_filter == "media":
-            ext = extract_file_ext(str(item.get("name") or "")).lower()
-            if ext not in self._media_exts:
-                return "filtered", "按过滤条件跳过（非视频/字幕）"
+        keep, why = self._filter.evaluate_file(
+            str(item.get("name") or ""),
+            rel_dir=rel_dir,
+            size=size,
+            mtime=float(item.get("mtime") or 0),
+        )
+        if not keep:
+            return "filtered", why or "按文件筛选规则跳过"
         return "pending", ""
 
     def _fast_list_shared_drive(
@@ -189,12 +202,15 @@ class RapidScanner:
                 if it.get("is_dir"):
                     did = str(it["id"])
                     if depth + 1 <= MAX_SCAN_DEPTH and did not in visited_dirs:
-                        visited_dirs.add(did)
                         next_rel = (f"{cur_rel}/{safe_name}" if cur_rel else safe_name) if self._dir_mode != "flatten" else ""
+                        skip_d, _ = self._filter.should_skip_dir(safe_name, next_rel)
+                        if skip_d:
+                            continue
+                        visited_dirs.add(did)
                         dir_rows.append((self._job_id, did, cur_fid, next_rel, depth + 1))
                         q.append((did, next_rel, depth + 1))
                 else:
-                    st, reason = self._classify_file(it)
+                    st, reason = self._classify_file(it, rel_dir=cur_rel)
                     item_rows.append(
                         (
                             self._job_id,
@@ -289,10 +305,13 @@ class RapidScanner:
                 if it.get("is_dir"):
                     if depth + 1 <= MAX_SCAN_DEPTH:
                         next_rel = (f"{cur_rel}/{safe_name}" if cur_rel else safe_name) if self._dir_mode != "flatten" else ""
+                        skip_d, _ = self._filter.should_skip_dir(safe_name, next_rel)
+                        if skip_d:
+                            continue
                         cdid = str(it.get("drive_id") or did or "")
                         child_dirs.append((self._job_id, it["id"], folder_id, next_rel, depth + 1, cdid))
                 else:
-                    st, reason = self._classify_file(it)
+                    st, reason = self._classify_file(it, rel_dir=cur_rel)
                     child_items.append(
                         (
                             self._job_id,

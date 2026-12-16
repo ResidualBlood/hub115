@@ -103,6 +103,11 @@
         lock: '<rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
         copy: '<rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
         info: '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>',
+        folder_plus: '<path d="M12 10v6"/><path d="M9 13h6"/><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
+        pin: '<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>',
+        compare: '<path d="M18 21V8a2 2 0 0 0-2-2h-5"/><path d="m14 3-3 3 3 3"/><path d="M6 3v13a2 2 0 0 0 2 2h5"/><path d="m10 21 3-3-3-3"/>',
+        keyboard: '<rect width="20" height="16" x="2" y="4" rx="2"/><path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M8 12h.01M12 12h.01M16 12h.01M7 16h10"/>',
+        external: '<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
     };
     const ic = (name, extra) => `<svg class="ic ${extra || ""}" viewBox="0 0 24 24">${ICONS[name] || ""}</svg>`;
     function hydrate(root) {
@@ -1465,7 +1470,7 @@
         const q = $("#logSearch").value.trim();
         const d = await api(`/api/logs?kind=${encodeURIComponent(S.logKind)}&q=${encodeURIComponent(q)}&limit=400`);
         const entries = d.entries || [];
-        const TAG = { play: ["播放", "b-green"], mediainfo: ["MediaInfo", "b-cyan"], sync: ["同步", "b-blue"], gateway: ["MediaInfo", "b-cyan"], web: ["面板", "b-violet"] };
+        const TAG = { play: ["播放", "b-green"], mediainfo: ["MediaInfo", "b-cyan"], media: ["媒体探测", "b-amber"], sync: ["同步", "b-blue"], gateway: ["MediaInfo", "b-cyan"], web: ["面板", "b-violet"] };
         $("#logList").innerHTML = entries.length
             ? entries.map((e) => {
                 const [lbl, cls] = TAG[e.kind] || [e.kind, "b-gray"];
@@ -1513,6 +1518,26 @@
         $("#envSummary").textContent = `配置：${st.config_path || "config.json"}`;
         S.schedDraft = JSON.parse(JSON.stringify((st.web && st.web.schedules) || []));
         renderSchedEditor();
+        api("/api/media/status").then((ms) => {
+            const b = $("#setMiStatusBadge");
+            const hint = $("#setMiInstallHint");
+            if (b) {
+                if (ms.available) {
+                    b.className = "badge b-green";
+                    b.textContent = `MediaInfo v${ms.version || "?"} 就绪`;
+                } else {
+                    b.className = "badge b-amber";
+                    b.textContent = ms.enabled ? "未检测到 CLI" : "已禁用";
+                }
+            }
+            if (hint) {
+                if (ms.available) {
+                    hint.innerHTML = `可执行路径：<code>${esc(ms.bin)}</code> · 近 1 小时 115 探测 <b>${ms.p115_hour_used}/${ms.p115_hour_limit}</b> 次`;
+                } else if (ms.install) {
+                    hint.innerHTML = `${esc(ms.hint || "未安装 mediainfo")} · Debian 12 官方最新源安装命令：<code style="user-select:all">${esc(ms.install)}</code>`;
+                }
+            }
+        }).catch(() => {});
     }
 
     async function saveSettings() {

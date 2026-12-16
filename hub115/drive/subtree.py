@@ -648,6 +648,25 @@ class P115SubtreeCache:
                     modified.append(tree)
         return modified
 
+    def patch_insert(self, nodes: Sequence[Mapping[str, Any]], dst_cid: str) -> list[P115SubtreeSnapshot]:
+        """原地同步新增目录/文件到覆盖 dst_cid 的内存子树（0 API），返回变更快照供持久化磁盘同步。"""
+        dst_s = str(dst_cid or "0").strip() or "0"
+        modified: list[P115SubtreeSnapshot] = []
+        with self._lock:
+            self._gen += 1
+            root_cid = self._cid_to_root.get(dst_s)
+            if not root_cid:
+                return modified
+            tree = self._trees.get(root_cid)
+            if tree is None:
+                return modified
+            ch, added_dirs = tree.apply_insert_nodes(nodes, dst_s)
+            if ch:
+                for dc in added_dirs:
+                    self._cid_to_root[dc] = root_cid
+                modified.append(tree)
+        return modified
+
     def patch_delete(self, fids: Sequence[str]) -> tuple[list[P115SubtreeSnapshot], list[str]]:
         """原地同步删除到所有相关内存子树并重算目录大小（0 API）；返回 (已修补的快照, 被整体淘汰的根 cid)。"""
         modified: list[P115SubtreeSnapshot] = []

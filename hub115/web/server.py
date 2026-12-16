@@ -15,6 +15,7 @@ hub115 Web 管理面板（100% 纯标准库 ThreadingHTTPServer + 原生 HTML/CS
 from __future__ import annotations
 
 import base64
+import gzip
 import html
 import http.server
 import ipaddress
@@ -49,8 +50,11 @@ from api115.life import BEHAVIOR_TYPE_TO_NAME
 
 from .. import __version__
 from ..backup import (
+    BackupFileFilter,
     BackupRuleError,
     BackupScheduler,
+    LocalBrowseError,
+    LocalBrowseService,
     abort_job_upload_sessions,
     backup_rule_create,
     backup_rule_delete,
@@ -62,7 +66,9 @@ from ..backup import (
     backup_rule_update,
     compute_next_run,
     count_open_upload_sessions,
+    extract_rule_endpoints,
     gc_orphan_upload_sessions,
+    normalize_endpoint,
 )
 from ..clouds import CloudRegistry, CloudRegistryError, ProxyError, ProxySpec, mask_client_id, parse_rclone_conf
 from ..clouds.gdrive import GDriveApiError, GDriveAuthError, GDriveBrowseService, GDriveServiceError, extract_gd_folder_id
@@ -72,6 +78,7 @@ from ..core.db import connect, get_status_summary, life_set_state, transaction, 
 from ..core.locks import AccountLockBusyError, LifeSingletonBusyError, WriteLockBusyError
 from ..drive import DirCachePolicyStore, DriveApplier, DriveError, DriveService
 from ..drive.scope import load_mapping_scopes
+from ..media import MediaProbeError, MediaProbeService
 from ..playback.accounts import AccountManager, mask_uid
 from ..proxy.emby import EmbyBridge
 from ..rapid import (
@@ -290,6 +297,14 @@ class WebApp:
         )
         self.clouds = CloudRegistry(lambda: self.cfg, self.vault)
         self.gdrive = GDriveBrowseService(self.clouds, logger=self.log.info, policy_store=self.dir_policies)
+        self._media_log_lock = threading.Lock()
+        self.media = MediaProbeService(
+            lambda: self.cfg,
+            self.drive,
+            self.gdrive,
+            logger=self._log_media,
+        )
+        self.local_fs = LocalBrowseService(lambda: self.cfg)
         self.rapid_runner = RapidRunner(
             lambda: self.cfg,
             REPO_ROOT,
@@ -304,6 +319,19 @@ class WebApp:
         )
         self.sysmon = SysMonitor(cfg.db_path.parent)
         self.started_at = time.time()
+
+    def _log_media(self, msg: str) -> None:
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        line = f"{ts} [INFO] {msg}\n"
+        try:
+            log_dir = self.cfg.log_dir
+            log_dir.mkdir(parents=True, exist_ok=True)
+            with self._media_log_lock:
+                with open(log_dir / "media.log", "a", encoding="utf-8") as fp:
+                    fp.write(line)
+        except OSError:
+            pass
+        self.log.info("%s", msg)
 
     def _expand_oauth_ticket(self, body: dict[str, Any], *, consume: bool) -> dict[str, Any]:
         """若请求体携带服务端一次性 PKCE oauth_ticket，在服务端展开凭据（refresh_token 永不回传浏览器）。"""
@@ -407,9 +435,14 @@ class WebApp:
             "preserve_structure": dir_mode != "flatten",
             "conflict": conflict,
             "file_filter": file_filter,
+            "filters": dict(opts_in.get("filters") or {}) if isinstance(opts_in.get("filters"), dict) else {},
             "clean_empty_dirs": bool(opts_in.get("clean_empty_dirs", self.cfg.rapid.clean_empty_dirs)),
             "concurrency": conc,
         }
+        if isinstance(opts_in.get("src_endpoint"), dict):
+            options["src_endpoint"] = dict(opts_in["src_endpoint"])
+        if isinstance(opts_in.get("dst_endpoint"), dict):
+            options["dst_endpoint"] = dict(opts_in["dst_endpoint"])
         conn = connect(self.cfg.db_path, readonly=False)
         try:
             jid = rapid_job_create(
@@ -578,6 +611,10 @@ class WebApp:
             conn.close()
         enabled_scopes = [s for s in scopes if s.enabled]
         for r in rules:
+            dst_ep = r.get("dst_endpoint") if isinstance(r.get("dst_endpoint"), dict) else {}
+            if str(dst_ep.get("kind") or "115") != "115":
+                r["emby_mapping"] = ""
+                continue
             dp = str(r.get("dst_path") or "").rstrip("/")
             dc = str(r.get("dst_cid") or "")
             hit_map = ""
@@ -590,23 +627,64 @@ class WebApp:
             r["emby_mapping"] = hit_map
         return {"ok": True, "rules": rules}
 
+    def _enrich_endpoint_meta(self, ep: dict[str, Any], *, role: str) -> dict[str, Any]:
+        """补全端点的云盘名称/115 展示路径，并对本机路径执行安全目录检查。"""
+        out = dict(ep)
+        kind = str(out.get("kind") or "")
+        if kind == "gdrive":
+            did = int(out.get("drive_id") or 0)
+            if did > 0 and (not out.get("drive_name") or out["drive_name"] == "Google Drive"):
+                try:
+                    rt = self.clouds.get_drive_runtime(did)
+                    out["drive_name"] = rt.name
+                except Exception:
+                    pass
+        elif kind == "115":
+            out["drive_name"] = "115 主账号"
+            cid = str(out.get("id") or "0").strip() or "0"
+            if cid != "0" and (not out.get("path") or str(out["path"]).startswith("cid:")):
+                try:
+                    pg = self.drive.list_dir(cid, offset=0, limit=1, dirs_only=True)
+                    pnodes = pg.get("path") or []
+                    dp = "/" + "/".join(str(n.get("name") or "") for n in pnodes if n.get("name"))
+                    out["path"] = dp if dp != "/" else "/根目录"
+                except Exception:
+                    out["path"] = f"cid:{cid}"
+        elif kind == "local":
+            out["drive_name"] = "本机目录"
+            safe_p = self.local_fs.assert_allowed_path(
+                str(out.get("path") or out.get("id") or ""),
+                must_exist=(role == "src"),
+                role=role,
+            )
+            out["id"] = safe_p
+            out["path"] = safe_p
+        return out
+
     def backup_save_rule(self, body: dict[str, Any], *, rule_id: Optional[int] = None) -> dict[str, Any]:
         payload = dict(body)
-        if payload.get("drive_id") and not str(payload.get("drive_name") or "").strip():
+        if isinstance(payload.get("src_endpoint"), dict):
+            ep_s = normalize_endpoint(payload["src_endpoint"], role="src")
+            payload["src_endpoint"] = self._enrich_endpoint_meta(ep_s, role="src")
+        elif payload.get("drive_id") and not str(payload.get("drive_name") or "").strip():
             try:
                 rt = self.clouds.get_drive_runtime(int(payload["drive_id"]))
                 payload["drive_name"] = rt.name
             except Exception:
                 pass
-        dst_cid = str(payload.get("dst_cid") or "").strip()
-        if dst_cid and not str(payload.get("dst_path") or "").strip():
-            try:
-                pg = self.drive.list_dir(dst_cid, offset=0, limit=1, dirs_only=True)
-                pnodes = pg.get("path") or []
-                dp = "/" + "/".join(str(n.get("name") or "") for n in pnodes if n.get("name"))
-                payload["dst_path"] = dp if dp != "/" else "/根目录"
-            except Exception:
-                payload["dst_path"] = f"cid:{dst_cid}"
+        if isinstance(payload.get("dst_endpoint"), dict):
+            ep_d = normalize_endpoint(payload["dst_endpoint"], role="dst", default_kind="115")
+            payload["dst_endpoint"] = self._enrich_endpoint_meta(ep_d, role="dst")
+        else:
+            dst_cid = str(payload.get("dst_cid") or "").strip()
+            if dst_cid and not str(payload.get("dst_path") or "").strip():
+                try:
+                    pg = self.drive.list_dir(dst_cid, offset=0, limit=1, dirs_only=True)
+                    pnodes = pg.get("path") or []
+                    dp = "/" + "/".join(str(n.get("name") or "") for n in pnodes if n.get("name"))
+                    payload["dst_path"] = dp if dp != "/" else "/根目录"
+                except Exception:
+                    payload["dst_path"] = f"cid:{dst_cid}"
         conn = connect(self.cfg.db_path, readonly=False)
         try:
             rule = backup_rule_update(conn, rule_id, payload) if rule_id is not None else backup_rule_create(conn, payload)
@@ -623,33 +701,97 @@ class WebApp:
                 raise BackupRuleError(f"未找到备份计划 #{rid}", status=404)
             act = backup_rule_has_active_job(conn, rid)
             if act is not None:
-                raise BackupRuleError(f"该备份计划已有未完成任务 (#{act})，请在任务抽屉中查看或操作", status=409)
+                raise BackupRuleError(f"该备份计划已有未完成任务 (#{act})，请在任务中心查看或操作", status=409)
         finally:
             conn.close()
 
-        src_ids = [str(s.get("id") or "") for s in (rule.get("src") or []) if str(s.get("id") or "").strip()]
-        if not src_ids:
-            raise BackupRuleError("该备份计划缺少有效源目录 ID", status=400)
+        src_ep, dst_ep = extract_rule_endpoints(rule)
         opts_r = rule.get("options") or {}
         flt_r = rule.get("filters") or {}
-        res = self.rapid_create_job(
-            {
-                "drive_id": int(rule["drive_id"]),
-                "ids": src_ids,
-                "dst_cid": str(rule["dst_cid"]),
-                "rule_id": rid,
-                "options": {
-                    "transfer_mode": str(rule.get("transfer_mode") or "rapid_then_upload"),
-                    "sync_mode": str(rule.get("sync_mode") or "sync"),
-                    "dir_mode": str(rule.get("dir_mode") or "contents"),
-                    "conflict": str(rule.get("conflict") or "replace"),
-                    "file_filter": str(flt_r.get("file_filter") or "all"),
-                    "clean_empty_dirs": bool(opts_r.get("clean_empty_dirs", True)),
-                    "concurrency": int(opts_r.get("concurrency") or self.cfg.rapid.concurrency or 4),
-                },
+
+        # GD -> 115 走原有 rapid_create_job（附带完整 filters 与端点）；其他全组合直建任务交由 UniversalTransferEngine
+        if src_ep["kind"] == "gdrive" and dst_ep["kind"] == "115":
+            src_ids = [str(s.get("id") or "") for s in (rule.get("src") or []) if str(s.get("id") or "").strip()]
+            if not src_ids:
+                src_ids = [str(src_ep["id"])]
+            res = self.rapid_create_job(
+                {
+                    "drive_id": int(src_ep["drive_id"]),
+                    "ids": src_ids,
+                    "dst_cid": str(dst_ep["id"]),
+                    "rule_id": rid,
+                    "options": {
+                        "transfer_mode": str(rule.get("transfer_mode") or "rapid_then_upload"),
+                        "sync_mode": str(rule.get("sync_mode") or "sync"),
+                        "dir_mode": str(rule.get("dir_mode") or "contents"),
+                        "conflict": str(rule.get("conflict") or "replace"),
+                        "file_filter": str(flt_r.get("file_filter") or "all"),
+                        "filters": flt_r,
+                        "clean_empty_dirs": bool(opts_r.get("clean_empty_dirs", True)),
+                        "concurrency": int(opts_r.get("concurrency") or self.cfg.rapid.concurrency or 4),
+                        "src_endpoint": src_ep,
+                        "dst_endpoint": dst_ep,
+                    },
+                }
+            )
+            jid = int(res["job_id"])
+            job_obj = res["job"]
+        else:
+            # 校验本机路径存在且不在受保护目录内
+            if src_ep["kind"] == "local":
+                self.local_fs.assert_allowed_path(str(src_ep["path"]), must_exist=True, role="src")
+            if dst_ep["kind"] == "local":
+                self.local_fs.assert_allowed_path(str(dst_ep["path"]), must_exist=False, role="dst")
+            # 若目标为 115，匹配关联的 Emby 映射以便入库实时联动 STRM
+            target_maps: list[str] = []
+            if dst_ep["kind"] == "115":
+                conn_sc = connect(self.cfg.db_path, readonly=True) if self.cfg.db_path.is_file() else None
+                try:
+                    scopes = load_mapping_scopes(conn_sc, self.cfg)
+                finally:
+                    if conn_sc is not None:
+                        conn_sc.close()
+                dp = str(dst_ep.get("path") or "").rstrip("/")
+                dc = str(dst_ep.get("id") or "")
+                for s in scopes:
+                    if s.enabled and (
+                        (s.cloud_cid and dc == s.cloud_cid)
+                        or (s.cloud_path and s.cloud_path != "/" and (dp == s.cloud_path or dp.startswith(s.cloud_path + "/")))
+                    ):
+                        target_maps.append(s.name)
+
+            gd_ref = int(src_ep["drive_id"]) if src_ep["kind"] == "gdrive" else (int(dst_ep["drive_id"]) if dst_ep["kind"] == "gdrive" else None)
+            options = {
+                "transfer_mode": str(rule.get("transfer_mode") or "rapid_then_upload"),
+                "sync_mode": str(rule.get("sync_mode") or "sync"),
+                "dir_mode": str(rule.get("dir_mode") or "contents"),
+                "preserve_structure": str(rule.get("dir_mode") or "contents") != "flatten",
+                "conflict": str(rule.get("conflict") or "replace"),
+                "file_filter": str(flt_r.get("file_filter") or "all"),
+                "filters": flt_r,
+                "clean_empty_dirs": bool(opts_r.get("clean_empty_dirs", True)),
+                "concurrency": int(opts_r.get("concurrency") or self.cfg.rapid.concurrency or 4),
+                "src_endpoint": src_ep,
+                "dst_endpoint": dst_ep,
             }
-        )
-        jid = int(res["job_id"])
+            conn_j = connect(self.cfg.db_path, readonly=False)
+            try:
+                jid = rapid_job_create(
+                    conn_j,
+                    drive_id=gd_ref,
+                    drive_name=str(src_ep.get("drive_name") or src_ep["kind"]),
+                    src_items=[{"id": str(src_ep["id"]), "name": str(src_ep.get("path") or ""), "kind": src_ep["kind"]}],
+                    dst_cid=str(dst_ep["id"]),
+                    dst_path=str(dst_ep.get("path") or "/"),
+                    options=options,
+                    target_mappings=target_maps,
+                    rule_id=rid,
+                )
+                job_obj = rapid_job_get(conn_j, jid)
+            finally:
+                conn_j.close()
+            self.rapid_runner.kick()
+
         nxt = (
             compute_next_run(str(rule["schedule_kind"]), str(rule["cron"]), int(rule["interval_min"]))
             if rule.get("enabled")
@@ -661,7 +803,27 @@ class WebApp:
             updated_rule = backup_rule_get(conn2, rid)
         finally:
             conn2.close()
-        return {"ok": True, "job_id": jid, "job": res["job"], "rule": updated_rule}
+        return {"ok": True, "job_id": jid, "job": job_obj, "rule": updated_rule}
+
+    def backup_test_filters(self, body: dict[str, Any]) -> dict[str, Any]:
+        flt_in = body.get("filters") if isinstance(body.get("filters"), dict) else {}
+        sample = str(body.get("sample_path") or "").strip()
+        size_mb = float(body.get("size_mb") or 0.0)
+        flt = BackupFileFilter(flt_in, video_exts=self.cfg.filters.video_exts, sub_exts=self.cfg.subtitles.exts)
+        return {"ok": True, "result": flt.test_sample(sample, size_mb=size_mb), "tags": flt.summary_tags()}
+
+    def backup_preview_cron(self, body: dict[str, Any]) -> dict[str, Any]:
+        expr = str(body.get("cron") or "").strip()
+        ce = parse_cron(expr)
+        cur = datetime.now()
+        runs: list[str] = []
+        for _ in range(3):
+            nxt = ce.next_after(cur)
+            if nxt is None:
+                break
+            runs.append(nxt.strftime("%Y-%m-%d %H:%M"))
+            cur = nxt
+        return {"ok": True, "expr": ce.expr, "next_runs": runs}
 
     def backup_transfers_view(self) -> dict[str, Any]:
         live_snap = read_transfer_live(self.cfg.db_path)
@@ -2408,8 +2570,13 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 self.wfile.write(data)
 
         def _json(self, code: int, payload: Any, *, extra: Optional[dict[str, str]] = None) -> None:
-            raw = json.dumps(payload, ensure_ascii=False, default=_json_default).encode("utf-8")
-            self._send_bytes(code, raw, "application/json; charset=utf-8", extra=extra)
+            raw = json.dumps(payload, ensure_ascii=False, default=_json_default, separators=(",", ":")).encode("utf-8")
+            hdrs = dict(extra or {})
+            if len(raw) >= 1024 and "gzip" in (self.headers.get("Accept-Encoding") or "").lower():
+                raw = gzip.compress(raw, compresslevel=4)
+                hdrs["Content-Encoding"] = "gzip"
+                hdrs["Vary"] = "Accept-Encoding"
+            self._send_bytes(code, raw, "application/json; charset=utf-8", extra=hdrs)
 
         def _err(self, code: int, msg: str) -> None:
             self._json(code, {"ok": False, "error": msg})
@@ -2481,7 +2648,9 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 self._json(exc.status, {"ok": False, "error": str(exc), **exc.extra})
             except CloudRegistryError as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc)})
-            except BackupRuleError as exc:
+            except (BackupRuleError, LocalBrowseError) as exc:
+                self._json(exc.status, {"ok": False, "error": str(exc)})
+            except MediaProbeError as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc)})
             except ValueError as exc:
                 self._err(400, str(exc))
@@ -2503,7 +2672,9 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 self._json(exc.status, {"ok": False, "error": str(exc), **exc.extra})
             except CloudRegistryError as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc)})
-            except BackupRuleError as exc:
+            except (BackupRuleError, LocalBrowseError) as exc:
+                self._json(exc.status, {"ok": False, "error": str(exc)})
+            except MediaProbeError as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc)})
             except (GDriveAuthError, GDriveApiError) as exc:
                 self._err(400, str(exc))
@@ -2545,7 +2716,7 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 self._err(404, "unknown api")
             except (BrokenPipeError, ConnectionResetError):
                 pass
-            except BackupRuleError as exc:
+            except (BackupRuleError, LocalBrowseError) as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc)})
             except CloudRegistryError as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc)})
@@ -2572,7 +2743,7 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 self._err(404, "unknown api")
             except (BrokenPipeError, ConnectionResetError):
                 pass
-            except BackupRuleError as exc:
+            except (BackupRuleError, LocalBrowseError) as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc)})
             except ConfigError as exc:
                 self._err(400, str(exc))
@@ -2646,7 +2817,7 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 self._err(404, "unknown api")
             except (BrokenPipeError, ConnectionResetError):
                 pass
-            except BackupRuleError as exc:
+            except (BackupRuleError, LocalBrowseError) as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc)})
             except CloudRegistryError as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc)})
@@ -2737,6 +2908,10 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                         },
                     },
                 )
+            elif path.startswith("/api/gd/dl/"):
+                tok = path[len("/api/gd/dl/") :].strip("/")
+                self._stream_gd_download(tok)
+                return
             elif path.startswith("/api/gd/"):
                 parts = [p for p in path[len("/api/gd/") :].split("/") if p]
                 if len(parts) == 2 and parts[0].isdigit():
@@ -2783,6 +2958,10 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                         self._json(200, {"ok": True, "item": app.gdrive.get_item_info(did, fid, refresh=rf)})
                         return
                 self._err(404, "unknown gd api")
+            elif path == "/api/local/list":
+                lp = (qs.get("path") or [""])[0]
+                do = (qs.get("dirs_only") or ["1"])[0].lower() not in ("0", "false", "no")
+                self._json(200, {"ok": True, **app.local_fs.list_dir(lp, dirs_only=do)})
             elif path == "/api/rapid/jobs":
                 act = (qs.get("active") or ["0"])[0].lower() in ("1", "true", "yes")
                 lim = int((qs.get("limit") or ["50"])[0] or 50)
@@ -2848,6 +3027,34 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                         )
                         return
                 self._err(404, "unknown rapid api")
+            elif path == "/api/drive/pins":
+                self._json(200, {"ok": True, "pins": app.media.pins.list_pins()})
+            elif path.startswith("/api/drive/dl/"):
+                if self.command == "HEAD":
+                    self.send_response(405)
+                    self.send_header("Content-Length", "0")
+                    self._common_headers()
+                    self.end_headers()
+                    return
+                tok = path[len("/api/drive/dl/") :].strip("/")
+                rec = app.drive.consume_download_token(tok)
+                if rec is None:
+                    self._err(404, "下载链接已过期或已使用，请重新点击下载")
+                    return
+                self.send_response(302)
+                self.send_header("Location", rec["url"])
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", "0")
+                self._common_headers()
+                self.end_headers()
+                return
+            elif path == "/api/media/status":
+                self._json(200, {"ok": True, **app.media.status()})
+            elif path == "/api/media/report":
+                k_r = (qs.get("key") or [""])[0]
+                kd_r = (qs.get("kind") or ["text"])[0]
+                nm_r = (qs.get("name") or [""])[0]
+                self._json(200, {"ok": True, **app.media.get_report(key=k_r, kind=kd_r, display_path=nm_r)})
             elif path == "/api/drive/shortcuts":
                 self._json(200, {"ok": True, **app.drive.shortcuts(app.master_status(live=False))})
             elif path == "/api/drive/list":
@@ -3146,6 +3353,10 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                     dst_cid=str(body.get("dst_cid") if body.get("dst_cid") is not None else "0"),
                 )
                 self._json(200, res)
+            elif path == "/api/local/list":
+                lp = (qs.get("path") or [""])[0]
+                do = (qs.get("dirs_only") or ["1"])[0].lower() not in ("0", "false", "no")
+                self._json(200, {"ok": True, **app.local_fs.list_dir(lp, dirs_only=do)})
             elif path == "/api/rapid/jobs":
                 self._json(200, app.rapid_create_job(body))
             elif path == "/api/backup/quota/adjust":
@@ -3154,6 +3365,12 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 self._json(200, app.backup_save_limits(body))
             elif path == "/api/backup/rules":
                 self._json(200, app.backup_save_rule(body))
+            elif path == "/api/local/mkdir":
+                self._json(200, {"ok": True, **app.local_fs.mkdir(str(body.get("parent") or ""), str(body.get("name") or ""))})
+            elif path == "/api/backup/filters/test":
+                self._json(200, app.backup_test_filters(body))
+            elif path == "/api/backup/cron/preview":
+                self._json(200, app.backup_preview_cron(body))
             elif path == "/api/backup/gc":
                 self._json(200, app.backup_gc())
             elif path.startswith("/api/backup/rules/"):
@@ -3263,6 +3480,67 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                     confirm_text=str(body.get("confirm_text") or ""),
                 )
                 self._json(200, res)
+            elif path == "/api/drive/mkdir":
+                res = app.drive.mkdir(
+                    parent_cid=str(body.get("parent_cid") if body.get("parent_cid") is not None else "0"),
+                    name=str(body.get("name") or ""),
+                )
+                self._json(200, res)
+            elif path == "/api/drive/copy":
+                raw_dst = body.get("dst_cid")
+                if raw_dst is None or str(raw_dst).strip() == "":
+                    raise DriveError("缺少目标目录 dst_cid", status=400)
+                ms = app.master_status(live=False)
+                rem_sp = ms.get("space_remain") if ms.get("space_remain") is not None else ms.get("space_remaining")
+                res = app.drive.copy(
+                    fids=body.get("fids") or [],
+                    from_cid=str(body.get("from_cid") or "0"),
+                    dst_cid=str(raw_dst),
+                    space_remaining=int(rem_sp) if rem_sp else None,
+                )
+                self._json(200, res)
+            elif path == "/api/drive/download-link":
+                fid_dl = str(body.get("fid") or "").strip()
+                ua_dl = str(self.headers.get("User-Agent") or "").strip()
+                res = app.drive.make_download_link(fid=fid_dl, user_agent=ua_dl)
+                self._json(200, {"ok": True, **res})
+            elif path == "/api/gd/download-link":
+                did_dl = int(body.get("drive_id") or 0)
+                fid_dl = str(body.get("file_id") or "").strip()
+                if did_dl <= 0 or not fid_dl:
+                    raise GDriveServiceError("缺少 drive_id 或 file_id", status=400)
+                res = app.gdrive.make_download_link(drive_id=did_dl, file_id=fid_dl)
+                self._json(200, {"ok": True, **res})
+            elif path == "/api/drive/pins":
+                act_p = str(body.get("action") or "add").strip().lower()
+                if act_p == "remove":
+                    pins = app.media.pins.remove_pin(
+                        pin_id=int(body["id"]) if body.get("id") else None,
+                        provider=str(body.get("provider") or ""),
+                        folder_id=str(body.get("folder_id") or ""),
+                    )
+                    self._json(200, {"ok": True, "pins": pins})
+                elif act_p == "reorder":
+                    pins = app.media.pins.reorder_pins([int(x) for x in (body.get("ids") or []) if str(x).isdigit()])
+                    self._json(200, {"ok": True, "pins": pins})
+                else:
+                    res = app.media.pins.add_pin(
+                        provider=str(body.get("provider") or "115"),
+                        folder_id=str(body.get("folder_id") or ""),
+                        name=str(body.get("name") or ""),
+                        drive_id=int(body.get("drive_id") or 0),
+                        corpus=str(body.get("corpus") or ""),
+                        shared_drive_id=str(body.get("shared_drive_id") or ""),
+                        path=body.get("path") or [],
+                    )
+                    self._json(200, {"ok": True, **res})
+            elif path == "/api/media/probe":
+                res = app.media.probe(
+                    provider=str(body.get("provider") or ""),
+                    file_id=str(body.get("file_id") or ""),
+                    force=bool(body.get("force", False)),
+                )
+                self._json(200, {"ok": True, **res})
             elif path == "/api/mappings/save":
                 orig_name = body.get("original_name") or None
                 mp_in = dict(body.get("mapping") or {})
@@ -3450,6 +3728,113 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
             app.log.info("[hub115-web] 登录成功 ip=%s", ip)
             self._json(200, {"ok": True}, extra={"Set-Cookie": self._cookie(token)})
 
+        def _stream_gd_download(self, token: str) -> None:
+            resolved = app.gdrive.resolve_download_token(token)
+            if resolved is None:
+                self._err(404, "Google Drive 下载链接已过期，请重新点击下载")
+                return
+            cli, meta = resolved
+            if not app.gdrive.acquire_download_slot(timeout=5.0):
+                self._err(429, "当前 Google Drive 并发下载已达上限（最多 3 个），请稍候重试")
+                return
+            stream = None
+            try:
+                size = max(0, int(meta.get("size") or 0))
+                fname = str(meta.get("name") or meta.get("file_id") or "download.bin").replace("\r", "").replace("\n", "")
+                ascii_fb = "".join(ch if (32 <= ord(ch) < 127 and ch not in '"\\/;') else "_" for ch in fname) or "download.bin"
+                utf8_nm = urllib.parse.quote(fname, safe="")
+                disp = f'attachment; filename="{ascii_fb}"; filename*=UTF-8\'\'{utf8_nm}'
+
+                start = 0
+                end = size - 1 if size > 0 else -1
+                is_partial = False
+                rng = (self.headers.get("Range") or "").strip()
+                if rng and size > 0 and rng.startswith("bytes="):
+                    spec = rng[6:].split(",", 1)[0].strip()
+                    if "-" in spec:
+                        s_raw, e_raw = spec.split("-", 1)
+                        if s_raw == "" and e_raw.isdigit():
+                            suf = int(e_raw)
+                            if suf <= 0:
+                                self.send_response(416)
+                                self.send_header("Content-Range", f"bytes */{size}")
+                                self.send_header("Content-Length", "0")
+                                self._common_headers()
+                                self.end_headers()
+                                return
+                            start = max(0, size - suf)
+                            end = size - 1
+                            is_partial = True
+                        elif s_raw.isdigit():
+                            start = int(s_raw)
+                            end = int(e_raw) if e_raw.isdigit() else (size - 1)
+                            if start >= size or start > end:
+                                self.send_response(416)
+                                self.send_header("Content-Range", f"bytes */{size}")
+                                self.send_header("Content-Length", "0")
+                                self._common_headers()
+                                self.end_headers()
+                                return
+                            end = min(end, size - 1)
+                            is_partial = True
+
+                total_out = (end - start + 1) if (size > 0 and end >= start) else 0
+                if self.command == "HEAD":
+                    self.send_response(206 if is_partial else 200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Disposition", disp)
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Cache-Control", "no-store")
+                    if is_partial:
+                        self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                    if total_out > 0 or size == 0:
+                        self.send_header("Content-Length", str(total_out))
+                    self.send_header("Connection", "close")
+                    self._common_headers()
+                    self.end_headers()
+                    self.close_connection = True
+                    return
+
+                stream = cli.open_stream(meta["file_id"], offset=start, expected_size=size, timeout=60.0)
+                self.send_response(206 if is_partial else 200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Disposition", disp)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Cache-Control", "no-store")
+                if is_partial:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                if total_out > 0 or size == 0:
+                    self.send_header("Content-Length", str(total_out))
+                self.send_header("Connection", "close")
+                self._common_headers()
+                self.end_headers()
+                self.close_connection = True
+
+                rem = total_out if total_out > 0 else None
+                while True:
+                    want = 262144 if rem is None else min(262144, rem)
+                    if want <= 0:
+                        break
+                    chunk = stream.read(want)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    if rem is not None:
+                        rem -= len(chunk)
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+            finally:
+                if stream is not None:
+                    try:
+                        stream.abort()
+                    except Exception:
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
+                app.gdrive.release_download_slot()
+
         def _task_log(self, tid_s: str, *, download: bool) -> None:
             try:
                 tid = int(tid_s)
@@ -3600,6 +3985,7 @@ def serve_web(cfg: HubConfig, *, host: Optional[str] = None, port: Optional[int]
     try:
         httpd.serve_forever(poll_interval=0.5)
     finally:
+        app.media.close()
         app.backup_scheduler.stop()
         app.rapid_runner.stop()
         app.gdrive.close()

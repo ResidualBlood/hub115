@@ -22,14 +22,14 @@ from .api import GDriveClient
 _DEFAULT_TREE_TTL = 900.0        # 15 分钟（手动点刷新立即失效）
 _MAX_CACHED_SUBTREES = 12        # 最多驻留 12 棵子树/团队盘树
 _BFS_UPGRADE_DIRS = 24           # 子目录超过 24 个且在共享盘内 -> 自动升级为 fast-list
-_FAST_LIST_MAX_PAGES = 30        # 默认 fast-list 硬上限 30 页（30,000 项），保护 50W 文件巨盘
-_PERM_FAST_LIST_MAX_PAGES = 120  # 显式设为永久缓存(0)的团队盘放宽至 120 页（120,000 项）并永久落盘
-_MY_DRIVE_MAX_DIRS = 180         # 我的云端硬盘普通 BFS 上限 180 目录
-_MY_DRIVE_MAX_ITEMS = 25_000
-_PERM_MY_DRIVE_MAX_DIRS = 800
-_PERM_MY_DRIVE_MAX_ITEMS = 120_000
-_BUILD_TIMEOUT_SEC = 18.0
-_PERM_BUILD_TIMEOUT_SEC = 120.0
+_FAST_LIST_MAX_PAGES = 100       # 默认 fast-list 上限 100 页（100,000 项，轻松覆盖百 TB 影视团队盘）
+_PERM_FAST_LIST_MAX_PAGES = 250  # 显式设为永久缓存(0)的团队盘放宽至 250 页（250,000 项）并永久落盘
+_MY_DRIVE_MAX_DIRS = 400         # 我的云端硬盘/超巨盘子目录 BFS 上限 400 目录
+_MY_DRIVE_MAX_ITEMS = 50_000
+_PERM_MY_DRIVE_MAX_DIRS = 1200
+_PERM_MY_DRIVE_MAX_ITEMS = 200_000
+_BUILD_TIMEOUT_SEC = 35.0
+_PERM_BUILD_TIMEOUT_SEC = 180.0
 _BFS_WORKERS = 6
 
 
@@ -339,11 +339,26 @@ class SubtreeCache:
                 if self._folder_to_root.get((did, f)) == key[1]:
                     self._folder_to_root.pop((did, f), None)
 
-    def clear_oversized(self, drive_id: int, folder_id: str) -> None:
+    def is_oversized(self, drive_id: int, folder_id: str, shared_drive_id: str = "") -> bool:
         did = int(drive_id)
-        fid = str(folder_id or "").strip()
+        now = time.monotonic()
         with self._lock:
-            self._oversized.pop((did, fid), None)
+            for fid_c in (str(folder_id), str(shared_drive_id or "")):
+                if not fid_c:
+                    continue
+                ov = self._oversized.get((did, fid_c))
+                if ov is not None and (now - ov) < self._ttl:
+                    return True
+        return False
+
+    def clear_oversized(self, drive_id: int, folder_id: Optional[str] = None) -> None:
+        did = int(drive_id)
+        with self._lock:
+            if folder_id:
+                self._oversized.pop((did, str(folder_id).strip()), None)
+            else:
+                for k in [k for k in self._oversized if k[0] == did]:
+                    self._oversized.pop(k, None)
 
     def invalidate(self, drive_id: int, folder_id: Optional[str] = None) -> None:
         did = int(drive_id)
@@ -458,8 +473,52 @@ class SubtreeCache:
             else:
                 queue.append(rfid)
 
+            def _emit_partial_tree_stats(pool_items: list[dict[str, Any]]) -> None:
+                """巨盘超限熔断时，利用已拉回来的全部节点一次性汇总当前目录及所有直接子目录的部分大小（带 + 号），绝不白扫。"""
+                if on_partial_stats is None or not pool_items:
+                    return
+                try:
+                    # 合并 initial_items 确保 rfid 的直接子文件夹一定在节点集合内，且以 rfid 为根做局部聚合
+                    merged_by_id: dict[str, dict[str, Any]] = {}
+                    for it0 in (initial_items or ()):
+                        if not it0.get("trashed") and it0.get("id"):
+                            merged_by_id[str(it0["id"])] = it0
+                    for it1 in pool_items:
+                        if not it1.get("trashed") and it1.get("id"):
+                            merged_by_id[str(it1["id"])] = it1
+                    tmp_snap = SubtreeSnapshot(
+                        drive_id=did,
+                        root_folder_id=rfid,
+                        root_name=root_name,
+                        root_path=root_path,
+                        shared_drive_id=shared_drive_id,
+                        items=list(merged_by_id.values()),
+                        ttl=eff_ttl,
+                    )
+                    targets = [rfid]
+                    for cid_sub in tmp_snap.children_by_parent.get(rfid, ()):
+                        sub_it = tmp_snap.items_by_id.get(cid_sub)
+                        if sub_it and sub_it.get("is_dir"):
+                            targets.append(cid_sub)
+                    for tid in targets:
+                        sb, sf, sd = tmp_snap.folder_stats.get(tid, (0, 0, 0))
+                        if sb > 0 or sf > 0 or sd > 0:
+                            on_partial_stats(
+                                did,
+                                tid,
+                                {
+                                    "size": int(sb),
+                                    "file_count": int(sf),
+                                    "folder_count": int(sd),
+                                    "size_ready": True,
+                                    "size_partial": True,
+                                },
+                            )
+                except Exception:
+                    pass
+
             def _try_fast_list_shared_drive() -> bool:
-                """返回 True 表示已通过 fast-list 完整建成整盘树；False 表示超出 30 页上限（巨型归档盘）。"""
+                """返回 True 表示已通过 fast-list 完整建成整盘树；False 表示超出页数上限（超巨盘）。"""
                 if not shared_drive_id:
                     return False
                 sd_key = (did, shared_drive_id)
@@ -479,9 +538,8 @@ class SubtreeCache:
                     all_items.extend(pg["items"])
                     pt = str(pg.get("next_page_token") or "")
                     if is_perm and pt:
-                        time.sleep(0.15)  # 永久大盘温和节流，避免打满 GD API 速率
+                        time.sleep(0.12)
                     if not pt:
-                        # 整棵团队盘（<=30,000 项）1~3 秒拉平建成，覆盖包括根目录在内的所有目录与精确大小！
                         snap = SubtreeSnapshot(
                             drive_id=did,
                             root_folder_id=shared_drive_id,
@@ -497,7 +555,8 @@ class SubtreeCache:
                             except Exception:
                                 pass
                         return True
-                # 超过 30 页（>30,000 项巨盘）：标记该共享盘不做整盘 fast-list
+                # 超过上限的 50W 级超巨盘：保留已拉取的数据按子树汇总回填部分大小，绝不白扔！
+                _emit_partial_tree_stats(all_items)
                 with self._lock:
                     self._oversized[sd_key] = time.monotonic()
                 return False
@@ -534,6 +593,7 @@ class SubtreeCache:
                 if shared_drive_id and len(queue) >= _BFS_UPGRADE_DIRS:
                     if _try_fast_list_shared_drive():
                         return
+                    t0 = time.monotonic()
 
                 with ThreadPoolExecutor(max_workers=_BFS_WORKERS, thread_name_prefix=f"hub115-gdsub-{did}") as pool:
                     while queue:
@@ -543,6 +603,7 @@ class SubtreeCache:
                         if shared_drive_id and (scanned_dirs + len(queue)) >= _BFS_UPGRADE_DIRS:
                             if _try_fast_list_shared_drive():
                                 return
+                            t0 = time.monotonic()
                         if (
                             scanned_dirs >= eff_max_dirs
                             or len(collected) >= eff_max_items
@@ -583,25 +644,8 @@ class SubtreeCache:
                     self._large_perm_lock.release()
 
             if oversized:
-                # 巨型子目录熔断时仍回填已统计的部分大小（带 + 号），绝不白扫
-                if on_partial_stats is not None and collected:
-                    tot_b = sum(max(0, int(x.get("size") or 0)) for x in collected if not x.get("is_dir"))
-                    tot_f = sum(1 for x in collected if not x.get("is_dir"))
-                    tot_d = sum(1 for x in collected if x.get("is_dir"))
-                    try:
-                        on_partial_stats(
-                            did,
-                            rfid,
-                            {
-                                "size": tot_b,
-                                "file_count": tot_f,
-                                "folder_count": tot_d,
-                                "size_ready": True,
-                                "size_partial": True,
-                            },
-                        )
-                    except Exception:
-                        pass
+                # 巨型子目录熔断时按子树聚合回填当前目录及各直接子目录的已统计大小（带 + 号），绝不白扫
+                _emit_partial_tree_stats(collected)
                 with self._lock:
                     if self._warming.get(key) == my_gen:
                         self._warming.pop(key, None)

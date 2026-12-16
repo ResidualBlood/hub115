@@ -161,5 +161,15 @@
     "auto_full": true,
     "emby_delay": 60,
     "emby_max_items": 1000
+  },
+  "mediainfo": {
+    "enabled": true,
+    "bin": "",
+    "max_concurrency": 2,
+    "timeout_sec": 45,
+    "max_bytes_mb": 64,
+    "range_cache_ttl": 60,
+    "p115_probes_per_hour": 30,
+    "parse_speed": "0"
   }
 }

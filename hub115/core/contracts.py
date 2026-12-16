@@ -3,8 +3,9 @@
 Phase 2 扩展契约定义（仅类型与 Protocol 预留，Phase 1 不含实现）。
 
 设计边界：
-  - 大号仅用于冷库目录树同步、外挂字幕小文件读取及 Phase 2 分享转存（share_send/share_cancel），
-    严禁大号承担任何播放或 Emby ffprobe MediaInfo 直链请求；
+  - 大号仅用于冷库目录树同步、外挂字幕小文件读取、Phase 2 分享转存（share_send/share_cancel），
+    以及面板手动触发的按需 MediaInfo 媒体探测（显式例外：受限于并发 <=2、每小时 <=30 次、单次上游 <=64 MiB，
+    仅限用户在 Web 面板主动发起）；严禁大号承担任何 Emby 播放或自动化 Emby ffprobe 批量直链请求；
   - 小号池通过独立凭证、独立 P115Gate 与 P115AccountLock 提供 302 播放服务；
   - 按 (account_id, worker_pickcode, ua_fp) 在进程内存 LRU 缓存直链，原样透传请求方 User-Agent。
 """

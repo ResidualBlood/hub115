@@ -226,9 +226,13 @@ class OssMultipartClient:
         token_provider: Callable[[bool], OssToken],
         *,
         timeout: float = 90.0,
+        callback_min_interval: float = 0.25,
     ):
         self._token_provider = token_provider
         self._timeout = max(15.0, float(timeout))
+        self._cb_min_interval = max(0.0, float(callback_min_interval))
+        self._cb_lock = threading.Lock()
+        self._cb_next_at = 0.0
         self._ssl_ctx = ssl.create_default_context()
         try:
             self._ssl_ctx.keylog_filename = None
@@ -239,6 +243,21 @@ class OssMultipartClient:
         self._local = threading.local()
         self._conns_lock = threading.Lock()
         self._all_conns: set[http.client.HTTPSConnection] = set()
+
+    def _pace_callback(self) -> None:
+        """对触发 115 callbackUrl 的提交请求做平滑节流（默认 0.25s 间隔），避免多并发小文件同毫秒扎堆打爆 115 回调接口返回 203/-1。"""
+        if self._cb_min_interval <= 0.0:
+            return
+        with self._cb_lock:
+            now = time.monotonic()
+            wait_s = self._cb_next_at - now
+            if wait_s > 0.0:
+                self._cb_next_at += self._cb_min_interval
+            else:
+                self._cb_next_at = now + self._cb_min_interval
+                wait_s = 0.0
+        if wait_s > 0.0:
+            time.sleep(wait_s)
 
     def close(self) -> None:
         with self._conns_lock:
@@ -589,6 +608,8 @@ class OssMultipartClient:
             hdrs["x-oss-callback"] = cb_b64
         if cbv_b64:
             hdrs["x-oss-callback-var"] = cbv_b64
+        if cb_b64:
+            self._pace_callback()
 
         status, _rhdrs, body = self._request(
             "POST",
@@ -645,6 +666,8 @@ class OssMultipartClient:
             hdrs["x-oss-callback"] = cb_b64
         if cbv_b64:
             hdrs["x-oss-callback-var"] = cbv_b64
+        if cb_b64:
+            self._pace_callback()
         status, _rhdrs, body = self._request(
             "PUT",
             bucket,

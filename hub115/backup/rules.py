@@ -17,6 +17,8 @@ from api115 import OssMultipartClient, create_client
 from ..core.config import HubConfig
 from ..core.cronexpr import CronError, parse_cron
 from ..core.db import connect, transaction
+from .endpoints import extract_rule_endpoints, normalize_endpoint, validate_endpoint_pair
+from .filters import BackupFileFilter, normalize_filter_spec
 
 LogFn = Callable[[str], None]
 _MAX_JOBS_PER_RULE = 10
@@ -74,6 +76,15 @@ def _parse_rule_row(row: sqlite3.Row | Mapping[str, Any], active_job: Optional[d
             d[out_k] = raw
     d["enabled"] = bool(d.get("enabled"))
     d["active_job"] = active_job
+    src_ep, dst_ep = extract_rule_endpoints(d)
+    d["src_endpoint"] = src_ep
+    d["dst_endpoint"] = dst_ep
+    try:
+        flt = BackupFileFilter(d.get("filters") if isinstance(d.get("filters"), Mapping) else {})
+        d["filters"] = flt.spec
+        d["filter_tags"] = flt.summary_tags()
+    except Exception:
+        d["filter_tags"] = []
     return d
 
 
@@ -120,40 +131,83 @@ def _validate_rule_fields(payload: Mapping[str, Any], *, existing: Optional[dict
     if len(name) > 80:
         raise BackupRuleError("备份计划名称不能超过 80 字符")
 
-    drive_id_raw = payload.get("drive_id") if "drive_id" in payload else (existing["drive_id"] if existing else None)
-    if not drive_id_raw:
-        raise BackupRuleError("请选择源 Google Drive 云盘")
-    drive_id = int(drive_id_raw)
-    drive_name = str(payload.get("drive_name") if "drive_name" in payload else (existing["drive_name"] if existing else "")).strip()
+    ex_src_ep, ex_dst_ep = extract_rule_endpoints(existing) if existing else (None, None)
 
-    src_in = payload.get("src") if "src" in payload else (existing["src"] if existing else [])
-    if not isinstance(src_in, list) or not src_in:
-        raise BackupRuleError("请至少选择一个 Google Drive 源目录或文件")
-    src_clean = []
-    for it in src_in:
-        if isinstance(it, Mapping) and str(it.get("id") or "").strip():
-            src_clean.append(
+    # 1) 统一解析源端点（支持新版 src_endpoint 及旧版 drive_id + src + src_path 兼容）
+    if isinstance(payload.get("src_endpoint"), Mapping):
+        try:
+            src_ep = normalize_endpoint(payload["src_endpoint"], role="src")
+        except ValueError as exc:
+            raise BackupRuleError(str(exc)) from exc
+    elif ex_src_ep is not None and "drive_id" not in payload and "src" not in payload:
+        src_ep = dict(ex_src_ep)
+    else:
+        drive_id_raw = payload.get("drive_id") if "drive_id" in payload else (existing["drive_id"] if existing else None)
+        if not drive_id_raw:
+            raise BackupRuleError("请选择源存储与源目录")
+        src_in = payload.get("src") if "src" in payload else (existing["src"] if existing else [])
+        first = src_in[0] if (isinstance(src_in, list) and src_in and isinstance(src_in[0], Mapping)) else {}
+        try:
+            src_ep = normalize_endpoint(
                 {
-                    "id": str(it["id"]).strip(),
-                    "name": str(it.get("name") or "").strip(),
-                    "is_dir": bool(it.get("is_dir", True)),
-                }
+                    "kind": "gdrive",
+                    "drive_id": int(drive_id_raw),
+                    "drive_name": str(payload.get("drive_name") if "drive_name" in payload else (existing["drive_name"] if existing else "")),
+                    "id": str(first.get("id") or "root"),
+                    "path": str(payload.get("src_path") if "src_path" in payload else (existing["src_path"] if existing else "")),
+                },
+                role="src",
             )
-        elif isinstance(it, str) and it.strip():
-            src_clean.append({"id": it.strip(), "name": "", "is_dir": True})
-    if not src_clean:
-        raise BackupRuleError("源条目 ID 无效")
-    src_path = str(payload.get("src_path") if "src_path" in payload else (existing["src_path"] if existing else "")).strip()
+        except ValueError as exc:
+            raise BackupRuleError(str(exc)) from exc
 
-    dst_cid = str(payload.get("dst_cid") if "dst_cid" in payload else (existing["dst_cid"] if existing else "0")).strip() or "0"
-    if not dst_cid.isdigit():
-        raise BackupRuleError(f"非法的 115 目标目录 ID: {dst_cid!r}")
-    dst_path = str(payload.get("dst_path") if "dst_path" in payload else (existing["dst_path"] if existing else "/")).strip() or "/"
+    # 2) 统一解析目标端点（支持新版 dst_endpoint 及旧版 dst_cid + dst_path 兼容）
+    if isinstance(payload.get("dst_endpoint"), Mapping):
+        try:
+            dst_ep = normalize_endpoint(payload["dst_endpoint"], role="dst", default_kind="115")
+        except ValueError as exc:
+            raise BackupRuleError(str(exc)) from exc
+    elif ex_dst_ep is not None and "dst_cid" not in payload and "dst_path" not in payload:
+        dst_ep = dict(ex_dst_ep)
+    else:
+        dst_cid_v = str(payload.get("dst_cid") if "dst_cid" in payload else (existing["dst_cid"] if existing else "0")).strip() or "0"
+        dst_path_v = str(payload.get("dst_path") if "dst_path" in payload else (existing["dst_path"] if existing else "/")).strip() or "/"
+        try:
+            dst_ep = normalize_endpoint({"kind": "115", "id": dst_cid_v, "path": dst_path_v}, role="dst", default_kind="115")
+        except ValueError as exc:
+            raise BackupRuleError(str(exc)) from exc
+
+    try:
+        validate_endpoint_pair(src_ep, dst_ep)
+    except ValueError as exc:
+        raise BackupRuleError(str(exc)) from exc
+
+    # 兼容旧列填充（drive_id 允许 NULL 供非 GD 源使用）
+    if src_ep["kind"] == "gdrive":
+        drive_id: Optional[int] = int(src_ep["drive_id"])
+    elif dst_ep["kind"] == "gdrive":
+        drive_id = int(dst_ep["drive_id"])
+    else:
+        drive_id = None
+    drive_name = str(src_ep.get("drive_name") or "")
+    src_path = str(src_ep.get("path") or "/")
+    src_clean = [
+        {
+            "id": str(src_ep["id"]),
+            "name": (src_path.rstrip("/\\").split("/")[-1].split("\\")[-1] or src_ep["id"]),
+            "is_dir": True,
+            "kind": src_ep["kind"],
+            "corpus": src_ep.get("corpus") or "",
+            "shared_drive_id": src_ep.get("shared_drive_id") or "",
+        }
+    ]
+    dst_cid = str(dst_ep["id"])
+    dst_path = str(dst_ep.get("path") or "/")
 
     transfer_mode = str(
         payload.get("transfer_mode") if "transfer_mode" in payload else (existing["transfer_mode"] if existing else "rapid_then_upload")
     ).strip().lower()
-    if transfer_mode not in ("rapid_only", "rapid_then_upload"):
+    if dst_ep["kind"] != "115" or transfer_mode not in ("rapid_only", "rapid_then_upload"):
         transfer_mode = "rapid_then_upload"
 
     sync_mode = str(
@@ -161,8 +215,11 @@ def _validate_rule_fields(payload: Mapping[str, Any], *, existing: Optional[dict
     ).strip().lower()
     if sync_mode not in ("copy", "sync"):
         sync_mode = "sync"
-    if sync_mode == "sync" and dst_cid == "0":
-        raise BackupRuleError("安全拦截：镜像同步 (sync) 禁止指向 115 根目录，请选择具体的子目录")
+    if sync_mode == "sync":
+        if dst_ep["kind"] == "115" and dst_cid == "0":
+            raise BackupRuleError("安全拦截：镜像同步 (sync) 禁止指向 115 根目录，请选择具体的子目录")
+        if dst_ep["kind"] == "gdrive" and dst_ep.get("id") == "root" and dst_ep.get("corpus") != "shared_drive":
+            raise BackupRuleError("安全拦截：镜像同步 (sync) 禁止直接指向「我的云端硬盘」根目录，请选择具体子目录")
 
     conflict = str(
         payload.get("conflict") if "conflict" in payload else (existing["conflict"] if existing else "replace")
@@ -176,11 +233,11 @@ def _validate_rule_fields(payload: Mapping[str, Any], *, existing: Optional[dict
     if dir_mode not in ("contents", "keep_root", "flatten"):
         dir_mode = "contents"
 
-    filters = payload.get("filters") if isinstance(payload.get("filters"), Mapping) else (existing["filters"] if existing else {})
-    file_filter = str(filters.get("file_filter") or "all").strip().lower()
-    if file_filter not in ("all", "media"):
-        file_filter = "all"
-    filters_clean = {"file_filter": file_filter}
+    filters_raw = payload.get("filters") if isinstance(payload.get("filters"), Mapping) else (existing["filters"] if existing else {})
+    try:
+        filters_clean = normalize_filter_spec(filters_raw)
+    except ValueError as exc:
+        raise BackupRuleError(str(exc)) from exc
 
     schedule_kind = str(
         payload.get("schedule_kind") if "schedule_kind" in payload else (existing["schedule_kind"] if existing else "manual")
@@ -199,7 +256,10 @@ def _validate_rule_fields(payload: Mapping[str, Any], *, existing: Optional[dict
     opts_in = payload.get("options") if isinstance(payload.get("options"), Mapping) else (existing["options"] if existing else {})
     options_clean = {
         "clean_empty_dirs": bool(opts_in.get("clean_empty_dirs", True)),
-        "concurrency": max(1, min(5, int(opts_in.get("concurrency") or 4))),
+        "concurrency": max(1, min(10, int(opts_in.get("concurrency") or 4))),
+        "skip_if_running": bool(opts_in.get("skip_if_running", True)),
+        "src_endpoint": src_ep,
+        "dst_endpoint": dst_ep,
     }
     next_run = compute_next_run(schedule_kind, cron_expr, interval_min) if enabled else 0
 

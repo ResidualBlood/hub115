@@ -68,6 +68,31 @@ def parse_job_row(row: sqlite3.Row | Mapping[str, Any]) -> dict[str, Any]:
         opts = {}
     d["options"] = opts
     d["sync_stats"] = opts.get("_sync_stats") if isinstance(opts.get("_sync_stats"), dict) else {}
+    # 还原通用源/目标端点（100% 兼容旧版未写入 src_endpoint/dst_endpoint 的 GD -> 115 任务）
+    src_ep = opts.get("src_endpoint") if isinstance(opts.get("src_endpoint"), Mapping) else None
+    dst_ep = opts.get("dst_endpoint") if isinstance(opts.get("dst_endpoint"), Mapping) else None
+    if src_ep and src_ep.get("kind"):
+        d["src_endpoint"] = dict(src_ep)
+    else:
+        d["src_endpoint"] = {
+            "kind": "gdrive",
+            "drive_id": int(d.get("drive_id") or 0),
+            "drive_name": str(d.get("drive_name") or "Google Drive"),
+            "id": str(((d.get("src") or [{}])[0] or {}).get("id") or "root"),
+            "path": str(d.get("drive_name") or "Google Drive"),
+        }
+    if dst_ep and dst_ep.get("kind"):
+        d["dst_endpoint"] = dict(dst_ep)
+    else:
+        d["dst_endpoint"] = {
+            "kind": "115",
+            "drive_id": 0,
+            "drive_name": "115 主账号",
+            "id": str(d.get("dst_cid") or "0"),
+            "path": str(d.get("dst_path") or "/"),
+        }
+    d["src_kind"] = str(d["src_endpoint"].get("kind") or "gdrive")
+    d["dst_kind"] = str(d["dst_endpoint"].get("kind") or "115")
     tm_raw = str(d.get("target_mappings") or "").strip()
     d["target_mappings_list"] = [x for x in tm_raw.split(",") if x] if tm_raw else []
 
@@ -96,7 +121,7 @@ def parse_job_row(row: sqlite3.Row | Mapping[str, Any]) -> dict[str, Any]:
 def rapid_job_create(
     conn: sqlite3.Connection,
     *,
-    drive_id: int,
+    drive_id: Optional[int],
     drive_name: str,
     src_items: Sequence[Mapping[str, Any]],
     dst_cid: str,
@@ -107,12 +132,13 @@ def rapid_job_create(
 ) -> int:
     now = int(time.time())
     tm_str = ",".join(str(x) for x in target_mappings if x)
+    did_val = int(drive_id) if (drive_id is not None and int(drive_id) > 0) else None
     with transaction(conn):
         cur = conn.execute(
             "INSERT INTO rapid_jobs(drive_id, drive_name, rule_id, created_at, src_json, dst_cid, dst_path, options_json, target_mappings, state) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued')",
             (
-                int(drive_id),
+                did_val,
                 str(drive_name or ""),
                 int(rule_id) if rule_id is not None else None,
                 now,
@@ -358,7 +384,7 @@ def rapid_job_items_page(
     limit: int = 100,
 ) -> dict[str, Any]:
     jid = int(job_id)
-    lim = max(1, min(200, int(limit or 100)))
+    lim = max(1, min(2000, int(limit or 100)))
     off = max(0, int(offset or 0))
     where = ["job_id = ?"]
     args: list[Any] = [jid]
@@ -515,6 +541,8 @@ def rapid_job_active_transfers(
             d["total_parts"] = int(lv.get("total_parts") or total_parts)
             d["done_parts"] = int(lv.get("done_parts") or min(total_parts, db_done // ps))
             d["eta_sec"] = int(lv.get("eta_sec") or 0)
+            d["src_kind"] = str(lv.get("src_kind") or "gdrive")
+            d["dst_kind"] = str(lv.get("dst_kind") or "115")
             d["live"] = True
         else:
             elapsed = max(1, now - int(d.get("created_at") or now))
@@ -538,6 +566,8 @@ def rapid_job_active_transfers(
             d["total_parts"] = total_parts
             d["done_parts"] = min(total_parts, db_done // ps)
             d["eta_sec"] = rem_sec
+            d["src_kind"] = "gdrive"
+            d["dst_kind"] = "115"
             d["live"] = False
         out.append(d)
 
@@ -578,6 +608,8 @@ def rapid_job_active_transfers(
                 "rel_dir": str(lv.get("rel_dir") or ""),
                 "drive_name": str(lv.get("drive_name") or ""),
                 "dst_path": str(lv.get("dst_path") or ""),
+                "src_kind": str(lv.get("src_kind") or "gdrive"),
+                "dst_kind": str(lv.get("dst_kind") or "115"),
                 "eta_sec": int(lv.get("eta_sec") or 0),
                 "created_at": int(lv.get("started_at") or now),
                 "updated_at": now,

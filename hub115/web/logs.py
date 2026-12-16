@@ -22,6 +22,7 @@ _SOURCES: tuple[tuple[str, str], ...] = (
     ("rapid.log", "sync"),
     ("proxy.log", "proxy"),
     ("gateway.log", "gateway"),
+    ("media.log", "media"),
     ("web.log", "web"),
 )
 _ERR_HINT = re.compile(r"\[302-[45]\d\d\]|\[play-[45]\d\d\]|失败|异常|错误|熔断|Traceback|Error|中止")
@@ -54,6 +55,8 @@ def _parse(lines: list[str], source: str) -> list[dict[str, Any]]:
                 kind = "mediainfo"
             elif source == "proxy":
                 kind = "play"
+            elif source == "media":
+                kind = "media"
             else:
                 kind = source
             out.append({"ts": m.group(1), "level": level, "source": source, "kind": kind, "msg": msg})
@@ -81,6 +84,8 @@ def read_system_logs(log_dir: Path, *, kind: str = "all", q: str = "", limit: in
         entries = [e for e in entries if e["kind"] == "play"]
     elif kind in ("mediainfo", "gateway"):
         entries = [e for e in entries if e["kind"] == "mediainfo"]
+    elif kind == "media":
+        entries = [e for e in entries if e["kind"] == "media"]
     elif kind == "web":
         entries = [e for e in entries if e["kind"] == "web"]
     elif kind == "error":

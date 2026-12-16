@@ -67,6 +67,8 @@ class _LiveItem:
         "rel_dir",
         "drive_name",
         "dst_path",
+        "src_kind",
+        "dst_kind",
         "size",
         "part_size",
         "total_parts",
@@ -93,6 +95,8 @@ class _LiveItem:
         rel_dir: str,
         drive_name: str,
         dst_path: str,
+        src_kind: str = "gdrive",
+        dst_kind: str = "115",
         size: int,
         part_size: int,
         resume_bytes: int,
@@ -107,6 +111,8 @@ class _LiveItem:
         self.rel_dir = str(rel_dir or "")
         self.drive_name = str(drive_name or "")
         self.dst_path = str(dst_path or "")
+        self.src_kind = str(src_kind or "gdrive")
+        self.dst_kind = str(dst_kind or "115")
         self.size = sz
         self.part_size = ps
         self.total_parts = max(1, (sz + ps - 1) // ps) if sz > 0 else 1
@@ -158,6 +164,8 @@ class TransferTelemetry:
         rel_dir: str = "",
         drive_name: str = "",
         dst_path: str = "",
+        src_kind: str = "gdrive",
+        dst_kind: str = "115",
         size: int,
         part_size: int,
         resume_bytes: int = 0,
@@ -172,6 +180,8 @@ class TransferTelemetry:
                 rel_dir=rel_dir,
                 drive_name=drive_name,
                 dst_path=dst_path,
+                src_kind=src_kind,
+                dst_kind=dst_kind,
                 size=size,
                 part_size=part_size,
                 resume_bytes=resume_bytes,
@@ -298,6 +308,8 @@ class TransferTelemetry:
                     "rel_dir": it.rel_dir,
                     "drive_name": it.drive_name,
                     "dst_path": it.dst_path,
+                    "src_kind": it.src_kind,
+                    "dst_kind": it.dst_kind,
                     "size": it.size,
                     "part_size": it.part_size,
                     "total_parts": it.total_parts,

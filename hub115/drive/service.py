@@ -12,9 +12,10 @@
 from __future__ import annotations
 
 import re
+import secrets
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Any, Iterator, Optional
@@ -189,6 +190,10 @@ class DriveService:
         self._stat_lock = threading.Lock()
         self._dir_stats: OrderedDict[str, tuple[dict[str, Any], float, float]] = OrderedDict()
         self._stats_loaded = False
+        # 115 浏览器一次性下载令牌与速率窗口（10 次/分钟）
+        self._dl_lock = threading.Lock()
+        self._dl_tokens: dict[str, dict[str, Any]] = {}
+        self._dl_hits: deque[float] = deque()
 
     def _log(self, msg: str) -> None:
         if self._logger:
@@ -1658,6 +1663,355 @@ class DriveService:
             "cloud": {"done": deleted_fids, "skipped_conflicts": [], "failed": failed_fids, "error": partial_err},
             "local": {"state": local_state},
         }
+
+    def mkdir(self, *, parent_cid: str, name: str) -> dict[str, Any]:
+        """在指定父目录下新建单级文件夹（严格防重名静默复用 + 内存子树增量修补 + Emby 联动）。"""
+        parent_s = _validate_cid(parent_cid, field="parent_cid", allow_root=True)
+        clean_name = _validate_new_name(name)
+        parent_path = self._ensure_dir_path(parent_s)
+        cfg = self._cfg_getter()
+        with self._ro_conn() as conn:
+            scopes = load_mapping_scopes(conn, cfg)
+            dir_scope = resolve_dir_scope(scopes, cfg, parent_s, parent_path)
+            extra_maps: set[str] = set()
+            if conn is not None and parent_s != "0":
+                enabled_set = {s.name for s in scopes if s.enabled}
+                _, co = lookup_master_owners(conn, fids=[], cids=[parent_s])
+                extra_maps = {m for m in co.values() if m in enabled_set}
+
+        controlled = bool(dir_scope["controlled"] or extra_maps)
+        target_maps = sorted({*([dir_scope["mapping"]] if dir_scope.get("mapping") else []), *extra_maps})
+
+        self._raise_if_cooldown()
+        try:
+            with self._write_lane.acquire():
+                with self._account_lock_if_needed(controlled):
+                    try:
+                        api, _ = self._ensure_client("write")
+                        new_cid = api.mkdir(clean_name, parent_s, exist_ok=False)
+                    except FileExistsError as exc:
+                        raise DriveConflictError(str(exc)) from exc
+                    except Exception as exc:
+                        raise self._wrap_api_exc(exc) from exc
+        except DriveError:
+            raise
+        except Exception:
+            self._invalidate_cids_deep([parent_s], path_nodes_list=[parent_path])
+            raise
+
+        now_ts = int(time.time())
+        new_node = {
+            "id": str(new_cid),
+            "parent_id": parent_s,
+            "name": clean_name,
+            "is_dir": True,
+            "size": 0,
+            "ctime": now_ts,
+            "mtime": now_ts,
+            "pickcode": "",
+            "sha1": "",
+            "ext": "",
+            "size_ready": True,
+            "file_count": 0,
+            "folder_count": 0,
+        }
+        self.cache.invalidate_cids([parent_s])
+        self.emby_index.invalidate()
+        if controlled:
+            self._mark_live_bypass([parent_s], ttl=15.0)
+        mod_trees = self.subtree_cache.patch_insert([new_node], parent_s)
+        self._sync_patched_trees_to_disk(
+            mod_trees,
+            [],
+            unloaded_check_cids=[parent_s],
+            unloaded_path_nodes=[parent_path],
+        )
+        self.registry.remember_items([new_node], default_parent_id=parent_s)
+        self.registry.remember_dir_path(
+            str(new_cid),
+            [*parent_path, {"cid": str(new_cid), "name": clean_name}],
+        )
+
+        payload = {
+            "items": [
+                {
+                    "fid": str(new_cid),
+                    "is_dir": True,
+                    "pid": parent_s,
+                    "new_pid": parent_s,
+                    "name": clean_name,
+                    "new_name": clean_name,
+                    "sha1": "",
+                    "size": 0,
+                    "pickcode": "",
+                }
+            ],
+            "target_mappings": target_maps,
+        }
+        op_id, local_state = self._record_and_kick(
+            op="mkdir",
+            payload=payload,
+            controlled=controlled,
+            cloud_state="done",
+            cloud_detail={"cid": str(new_cid), "name": clean_name},
+        )
+        return {
+            "ok": True,
+            "cid": str(new_cid),
+            "item": new_node,
+            "op_id": op_id,
+            "local": {"state": local_state},
+        }
+
+    def copy(
+        self,
+        *,
+        fids: Sequence[str],
+        from_cid: str,
+        dst_cid: str,
+        space_remaining: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """批量复制文件/目录到目标目录（依赖 115 OpenAPI batch_copy，含防自包含、重名、剩余空间预检与受控目录补拉联动）。"""
+        fid_list = _validate_fids(list(fids))
+        from_s = _validate_cid(from_cid, field="from_cid", allow_root=True)
+        dst_s = _validate_cid(dst_cid, field="dst_cid", allow_root=True)
+        items, missing = self.registry.get_many(fid_list)
+        if missing:
+            raise DriveConflictError("部分文件信息已过期，请刷新当前目录后再复制")
+
+        dst_path = self._ensure_dir_path(dst_s)
+        dst_anc_cids = {dst_s, *(n["cid"] for n in dst_path if n.get("cid"))}
+        for it in items:
+            if it["is_dir"] and it["id"] in dst_anc_cids:
+                raise DriveForbiddenError(f"不能将文件夹「{it['name']}」复制到自身或其子目录中")
+
+        # 粗略空间预检（仅当已传入剩余空间且估算待复制大小超过剩余空间时拦下）
+        if space_remaining is not None and int(space_remaining) > 0:
+            est_need = 0
+            for it in items:
+                if it["is_dir"]:
+                    st = self._get_dir_stat(it["id"])
+                    if st and int(st.get("size") or 0) > 0:
+                        est_need += int(st["size"])
+                    else:
+                        th = self.subtree_cache.find_item(it["id"])
+                        if th and int(th.get("size") or 0) > 0:
+                            est_need += int(th["size"])
+                else:
+                    est_need += max(0, int(it.get("size") or 0))
+            if est_need > int(space_remaining):
+                raise DriveConflictError("115 云盘剩余空间不足，无法完成复制")
+
+        cfg = self._cfg_getter()
+        with self._ro_conn() as conn:
+            scopes = load_mapping_scopes(conn, cfg)
+            dst_scope = resolve_dir_scope(scopes, cfg, dst_s, dst_path)
+            extra_maps: set[str] = set()
+            if conn is not None and dst_s != "0":
+                enabled_set = {s.name for s in scopes if s.enabled}
+                _, co = lookup_master_owners(conn, fids=[], cids=[dst_s])
+                extra_maps = {m for m in co.values() if m in enabled_set}
+
+        controlled = bool(dst_scope["controlled"] or extra_maps)
+        target_maps = sorted({*([dst_scope["mapping"]] if dst_scope.get("mapping") else []), *extra_maps})
+
+        self._raise_if_cooldown()
+        skipped_names: list[str] = []
+        to_copy_items = list(items)
+
+        try:
+            with self._write_lane.acquire():
+                with self._account_lock_if_needed(controlled):
+                    api, _ = self._ensure_client("write")
+                    if not api.has_open:
+                        raise DriveError(
+                            "复制功能依赖 115 OpenAPI 授权，当前仅 Cookie 模式不可用，请先在「账号与缓存」刷新 OpenAPI 令牌",
+                            status=400,
+                        )
+                    # 优先从内存子树或首屏目标目录做轻量同名预检（不强行翻完万级大目录）
+                    existing_names: set[str] = set()
+                    hit_tree = self.subtree_cache.find_tree(dst_s)
+                    if hit_tree is not None:
+                        pg_t = hit_tree.list_folder(dst_s, offset=0, limit=50000)
+                        existing_names = {str(x["name"]).casefold() for x in pg_t.get("items") or []}
+                    else:
+                        try:
+                            pg_d = api.list_dir_page(dst_s, offset=0, limit=200)
+                            existing_names = {str(x["name"]).casefold() for x in pg_d.get("items") or []}
+                        except Exception:
+                            existing_names = set()
+                    if existing_names:
+                        kept: list[dict[str, Any]] = []
+                        for it in items:
+                            if str(it["name"]).casefold() in existing_names:
+                                skipped_names.append(str(it["name"]))
+                            else:
+                                kept.append(it)
+                        to_copy_items = kept
+                    if not to_copy_items:
+                        return {
+                            "ok": True,
+                            "op_id": 0,
+                            "cloud": {"done": [], "skipped_conflicts": skipped_names, "failed": []},
+                            "local": {"state": "skipped_outside"},
+                        }
+                    copy_fids = [it["id"] for it in to_copy_items]
+                    try:
+                        res = api.batch_copy(copy_fids, dst_s, nodupli=1)
+                        copied_fids = list(res.get("copied_fids") or [])
+                        failed_fids: list[str] = []
+                        partial_err = ""
+                    except PartialBatchError as exc:
+                        pr = exc.partial_result or {}
+                        copied_fids = list(pr.get("copied_fids") or [])
+                        done_set = set(copied_fids)
+                        failed_fids = [x for x in copy_fids if x not in done_set]
+                        partial_err = str(exc)
+                    except Exception as exc:
+                        raise self._wrap_api_exc(exc) from exc
+        except DriveError:
+            raise
+        except Exception:
+            self._invalidate_cids_deep([dst_s], path_nodes_list=[dst_path])
+            raise
+
+        # 115 batch_copy 不返回新 ID，失效目标目录与相关子树缓存以便下次刷新直连最新结果
+        self._invalidate_cids_deep([dst_s], path_nodes_list=[dst_path])
+        self.emby_index.invalidate()
+        self._mark_live_bypass([dst_s], ttl=60.0)
+
+        has_dirs = any(bool(it["is_dir"]) for it in to_copy_items)
+        payload = {
+            "dst_cid": dst_s,
+            "has_dirs": has_dirs,
+            "names": [it["name"] for it in to_copy_items],
+            "target_mappings": target_maps,
+        }
+        op_id, local_state = self._record_and_kick(
+            op="copy",
+            payload=payload,
+            controlled=controlled,
+            cloud_state="partial" if failed_fids else "done",
+            cloud_detail={"copied": len(copied_fids), "skipped": len(skipped_names), "error": partial_err},
+        )
+        return {
+            "ok": True,
+            "op_id": op_id,
+            "async_hint": has_dirs,
+            "life_enabled": bool(cfg.life.enabled),
+            "cloud": {
+                "done": copied_fids,
+                "skipped_conflicts": skipped_names,
+                "failed": failed_fids,
+                "error": partial_err,
+            },
+            "local": {"state": local_state},
+        }
+
+    def resolve_media_ref(self, fid: str) -> dict[str, Any]:
+        """解析 115 文件的探测/下载所需基础元数据（id / name / size / sha1 / pickcode / path）。"""
+        fid_s = _validate_cid(fid, field="fid", allow_root=False)
+        item = self.registry.get(fid_s)
+        if item is None or not item.get("pickcode"):
+            info = self.get_item_info(fid_s, force=False)
+            if info.get("is_dir"):
+                raise DriveError("文件夹不支持此操作，请选择单个文件", status=400)
+            p_nodes = info.get("paths") or []
+            base_p = "/" + "/".join(str(n.get("name") or "") for n in p_nodes if n.get("name"))
+            full_p = (base_p.rstrip("/") + "/" + str(info.get("name") or "")) if base_p != "/" else ("/" + str(info.get("name") or ""))
+            return {
+                "id": fid_s,
+                "name": str(info.get("name") or fid_s),
+                "size": max(0, int(info.get("size") or 0)),
+                "sha1": str(info.get("sha1") or "").strip().upper(),
+                "pickcode": str(info.get("pickcode") or "").strip(),
+                "mtime": max(0, int(info.get("mtime") or 0)),
+                "path": full_p,
+            }
+        if item.get("is_dir"):
+            raise DriveError("文件夹不支持此操作，请选择单个文件", status=400)
+        pid_s = str(item.get("parent_id") or "0")
+        p_nodes = self.registry.get_dir_path(pid_s) or []
+        base_p = "/" + "/".join(str(n.get("name") or "") for n in p_nodes if n.get("name"))
+        full_p = (base_p.rstrip("/") + "/" + str(item.get("name") or "")) if base_p != "/" else ("/" + str(item.get("name") or ""))
+        return {
+            "id": fid_s,
+            "name": str(item.get("name") or fid_s),
+            "size": max(0, int(item.get("size") or 0)),
+            "sha1": str(item.get("sha1") or "").strip().upper(),
+            "pickcode": str(item.get("pickcode") or "").strip(),
+            "mtime": max(0, int(item.get("mtime") or 0)),
+            "path": full_p,
+        }
+
+    def probe_download_url(self, pickcode: str, *, user_agent: str) -> dict[str, Any]:
+        """通过 read client 与 gate 申请 115 下载直链（遵守冷却与限速，仅供面板手动下载与 MediaInfo 探测）。"""
+        pc = str(pickcode or "").strip()
+        if not pc:
+            raise DriveError("缺少文件 Pickcode，无法获取下载直链", status=400)
+        self._raise_if_cooldown()
+        with self._read_lane.acquire():
+            try:
+                api, _ = self._ensure_client("read")
+                u = api.get_download_url(pc, user_agent=user_agent, strict=True)
+            except Exception as exc:
+                raise self._wrap_api_exc(exc) from exc
+        url_s = str(u or "").strip()
+        if not url_s.startswith(("http://", "https://")) or re.search(r"[\x00-\x20\x7f]", url_s):
+            raise DriveError("115 未返回有效的下载直链", status=502)
+        hdrs = dict(getattr(u, "headers", None) or {})
+        return {"url": url_s, "headers": hdrs}
+
+    def make_download_link(self, *, fid: str, user_agent: str) -> dict[str, Any]:
+        """签发 115 一次性浏览器下载令牌（限速 10 次/分钟，TTL 60s，302 跳转并严格校验无额外 Cookie 依赖）。"""
+        now = time.monotonic()
+        with self._dl_lock:
+            while self._dl_hits and (now - self._dl_hits[0]) > 60.0:
+                self._dl_hits.popleft()
+            if len(self._dl_hits) >= 10:
+                raise DriveBusyError("浏览器下载请求过于频繁（上限 10 次/分钟），请稍候重试")
+            self._dl_hits.append(now)
+
+        ref = self.resolve_media_ref(fid)
+        if not ref.get("pickcode"):
+            raise DriveError("该文件缺少 Pickcode，无法获取下载直链", status=400)
+        ua = str(user_agent or "").strip() or "Mozilla/5.0"
+        dl = self.probe_download_url(ref["pickcode"], user_agent=ua)
+        extra_hdrs = {
+            k: v
+            for k, v in (dl.get("headers") or {}).items()
+            if k.lower() not in ("user-agent", "accept", "accept-encoding", "connection")
+        }
+        if extra_hdrs:
+            raise DriveError(
+                f"当前 115 直链需要额外请求头 ({', '.join(extra_hdrs.keys())})，无法直接通过浏览器 302 下载",
+                status=400,
+            )
+        tok = secrets.token_urlsafe(24)
+        exp = time.monotonic() + 60.0
+        with self._dl_lock:
+            # 顺手清理过期令牌
+            for k in [k for k, v in self._dl_tokens.items() if v["exp"] < now]:
+                self._dl_tokens.pop(k, None)
+            self._dl_tokens[tok] = {
+                "url": dl["url"],
+                "name": ref["name"],
+                "size": ref["size"],
+                "exp": exp,
+            }
+        return {"url": f"/api/drive/dl/{tok}", "name": ref["name"], "size": ref["size"]}
+
+    def consume_download_token(self, token: str) -> Optional[dict[str, Any]]:
+        """消费一次性 115 下载令牌（消费即删，过期返回 None）。"""
+        tok = str(token or "").strip()
+        if not tok:
+            return None
+        now = time.monotonic()
+        with self._dl_lock:
+            rec = self._dl_tokens.pop(tok, None)
+        if rec is None or rec["exp"] < now:
+            return None
+        return rec
 
     def get_op_status(self, op_id: int) -> Optional[dict[str, Any]]:
         with self._ro_conn() as conn:

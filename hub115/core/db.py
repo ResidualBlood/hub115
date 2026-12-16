@@ -23,7 +23,7 @@ from typing import Any, Iterator, Optional
 
 from .contracts import MasterFileRef
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 _VERIFIED_DB_KEYS: set[tuple[str, int]] = set()
 
 _MIGRATION_V1 = """
@@ -669,6 +669,68 @@ CREATE TABLE IF NOT EXISTS dir_cache_policies (
 ) WITHOUT ROWID;
 """
 
+_MIGRATION_V7 = """
+-- ========== Phase 7：官方 MediaInfo CLI 洗版探测缓存 + 多云快捷入口持久化 ==========
+CREATE TABLE IF NOT EXISTS media_probes (
+  key           TEXT    PRIMARY KEY,
+  provider      TEXT    NOT NULL,
+  file_id       TEXT    NOT NULL,
+  name          TEXT    NOT NULL DEFAULT '',
+  size          INTEGER NOT NULL DEFAULT 0,
+  sha1          TEXT    NOT NULL DEFAULT '',
+  mi_version    TEXT    NOT NULL DEFAULT '',
+  summary_json  TEXT    NOT NULL DEFAULT '{}',
+  raw_json_gz   BLOB,
+  text_gz       BLOB,
+  text_full_gz  BLOB,
+  bytes_read    INTEGER NOT NULL DEFAULT 0,
+  upstream_reqs INTEGER NOT NULL DEFAULT 0,
+  elapsed_ms    INTEGER NOT NULL DEFAULT 0,
+  truncated     INTEGER NOT NULL DEFAULT 0,
+  created_at    INTEGER NOT NULL,
+  last_access   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mprobes_ref ON media_probes(provider, file_id);
+CREATE INDEX IF NOT EXISTS idx_mprobes_lru ON media_probes(last_access);
+
+CREATE TABLE IF NOT EXISTS drive_pins (
+  id              INTEGER PRIMARY KEY,
+  provider        TEXT    NOT NULL,
+  drive_id        INTEGER NOT NULL DEFAULT 0,
+  corpus          TEXT    NOT NULL DEFAULT '',
+  shared_drive_id TEXT    NOT NULL DEFAULT '',
+  folder_id       TEXT    NOT NULL,
+  name            TEXT    NOT NULL,
+  path_json       TEXT    NOT NULL DEFAULT '[]',
+  sort_order      INTEGER NOT NULL DEFAULT 0,
+  created_at      INTEGER NOT NULL,
+  UNIQUE (provider, folder_id)
+);
+CREATE INDEX IF NOT EXISTS idx_dpins_sort ON drive_pins(sort_order, id);
+
+-- 扩展 fs_ops 允许 op='copy'（子表无外键依赖，安全重建）
+CREATE TABLE fs_ops_v7 (
+  id           INTEGER PRIMARY KEY,
+  created_at   INTEGER NOT NULL,
+  op           TEXT    NOT NULL CHECK (op IN ('rename','move','delete','mkdir','upload','copy')),
+  uid          TEXT    NOT NULL DEFAULT '',
+  payload      TEXT    NOT NULL,
+  cloud_state  TEXT    NOT NULL CHECK (cloud_state IN ('done','partial')),
+  cloud_detail TEXT    NOT NULL DEFAULT '',
+  local_state  TEXT    NOT NULL DEFAULT 'queued'
+               CHECK (local_state IN ('skipped_outside','queued','applying','applied','held','needs_sync','failed')),
+  local_detail TEXT    NOT NULL DEFAULT '',
+  mappings     TEXT    NOT NULL DEFAULT '',
+  attempts     INTEGER NOT NULL DEFAULT 0,
+  applied_at   INTEGER
+);
+INSERT INTO fs_ops_v7(id, created_at, op, uid, payload, cloud_state, cloud_detail, local_state, local_detail, mappings, attempts, applied_at)
+SELECT id, created_at, op, uid, payload, cloud_state, cloud_detail, local_state, local_detail, mappings, attempts, applied_at FROM fs_ops;
+DROP TABLE fs_ops;
+ALTER TABLE fs_ops_v7 RENAME TO fs_ops;
+CREATE INDEX IF NOT EXISTS idx_fs_ops_state ON fs_ops(local_state, id);
+"""
+
 MIGRATIONS: list[tuple[int, str]] = [
     (1, _MIGRATION_V1),
     (2, _MIGRATION_V2),
@@ -676,6 +738,7 @@ MIGRATIONS: list[tuple[int, str]] = [
     (4, _MIGRATION_V4),
     (5, _MIGRATION_V5),
     (6, _MIGRATION_V6),
+    (7, _MIGRATION_V7),
 ]
 
 

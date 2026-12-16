@@ -267,6 +267,20 @@ class BackupCfg:
 
 
 @dataclass(frozen=True, slots=True)
+class MediaInfoCfg:
+    """官方 MediaInfo CLI 洗版探测配置（独立于 Emby :8098 网关，仅限面板手动按需触发）。"""
+
+    enabled: bool = True
+    bin: str = ""                       # 可选自定义 mediainfo 可执行路径，留空自动探测 PATH
+    max_concurrency: int = 2            # 全局同时运行的 mediainfo 进程数（1..4）
+    timeout_sec: int = 45               # 单次探测硬超时（秒，10..120）
+    max_bytes_mb: int = 64              # 单次探测上游累计拉流上限（MiB，8..256）
+    range_cache_ttl: int = 60           # 回环分块内存缓存 TTL（秒，10..300）
+    p115_probes_per_hour: int = 30      # 115 主账号每小时探测配额上限（1..300）
+    parse_speed: str = "0"              # --ParseSpeed 白名单："0"（推荐云端快速头尾解析）/ "0.5" / "1" / ""(等同0)
+
+
+@dataclass(frozen=True, slots=True)
 class HubConfig:
     config_path: Path
     base_url: str
@@ -284,6 +298,7 @@ class HubConfig:
     life: LifeCfg = LifeCfg()
     rapid: RapidCfg = RapidCfg()
     backup: BackupCfg = BackupCfg()
+    mediainfo: MediaInfoCfg = MediaInfoCfg()
     warnings: tuple[str, ...] = ()
 
 
@@ -807,6 +822,31 @@ def load_config(config_path: str | Path = "") -> HubConfig:
         bwlimit_mbps=bk_bw,
     )
 
+    # ---- mediainfo (官方 MediaInfo CLI 洗版探测)
+    mi_raw = raw.get("mediainfo") or {}
+    if not isinstance(mi_raw, dict):
+        raise ConfigError("mediainfo 字段必须为对象")
+    mi_ps = str(mi_raw.get("parse_speed") if mi_raw.get("parse_speed") is not None else "0").strip()
+    if mi_ps not in ("", "0", "0.5", "1"):
+        raise ConfigError(f"mediainfo.parse_speed 仅支持空串 / 0 / 0.5 / 1: {mi_ps!r}")
+    mi_bin = str(mi_raw.get("bin") or "").strip()
+    if mi_bin:
+        p_mi = Path(mi_bin).expanduser()
+        if not p_mi.is_absolute() or p_mi.name.lower() not in ("mediainfo", "mediainfo-cli", "mediainfo.exe", "mediainfo-cli.exe"):
+            raise ConfigError("mediainfo.bin 必须为绝对路径且文件名须为 mediainfo 或 mediainfo-cli")
+    mediainfo = MediaInfoCfg(
+        enabled=bool(mi_raw.get("enabled", True)),
+        bin=mi_bin,
+        max_concurrency=max(1, min(4, _as_int(mi_raw.get("max_concurrency"), 2, "mediainfo.max_concurrency"))),
+        timeout_sec=max(10, min(120, _as_int(mi_raw.get("timeout_sec"), 45, "mediainfo.timeout_sec"))),
+        max_bytes_mb=max(8, min(256, _as_int(mi_raw.get("max_bytes_mb"), 64, "mediainfo.max_bytes_mb"))),
+        range_cache_ttl=max(10, min(300, _as_int(mi_raw.get("range_cache_ttl"), 60, "mediainfo.range_cache_ttl"))),
+        p115_probes_per_hour=max(
+            1, min(300, _as_int(mi_raw.get("p115_probes_per_hour"), 30, "mediainfo.p115_probes_per_hour"))
+        ),
+        parse_speed=mi_ps,
+    )
+
     return HubConfig(
         config_path=path,
         base_url=base_url,
@@ -824,6 +864,7 @@ def load_config(config_path: str | Path = "") -> HubConfig:
         life=life,
         rapid=rapid,
         backup=backup,
+        mediainfo=mediainfo,
         warnings=tuple(warnings),
     )
 
@@ -851,6 +892,7 @@ __all__ = [
     "LifeCfg",
     "RapidCfg",
     "BackupCfg",
+    "MediaInfoCfg",
     "HubConfig",
     "resolve_config_path",
     "load_config",

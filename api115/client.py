@@ -960,6 +960,61 @@ class P115ApiClient:
         self.dir_cache[key] = cid_s
         return cid_s
 
+    def mkdir(self, name: str, pid: str = "0", *, exist_ok: bool = False) -> str:
+        """
+        在指定父目录 pid 下创建单级目录并返回新 cid。
+        - exist_ok=False（UI「新建文件夹」默认）：遇同名目录时抛出 FileExistsError，避免静默复用；
+        - OpenAPI 可用时优先走 fs_mkdir_open；仅 Cookie 可用时先列目录查重再走 fs_makedirs_app。
+        """
+        seg = str(name or "").strip()
+        if not seg or "/" in seg or "\\" in seg or seg in (".", ".."):
+            raise ValueError(f"非法文件夹名称: {name!r}")
+        pid_s = str(pid or "0").strip() or "0"
+
+        if self.has_open:
+            already_exists_err = False
+            try:
+                resp = self._call_open(
+                    "fs_mkdir_open",
+                    lambda c: c.fs_mkdir_open,
+                    {"file_name": seg, "pid": pid_s},
+                    idempotent=False,
+                )
+                data = resp.get("data") or {}
+                cid = str(data.get("file_id") or data.get("cid") or data.get("id") or "").strip()
+                if cid:
+                    self.dir_cache[(pid_s, seg)] = cid
+                    return cid
+            except BudgetExceededError:
+                raise
+            except Exception as exc:
+                if DIR_EXISTS_PAT.search(str(exc)):
+                    if not exist_ok:
+                        raise FileExistsError(f"同名文件夹已存在: {seg}") from exc
+                    already_exists_err = True
+                elif not is_timeout_error(exc):
+                    raise
+            # 仅当 115 明确报已存在且 exist_ok=False 时已在上方抛出；
+            # 若是超时或响应缺 cid 后复核目录命中，说明本次创建已在云端成功，直接返回 cid
+            for it in self.list_dir_children(pid_s, dirs_only=True):
+                if it["is_dir"] and it["name"] == seg:
+                    if already_exists_err and not exist_ok:
+                        raise FileExistsError(f"同名文件夹已存在: {seg}")
+                    self.dir_cache[(pid_s, seg)] = it["id"]
+                    return it["id"]
+            raise BatchError(f"fs_mkdir_open 创建/查找目录失败: pid={pid_s} name={seg!r}")
+
+        # Cookie-only 模式：exist_ok=False 时先列出目录核验重名
+        if not exist_ok:
+            for it in self.list_dir_children(pid_s, dirs_only=True):
+                if it["is_dir"] and it["name"] == seg:
+                    raise FileExistsError(f"同名文件夹已存在: {seg}")
+        with self.gate.lock:
+            cid_int = self.batch_ops.ensure_dir(seg, pid=parse_int_safe(pid_s, 0))
+            cid_s = str(cid_int)
+        self.dir_cache[(pid_s, seg)] = cid_s
+        return cid_s
+
     def _mkdir_single_open(self, name: str, pid: str) -> str:
         try:
             resp = self._call_open(

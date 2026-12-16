@@ -85,6 +85,16 @@ _SECTION_KEYS: dict[str, tuple[str, ...]] = {
         "buffer_budget_mb",
         "bwlimit_mbps",
     ),
+    "mediainfo": (
+        "enabled",
+        "bin",
+        "max_concurrency",
+        "timeout_sec",
+        "max_bytes_mb",
+        "range_cache_ttl",
+        "p115_probes_per_hour",
+        "parse_speed",
+    ),
 }
 
 _MAPPING_KEYS: tuple[str, ...] = (

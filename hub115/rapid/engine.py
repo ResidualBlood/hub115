@@ -1062,19 +1062,6 @@ class RapidEngine:
             if self._stop_event.is_set() or self._read_control() in ("pause", "cancel"):
                 self._release_placeholder(idx_lock, file_index, target_name, tok, replacing_old)
                 return
-            self._save_item_result(item_id, state="uploading", reason="GD 流式下载 + 115 OSS 分片上传中", dst_cid=dm.cid)
-            out = self._uploader.transfer_item(
-                item_id=item_id,
-                gd_id=gd_id,
-                upload_name=upload_name,
-                dst_cid=dm.cid,
-                size=size,
-                sha1=sha1,
-                init_res=init_res,
-                display_name=orig_name,
-                rel_dir=rel_dir,
-            )
-
             def _finalize_uploaded_file(new_fid: str, new_pc: str, via_val: str, reason_in: str) -> None:
                 replaced_ev: Optional[dict[str, Any]] = None
                 reason_msg = reason_in
@@ -1144,6 +1131,108 @@ class RapidEngine:
                 )
                 self._log(f"[hub115-upload] 完成 ({via_val}): {target_name} ({size / 1e6:.1f} MB)")
 
+            def _is_transient_cb_203(msg: str) -> bool:
+                low = (msg or "").lower()
+                # 仅排除明确的校验失败（如 code: 10002）；115 回调返回的 state=false 若属于服务端 curl 超时/服务异常仍应自动重试
+                if "code': 10002" in low or '"code": 10002' in low or "校验文件失败" in low:
+                    return False
+                return (
+                    "callbackfailed" in low
+                    or "can not connect to your callbackurl" in low
+                    or "error status : -1" in low
+                    or "error status: -1" in low
+                    or "timeout was reached" in low
+                    or "curl exec failed" in low
+                    or "服务异常" in low
+                    or "系统繁忙" in low
+                    or "502" in low
+                    or "503" in low
+                    or "504" in low
+                    or "timeout" in low
+                    or "timed out" in low
+                    or "reset by peer" in low
+                )
+
+            cb_backoffs = (3.0, 8.0, 15.0)
+            max_cb_attempts = 4 if size <= 256 * 1024 * 1024 else 1
+            cur_init_res = init_res
+            out = None
+            for cb_attempt in range(max_cb_attempts):
+                if self._stop_event.is_set() or self._read_control() in ("pause", "cancel"):
+                    self._release_placeholder(idx_lock, file_index, target_name, tok, replacing_old)
+                    return
+                if cb_attempt == 0:
+                    self._save_item_result(item_id, state="uploading", reason="GD 流式下载 + 115 OSS 分片上传中", dst_cid=dm.cid)
+                else:
+                    self._save_item_result(
+                        item_id,
+                        state="uploading",
+                        reason=f"115 回调瞬断自动重试 ({cb_attempt}/{max_cb_attempts - 1})",
+                        dst_cid=dm.cid,
+                    )
+                out = self._uploader.transfer_item(
+                    item_id=item_id,
+                    gd_id=gd_id,
+                    upload_name=upload_name,
+                    dst_cid=dm.cid,
+                    size=size,
+                    sha1=sha1,
+                    init_res=cur_init_res,
+                    display_name=orig_name,
+                    rel_dir=rel_dir,
+                )
+                cur_init_res = None
+                if out.status != "uncertain":
+                    break
+                # P1-11: HTTP 203/超时先对账，确认 115 是否已异步入库
+                r_st, found = self._reconcile_uncertain(dm.cid, upload_name, sha1)
+                if r_st == "found" and found and found.get("file_id"):
+                    _finalize_uploaded_file(
+                        str(found["file_id"]),
+                        str(found.get("pickcode") or ""),
+                        "upload",
+                        "OSS 203 对账确认已入库",
+                    )
+                    return
+                if not _is_transient_cb_203(out.reason):
+                    break
+                # 超大文件（>256 MiB）避免盲目重传消耗配额：等待 6s 复核一次对账即可
+                if size > 256 * 1024 * 1024:
+                    if self._stop_event.wait(6.0):
+                        break
+                    r_st2, found2 = self._reconcile_uncertain(dm.cid, upload_name, sha1)
+                    if r_st2 == "found" and found2 and found2.get("file_id"):
+                        _finalize_uploaded_file(
+                            str(found2["file_id"]),
+                            str(found2.get("pickcode") or ""),
+                            "upload",
+                            "OSS 203 延迟对账确认已入库",
+                        )
+                        return
+                    break
+                if cb_attempt + 1 >= max_cb_attempts:
+                    break
+                wait_s = cb_backoffs[min(cb_attempt, len(cb_backoffs) - 1)]
+                self._log(
+                    f"[hub115-upload] {orig_name} 遇到 115 回调瞬断 (203)，{wait_s:.0f}s 后第 {cb_attempt + 1}/{max_cb_attempts - 1} 次自动重试"
+                )
+                if self._stop_event.wait(wait_s) or self._read_control() in ("pause", "cancel"):
+                    self._release_placeholder(idx_lock, file_index, target_name, tok, replacing_old)
+                    self._save_item_result(item_id, state="need_upload", reason="回调重试期间任务暂停，待续传", dst_cid=dm.cid)
+                    return
+                # 退避后再核对一次目录，防止 115 延迟回调刚入库导致白传
+                r_st3, found3 = self._reconcile_uncertain(dm.cid, upload_name, sha1)
+                if r_st3 == "found" and found3 and found3.get("file_id"):
+                    _finalize_uploaded_file(
+                        str(found3["file_id"]),
+                        str(found3.get("pickcode") or ""),
+                        "upload",
+                        "OSS 203 退避对账确认已入库",
+                    )
+                    return
+
+            assert out is not None
+
             if out.status in ("uploaded", "rapid_ok"):
                 new_fid = str(out.fid or "").strip()
                 new_pc = str(out.pickcode or "").strip()
@@ -1179,16 +1268,6 @@ class RapidEngine:
                 return
 
             if out.status == "uncertain":
-                # P1-11: HTTP 203/超时对账命中后，必须复用完整收尾（replace 改名替换 + file_index + Emby/STRM 联动）
-                r_st, found = self._reconcile_uncertain(dm.cid, upload_name, sha1)
-                if r_st == "found" and found and found.get("file_id"):
-                    _finalize_uploaded_file(
-                        str(found["file_id"]),
-                        str(found.get("pickcode") or ""),
-                        "upload",
-                        "OSS 203 对账确认已入库",
-                    )
-                    return
                 self._release_placeholder(idx_lock, file_index, target_name, tok, replacing_old)
                 self._save_item_result(item_id, state="uncertain", reason=out.reason, dst_cid=dm.cid)
                 return
@@ -1272,6 +1351,12 @@ class RapidEngine:
                         vals.append(sz)
                     if state == "ok" and eff_via == "upload" and not (old_st == "ok" and old_via == "upload"):
                         sets.append("n_uploaded = n_uploaded + 1")
+                        sets.append("bytes_uploaded = bytes_uploaded + ?")
+                        vals.append(sz)
+                    elif old_st == "ok" and old_via == "upload" and not (state == "ok" and eff_via == "upload"):
+                        sets.append("n_uploaded = MAX(0, n_uploaded - 1)")
+                        sets.append("bytes_uploaded = MAX(0, bytes_uploaded - ?)")
+                        vals.append(sz)
                     if sets:
                         vals.append(self._job_id)
                         self._conn.execute(f"UPDATE rapid_jobs SET {', '.join(sets)} WHERE id = ?", vals)

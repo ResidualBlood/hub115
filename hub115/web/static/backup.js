@@ -1,9 +1,15 @@
-/* hub115 备份计划页面（GD -> 115 秒传优先 + OSS 实体上传兜底 + 滚动 24h 800GB 熔断配额仪表盘） */
+/* hub115 备份计划页面（任意多存储全向备份 + 4 步向导 + 完整文件筛选 + 滚动 24h 800GB 防封配额仪表盘） */
 (function () {
     "use strict";
     const H = window.Hub;
     if (!H) return;
     const { $, $$, esc, ic, api, toast, confirmDlg, fmtBytes, fmtNum, fmtShortTs, go } = H;
+
+    const KIND_META = {
+        gdrive: { tag: "GD", label: "Google Drive", cls: "gd" },
+        "115": { tag: "115", label: "115 主账号", cls: "p115" },
+        local: { tag: "本机", label: "本机目录", cls: "local" },
+    };
 
     const B = {
         quota: null,
@@ -19,20 +25,25 @@
         tickTimer: null,
         active: false,
 
-        // 规则弹窗状态
+        // 4 步向导状态
         editRuleId: null,
-        gdDriveId: 0,
-        gdCorpus: "my_drive",
-        gdSharedDriveId: "",
-        gdFolderId: "root",
-        gdPath: [{ id: "root", name: "我的云端硬盘" }],
-        gdSpaces: [],
-        dstCid: "0",
-        dstPath: [],
-        dstPage: 1,
-        dstTotal: 0,
-        dstScope: null,
+        wizStep: 1,
+        srcEp: { kind: "gdrive", drive_id: 0, drive_name: "Google Drive", id: "root", path: "", corpus: "my_drive", shared_drive_id: "" },
+        dstEp: { kind: "115", drive_id: 0, drive_name: "115 主账号", id: "0", path: "", corpus: "", shared_drive_id: "" },
         cronTimer: null,
+
+        // 统一目录选择器弹窗状态
+        dpRole: "src", // src | dst
+        dpKind: "gdrive",
+        dpDriveId: 0,
+        dpCorpus: "my_drive",
+        dpSharedDriveId: "",
+        dpCurId: "root",
+        dpCurPath: "/",
+        dpCrumbs: [],
+        dpGdSpaces: [],
+        dpPage: 1,
+        dpTotal: 0,
     };
 
     function fmtDecGb(bytes) {
@@ -95,9 +106,7 @@
             B.transfers = tRes.transfers || [];
             B.liveSummary = tRes.live_summary || null;
             B.activeJobs = tRes.active_jobs || [];
-            if (tRes.quota) {
-                B.quota = Object.assign({}, B.quota || {}, tRes.quota);
-            }
+            if (tRes.quota) B.quota = Object.assign({}, B.quota || {}, tRes.quota);
             B.rules = rRes.rules || [];
             renderQuota();
             renderActiveBadge();
@@ -110,7 +119,7 @@
 
     function startTimers() {
         stopTimers();
-        B.pollTimer = setInterval(pollLive, 2500);
+        B.pollTimer = setInterval(pollLive, 3000);
         B.tickTimer = setInterval(() => {
             if (document.hidden) return;
             updateCountdownsInPlace();
@@ -141,7 +150,7 @@
         });
     }
 
-    // ============================================================ 1. 24h 配额仪表盘渲染
+    // ============================================================ 1. 24h 配额仪表盘
     function renderQuota() {
         const q = B.quota;
         if (!q) return;
@@ -178,10 +187,7 @@
         const peak = hrs.reduce((m, h) => Math.max(m, Number(h.bytes || 0)), 0);
         $("#bkHourlyPeak").textContent = peak > 0 ? `峰值 ${fmtDecGb(peak)}/h` : "近 24 小时无实体上传消耗";
         const chart = $("#bkHourlyChart");
-        if (!hrs.length) {
-            chart.innerHTML = "";
-            return;
-        }
+        if (!hrs.length) { chart.innerHTML = ""; return; }
         const denom = Math.max(peak, 1e9);
         chart.innerHTML = hrs.map((h, idx) => {
             const b = Number(h.bytes || 0);
@@ -194,7 +200,7 @@
         }).join("");
     }
 
-    // ============================================================ 2. 资源限制条
+    // ============================================================ 2. 资源限制条 & 任务中心角标
     function renderLimitsBar() {
         const l = B.limits;
         if (!l) return;
@@ -205,36 +211,27 @@
             `OSS 连接 ≤ <b>${l.max_threads}</b> · 分片 <b>${l.part_size_mb} MiB</b> · 缓冲 <b>${l.buffer_budget_mb || 512} MiB</b> · 限速 <b>${esc(bwTxt)}</b>`;
     }
 
-    // ============================================================ 3. 任务中心快捷计数角标（实时传输列表已统一归口「任务中心」）
     function renderActiveBadge() {
         const el = $("#bkActiveMiniCnt");
         const navBadge = $("#tasksNavBadge");
         const n = (B.transfers || []).length || (B.activeJobs || []).length;
         if (el) {
-            if (n > 0) {
-                el.textContent = `(${n})`;
-                el.style.display = "";
-            } else {
-                el.style.display = "none";
-            }
+            if (n > 0) { el.textContent = `(${n})`; el.style.display = ""; }
+            else { el.style.display = "none"; }
         }
         if (navBadge) {
-            if (n > 0) {
-                navBadge.textContent = String(n);
-                navBadge.style.display = "";
-            } else {
-                navBadge.style.display = "none";
-            }
+            if (n > 0) { navBadge.textContent = String(n); navBadge.style.display = ""; }
+            else { navBadge.style.display = "none"; }
         }
     }
 
-    // ============================================================ 4. 备份规则卡片区
+    // ============================================================ 3. 备份规则卡片区（多存储通用展示）
     function renderRules() {
         const grid = $("#bkRulesGrid");
         if (!B.rules.length) {
             grid.innerHTML = `<div class="card bk-empty">
                 <div style="font-size:15px;font-weight:600;margin-bottom:6px">暂无持久化备份计划</div>
-                <div class="hint" style="margin-bottom:14px">支持配置 Google Drive → 115 自动定时镜像备份：优先走 115 4.0 秒传，未命中自动流式分片上传，并受滚动 24h 配额硬熔断保护绝不超 800 GB。</div>
+                <div class="hint" style="margin-bottom:14px">支持 Google Drive ↔ 115 ↔ 本机目录 全组合双向备份：目标为 115 自动优先 4.0 秒传 + 24h 800GB 防封硬熔断，配合完整文件筛选与定时调度。</div>
                 <button class="btn btn-primary btn-sm" type="button" id="bkEmptyAddBtn">${ic("plus")}创建第一条备份计划</button>
             </div>`;
             const eb = $("#bkEmptyAddBtn");
@@ -245,10 +242,13 @@
         grid.innerHTML = B.rules.map((r) => {
             const aj = r.active_job || null;
             const lr = r.last_result || {};
+            const sep = r.src_endpoint || { kind: "gdrive", drive_name: r.drive_name || "Google Drive", path: r.src_path || "/" };
+            const dep = r.dst_endpoint || { kind: "115", drive_name: "115 主账号", path: r.dst_path || "/" };
+            const smeta = KIND_META[sep.kind] || KIND_META.gdrive;
+            const dmeta = KIND_META[dep.kind] || KIND_META["115"];
+
             let stBadge = `<span class="badge b-gray">空闲</span>`;
-            if (!r.enabled) {
-                stBadge = `<span class="badge b-gray">已停用</span>`;
-            }
+            if (!r.enabled) stBadge = `<span class="badge b-gray">已停用</span>`;
             if (aj) {
                 if (aj.state === "queued" && aj.wait_reason === "quota" && Number(aj.cooldown_until || 0) > 0) {
                     stBadge = `<span class="badge b-amber" data-bkcd="${aj.cooldown_until}">等待配额 ${fmtCountdown(aj.cooldown_until)}</span>`;
@@ -269,13 +269,16 @@
                 stBadge = `<span class="badge b-green">正常</span>`;
             }
 
+            const isTo115 = dep.kind === "115";
             const isUp = r.transfer_mode === "rapid_then_upload";
             const isSync = r.sync_mode === "sync";
             const schedTxt = r.schedule_kind === "cron"
                 ? `Cron: ${r.cron}`
                 : (r.schedule_kind === "interval" ? `每 ${r.interval_min} 分钟` : "手动触发");
             const confLbl = r.conflict === "skip" ? "跳过" : (r.conflict === "rename" ? "改名" : "覆盖");
-            const srcDisplay = r.src_path || ((r.src && r.src[0] && (r.src[0].name || r.src[0].id)) || "根目录");
+            const srcDisplay = sep.kind === "gdrive" ? `${sep.drive_name || "GD"} : ${sep.path || "/"}` : (sep.path || "/");
+            const dstDisplay = dep.kind === "gdrive" ? `${dep.drive_name || "GD"} : ${dep.path || "/"}` : (dep.path || "/");
+            const fltTags = (r.filter_tags || []).slice(0, 3);
 
             let sumHtml = `<div class="bk-r-sum hint">尚未运行过</div>`;
             const refJob = aj || (lr.job_id ? lr : null);
@@ -287,18 +290,18 @@
                 const nUploading = Number(refJob.n_uploading || 0);
                 const nNeedUp = Number(refJob.n_need_upload || 0);
                 const nQdef = Number(refJob.n_quota_deferred || 0);
-                const nDef = Number(refJob.n_deferred || 0);
+                const nUnc = Number(refJob.n_uncertain || 0);
                 const nMs = Number(refJob.n_miss || 0);
                 const nFl = Number(refJob.n_failed || 0);
                 const held = (refJob.sync_stats && refJob.sync_stats.prune_held) || "";
                 sumHtml = `<div class="bk-r-sum">
-                    <span>秒传 <b>${fmtNum(nRapid)}</b></span>
-                    ${nUp ? `<span>实体上传 <b style="color:var(--primary-2)">${fmtNum(nUp)}</b> (${(bUp / 1e9).toFixed(2)} GB)</span>` : ""}
+                    ${isTo115 ? `<span>秒传 <b>${fmtNum(nRapid)}</b></span>` : ""}
+                    ${nUp ? `<span>${isTo115 ? "实体上传" : "已传输"} <b style="color:var(--primary-2)">${fmtNum(nUp)}</b> (${(bUp / 1e9).toFixed(2)} GB)</span>` : ""}
                     <span>已存在 <b>${fmtNum(nEx)}</b></span>
                     ${nUploading ? `<span style="color:#34d399">正在上传 <b>${fmtNum(nUploading)}</b></span>` : ""}
                     ${nNeedUp ? `<span style="color:var(--primary-2)">待上传 <b>${fmtNum(nNeedUp)}</b></span>` : ""}
                     ${nQdef ? `<span style="color:var(--warn)">配额延后 <b>${fmtNum(nQdef)}</b></span>` : ""}
-                    ${(!nUploading && !nNeedUp && !nQdef && nDef) ? `<span style="color:var(--warn)">待传/延后 <b>${fmtNum(nDef)}</b></span>` : ""}
+                    ${nUnc ? `<span style="color:var(--warn)">待核对 <b>${fmtNum(nUnc)}</b></span>` : ""}
                     ${nMs ? `<span>未命中 <b>${fmtNum(nMs)}</b></span>` : ""}
                     ${nFl ? `<span style="color:var(--danger)">失败 <b>${fmtNum(nFl)}</b></span>` : ""}
                     ${r.last_run_at ? `<span class="mono hint" style="margin-left:auto">上次 ${fmtShortTs(r.last_run_at)}</span>` : ""}
@@ -306,6 +309,10 @@
             }
 
             const viewJid = (aj && aj.id) || r.last_job_id || 0;
+            const transBadge = isTo115
+                ? `<span class="badge ${isUp ? "b-blue" : "b-gray"}">${isUp ? "秒传+实体兜底" : "仅纯秒传"}</span>`
+                : `<span class="badge b-blue">流式直传</span>`;
+
             return `<div class="card bk-rule-card ${aj ? "active" : ""} ${r.enabled ? "" : "disabled"}" data-bkrid="${r.id}">
                 <div class="bk-r-head">
                     <div class="bk-r-title">
@@ -320,16 +327,17 @@
                 </div>
 
                 <div class="bk-r-route">
-                    <div class="bk-r-ep"><span class="bk-r-tag gd">GD</span><span class="mono" title="${esc((r.drive_name || "") + ":" + srcDisplay)}">${esc(r.drive_name || ("#" + r.drive_id))} : ${esc(srcDisplay)}</span></div>
+                    <div class="bk-r-ep"><span class="bk-r-tag ${smeta.cls}">${esc(smeta.tag)}</span><span class="mono" title="${esc(srcDisplay)}">${esc(srcDisplay)}</span></div>
                     <div class="bk-r-arrow">↓</div>
-                    <div class="bk-r-ep"><span class="bk-r-tag p115">115</span><span class="mono" title="${esc(r.dst_path)}">${esc(r.dst_path)}</span>${r.emby_mapping ? `<span class="badge b-green" style="margin-left:auto">Emby: ${esc(r.emby_mapping)}</span>` : ""}</div>
+                    <div class="bk-r-ep"><span class="bk-r-tag ${dmeta.cls}">${esc(dmeta.tag)}</span><span class="mono" title="${esc(dstDisplay)}">${esc(dstDisplay)}</span>${r.emby_mapping ? `<span class="badge b-green" style="margin-left:auto">Emby: ${esc(r.emby_mapping)}</span>` : ""}</div>
                 </div>
 
                 <div class="bk-r-tags">
-                    <span class="badge ${isUp ? "b-blue" : "b-gray"}">${isUp ? "秒传+实体兜底" : "仅纯秒传"}</span>
+                    ${transBadge}
                     <span class="badge ${isSync ? "b-cyan" : "b-gray"}">${isSync ? "镜像 sync" : "增量 copy"}</span>
                     <span class="badge b-gray">同名${esc(confLbl)}</span>
                     <span class="badge b-gray">${esc(schedTxt)}</span>
+                    ${fltTags.map((t) => `<span class="badge b-amber">${esc(t)}</span>`).join("")}
                     ${r.enabled && r.next_run_at ? `<span class="hint mono" style="margin-left:auto">下次 ${fmtNextTs(r.next_run_at)}</span>` : ""}
                 </div>
 
@@ -345,7 +353,7 @@
         }).join("");
     }
 
-    // ============================================================ 资源限制弹窗
+    // ============================================================ 资源限制 & 手动校准弹窗
     function openLimitsModal() {
         const l = B.limits || {};
         $("#bkLimDailyGb").value = Number(l.daily_limit_gb || 750);
@@ -387,24 +395,31 @@
         }
     }
 
-    // ============================================================ 手动校准弹窗
     function openAdjustModal() {
         $("#bkAdjGb").value = "";
         $("#bkAdjHours").value = "1";
         $("#bkAdjNote").value = "";
-        const list = (B.quota && B.quota.recent_adjusts) || [];
-        $("#bkAdjustList").innerHTML = list.length
-            ? list.map((a) => `<div class="bk-adj-row">
-                <span class="mono"><b>+${(Number(a.bytes || 0) / 1e9).toFixed(2)} GB</b> (${Number(a.hours_ago || 0)}h 前)</span>
-                <span class="hint" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(a.note || "手动校准")} · ${fmtShortTs(a.created_at)}</span>
-            </div>`).join("")
-            : `<div class="hint" style="padding:8px 0">暂无手动校准记录</div>`;
+        renderAdjustList();
         $("#bkAdjustModal").classList.add("show");
+    }
+
+    function renderAdjustList() {
+        const box = $("#bkAdjustList");
+        const list = (B.quota && B.quota.adjustments) || [];
+        if (!list.length) {
+            box.innerHTML = `<div class="hint" style="padding:10px 0;text-align:center">近 24 小时暂无手动校准记录</div>`;
+            return;
+        }
+        box.innerHTML = list.map((a) => `<div class="bk-adj-row">
+            <span class="mono"><b>+${(Number(a.bytes || 0) / 1e9).toFixed(2)} GB</b></span>
+            <span class="hint">${esc(a.note || "外部客户端上传补录")}</span>
+            <span class="mono hint">${fmtShortTs(a.minute_ts)}</span>
+        </div>`).join("");
     }
 
     async function saveAdjust() {
         const gb = Number($("#bkAdjGb").value || 0);
-        if (!(gb > 0)) { toast("请输入大于 0 的 GB 数值", "err"); return; }
+        if (!(gb > 0)) { toast("请输入大于 0 的已上传 GB 数", "err"); return; }
         const btn = $("#bkAdjustSaveBtn");
         btn.disabled = true;
         try {
@@ -417,7 +432,7 @@
             });
             B.quota = res;
             $("#bkAdjustModal").classList.remove("show");
-            toast(`已记入 +${gb} GB 到 24h 上传配额`, "ok");
+            toast(`已记入 ${gb.toFixed(1)} GB 外部上传配额`, "ok");
             renderQuota();
         } catch (e) {
             toast(e.message, "err");
@@ -426,13 +441,156 @@
         }
     }
 
-    // ============================================================ 新建 / 编辑备份规则弹窗
-    function setSegVal(segId, attr, val) {
-        const seg = $(segId);
-        if (!seg) return;
-        seg.dataset.val = val;
-        $$(`${segId} button`).forEach((b) => b.classList.toggle("on", b.dataset[attr] === val));
+    // ============================================================ 4 步向导：新建 / 编辑备份计划
+    function setSegVal(sel, attr, val) {
+        const el = $(sel);
+        if (!el) return;
+        el.dataset.val = val;
+        $$(`button[data-${attr}]`, el).forEach((b) => b.classList.toggle("on", b.dataset[attr] === val));
+    }
+
+    function populateGdSelects() {
+        const html = B.drives.length
+            ? B.drives.map((d) => `<option value="${d.id}">${esc(d.name)}${d.email ? ` (${esc(d.email)})` : ""}</option>`).join("")
+            : `<option value="0">尚未添加 Google Drive</option>`;
+        $("#bkSrcGdSel").innerHTML = html;
+        $("#bkDstGdSel").innerHTML = html;
+    }
+
+    function syncEndpointUI() {
+        const s = B.srcEp;
+        const d = B.dstEp;
+        const sm = KIND_META[s.kind] || KIND_META.gdrive;
+        const dm = KIND_META[d.kind] || KIND_META["115"];
+
+        $("#bkSrcProv").value = s.kind;
+        $("#bkSrcGdSel").style.display = s.kind === "gdrive" ? "" : "none";
+        if (s.kind === "gdrive") {
+            if (!s.drive_id && B.drives.length) {
+                s.drive_id = Number(B.drives[0].id);
+                s.drive_name = B.drives[0].name;
+            }
+            $("#bkSrcGdSel").value = String(s.drive_id || 0);
+        }
+        const sTag = $("#bkSrcKindTag");
+        sTag.textContent = s.kind === "gdrive" ? (s.drive_name || "Google Drive") : sm.label;
+        sTag.className = "bk-ep-kind-tag " + sm.cls;
+        const sInp = $("#bkSrcPathInp");
+        sInp.readOnly = s.kind !== "local";
+        sInp.value = s.path || "";
+        sInp.placeholder = s.kind === "local" ? "输入本机路径（如 /mnt/downloads）或点右侧图标浏览…" : "点击右侧文件夹图标选择源目录…";
+
+        $("#bkDstProv").value = d.kind;
+        $("#bkDstGdSel").style.display = d.kind === "gdrive" ? "" : "none";
+        if (d.kind === "gdrive") {
+            if (!d.drive_id && B.drives.length) {
+                d.drive_id = Number(B.drives[0].id);
+                d.drive_name = B.drives[0].name;
+            }
+            $("#bkDstGdSel").value = String(d.drive_id || 0);
+        }
+        const dTag = $("#bkDstKindTag");
+        dTag.textContent = d.kind === "gdrive" ? (d.drive_name || "Google Drive") : dm.label;
+        dTag.className = "bk-ep-kind-tag " + dm.cls;
+        const dInp = $("#bkDstPathInp");
+        dInp.readOnly = d.kind !== "local";
+        dInp.value = d.path || "";
+        dInp.placeholder = d.kind === "local" ? "输入本机保存路径（如 /data/backup）或点右侧图标浏览…" : "点击右侧文件夹图标选择目标目录…";
+
+        $("#bkDstHint").textContent = d.kind === "115"
+            ? "目标为 115 主账号：支持 4.0 秒传优先（0 配额）+ 阿里云 OSS 流式分片兜底（受 24h 750GB 防封护栏保护）。"
+            : (d.kind === "gdrive"
+                ? "目标为 Google Drive：自动跳过同名同哈希/大小文件，其余走零落盘 Resumable 分片直传（支持团队盘）。"
+                : "目标为本机目录：流式下载至 .hub115.part 临时文件并校验整文件 SHA-1 后原子落盘，保留修改时间。");
+
+        // 路由预览条
+        const sTxt = s.path ? (s.kind === "gdrive" ? `${s.drive_name || "GD"}:${s.path}` : s.path) : "（未选择源目录）";
+        const dTxt = d.path ? (d.kind === "gdrive" ? `${d.drive_name || "GD"}:${d.path}` : d.path) : "（未选择目标目录）";
+        $("#bkRoutePreview").innerHTML =
+            `<span class="bk-r-tag ${sm.cls}">${esc(sm.tag)}</span><b class="mono">${esc(sTxt)}</b>` +
+            `<span class="hint">──→</span>` +
+            `<span class="bk-r-tag ${dm.cls}">${esc(dm.tag)}</span><b class="mono">${esc(dTxt)}</b>`;
+
+        // 同步第 2 步显示（目标为 115 显示秒传/实传选项，其他目标显示流式直传说明）
+        const isTo115 = d.kind === "115";
+        $("#bkRTransModeWrap").style.display = isTo115 ? "" : "none";
+        $("#bkRDirectNote").style.display = isTo115 ? "none" : "";
+        if (!isTo115) {
+            $("#bkRDirectNoteTxt").textContent = d.kind === "gdrive"
+                ? `流式直传模式（${sm.label} → Google Drive）：自动跳过目标已存在文件，其余走 16/32 MiB Resumable 分片直传（零本地临时大盘）。`
+                : `流式下载落盘模式（${sm.label} → 本机目录）：自动跳过本地同大小/同 SHA-1 文件，其余写入 .hub115.part 校验 SHA-1 后原子落盘。`;
+        }
         updateRuleSyncWarn();
+    }
+
+    function setWizStep(step) {
+        const s = Math.max(1, Math.min(4, Number(step || 1)));
+        B.wizStep = s;
+        $("#bkRuleTitle").textContent = `${B.editRuleId ? "编辑备份计划" : "添加新备份"} - 第 ${s} 步`;
+        $$("#bkWizSteps .bk-step").forEach((btn) => {
+            const n = Number(btn.dataset.step);
+            btn.classList.toggle("on", n === s);
+            btn.classList.toggle("done", n < s);
+        });
+        $$("#bkRuleModal [data-wizpane]").forEach((p) => {
+            p.style.display = Number(p.dataset.wizpane) === s ? "" : "none";
+        });
+        $("#bkWizPrevBtn").style.display = s > 1 ? "" : "none";
+        $("#bkWizNextBtn").style.display = s < 4 ? "" : "none";
+        $("#bkRuleSaveBtn").style.display = (s === 4 || B.editRuleId) ? "" : "none";
+    }
+
+    function validateStep1() {
+        // 同步本机手输路径
+        if (B.srcEp.kind === "local") {
+            const p = $("#bkSrcPathInp").value.trim();
+            B.srcEp.id = p;
+            B.srcEp.path = p;
+        }
+        if (B.dstEp.kind === "local") {
+            const p = $("#bkDstPathInp").value.trim();
+            B.dstEp.id = p;
+            B.dstEp.path = p;
+        }
+        if (B.srcEp.kind === "gdrive" && !B.srcEp.drive_id) {
+            toast("请先在「云盘文件」添加一个 Google Drive 账号，或切换其他源存储", "err");
+            return false;
+        }
+        if (!B.srcEp.path) {
+            toast("请先选择源目录路径", "err");
+            return false;
+        }
+        if (B.dstEp.kind === "gdrive" && !B.dstEp.drive_id) {
+            toast("请先选择一个目标 Google Drive 账号，或切换其他目标存储", "err");
+            return false;
+        }
+        if (!B.dstEp.path) {
+            toast("请先选择目标保存目录路径", "err");
+            return false;
+        }
+        if (!$("#bkRName").value.trim()) {
+            const leaf = (B.srcEp.path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || B.srcEp.kind);
+            const dTag = (KIND_META[B.dstEp.kind] || {}).tag || B.dstEp.kind;
+            $("#bkRName").value = `${leaf} → ${dTag}`;
+        }
+        return true;
+    }
+
+    function updateRuleSyncWarn() {
+        const sm = $("#bkRSyncMode").dataset.val;
+        const tm = $("#bkRTransMode").dataset.val;
+        const w = $("#bkRSyncWarn");
+        if (!w) return;
+        if (sm === "sync") {
+            w.style.display = "block";
+            if (B.dstEp.kind === "115" && tm === "rapid_then_upload") {
+                w.innerHTML = "⚡ <b>严格镜像保护</b>：只要本轮存在配额延后/上传中/失败项，将自动<b>暂缓删除 115 多余文件</b>，直到全部上传完成后再收敛清理。";
+            } else {
+                w.innerHTML = "⚠ <b>镜像同步提示</b>：目标目录中源端不存在的多余文件与空目录将被清理；安全保护禁止直接对根目录执行 sync。";
+            }
+        } else {
+            w.style.display = "none";
+        }
     }
 
     function updateRuleSchedUi() {
@@ -443,260 +601,155 @@
     }
 
     function previewRuleCron() {
-        if (B.cronTimer) clearTimeout(B.cronTimer);
+        clearTimeout(B.cronTimer);
         const expr = $("#bkRCron").value.trim();
-        const box = $("#bkRCronPreview");
-        if (!expr) { box.textContent = ""; return; }
+        const el = $("#bkRCronPreview");
+        if (!expr) { el.textContent = ""; return; }
         B.cronTimer = setTimeout(async () => {
             try {
-                const d = await api("/api/cron/preview?expr=" + encodeURIComponent(expr));
-                if (d.ok) {
-                    box.style.color = "var(--success)";
-                    box.textContent = "接下来运行时间：" + (d.next_runs || []).slice(0, 3).join(" / ");
-                } else {
-                    box.style.color = "var(--danger)";
-                    box.textContent = d.error || "Cron 表达式无效";
-                }
+                const r = await api("/api/backup/cron/preview", { body: { cron: expr } });
+                el.style.color = "var(--success)";
+                el.textContent = "✓ 未来触发时间：" + (r.next_runs || []).join("  /  ");
             } catch (e) {
-                box.style.color = "var(--danger)";
-                box.textContent = e.message;
+                el.style.color = "var(--danger)";
+                el.textContent = "✕ " + e.message;
             }
-        }, 260);
+        }, 280);
     }
 
-    function updateRuleSyncWarn() {
-        const w = $("#bkRSyncWarn");
-        const sm = $("#bkRSyncMode").dataset.val;
-        const tm = $("#bkRTransMode").dataset.val;
-        const saveBtn = $("#bkRuleSaveBtn");
-        if (sm === "sync" && B.dstCid === "0") {
-            w.style.display = "";
-            w.className = "rp-preview-warn err full";
-            w.textContent = "⚠ 安全拦截：镜像同步 (sync) 禁止指向 115 网盘根目录，请先在右侧点进具体的目标子目录。";
-            saveBtn.disabled = true;
-            return;
-        }
-        saveBtn.disabled = false;
-        if (sm === "sync") {
-            w.style.display = "";
-            w.className = "rp-preview-warn full";
-            w.innerHTML = tm === "rapid_then_upload"
-                ? "⚡ <b>严格镜像保护</b>：只要本轮存在配额延后/上传中/失败文件，将自动<b>暂缓删除 115 多余文件</b>，直到全部文件上传完成后再收敛清理。"
-                : "⚡ <b>镜像同步 (rclone sync)</b>：将自动清理目标目录中源盘已删除的多余文件（若存在未命中/失败项将按保护机制处理）。";
-        } else {
-            w.style.display = "none";
+    function collectFilterPayload() {
+        return {
+            preset: $("#bkRFltPreset").dataset.val || "all",
+            skip_temp_files: $("#bkRFltSkipTmp").checked,
+            min_size_mb: Number($("#bkRFltMinMb").value || 0),
+            max_size_mb: Number($("#bkRFltMaxMb").value || 0),
+            min_age_sec: Number($("#bkRFltMinAge").value || 0),
+            include_exts: $("#bkRFltIncExt").value.trim(),
+            exclude_exts: $("#bkRFltExcExt").value.trim(),
+            exclude_dirs: $("#bkRFltExcDir").value.trim(),
+            include_patterns: $("#bkRFltIncPat").value,
+            exclude_patterns: $("#bkRFltExcPat").value,
+        };
+    }
+
+    function fillFilterForm(f) {
+        f = f || {};
+        setSegVal("#bkRFltPreset", "fp", f.preset || f.file_filter || "all");
+        $("#bkRFltSkipTmp").checked = f.skip_temp_files !== false;
+        $("#bkRFltMinMb").value = Number(f.min_size_mb || 0);
+        $("#bkRFltMaxMb").value = Number(f.max_size_mb || 0);
+        $("#bkRFltMinAge").value = Number(f.min_age_sec || 0);
+        $("#bkRFltIncExt").value = Array.isArray(f.include_exts) ? f.include_exts.join(", ") : (f.include_exts || "");
+        $("#bkRFltExcExt").value = Array.isArray(f.exclude_exts) ? f.exclude_exts.join(", ") : (f.exclude_exts || "");
+        $("#bkRFltExcDir").value = Array.isArray(f.exclude_dirs)
+            ? f.exclude_dirs.join(", ")
+            : (f.exclude_dirs !== undefined ? f.exclude_dirs : "@eaDir, #recycle, .deletedByTMM, .DS_Store");
+        $("#bkRFltIncPat").value = Array.isArray(f.include_patterns) ? f.include_patterns.join("\n") : (f.include_patterns || "");
+        $("#bkRFltExcPat").value = Array.isArray(f.exclude_patterns) ? f.exclude_patterns.join("\n") : (f.exclude_patterns || "");
+        $("#bkRFltTestOut").style.display = "none";
+    }
+
+    async function runFilterTest() {
+        const sample = $("#bkRFltTestPath").value.trim();
+        if (!sample) { toast("请先输入一个测试文件名或相对路径", "info"); return; }
+        const outEl = $("#bkRFltTestOut");
+        try {
+            const r = await api("/api/backup/filters/test", {
+                body: {
+                    filters: collectFilterPayload(),
+                    sample_path: sample,
+                    size_mb: Number($("#bkRFltTestMb").value || 0),
+                },
+            });
+            const res = r.result || {};
+            outEl.style.display = "block";
+            outEl.className = "bk-flt-test-out " + (res.matched ? "ok" : "no");
+            outEl.innerHTML = res.matched
+                ? `✓ <b>放行传输</b>：${esc(res.reason)}`
+                : `✕ <b>已拦截过滤</b>：${esc(res.reason)}`;
+        } catch (e) {
+            outEl.style.display = "block";
+            outEl.className = "bk-flt-test-out no";
+            outEl.textContent = "✕ 规则校验失败：" + e.message;
         }
     }
 
     async function openRuleModal(rule) {
         if (!B.drives.length) {
-            try {
-                const cRes = await api("/api/clouds");
-                B.drives = cRes.drives || [];
-            } catch (_) {}
+            try { B.drives = (await api("/api/clouds")).drives || []; } catch (_) {}
         }
-        if (!B.drives.length) {
-            toast("请先在「云盘文件」中添加至少一个 Google Drive 账号", "err");
-            return;
-        }
-        B.editRuleId = rule ? Number(rule.id) : null;
-        $("#bkRuleTitle").textContent = rule ? `编辑备份计划 · ${rule.name}` : "新建备份计划";
-        $("#bkRName").value = rule ? rule.name : "";
-        $("#bkREnabled").checked = rule ? !!rule.enabled : true;
-
-        const drvSel = $("#bkRDrive");
-        drvSel.innerHTML = B.drives.map((d) => `<option value="${d.id}">${esc(d.name)}${d.email ? " (" + esc(d.email) + ")" : ""}</option>`).join("");
-        B.gdDriveId = rule ? Number(rule.drive_id) : Number(B.drives[0].id);
-        drvSel.value = String(B.gdDriveId);
-
-        setSegVal("#bkRTransMode", "tm", (rule && rule.transfer_mode) || "rapid_then_upload");
-        setSegVal("#bkRSyncMode", "sm", (rule && rule.sync_mode) || "sync");
-        setSegVal("#bkRDirMode", "dm", (rule && rule.dir_mode) || "contents");
-        $("#bkRConflict").value = (rule && rule.conflict) || "replace";
-        $("#bkRFilter").value = (rule && rule.filters && rule.filters.file_filter) || "all";
-        $("#bkRSchedKind").value = (rule && rule.schedule_kind) || "manual";
-        $("#bkRCron").value = (rule && rule.cron) || "0 3 * * *";
-        $("#bkRInterval").value = Number((rule && rule.interval_min) || 360);
-        $("#bkRConc").value = Number((rule && rule.options && rule.options.concurrency) || 4);
-        $("#bkRClean").checked = rule && rule.options ? (rule.options.clean_empty_dirs !== false) : true;
-        updateRuleSchedUi();
-
-        // 115 快捷目录
         if (!B.shortcuts) {
             try { B.shortcuts = await api("/api/drive/shortcuts"); } catch (_) {}
         }
-        const quick = [{ cid: "0", label: "115 根目录" }];
-        if (B.shortcuts && B.shortcuts.mappings) {
-            B.shortcuts.mappings.filter((m) => m.enabled && m.cid).slice(0, 10).forEach((m) => {
-                quick.push({ cid: m.cid, label: m.label || m.name });
-            });
+        populateGdSelects();
+
+        B.editRuleId = rule ? Number(rule.id) : null;
+        if (rule) {
+            const sep = rule.src_endpoint || { kind: "gdrive", drive_id: rule.drive_id || 0, drive_name: rule.drive_name || "Google Drive", id: ((rule.src || [])[0] || {}).id || "root", path: rule.src_path || "/" };
+            const dep = rule.dst_endpoint || { kind: "115", drive_id: 0, drive_name: "115 主账号", id: rule.dst_cid || "0", path: rule.dst_path || "/" };
+            B.srcEp = Object.assign({ kind: "gdrive", drive_id: 0, drive_name: "", id: "", path: "", corpus: "my_drive", shared_drive_id: "" }, sep);
+            B.dstEp = Object.assign({ kind: "115", drive_id: 0, drive_name: "", id: "", path: "", corpus: "", shared_drive_id: "" }, dep);
+            $("#bkRName").value = rule.name || "";
+            setSegVal("#bkRTransMode", "tm", rule.transfer_mode || "rapid_then_upload");
+            setSegVal("#bkRSyncMode", "sm", rule.sync_mode || "sync");
+            setSegVal("#bkRDirMode", "dm", rule.dir_mode || "contents");
+            $("#bkRConflict").value = rule.conflict || "replace";
+            $("#bkRSchedKind").value = rule.schedule_kind || "manual";
+            $("#bkRCron").value = rule.cron || "0 3 * * *";
+            $("#bkRInterval").value = Number(rule.interval_min || 360);
+            $("#bkRConc").value = Number((rule.options && rule.options.concurrency) || 4);
+            $("#bkREnabled").checked = rule.enabled !== false;
+            $("#bkRClean").checked = !(rule.options && rule.options.clean_empty_dirs === false);
+            $("#bkRSkipRunning").checked = !(rule.options && rule.options.skip_if_running === false);
+            fillFilterForm(rule.filters || {});
+        } else {
+            const defGd = B.drives[0] || null;
+            B.srcEp = defGd
+                ? { kind: "gdrive", drive_id: Number(defGd.id), drive_name: defGd.name, id: "root", path: "", corpus: "my_drive", shared_drive_id: "" }
+                : { kind: "local", drive_id: 0, drive_name: "本机目录", id: "", path: "", corpus: "", shared_drive_id: "" };
+            B.dstEp = { kind: "115", drive_id: 0, drive_name: "115 主账号", id: "0", path: "", corpus: "", shared_drive_id: "" };
+            $("#bkRName").value = "";
+            setSegVal("#bkRTransMode", "tm", "rapid_then_upload");
+            setSegVal("#bkRSyncMode", "sm", "sync");
+            setSegVal("#bkRDirMode", "dm", "contents");
+            $("#bkRConflict").value = "replace";
+            $("#bkRSchedKind").value = "manual";
+            $("#bkRCron").value = "0 3 * * *";
+            $("#bkRInterval").value = 360;
+            $("#bkRConc").value = 4;
+            $("#bkREnabled").checked = true;
+            $("#bkRClean").checked = true;
+            $("#bkRSkipRunning").checked = true;
+            fillFilterForm({});
         }
-        $("#bkRDstQuick").innerHTML = quick.map((q) => `<button type="button" data-bkdq="${esc(q.cid)}">${esc(q.label)}</button>`).join("");
 
-        B.dstCid = (rule && rule.dst_cid) ? String(rule.dst_cid) : "0";
-        B.dstPage = 1;
-
+        syncEndpointUI();
+        updateRuleSchedUi();
+        setWizStep(1);
         $("#bkRuleModal").classList.add("show");
-        const initSrcId = (rule && rule.src && rule.src[0] && rule.src[0].id) ? String(rule.src[0].id) : "";
-        await Promise.all([
-            loadRuleGdSpaces(initSrcId),
-            loadRuleDstDirs(),
-        ]);
-    }
-
-    async function loadRuleGdSpaces(initialFolderId) {
-        const spSel = $("#bkRGdSpace");
-        spSel.innerHTML = `<option value="my_drive|root">加载空间…</option>`;
-        try {
-            const d = await api(`/api/gd/${B.gdDriveId}/roots`);
-            const opts = [{ val: "my_drive|root|", lbl: "我的云端硬盘" }];
-            (d.shared_drives || []).forEach((sd) => {
-                opts.push({ val: `shared_drive|${sd.id}|${sd.id}`, lbl: `共享盘: ${sd.name}` });
-            });
-            B.gdSpaces = opts;
-            spSel.innerHTML = opts.map((o) => `<option value="${esc(o.val)}">${esc(o.lbl)}</option>`).join("");
-            if (initialFolderId && initialFolderId !== "root") {
-                const matchSd = (d.shared_drives || []).find((sd) => sd.id === initialFolderId);
-                if (matchSd) {
-                    B.gdCorpus = "shared_drive";
-                    B.gdSharedDriveId = matchSd.id;
-                    B.gdFolderId = matchSd.id;
-                    spSel.value = `shared_drive|${matchSd.id}|${matchSd.id}`;
-                } else {
-                    B.gdCorpus = "folder";
-                    B.gdSharedDriveId = "";
-                    B.gdFolderId = initialFolderId;
-                }
-            } else {
-                B.gdCorpus = "my_drive";
-                B.gdSharedDriveId = "";
-                B.gdFolderId = "root";
-            }
-            await loadRuleGdDir();
-        } catch (e) {
-            $("#bkRGdList").innerHTML = `<div class="empty" style="padding:20px 0;color:var(--danger)">${esc(e.message)}</div>`;
-        }
-    }
-
-    async function loadRuleGdDir() {
-        const box = $("#bkRGdList");
-        box.innerHTML = `<div class="empty" style="padding:20px 0">正在加载 GD 目录…</div>`;
-        try {
-            const p = new URLSearchParams({
-                folder: B.gdFolderId || "root",
-                corpus: B.gdCorpus || "my_drive",
-                drive_id: B.gdSharedDriveId || "",
-                limit: "200",
-                order: "name",
-                asc: "1",
-            });
-            const d = await api(`/api/gd/${B.gdDriveId}/list?${p.toString()}`);
-            B.gdCorpus = d.corpus_kind || B.gdCorpus;
-            B.gdSharedDriveId = d.shared_drive_id || B.gdSharedDriveId;
-            B.gdFolderId = d.folder_id || B.gdFolderId;
-            B.gdPath = d.path && d.path.length ? d.path : [{ id: B.gdFolderId, name: B.gdFolderId }];
-
-            $("#bkRGdCrumb").innerHTML = B.gdPath.map((n, i) => {
-                const isLast = i === B.gdPath.length - 1;
-                return `${i > 0 ? '<span class="sep">/</span>' : ""}<button type="button" class="${isLast ? "cur" : ""}" data-bkgdc="${esc(n.id)}">${esc(n.name)}</button>`;
-            }).join("");
-
-            const dirs = (d.items || []).filter((it) => it.is_dir);
-            box.innerHTML = dirs.length
-                ? dirs.map((it) => `<div class="drv-mv-row" data-bkgddir="${esc(it.id)}">
-                    <span class="drv-ic dir">${ic("folder")}</span>
-                    <span class="drv-name-txt">${esc(it.name)}</span>
-                </div>`).join("")
-                : `<div class="empty" style="padding:18px 0">此目录下无子文件夹</div>`;
-
-            const fullPath = "/" + B.gdPath.map((n) => n.name).join("/");
-            $("#bkRGdSelBox").innerHTML = `已选源目录：<b class="mono">${esc(fullPath)}</b>`;
-            if (!B.editRuleId && !$("#bkRName").value.trim() && B.gdPath.length) {
-                $("#bkRName").placeholder = "例如：" + B.gdPath[B.gdPath.length - 1].name;
-            }
-        } catch (e) {
-            box.innerHTML = `<div class="empty" style="padding:20px 0;color:var(--danger)">${esc(e.message)}</div>`;
-        }
-    }
-
-    async function loadRuleDstDirs() {
-        const box = $("#bkRDstList");
-        box.innerHTML = `<div class="empty" style="padding:20px 0">正在加载 115 目录…</div>`;
-        const off = (Math.max(1, B.dstPage) - 1) * 100;
-        try {
-            const d = await api(`/api/drive/dirs?cid=${encodeURIComponent(B.dstCid)}&offset=${off}&limit=100`);
-            B.dstPath = d.path || [];
-            B.dstTotal = Number(d.count || 0);
-            B.dstScope = d.scope || null;
-
-            const nodes = [{ cid: "0", name: "115 根目录" }, ...B.dstPath];
-            $("#bkRDstCrumb").innerHTML = nodes.map((n, i) => {
-                const isLast = i === nodes.length - 1;
-                return `${i > 0 ? '<span class="sep">/</span>' : ""}<button type="button" class="${isLast ? "cur" : ""}" data-bkdc="${esc(n.cid)}">${esc(n.name)}</button>`;
-            }).join("");
-
-            const dirs = (d.items || []).filter((it) => it.is_dir);
-            box.innerHTML = dirs.length
-                ? dirs.map((it) => `<div class="drv-mv-row" data-bkddir="${esc(it.id)}">
-                    <span class="drv-ic dir">${ic("folder")}</span>
-                    <span class="drv-name-txt">${esc(it.name)}</span>
-                    ${it.ctrl === "root" ? '<span class="drv-tag emby">EMBY</span>' : ""}
-                </div>`).join("")
-                : `<div class="empty" style="padding:18px 0">此目录下无子文件夹</div>`;
-
-            const totalP = Math.max(1, Math.ceil(B.dstTotal / 100));
-            const pg = $("#bkRDstPager");
-            if (totalP > 1) {
-                pg.style.display = "flex";
-                pg.innerHTML = `<span>${B.dstPage}/${totalP} 页</span>
-                    <div style="display:flex;gap:6px">
-                        <button class="btn btn-ghost btn-xs" type="button" data-bkdpg="${B.dstPage - 1}" ${B.dstPage <= 1 ? "disabled" : ""}>上页</button>
-                        <button class="btn btn-ghost btn-xs" type="button" data-bkdpg="${B.dstPage + 1}" ${B.dstPage >= totalP ? "disabled" : ""}>下页</button>
-                    </div>`;
-            } else {
-                pg.style.display = "none";
-            }
-
-            const hint = $("#bkRDstScopeHint");
-            if (B.dstScope && B.dstScope.controlled) {
-                hint.className = "rp-scope-hint emby";
-                hint.innerHTML = `✓ Emby 映射「<b>${esc(B.dstScope.label || B.dstScope.mapping)}</b>」：完成后自动联动本地 STRM`;
-            } else {
-                hint.className = "rp-scope-hint";
-                hint.textContent = "普通 115 目录（非 Emby 映射）";
-            }
-            updateRuleSyncWarn();
-        } catch (e) {
-            box.innerHTML = `<div class="empty" style="padding:20px 0;color:var(--danger)">${esc(e.message)}</div>`;
-        }
     }
 
     async function saveRule() {
-        const name = $("#bkRName").value.trim() || (B.gdPath.length ? B.gdPath[B.gdPath.length - 1].name : "");
-        if (!name) { toast("请填写备份计划名称", "err"); return; }
-        const drv = B.drives.find((x) => Number(x.id) === Number(B.gdDriveId));
-        const srcFullPath = "/" + B.gdPath.map((n) => n.name).join("/");
-        const dstFullPath = B.dstPath.length ? ("/" + B.dstPath.map((n) => n.name).join("/")) : "/根目录";
+        if (!validateStep1()) { setWizStep(1); return; }
+        const name = $("#bkRName").value.trim();
+        if (!name) { toast("请填写备份计划名称", "err"); setWizStep(1); return; }
         const body = {
             name,
             enabled: $("#bkREnabled").checked,
-            drive_id: B.gdDriveId,
-            drive_name: drv ? drv.name : "",
-            src: [{ id: B.gdFolderId, name: B.gdPath.length ? B.gdPath[B.gdPath.length - 1].name : B.gdFolderId, is_dir: true }],
-            src_path: srcFullPath,
-            dst_cid: B.dstCid,
-            dst_path: dstFullPath,
-            transfer_mode: $("#bkRTransMode").dataset.val || "rapid_then_upload",
+            src_endpoint: Object.assign({}, B.srcEp),
+            dst_endpoint: Object.assign({}, B.dstEp),
+            transfer_mode: B.dstEp.kind === "115" ? ($("#bkRTransMode").dataset.val || "rapid_then_upload") : "rapid_then_upload",
             sync_mode: $("#bkRSyncMode").dataset.val || "sync",
             dir_mode: $("#bkRDirMode").dataset.val || "contents",
             conflict: $("#bkRConflict").value,
-            filters: { file_filter: $("#bkRFilter").value },
+            filters: collectFilterPayload(),
             schedule_kind: $("#bkRSchedKind").value,
             cron: $("#bkRCron").value.trim(),
             interval_min: Number($("#bkRInterval").value || 360),
             options: {
                 clean_empty_dirs: $("#bkRClean").checked,
                 concurrency: Number($("#bkRConc").value || 4),
+                skip_if_running: $("#bkRSkipRunning").checked,
             },
         };
         const btn = $("#bkRuleSaveBtn");
@@ -718,6 +771,186 @@
         }
     }
 
+    // ============================================================ 统一多存储目录选择器弹窗（GD / 115 / 本机）
+    async function openDirPicker(role) {
+        const ep = role === "src" ? B.srcEp : B.dstEp;
+        B.dpRole = role;
+        B.dpKind = ep.kind;
+        B.dpDriveId = Number(ep.drive_id || 0);
+        B.dpCorpus = ep.corpus || "my_drive";
+        B.dpSharedDriveId = ep.shared_drive_id || "";
+        B.dpCurId = ep.id || (ep.kind === "115" ? "0" : (ep.kind === "gdrive" ? "root" : ""));
+        B.dpCurPath = ep.path || "";
+        B.dpPage = 1;
+
+        if (B.dpKind === "gdrive" && !B.dpDriveId) {
+            toast("请先添加一个 Google Drive 账号", "err");
+            return;
+        }
+        const roleZh = role === "src" ? "选择源目录" : "选择目标保存目录";
+        const km = KIND_META[B.dpKind] || KIND_META.gdrive;
+        $("#bkDpTitle").textContent = `${roleZh} · ${B.dpKind === "gdrive" ? (ep.drive_name || "Google Drive") : km.label}`;
+        $("#bkDpGdSpace").style.display = B.dpKind === "gdrive" ? "" : "none";
+        $("#bkDpMkdirBtn").style.display = B.dpKind === "local" ? "" : "none";
+        $("#bkDpPager").style.display = "none";
+        $("#bkDpQuick").innerHTML = "";
+        $("#bkDpCrumb").innerHTML = "";
+        $("#bkDpList").innerHTML = `<div class="empty" style="padding:26px 0">加载目录中…</div>`;
+        $("#bkDirPickerModal").classList.add("show");
+
+        if (B.dpKind === "gdrive") {
+            await loadDpGdSpaces();
+        } else if (B.dpKind === "115") {
+            if (!B.shortcuts) {
+                try { B.shortcuts = await api("/api/drive/shortcuts"); } catch (_) {}
+            }
+            renderDp115Quick();
+            await loadDp115Dir();
+        } else if (B.dpKind === "local") {
+            await loadDpLocalDir(B.dpCurPath);
+        }
+    }
+
+    async function loadDpGdSpaces() {
+        const sel = $("#bkDpGdSpace");
+        sel.innerHTML = `<option value="my_drive|root|">我的云端硬盘</option>`;
+        try {
+            const r = await api(`/api/gd/${B.dpDriveId}/roots`);
+            const sds = r.shared_drives || [];
+            const opts = [`<option value="my_drive|root|">我的云端硬盘</option>`];
+            for (const sd of sds) {
+                opts.push(`<option value="shared_drive|${esc(sd.id)}|${esc(sd.id)}">团队盘：${esc(sd.name)}</option>`);
+            }
+            sel.innerHTML = opts.join("");
+            if (B.dpCorpus === "shared_drive" && B.dpSharedDriveId) {
+                sel.value = `shared_drive|${B.dpSharedDriveId}|${B.dpSharedDriveId}`;
+            }
+        } catch (_) {}
+        await loadDpGdDir();
+    }
+
+    async function loadDpGdDir() {
+        const listEl = $("#bkDpList");
+        listEl.innerHTML = `<div class="empty" style="padding:24px 0">加载 Google Drive 目录…</div>`;
+        try {
+            const p = new URLSearchParams({
+                folder: B.dpCurId || "root",
+                corpus: B.dpCorpus || "my_drive",
+                drive_id: B.dpSharedDriveId || "",
+                limit: "200",
+                order: "name",
+                asc: "1",
+            });
+            const d = await api(`/api/gd/${B.dpDriveId}/list?${p.toString()}`);
+            B.dpCrumbs = (d.path && d.path.length)
+                ? d.path.map((n) => ({ id: n.id, name: n.name }))
+                : [{ id: B.dpCurId || "root", name: "我的云端硬盘" }];
+            B.dpCurPath = "/" + B.dpCrumbs.map((n) => n.name).join("/");
+            $("#bkDpCrumb").innerHTML = B.dpCrumbs.map((n, i) =>
+                `${i > 0 ? '<span class="sep">/</span>' : ""}<button type="button" class="${i === B.dpCrumbs.length - 1 ? "cur" : ""}" data-dpnode="${esc(n.id)}">${esc(n.name)}</button>`
+            ).join("");
+            const dirs = (d.items || []).filter((x) => x.is_dir);
+            listEl.innerHTML = dirs.length
+                ? dirs.map((x) => `<div class="drv-mv-row" data-dpdir="${esc(x.id)}">${ic("folder")}<span>${esc(x.name)}</span></div>`).join("")
+                : `<div class="empty" style="padding:24px 0">此目录下无子文件夹</div>`;
+            $("#bkDpCurBar").textContent = "已选路径：" + B.dpCurPath;
+        } catch (e) {
+            listEl.innerHTML = `<div class="empty" style="padding:24px 0;color:var(--danger)">${esc(e.message)}</div>`;
+        }
+    }
+
+    function renderDp115Quick() {
+        const maps = ((B.shortcuts && B.shortcuts.mappings) || []).filter((m) => m.cid);
+        $("#bkDpQuick").innerHTML = [`<button type="button" data-dpq="0">115 根目录</button>`]
+            .concat(maps.slice(0, 6).map((m) => `<button type="button" data-dpq="${esc(m.cid)}">${esc(m.label || m.name)}</button>`))
+            .join("");
+    }
+
+    async function loadDp115Dir() {
+        const listEl = $("#bkDpList");
+        listEl.innerHTML = `<div class="empty" style="padding:24px 0">加载 115 目录…</div>`;
+        try {
+            const off = (Math.max(1, B.dpPage) - 1) * 100;
+            const d = await api(`/api/drive/list?cid=${encodeURIComponent(B.dpCurId || "0")}&offset=${off}&limit=100&dirs_only=1`);
+            B.dpTotal = Number(d.count || 0);
+            const pathNodes = d.path || [];
+            B.dpCrumbs = [{ id: "0", name: "115 根目录" }, ...pathNodes.map((n) => ({ id: n.cid, name: n.name }))];
+            B.dpCurPath = pathNodes.length ? ("/" + pathNodes.map((n) => n.name).join("/")) : "/根目录";
+            $("#bkDpCrumb").innerHTML = B.dpCrumbs.map((n, i) =>
+                `${i > 0 ? '<span class="sep">/</span>' : ""}<button type="button" class="${i === B.dpCrumbs.length - 1 ? "cur" : ""}" data-dpnode="${esc(n.id)}">${esc(n.name)}</button>`
+            ).join("");
+            const dirs = (d.items || []).filter((x) => x.is_dir);
+            listEl.innerHTML = dirs.length
+                ? dirs.map((x) => `<div class="drv-mv-row" data-dpdir="${esc(x.id)}">${ic("folder")}<span>${esc(x.name)}</span></div>`).join("")
+                : `<div class="empty" style="padding:24px 0">此目录下无子文件夹</div>`;
+            const tp = Math.max(1, Math.ceil(B.dpTotal / 100));
+            const pg = $("#bkDpPager");
+            if (tp > 1) {
+                pg.style.display = "flex";
+                pg.innerHTML = `<span class="hint">第 ${B.dpPage}/${tp} 页</span>
+                    <div style="display:flex;gap:6px">
+                        <button class="btn btn-ghost btn-xs" type="button" data-dppg="${B.dpPage - 1}" ${B.dpPage <= 1 ? "disabled" : ""}>上一页</button>
+                        <button class="btn btn-ghost btn-xs" type="button" data-dppg="${B.dpPage + 1}" ${B.dpPage >= tp ? "disabled" : ""}>下一页</button>
+                    </div>`;
+            } else {
+                pg.style.display = "none";
+            }
+            $("#bkDpCurBar").textContent = "已选路径：" + B.dpCurPath;
+        } catch (e) {
+            listEl.innerHTML = `<div class="empty" style="padding:24px 0;color:var(--danger)">${esc(e.message)}</div>`;
+        }
+    }
+
+    async function loadDpLocalDir(targetPath) {
+        const listEl = $("#bkDpList");
+        listEl.innerHTML = `<div class="empty" style="padding:24px 0">加载本机目录…</div>`;
+        try {
+            const d = await api(`/api/local/list?path=${encodeURIComponent(targetPath || "")}&dirs_only=1`);
+            B.dpCurId = d.path;
+            B.dpCurPath = d.path;
+            $("#bkDpQuick").innerHTML = (d.quick_roots || [])
+                .map((q) => `<button type="button" data-dpq="${esc(q.path)}">${esc(q.name)}</button>`)
+                .join("");
+            const crumbs = d.crumbs || [];
+            $("#bkDpCrumb").innerHTML = crumbs.map((n, i) =>
+                `${i > 0 ? '<span class="sep">/</span>' : ""}<button type="button" class="${i === crumbs.length - 1 ? "cur" : ""}" data-dpnode="${esc(n.path)}">${esc(n.name)}</button>`
+            ).join("");
+            const dirs = d.items || [];
+            listEl.innerHTML = dirs.length
+                ? dirs.map((x) => `<div class="drv-mv-row" data-dpdir="${esc(x.path)}">${ic("folder")}<span>${esc(x.name)}</span></div>`).join("")
+                : `<div class="empty" style="padding:24px 0">此目录下无可见子文件夹（已自动隐藏系统与配置保护目录）</div>`;
+            $("#bkDpCurBar").textContent = "已选本机路径：" + B.dpCurPath;
+        } catch (e) {
+            listEl.innerHTML = `<div class="empty" style="padding:24px 0;color:var(--danger)">${esc(e.message)}</div>`;
+        }
+    }
+
+    function confirmDirPicker() {
+        const ep = B.dpRole === "src" ? B.srcEp : B.dstEp;
+        ep.kind = B.dpKind;
+        ep.id = B.dpCurId;
+        ep.path = B.dpCurPath;
+        if (B.dpKind === "gdrive") {
+            ep.drive_id = B.dpDriveId;
+            const drv = B.drives.find((x) => Number(x.id) === Number(B.dpDriveId));
+            ep.drive_name = drv ? drv.name : "Google Drive";
+            ep.corpus = B.dpCorpus;
+            ep.shared_drive_id = B.dpSharedDriveId;
+        } else if (B.dpKind === "115") {
+            ep.drive_id = 0;
+            ep.drive_name = "115 主账号";
+            ep.corpus = "";
+            ep.shared_drive_id = "";
+        } else {
+            ep.drive_id = 0;
+            ep.drive_name = "本机目录";
+            ep.corpus = "";
+            ep.shared_drive_id = "";
+        }
+        $("#bkDirPickerModal").classList.remove("show");
+        syncEndpointUI();
+    }
+
     // ============================================================ 事件绑定
     function bindBackup() {
         $("#bkAddRuleBtn").onclick = () => openRuleModal(null);
@@ -725,7 +958,7 @@
         $("#bkLimitsSaveBtn").onclick = saveLimits;
         $("#bkAdjustBtn").onclick = openAdjustModal;
         $("#bkAdjustSaveBtn").onclick = saveAdjust;
-        $("#bkOpenDrawerBtn").onclick = () => { go("tasks"); };
+        $("#bkOpenDrawerBtn").onclick = () => go("tasks");
 
         $("#bkGcBtn").onclick = async () => {
             const btn = $("#bkGcBtn");
@@ -741,22 +974,16 @@
             }
         };
 
-        // 规则卡片列表事件委托
+        // 规则卡片列表事件
         $("#bkRulesGrid").addEventListener("click", async (ev) => {
             const jb = ev.target.closest("button[data-bkjob]");
-            if (jb) {
-                go("tasks/" + Number(jb.dataset.bkjob));
-                return;
-            }
+            if (jb) { go("tasks/" + Number(jb.dataset.bkjob)); return; }
             const ab = ev.target.closest("button[data-bkact]");
             if (!ab || ab.disabled) return;
             const rid = Number(ab.dataset.rid);
             const act = ab.dataset.bkact;
             const rule = B.rules.find((x) => Number(x.id) === rid);
-            if (act === "edit" && rule) {
-                openRuleModal(rule);
-                return;
-            }
+            if (act === "edit" && rule) { openRuleModal(rule); return; }
             if (act === "run") {
                 ab.disabled = true;
                 try {
@@ -771,7 +998,7 @@
                 return;
             }
             if (act === "delete" && rule) {
-                const ok = await confirmDlg("移除备份计划", `确定移除备份计划「<b>${esc(rule.name)}</b>」？<br><span class="hint">不会删除 115 或 Google Drive 上的任何云端文件。</span>`, { ok: "移除", danger: true });
+                const ok = await confirmDlg("移除备份计划", `确定移除备份计划「<b>${esc(rule.name)}</b>」？<br><span class="hint">不会删除任何云端或本机文件。</span>`, { ok: "移除", danger: true });
                 if (!ok) return;
                 try {
                     await api(`/api/backup/rules/${rid}`, { method: "DELETE" });
@@ -797,59 +1024,89 @@
             }
         });
 
-        // 规则弹窗内选择器事件
-        $("#bkRDrive").addEventListener("change", () => {
-            B.gdDriveId = Number($("#bkRDrive").value || 0);
-            loadRuleGdSpaces("");
-        });
-        $("#bkRGdSpace").addEventListener("change", () => {
-            const [ck, fid, sdid] = String($("#bkRGdSpace").value || "my_drive|root|").split("|");
-            B.gdCorpus = ck || "my_drive";
-            B.gdFolderId = fid || "root";
-            B.gdSharedDriveId = sdid || "";
-            loadRuleGdDir();
-        });
-        $("#bkRGdCrumb").addEventListener("click", (ev) => {
-            const b = ev.target.closest("button[data-bkgdc]");
-            if (!b || b.classList.contains("cur")) return;
-            B.gdFolderId = b.dataset.bkgdc;
-            loadRuleGdDir();
-        });
-        $("#bkRGdList").addEventListener("click", (ev) => {
-            const row = ev.target.closest("[data-bkgddir]");
-            if (!row) return;
-            B.gdFolderId = row.dataset.bkgddir;
-            loadRuleGdDir();
-        });
-
-        $("#bkRDstQuick").addEventListener("click", (ev) => {
-            const b = ev.target.closest("button[data-bkdq]");
+        // 4 步向导导航
+        $("#bkWizSteps").addEventListener("click", (ev) => {
+            const b = ev.target.closest("button[data-step]");
             if (!b) return;
-            B.dstCid = b.dataset.bkdq; B.dstPage = 1; loadRuleDstDirs();
+            const tgt = Number(b.dataset.step);
+            if (tgt > 1 && B.wizStep === 1 && !validateStep1()) return;
+            setWizStep(tgt);
         });
-        $("#bkRDstCrumb").addEventListener("click", (ev) => {
-            const b = ev.target.closest("button[data-bkdc]");
-            if (!b || b.classList.contains("cur")) return;
-            B.dstCid = b.dataset.bkdc; B.dstPage = 1; loadRuleDstDirs();
-        });
-        $("#bkRDstList").addEventListener("click", (ev) => {
-            const row = ev.target.closest("[data-bkddir]");
-            if (!row) return;
-            B.dstCid = row.dataset.bkddir; B.dstPage = 1; loadRuleDstDirs();
-        });
-        $("#bkRDstPager").addEventListener("click", (ev) => {
-            const b = ev.target.closest("button[data-bkdpg]");
-            if (!b || b.disabled) return;
-            B.dstPage = Math.max(1, Number(b.dataset.bkdpg || 1)); loadRuleDstDirs();
-        });
+        $("#bkWizPrevBtn").onclick = () => setWizStep(B.wizStep - 1);
+        $("#bkWizNextBtn").onclick = () => {
+            if (B.wizStep === 1 && !validateStep1()) return;
+            setWizStep(B.wizStep + 1);
+        };
+        $("#bkRuleSaveBtn").onclick = saveRule;
 
+        // 第 1 步：源/目标存储切换与浏览
+        const handleProvChange = (role, newKind) => {
+            const ep = role === "src" ? B.srcEp : B.dstEp;
+            ep.kind = newKind;
+            ep.path = "";
+            ep.corpus = newKind === "gdrive" ? "my_drive" : "";
+            ep.shared_drive_id = "";
+            if (newKind === "gdrive") {
+                const drv = B.drives[0] || null;
+                ep.drive_id = drv ? Number(drv.id) : 0;
+                ep.drive_name = drv ? drv.name : "Google Drive";
+                ep.id = "root";
+            } else if (newKind === "115") {
+                ep.drive_id = 0;
+                ep.drive_name = "115 主账号";
+                ep.id = "0";
+            } else {
+                ep.drive_id = 0;
+                ep.drive_name = "本机目录";
+                ep.id = "";
+            }
+            syncEndpointUI();
+        };
+        $("#bkSrcProv").onchange = () => handleProvChange("src", $("#bkSrcProv").value);
+        $("#bkDstProv").onchange = () => handleProvChange("dst", $("#bkDstProv").value);
+        $("#bkSrcGdSel").onchange = () => {
+            const did = Number($("#bkSrcGdSel").value || 0);
+            const drv = B.drives.find((x) => Number(x.id) === did);
+            B.srcEp.drive_id = did;
+            B.srcEp.drive_name = drv ? drv.name : "Google Drive";
+            B.srcEp.id = "root";
+            B.srcEp.path = "";
+            syncEndpointUI();
+        };
+        $("#bkDstGdSel").onchange = () => {
+            const did = Number($("#bkDstGdSel").value || 0);
+            const drv = B.drives.find((x) => Number(x.id) === did);
+            B.dstEp.drive_id = did;
+            B.dstEp.drive_name = drv ? drv.name : "Google Drive";
+            B.dstEp.id = "root";
+            B.dstEp.path = "";
+            syncEndpointUI();
+        };
+        $("#bkSrcPathInp").addEventListener("click", () => { if (B.srcEp.kind !== "local") openDirPicker("src"); });
+        $("#bkDstPathInp").addEventListener("click", () => { if (B.dstEp.kind !== "local") openDirPicker("dst"); });
+        $("#bkSrcPathInp").addEventListener("input", () => {
+            if (B.srcEp.kind === "local") { B.srcEp.id = B.srcEp.path = $("#bkSrcPathInp").value.trim(); syncEndpointUI(); }
+        });
+        $("#bkDstPathInp").addEventListener("input", () => {
+            if (B.dstEp.kind === "local") { B.dstEp.id = B.dstEp.path = $("#bkDstPathInp").value.trim(); syncEndpointUI(); }
+        });
+        $("#bkSrcBrowseBtn").onclick = () => openDirPicker("src");
+        $("#bkDstBrowseBtn").onclick = () => openDirPicker("dst");
+        $("#bkSwapEpBtn").onclick = () => {
+            const tmp = Object.assign({}, B.srcEp);
+            B.srcEp = Object.assign({}, B.dstEp);
+            B.dstEp = tmp;
+            syncEndpointUI();
+        };
+
+        // 第 2、3、4 步控件事件
         $("#bkRTransMode").addEventListener("click", (ev) => {
             const b = ev.target.closest("button[data-tm]");
-            if (b) setSegVal("#bkRTransMode", "tm", b.dataset.tm);
+            if (b) { setSegVal("#bkRTransMode", "tm", b.dataset.tm); updateRuleSyncWarn(); }
         });
         $("#bkRSyncMode").addEventListener("click", (ev) => {
             const b = ev.target.closest("button[data-sm]");
-            if (b) setSegVal("#bkRSyncMode", "sm", b.dataset.sm);
+            if (b) { setSegVal("#bkRSyncMode", "sm", b.dataset.sm); updateRuleSyncWarn(); }
         });
         $("#bkRDirMode").addEventListener("click", (ev) => {
             const b = ev.target.closest("button[data-dm]");
@@ -857,14 +1114,67 @@
         });
         $("#bkRSchedKind").addEventListener("change", updateRuleSchedUi);
         $("#bkRCron").addEventListener("input", previewRuleCron);
-        $("#bkRuleSaveBtn").onclick = saveRule;
+
+        $("#bkRFltPreset").addEventListener("click", (ev) => {
+            const b = ev.target.closest("button[data-fp]");
+            if (b) setSegVal("#bkRFltPreset", "fp", b.dataset.fp);
+        });
+        $("#bkRFltTestBtn").onclick = runFilterTest;
+        $("#bkRFltTestPath").addEventListener("keydown", (ev) => { if (ev.key === "Enter") runFilterTest(); });
+
+        // 统一目录选择器弹窗事件
+        $("#bkDpGdSpace").onchange = () => {
+            const [ck, fid, sdid] = String($("#bkDpGdSpace").value || "my_drive|root|").split("|");
+            B.dpCorpus = ck || "my_drive";
+            B.dpCurId = fid || "root";
+            B.dpSharedDriveId = sdid || "";
+            loadDpGdDir();
+        };
+        $("#bkDpQuick").addEventListener("click", (ev) => {
+            const b = ev.target.closest("button[data-dpq]");
+            if (!b) return;
+            if (B.dpKind === "115") { B.dpCurId = b.dataset.dpq; B.dpPage = 1; loadDp115Dir(); }
+            else if (B.dpKind === "local") { loadDpLocalDir(b.dataset.dpq); }
+        });
+        $("#bkDpCrumb").addEventListener("click", (ev) => {
+            const b = ev.target.closest("button[data-dpnode]");
+            if (!b || b.classList.contains("cur")) return;
+            if (B.dpKind === "gdrive") { B.dpCurId = b.dataset.dpnode; loadDpGdDir(); }
+            else if (B.dpKind === "115") { B.dpCurId = b.dataset.dpnode; B.dpPage = 1; loadDp115Dir(); }
+            else if (B.dpKind === "local") { loadDpLocalDir(b.dataset.dpnode); }
+        });
+        $("#bkDpList").addEventListener("click", (ev) => {
+            const row = ev.target.closest("[data-dpdir]");
+            if (!row) return;
+            if (B.dpKind === "gdrive") { B.dpCurId = row.dataset.dpdir; loadDpGdDir(); }
+            else if (B.dpKind === "115") { B.dpCurId = row.dataset.dpdir; B.dpPage = 1; loadDp115Dir(); }
+            else if (B.dpKind === "local") { loadDpLocalDir(row.dataset.dpdir); }
+        });
+        $("#bkDpPager").addEventListener("click", (ev) => {
+            const b = ev.target.closest("button[data-dppg]");
+            if (!b || b.disabled) return;
+            B.dpPage = Math.max(1, Number(b.dataset.dppg || 1));
+            loadDp115Dir();
+        });
+        $("#bkDpMkdirBtn").onclick = async () => {
+            if (B.dpKind !== "local") return;
+            const nm = window.prompt(`在 ${B.dpCurPath} 下新建文件夹：`, "");
+            if (!nm || !nm.trim()) return;
+            try {
+                const res = await api("/api/local/mkdir", { body: { parent: B.dpCurPath, name: nm.trim() } });
+                toast(`已创建目录 ${res.name}`, "ok");
+                await loadDpLocalDir(res.path);
+            } catch (e) {
+                toast(e.message, "err");
+            }
+        };
+        $("#bkDpConfirmBtn").onclick = confirmDirPicker;
     }
 
     bindBackup();
 
     window.HubBackup = { load, onLeave };
 
-    // P1-12: 直接刷新或访问 #backup 时 app.js 可能在 backup.js 加载前执行 go("backup")，此处主动补载
     if (location.hash === "#backup" || location.hash.startsWith("#backup/")) {
         load().catch((e) => toast(e.message, "err"));
     }
