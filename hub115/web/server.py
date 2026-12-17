@@ -102,9 +102,14 @@ from ..rapid import (
 )
 from ..sync.life import LifeEngine, get_life_status_snapshot
 from ..sync.remote import tree_cache_mtime
+from ..tidy import TidyError, TidyRunner, tidy_jobs_overview
+from ..tidy import endpoints as tidy_ep
+from ..tidy.metadb import invalidate_metadb_status_cache
+from ..tidy.net import proxy_safe_info
 from ..vault import Vault
 from .auth import COOKIE_NAME, AuthStore
 from .config_store import ConfigStore
+from .ipgeo import IpGeoResolver
 from .life_runner import LifeRunner
 from .logs import clear_logs, read_system_logs
 from .scheduler import Scheduler, schedule_next_runs
@@ -275,13 +280,6 @@ class WebApp:
             on_finish=self._on_task_finish,
         )
         self.scheduler = Scheduler(lambda: self.cfg, self.tasks, logger=self.log.info)
-        self.life_runner = LifeRunner(
-            lambda: self.cfg,
-            self.tasks,
-            REPO_ROOT,
-            logger=self.log.info,
-            on_applied=self._invalidate_summary,
-        )
         self.drive_applier = DriveApplier(
             lambda: self.cfg,
             REPO_ROOT,
@@ -294,6 +292,34 @@ class WebApp:
             logger=self.log.info,
             on_local_op_queued=self.drive_applier.kick,
             policy_store=self.dir_policies,
+        )
+        self.tidy_runner = TidyRunner(
+            lambda: self.cfg,
+            REPO_ROOT,
+            logger=self.log.info,
+            on_cloud_changed=self.drive.invalidate_target_dirs,
+            on_config_reloaded=self.reload_cfg,
+            on_fs_ops=self.drive_applier.kick,
+        )
+        def _is_life_busy() -> bool:
+            if self.tidy_runner.is_cloud_writing():
+                return True
+            try:
+                if self.cfg.db_path.is_file():
+                    with self._ro_conn() as c_chk:
+                        if fs_ops_has_pending(c_chk):
+                            return True
+            except Exception:
+                pass
+            return False
+
+        self.life_runner = LifeRunner(
+            lambda: self.cfg,
+            self.tasks,
+            REPO_ROOT,
+            logger=self.log.info,
+            on_applied=self._invalidate_summary,
+            extra_busy_fn=_is_life_busy,
         )
         self.clouds = CloudRegistry(lambda: self.cfg, self.vault)
         self.gdrive = GDriveBrowseService(self.clouds, logger=self.log.info, policy_store=self.dir_policies)
@@ -318,7 +344,30 @@ class WebApp:
             logger=self.log.info,
         )
         self.sysmon = SysMonitor(cfg.db_path.parent)
+        self.ipgeo = IpGeoResolver(cfg.db_path.parent / "ip_geo_cache.json")
         self.started_at = time.time()
+        self._prewarm_ipgeo_async()
+
+    def _prewarm_ipgeo_async(self) -> None:
+        """后台静默预热近期播放记录中的公网 IP 归属地，让首次打开用户管理页面即毫秒命中具体地名。"""
+        def _run() -> None:
+            if not self.cfg.db_path.is_file():
+                return
+            try:
+                conn = connect(self.cfg.db_path, readonly=True)
+                try:
+                    rows = conn.execute(
+                        "SELECT DISTINCT ip FROM play_events WHERE ip != '' ORDER BY id DESC LIMIT 120"
+                    ).fetchall()
+                finally:
+                    conn.close()
+                ips = [str(r[0]) for r in rows if r[0]]
+                if ips:
+                    self.ipgeo.prewarm_ips(ips)
+            except Exception:
+                pass
+
+        threading.Thread(target=_run, name="hub115-ipgeo-warm", daemon=True).start()
 
     def _log_media(self, msg: str) -> None:
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -886,6 +935,7 @@ class WebApp:
                 },
                 "quota": self.backup_quota_view(),
                 "limits": self.backup_limits_view(),
+                "tidy": {"active": None, "recent": []},
             }
         conn = connect(self.cfg.db_path, readonly=True)
         try:
@@ -899,6 +949,7 @@ class WebApp:
                 window_slack_min=self.cfg.backup.window_slack_min,
             )
             quota = ledger.get_snapshot(conn, uid)
+            tidy_ov = tidy_jobs_overview(conn, recent_limit=5)
         finally:
             conn.close()
         return {
@@ -909,6 +960,7 @@ class WebApp:
             "counts": counts,
             "quota": quota,
             "limits": self.backup_limits_view(),
+            "tidy": tidy_ov,
         }
 
     def tasks_items_view(
@@ -972,10 +1024,15 @@ class WebApp:
             self.accounts.cfg = self.cfg
             self.emby.cfg = self.cfg
             self._summary_cache = (0.0, None)
+            invalidate_metadb_status_cache()
             self.notify_proxy_reload()
             if self.cfg.life.enabled:
                 self.life_runner.kick(force=False)
             return self.cfg
+
+    def reload_config_with(self, updater: Any) -> HubConfig:
+        cfg = updater(self.store)
+        return self.reload_cfg(cfg)
 
     def _on_task_finish(self, rec: TaskRecord) -> None:
         with self._summary_lock:
@@ -1635,6 +1692,11 @@ class WebApp:
                 ]
             finally:
                 conn.close()
+            if recent_db:
+                reg_map_pb = self.ipgeo.resolve_many((str(r.get("ip") or "") for r in recent_db if r.get("ip")), wait_budget=0.5)
+                for r in recent_db:
+                    ip_v = str(r.get("ip") or "")
+                    r["region"] = reg_map_pb.get(ip_v, "") if ip_v else ""
         master_hits = tier_counts.get("O2T", 0) + tier_counts.get("O2R+R2T", 0) + tier_counts.get("MASTER", 0)
         total_302 = sum(tier_counts.values())
         return {
@@ -1682,13 +1744,16 @@ class WebApp:
                 "ORDER BY u.name COLLATE NOCASE",
                 (since_24h, since_24h, since_30d),
             ).fetchall()
+            raw_ips = [str(r["last_ip"] or "") for r in rows if r["last_ip"]]
+            reg_map = self.ipgeo.resolve_many(raw_ips, wait_budget=0.8) if raw_ips else {}
             users: list[dict[str, Any]] = []
             for r in rows:
                 d = dict(r)
                 uid = str(d["emby_user_id"])
                 d["online_streams"] = int(online_map.get(uid, 0))
                 d["online"] = d["online_streams"] > 0
-                d["last_region"] = _ip_region_hint(d.get("last_ip") or "") if d.get("last_ip") else ""
+                lip = str(d.get("last_ip") or "")
+                d["last_region"] = reg_map.get(lip, _ip_region_hint(lip)) if lip else ""
                 users.append(d)
         finally:
             conn.close()
@@ -1736,22 +1801,27 @@ class WebApp:
                 "FROM play_events WHERE emby_user_id = ? ORDER BY id DESC LIMIT ? OFFSET ?",
                 (uid_s, lim, off),
             ).fetchall()
-            history = []
-            for r in hist_rows:
-                it = dict(r)
-                it["region"] = _ip_region_hint(it.get("ip") or "") if it.get("ip") else ""
-                history.append(it)
-
+            hist_ips = [str(r["ip"] or "") for r in hist_rows if r["ip"]]
             ip_rows = conn.execute(
                 "SELECT ip, client_type, MAX(ts) AS last_ts, COUNT(*) AS cnt "
                 "FROM play_events WHERE emby_user_id = ? AND ip != '' "
                 "GROUP BY ip, client_type ORDER BY last_ts DESC LIMIT 100",
                 (uid_s,),
             ).fetchall()
+            stat_ips = [str(r["ip"] or "") for r in ip_rows if r["ip"]]
+            det_reg_map = self.ipgeo.resolve_many((*hist_ips, *stat_ips), wait_budget=0.8) if (hist_ips or stat_ips) else {}
+
+            history = []
+            for r in hist_rows:
+                it = dict(r)
+                ip_v = str(it.get("ip") or "")
+                it["region"] = det_reg_map.get(ip_v, _ip_region_hint(ip_v)) if ip_v else ""
+                history.append(it)
+
             ip_stats = [
                 {
                     "ip": str(r["ip"]),
-                    "region": _ip_region_hint(str(r["ip"])),
+                    "region": det_reg_map.get(str(r["ip"]), _ip_region_hint(str(r["ip"]))),
                     "client_type": str(r["client_type"] or "其他"),
                     "last_ts": int(r["last_ts"] or 0),
                     "count": int(r["cnt"] or 0),
@@ -2516,6 +2586,43 @@ def effective_settings(app: WebApp) -> dict[str, Any]:
             "lock_wait_seconds": cfg.account.lock_wait_seconds,
         },
         "backup": app.backup_limits_view(),
+        "tidy": {
+            "enabled": cfg.tidy.enabled,
+            "tmdb_api_key": "",
+            "tmdb_api_key_set": bool(cfg.tidy.tmdb_api_key),
+            "tmdb_language": cfg.tidy.tmdb_language,
+            "douban_api_key": "",
+            "douban_api_key_set": bool(cfg.tidy.douban_api_key),
+            "use_douban": cfg.tidy.use_douban,
+            "proxy": "" if proxy_safe_info(cfg.tidy.proxy).get("auth_set") else proxy_safe_info(cfg.tidy.proxy).get("display", ""),
+            "proxy_display": proxy_safe_info(cfg.tidy.proxy).get("display", ""),
+            "proxy_auth_set": bool(proxy_safe_info(cfg.tidy.proxy).get("auth_set")),
+            "max_workers": cfg.tidy.max_workers,
+            "plan_ttl_hours": cfg.tidy.plan_ttl_hours,
+            "max_ops_per_job": cfg.tidy.max_ops_per_job,
+            "metadb": {
+                "mode": cfg.tidy.metadb.mode,
+                "external_path": cfg.tidy.metadb.external_path,
+                "managed_file": cfg.tidy.metadb.managed_file,
+                "writeback": cfg.tidy.metadb.writeback,
+                "writeback_min_votes": cfg.tidy.metadb.writeback_min_votes,
+                "trust_live_aliases": cfg.tidy.metadb.trust_live_aliases,
+                "max_download_mb": cfg.tidy.metadb.max_download_mb,
+                "max_uncompressed_mb": cfg.tidy.metadb.max_uncompressed_mb,
+            },
+            "defaults": {
+                "wash_versions": cfg.tidy.defaults.wash_versions,
+                "strip_movie_chinese": cfg.tidy.defaults.strip_movie_chinese,
+                "keep_subtitles": cfg.tidy.defaults.keep_subtitles,
+                "clean_junk": cfg.tidy.defaults.clean_junk,
+                "use_name_size_l0": cfg.tidy.defaults.use_name_size_l0,
+                "align_movie_year": cfg.tidy.defaults.align_movie_year,
+                "sha1_use_std_filename": cfg.tidy.defaults.sha1_use_std_filename,
+                "movie_root_name": cfg.tidy.defaults.movie_root_name,
+                "concert_root_name": cfg.tidy.defaults.concert_root_name,
+                "series_root_name": cfg.tidy.defaults.series_root_name,
+            },
+        },
     }
 
 
@@ -2713,9 +2820,18 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                     if rid_s.isdigit():
                         self._json(200, app.backup_save_rule(body, rule_id=int(rid_s)))
                         return
+                elif path.startswith("/api/tidy/jobs/"):
+                    jid_s = path[len("/api/tidy/jobs/") :].strip("/")
+                    if jid_s.isdigit():
+                        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                        purge = (qs.get("purge") or ["0"])[0].lower() in ("1", "true", "yes")
+                        self._json(200, tidy_ep.handle_job_delete(app, int(jid_s), purge=purge))
+                        return
                 self._err(404, "unknown api")
             except (BrokenPipeError, ConnectionResetError):
                 pass
+            except DriveError as exc:
+                self._json(exc.status, {"ok": False, "error": str(exc), **exc.extra})
             except (BackupRuleError, LocalBrowseError) as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc)})
             except CloudRegistryError as exc:
@@ -2740,9 +2856,18 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 if path == "/api/backup/limits":
                     self._json(200, app.backup_save_limits(body))
                     return
+                elif path.startswith("/api/tidy/jobs/"):
+                    jid_s = path[len("/api/tidy/jobs/") :].strip("/")
+                    if jid_s.isdigit():
+                        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                        purge = (qs.get("purge") or ["0"])[0].lower() in ("1", "true", "yes")
+                        self._json(200, tidy_ep.handle_job_delete(app, int(jid_s), purge=purge))
+                        return
                 self._err(404, "unknown api")
             except (BrokenPipeError, ConnectionResetError):
                 pass
+            except DriveError as exc:
+                self._json(exc.status, {"ok": False, "error": str(exc), **exc.extra})
             except (BackupRuleError, LocalBrowseError) as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc)})
             except ConfigError as exc:
@@ -2814,9 +2939,18 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                             conn.close()
                         self._json(200, {"ok": ok})
                         return
+                elif path.startswith("/api/tidy/jobs/"):
+                    jid_s = path[len("/api/tidy/jobs/") :].strip("/")
+                    if jid_s.isdigit():
+                        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                        purge = (qs.get("purge") or ["0"])[0].lower() in ("1", "true", "yes")
+                        self._json(200, tidy_ep.handle_job_delete(app, int(jid_s), purge=purge))
+                        return
                 self._err(404, "unknown api")
             except (BrokenPipeError, ConnectionResetError):
                 pass
+            except DriveError as exc:
+                self._json(exc.status, {"ok": False, "error": str(exc), **exc.extra})
             except (BackupRuleError, LocalBrowseError) as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc)})
             except CloudRegistryError as exc:
@@ -3050,6 +3184,87 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 return
             elif path == "/api/media/status":
                 self._json(200, {"ok": True, **app.media.status()})
+            elif path == "/api/tidy/status":
+                self._json(200, tidy_ep.handle_status(app))
+            elif path == "/api/tidy/scope":
+                self._json(200, tidy_ep.handle_scope(app, (qs.get("scan_cid") or [""])[0]))
+            elif path == "/api/tidy/jobs":
+                self._json(
+                    200,
+                    tidy_ep.handle_jobs_list(
+                        app,
+                        kind=(qs.get("kind") or [""])[0],
+                        state=(qs.get("state") or [""])[0],
+                        task_mode=(qs.get("task_mode") or [""])[0],
+                        offset=int((qs.get("offset") or ["0"])[0] or 0),
+                        limit=int((qs.get("limit") or ["50"])[0] or 50),
+                    ),
+                )
+            elif path == "/api/tidy/merge/config":
+                self._json(200, tidy_ep.handle_merge_config_get(app))
+            elif path == "/api/tidy/merge/inspect":
+                self._json(
+                    200,
+                    tidy_ep.handle_merge_inspect(
+                        app,
+                        (qs.get("scan_cid") or [""])[0],
+                        mode=(qs.get("mode") or [""])[0],
+                        custom_folder_cid=(qs.get("custom_folder_cid") or [""])[0],
+                    ),
+                )
+            elif path.startswith("/api/tidy/merge/jobs/"):
+                parts = [p for p in path[len("/api/tidy/merge/jobs/") :].split("/") if p]
+                if len(parts) == 2 and parts[0].isdigit() and parts[1] == "items":
+                    self._json(
+                        200,
+                        tidy_ep.handle_merge_job_items(
+                            app,
+                            int(parts[0]),
+                            group=(qs.get("group") or ["all"])[0],
+                            q=(qs.get("q") or [""])[0],
+                            offset=int((qs.get("offset") or ["0"])[0] or 0),
+                            limit=int((qs.get("limit") or ["80"])[0] or 80),
+                        ),
+                    )
+                    return
+                self._err(404, "unknown tidy merge api")
+            elif path.startswith("/api/tidy/jobs/"):
+                parts = [p for p in path[len("/api/tidy/jobs/") :].split("/") if p]
+                if parts and parts[0].isdigit():
+                    jid = int(parts[0])
+                    if len(parts) == 1:
+                        self._json(200, tidy_ep.handle_job_detail(app, jid))
+                        return
+                    if len(parts) == 2 and parts[1] == "units":
+                        self._json(
+                            200,
+                            tidy_ep.handle_job_units(
+                                app,
+                                jid,
+                                cat=(qs.get("cat") or ["all"])[0],
+                                q=(qs.get("q") or [""])[0],
+                                offset=int((qs.get("offset") or ["0"])[0] or 0),
+                                limit=int((qs.get("limit") or ["80"])[0] or 80),
+                            ),
+                        )
+                        return
+                    if len(parts) == 2 and parts[1] == "log":
+                        self._json(
+                            200,
+                            tidy_ep.handle_job_log(app, jid, offset=int((qs.get("offset") or ["0"])[0] or 0)),
+                        )
+                        return
+                    if len(parts) == 2 and parts[1] == "report":
+                        data_b, fname_r = tidy_ep.handle_job_report_bytes(app, jid)
+                        dl = (qs.get("download") or ["0"])[0].lower() in ("1", "true", "yes")
+                        extra_h = {"Content-Disposition": f'attachment; filename="{fname_r}"'} if dl else None
+                        self._send_bytes(200, data_b, "text/plain; charset=utf-8", extra=extra_h)
+                        return
+                self._err(404, "unknown tidy api")
+            elif path == "/api/tidy/metadb/candidates":
+                self._json(200, tidy_ep.handle_metadb_candidates(app))
+            elif path == "/api/tidy/overrides":
+                self._json(200, tidy_ep.handle_overrides_get(app))
             elif path == "/api/media/report":
                 k_r = (qs.get("key") or [""])[0]
                 kd_r = (qs.get("kind") or ["text"])[0]
@@ -3541,6 +3756,62 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                     force=bool(body.get("force", False)),
                 )
                 self._json(200, {"ok": True, **res})
+            elif path == "/api/tidy/preview":
+                self._json(202, tidy_ep.handle_preview(app, body))
+            elif path == "/api/tidy/apply":
+                self._json(202, tidy_ep.handle_apply(app, body))
+            elif path == "/api/tidy/merge/config":
+                self._json(200, tidy_ep.handle_merge_config_save(app, body))
+            elif path == "/api/tidy/merge/preview":
+                self._json(202, tidy_ep.handle_merge_preview(app, body))
+            elif path == "/api/tidy/merge/apply":
+                self._json(202, tidy_ep.handle_merge_apply(app, body))
+            elif path.startswith("/api/tidy/merge/jobs/"):
+                parts = [p for p in path[len("/api/tidy/merge/jobs/") :].split("/") if p]
+                if len(parts) == 2 and parts[0].isdigit():
+                    jid = int(parts[0])
+                    act = parts[1]
+                    if act == "resume":
+                        self._json(202, tidy_ep.handle_merge_resume(app, jid))
+                        return
+                    if act == "undo-cloud":
+                        self._json(202, tidy_ep.handle_merge_undo_cloud(app, jid, body))
+                        return
+                self._err(404, "unknown tidy merge api")
+            elif path == "/api/tidy/metadb/create":
+                self._json(200, tidy_ep.handle_metadb_create(app))
+            elif path == "/api/tidy/metadb/import":
+                self._json(202, tidy_ep.handle_metadb_import(app, body))
+            elif path == "/api/tidy/metadb/adopt":
+                self._json(202, tidy_ep.handle_metadb_adopt(app, body))
+            elif path == "/api/tidy/metadb/switch":
+                self._json(200, tidy_ep.handle_metadb_switch(app, body))
+            elif path == "/api/tidy/metadb/verify":
+                self._json(202, tidy_ep.handle_metadb_verify(app))
+            elif path == "/api/tidy/metadb/delete-version":
+                self._json(200, tidy_ep.handle_metadb_delete_version(app, body))
+            elif path == "/api/tidy/overrides":
+                self._json(200, tidy_ep.handle_overrides_save(app, body))
+            elif path == "/api/tidy/test-tmdb":
+                self._json(200, tidy_ep.handle_test_tmdb(app))
+            elif path.startswith("/api/tidy/jobs/"):
+                parts = [p for p in path[len("/api/tidy/jobs/") :].split("/") if p]
+                if len(parts) == 2 and parts[0].isdigit():
+                    jid = int(parts[0])
+                    act = parts[1]
+                    if act == "cancel":
+                        self._json(200, tidy_ep.handle_cancel(app, jid))
+                        return
+                    if act == "resume":
+                        self._json(202, tidy_ep.handle_resume(app, jid))
+                        return
+                    if act == "undo-cloud":
+                        self._json(202, tidy_ep.handle_undo_cloud(app, jid, body))
+                        return
+                    if act == "undo-writeback":
+                        self._json(202, tidy_ep.handle_undo_writeback(app, jid))
+                        return
+                self._err(404, "unknown tidy api")
             elif path == "/api/mappings/save":
                 orig_name = body.get("original_name") or None
                 mp_in = dict(body.get("mapping") or {})
@@ -3973,7 +4244,19 @@ def serve_web(cfg: HubConfig, *, host: Optional[str] = None, port: Optional[int]
     app.life_runner.start()
     app.drive_applier.start()
     app.rapid_runner.start()
+    app.tidy_runner.start()
     app.backup_scheduler.start()
+
+    def _prewarm_bg() -> None:
+        time.sleep(1.5)
+        try:
+            n_m = app.drive.prewarm_emby_index()
+            if n_m > 0:
+                logger.info("[hub115-web] 已后台预热 %d 个 Emby 映射目录统计索引（0ms 秒开就绪）", n_m)
+        except Exception:
+            pass
+
+    threading.Thread(target=_prewarm_bg, name="hub115-prewarm", daemon=True).start()
     logger.info(
         "[hub115-web] 管理面板已启动: http://%s:%s | config=%s | 定时计划 %d 个 | 实时增量=%s",
         bind_host,
@@ -3987,6 +4270,7 @@ def serve_web(cfg: HubConfig, *, host: Optional[str] = None, port: Optional[int]
     finally:
         app.media.close()
         app.backup_scheduler.stop()
+        app.tidy_runner.stop()
         app.rapid_runner.stop()
         app.gdrive.close()
         app.drive_applier.stop()
@@ -3995,6 +4279,7 @@ def serve_web(cfg: HubConfig, *, host: Optional[str] = None, port: Optional[int]
         app.scheduler.stop()
         app.tasks.shutdown()
         app.accounts.close_all()
+        app.ipgeo.shutdown()
         httpd.server_close()
         logger.info("[hub115-web] 管理面板已停止")
     return 0

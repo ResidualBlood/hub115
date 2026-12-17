@@ -645,9 +645,9 @@
         if (curFid === folderId || (D.path || []).some((n) => n.cid === folderId)) {
             D.cachePolicy = pol;
             renderPager();
-            // 若当前打开的是刚设为永久(0)且尚未建树的大归档目录，立刻静默触发一次放宽限速建树与落盘
+            // 若当前打开的是刚设为永久(0)且尚未建树的大归档目录，静默回源触发建树落盘（绕过未建树的 PAGE_MEM 短路）
             if (ttlSec === 0 && !D.treeCached && !D.sqliteIndex && !D.treeWarming) {
-                fetchPage();
+                fetchPage(false, { silent: true });
             }
         }
         if (ttlSec === null) toast("已恢复该目录默认缓存策略", "ok");
@@ -737,10 +737,24 @@
             ? `<div class="drv-ins-emby"><span>Emby 映射「<b>${esc(sc.label || sc.mapping)}</b>」</span><span class="badge b-green">STRM ${fmtNum(info.local_strm || 0)}</span></div>`
             : `<div class="drv-ins-emby off"><span>${sc.excluded ? "命中排除规则（不同步 STRM）" : "非 Emby 映射目录（不同步 STRM）"}</span></div>`;
         const cacheCardHtml = isDir ? renderCachePolicyCard(info.id, info.cache_policy) : "";
+        const tidyBtnHtml = isDir && !info.locked && String(info.id) !== "0"
+            ? `<div style="margin-top:10px;display:flex;flex-direction:column;gap:6px">
+                <button class="btn btn-primary btn-sm btn-block" type="button" id="drvIns115TidyBtn">${ic("wand")}媒体智能整理此目录…</button>
+                <button class="btn btn-ghost btn-sm btn-block" type="button" id="drvIns115MergeBtn">${ic("merge")}合并入库 &amp; 自动洗版…</button>
+               </div>`
+            : "";
         const miBtnHtml = !isDir && isMediaProbeable({ is_dir: false, name, ext: fakeIt.ext })
             ? `<div style="margin-top:10px"><button class="btn btn-ghost btn-sm btn-block" type="button" id="drvIns115MiBtn">${ic("film")}查看官方 MediaInfo 媒体信息</button></div>`
             : "";
-        $("#drvInsBody").innerHTML = `<div class="drv-ins-card">${rows.join("")}</div>${embyHtml}${miBtnHtml}${cacheCardHtml}`;
+        $("#drvInsBody").innerHTML = `<div class="drv-ins-card">${rows.join("")}</div>${embyHtml}${tidyBtnHtml}${miBtnHtml}${cacheCardHtml}`;
+        const tb115 = $("#drvIns115TidyBtn");
+        if (tb115) tb115.onclick = () => {
+            if (window.HubTidy) window.HubTidy.open({ cid: info.id, path: fullCopyPath });
+        };
+        const mg115 = $("#drvIns115MergeBtn");
+        if (mg115) mg115.onclick = () => {
+            if (window.HubMerge) window.HubMerge.open({ cid: info.id, path: fullCopyPath });
+        };
         const mb115 = $("#drvIns115MiBtn");
         if (mb115) mb115.onclick = () => probeMediaInfo(listItem || { id: info.id, name, is_dir: false, size: sizeBytes, ext: fakeIt.ext });
     }
@@ -808,6 +822,93 @@
     }
 
     // ============================================================ 目录 / 搜索统一拉取（115 & GD）
+    const PERM_SNAP_KEY = "hub115_drv_perm_snap_v1";
+    const PERM_SNAP_MAX = 20;
+    const PAGE_MEM = new Map();  // 进程内存轻量目录视图 LRU（上限 40，切回近期浏览过的目录 0ms 无闪烁）
+    const PAGE_MEM_MAX = 40;
+
+    function pageMemKey(prov, folderId) {
+        return `${prov}:${folderId || "0"}:${D.order}:${D.asc ? 1 : 0}:${D.page}:${D.limit}`;
+    }
+
+    function putPageMem(k, val) {
+        PAGE_MEM.delete(k);
+        PAGE_MEM.set(k, val);
+        while (PAGE_MEM.size > PAGE_MEM_MAX) PAGE_MEM.delete(PAGE_MEM.keys().next().value);
+    }
+
+    function dropPageMem(prov, folderId) {
+        if (folderId === "*") {
+            const pfx = `${prov || "115"}:`;
+            for (const k of Array.from(PAGE_MEM.keys())) {
+                if (k.startsWith(pfx)) PAGE_MEM.delete(k);
+            }
+            return;
+        }
+        const pfx = `${prov || curProvKey()}:${folderId || (isGD() ? D.src.folderId : D.cid)}:`;
+        for (const k of Array.from(PAGE_MEM.keys())) {
+            if (k.startsWith(pfx)) PAGE_MEM.delete(k);
+        }
+    }
+
+    function permSnapKeyFor(prov, folderId) {
+        return `${prov}:${folderId || "0"}`;
+    }
+
+    function readPermSnapMap() {
+        try {
+            const raw = localStorage.getItem(PERM_SNAP_KEY);
+            const obj = raw ? JSON.parse(raw) : null;
+            return (obj && typeof obj === "object") ? obj : {};
+        } catch (_) { return {}; }
+    }
+
+    function savePermSnap(prov, folderId, payload) {
+        try {
+            const map = readPermSnapMap();
+            const k = permSnapKeyFor(prov, folderId);
+            // 仅缓存轻量字段（最多 200 条），避免占用 localStorage 配额
+            const lightItems = (payload.items || []).slice(0, 200).map((it) => ({
+                id: it.id, parent_id: it.parent_id, name: it.name, is_dir: !!it.is_dir,
+                size: it.size, mtime: it.mtime, ext: it.ext, pickcode: it.pickcode,
+                sha1: it.sha1, ctrl: it.ctrl, locked: it.locked, lock_reason: it.lock_reason,
+                can_rapid: it.can_rapid, no_rapid_reason: it.no_rapid_reason,
+                size_ready: !!it.size_ready, size_partial: !!it.size_partial,
+                file_count: it.file_count, folder_count: it.folder_count,
+                is_native_doc: !!it.is_native_doc, is_shortcut: !!it.is_shortcut,
+            }));
+            map[k] = {
+                ts: Date.now(),
+                expiresAt: Number(payload.expiresAt || 0),
+                path: payload.path || [],
+                total: Number(payload.total || 0),
+                items: lightItems,
+                scope: payload.scope || null,
+                treeCached: !!payload.treeCached,
+                sqliteIndex: !!payload.sqliteIndex,
+                cachePolicy: payload.cachePolicy || null,
+            };
+            const ks = Object.keys(map);
+            if (ks.length > PERM_SNAP_MAX) {
+                ks.sort((a, b) => (map[a].ts || 0) - (map[b].ts || 0));
+                for (let i = 0; i < ks.length - PERM_SNAP_MAX; i++) delete map[ks[i]];
+            }
+            localStorage.setItem(PERM_SNAP_KEY, JSON.stringify(map));
+        } catch (_) {}
+    }
+
+    function dropPermSnap(prov, folderId) {
+        dropPageMem(prov || curProvKey(), folderId || (isGD() ? D.src.folderId : D.cid));
+        try {
+            const map = readPermSnapMap();
+            const k = permSnapKeyFor(prov || curProvKey(), folderId || (isGD() ? D.src.folderId : D.cid));
+            if (k in map) {
+                delete map[k];
+                localStorage.setItem(PERM_SNAP_KEY, JSON.stringify(map));
+            }
+        } catch (_) {}
+    }
+
     function gdOrderKey() {
         if (D.order === "file_size") return "size";
         if (D.order === "user_utime") return "time";
@@ -822,19 +923,91 @@
         const ctrl = new AbortController();
         D.abortCtrl = ctrl;
 
-        D.selected.clear();
-        D.focusFid = "";
-        D.lastAnchorFid = "";
-        renderActionState();
+        const curKeyId = isGD() ? (D.src.folderId || "root") : D.cid;
+        const canUsePermSnap = !force && !D.searchMode && !D.localFilter
+            && (isGD() ? (!D.src.pageToken && D.order === "file_name" && D.asc) : (D.page === 1 && D.order === "file_name" && D.asc));
+        const memK = (!D.searchMode && !D.localFilter && (!isGD() || !D.src.pageToken)) ? pageMemKey(curProvKey(), curKeyId) : "";
+        if (force) {
+            dropPermSnap(curProvKey(), curKeyId);
+            dropPageMem(curProvKey(), curKeyId);
+        }
+
+        let hydratedFromSnap = false;
+        let skipNetwork = false;
+        if (!force && memK && PAGE_MEM.has(memK)) {
+            const m = PAGE_MEM.get(memK);
+            const nowSec = Math.floor(Date.now() / 1000);
+            const stillFresh = m && (m.isPerm || (m.cacheExpiresAt > 0 && nowSec < m.cacheExpiresAt - 2) || (Date.now() - m.ts < 60000));
+            if (m && Array.isArray(m.items)) {
+                D.path = m.path || D.path || [];
+                D.items = m.items.slice();
+                D.total = Number(m.total || m.items.length);
+                D.scope = m.scope || null;
+                D.fromCache = true;
+                D.treeCached = !!m.treeCached;
+                D.treeWarming = false;
+                D.treeOversized = !!m.treeOversized;
+                D.sqliteIndex = !!m.sqliteIndex;
+                D.cachePolicy = m.cachePolicy || null;
+                D.cacheExpiresAt = Number(m.cacheExpiresAt || 0);
+                D.selected.clear();
+                D.focusFid = "";
+                D.lastAnchorFid = "";
+                hydratedFromSnap = true;
+                // 非根目录若仅命中半成品单页缓存（无 treeCached / sqliteIndex 且未超限），仍静默回源一次以拉起/获取完整子树与文件夹大小
+                const hasCompleteTree = !!(m.treeCached || m.sqliteIndex || m.treeOversized || (!isGD() && D.cid === "0") || (isGD() && (!D.src.folderId || D.src.folderId === "root")));
+                skipNetwork = stillFresh && hasCompleteTree && !opts.silent;
+                D.fetchedAt = m.ts;
+                updateHash();
+                syncActiveTabMeta();
+                renderAll();
+                if (skipNetwork) return;
+            }
+        }
+        if (!hydratedFromSnap && canUsePermSnap) {
+            const snap = readPermSnapMap()[permSnapKeyFor(curProvKey(), curKeyId)];
+            const snapValid = snap && Array.isArray(snap.items) && (!snap.expiresAt || Date.now() < snap.expiresAt);
+            if (snapValid) {
+                D.path = snap.path || D.path || [];
+                D.items = snap.items;
+                D.total = Number(snap.total || snap.items.length);
+                D.scope = snap.scope || null;
+                D.fromCache = true;
+                D.treeCached = !!snap.treeCached;
+                D.treeWarming = false;
+                D.sqliteIndex = !!snap.sqliteIndex;
+                D.cachePolicy = snap.cachePolicy || null;
+                D.cacheExpiresAt = snap.expiresAt ? Math.floor(snap.expiresAt / 1000) : 0;
+                D.selected.clear();
+                D.focusFid = "";
+                D.lastAnchorFid = "";
+                hydratedFromSnap = true;
+                renderAll();
+            }
+        }
+
+        if (!hydratedFromSnap && !opts.silent) {
+            D.selected.clear();
+            D.focusFid = "";
+            D.lastAnchorFid = "";
+            renderActionState();
+        }
         closeCtxMenu();
         closeMoreMenu();
-        closeInspector();
+        if (!hydratedFromSnap && !opts.silent) closeInspector();
 
         if (!isGD() && D.shortcuts && D.shortcuts.configured === false && !force) {
             renderUnconfigured115();
             return;
         }
-        let skelTimer = setTimeout(() => { if (seq === D.reqSeq) renderSkeleton(); }, 150);
+        let skelTimer = (hydratedFromSnap || opts.silent)
+            ? null
+            : setTimeout(() => {
+                if (seq !== D.reqSeq) return;
+                renderSkeleton();
+                const ct = $("#drvCacheTag");
+                if (ct) { ct.textContent = "加载中…"; ct.className = "drv-cache-tag"; }
+            }, 220);
 
         let url;
         if (isGD()) {
@@ -867,7 +1040,7 @@
                 if (data.cooldown) setCooldown(data.cooldown);
                 throw Object.assign(new Error(data.error || ("HTTP " + r.status)), { data, status: r.status });
             }
-            clearTimeout(skelTimer);
+            if (skelTimer) clearTimeout(skelTimer);
             if (isGD()) {
                 D.src.corpus = data.corpus_kind || D.src.corpus;
                 D.src.sharedDriveId = data.shared_drive_id || D.src.sharedDriveId;
@@ -902,14 +1075,40 @@
                 scheduleWarmBackfill();
             }
             D.fetchedAt = Date.now();
+            const isPermOrSq = !!(D.sqliteIndex || (D.cachePolicy && D.cachePolicy.is_permanent));
+            if (memK) {
+                putPageMem(memK, {
+                    ts: D.fetchedAt,
+                    isPerm: isPermOrSq,
+                    path: D.path,
+                    total: D.total,
+                    items: D.items.slice(),
+                    scope: D.scope,
+                    treeCached: D.treeCached,
+                    treeOversized: D.treeOversized,
+                    sqliteIndex: D.sqliteIndex,
+                    cachePolicy: D.cachePolicy,
+                    cacheExpiresAt: D.cacheExpiresAt,
+                });
+            }
+            // 永久缓存 / Emby 本地索引 / 长效缓存 (>=1h) 目录首屏写入浏览器轻量快照（若正在后台建树则等建树完成回填时再写入，避免把无大小半成品冻进本地）
+            const longTtl = !!(D.cachePolicy && D.cachePolicy.source !== "default" && Number(D.cachePolicy.effective_ttl || 0) >= 3600);
+            const readyToPersistSnap = !D.treeWarming || D.treeCached || D.sqliteIndex;
+            if (readyToPersistSnap && (isPermOrSq || longTtl) && !D.searchMode && (isGD() ? (!D.src.pageToken && D.order === "file_name" && D.asc) : (D.page === 1 && D.order === "file_name" && D.asc))) {
+                savePermSnap(curProvKey(), isGD() ? (D.src.folderId || "root") : D.cid, {
+                    path: D.path, total: D.total, items: D.items, scope: D.scope,
+                    treeCached: D.treeCached, sqliteIndex: D.sqliteIndex, cachePolicy: D.cachePolicy,
+                    expiresAt: (!isPermOrSq && D.cacheExpiresAt > 0) ? (D.cacheExpiresAt * 1000) : 0,
+                });
+            }
             updateHash();
             syncActiveTabMeta();
             renderAll();
         } catch (err) {
-            clearTimeout(skelTimer);
+            if (skelTimer) clearTimeout(skelTimer);
             if (err && err.name === "AbortError") return;
             if (seq !== D.reqSeq) return;
-            renderError(err.message || "加载失败", err.status, err.data);
+            if (!hydratedFromSnap) renderError(err.message || "加载失败", err.status, err.data);
         }
     }
 
@@ -946,6 +1145,24 @@
                         D.treeOversized = false;
                         D.fromCache = true;
                         D.cacheExpiresAt = Number(data.cache_expires_at || 0);
+                        D.fetchedAt = Date.now();
+                        const isPermNow = !!(D.cachePolicy && D.cachePolicy.is_permanent);
+                        const mk = pageMemKey();
+                        if (mk) {
+                            putPageMem(mk, {
+                                ts: D.fetchedAt, isPerm: isPermNow, path: D.path, total: D.total,
+                                items: D.items.slice(), scope: D.scope, treeCached: true, treeOversized: false,
+                                sqliteIndex: false, cachePolicy: D.cachePolicy, cacheExpiresAt: D.cacheExpiresAt,
+                            });
+                        }
+                        const longTtlNow = !!(D.cachePolicy && D.cachePolicy.source !== "default" && Number(D.cachePolicy.effective_ttl || 0) >= 3600);
+                        if ((isPermNow || longTtlNow) && !D.src.pageToken && D.order === "file_name" && D.asc) {
+                            savePermSnap(curProvKey(), D.src.folderId || "root", {
+                                path: D.path, total: D.total, items: D.items, scope: D.scope,
+                                treeCached: true, sqliteIndex: false, cachePolicy: D.cachePolicy,
+                                expiresAt: (!isPermNow && D.cacheExpiresAt > 0) ? (D.cacheExpiresAt * 1000) : 0,
+                            });
+                        }
                         renderTable();
                         renderHeadStat();
                         renderPager();
@@ -993,6 +1210,25 @@
                     D.treeWarming = false;
                     D.fromCache = true;
                     D.cacheExpiresAt = Number(data.cache_expires_at || 0);
+                    D.fetchedAt = Date.now();
+                    // 后台建树完成后立即覆写 PAGE_MEM 与 localStorage 永久快照，确保后续再次进入带完整文件夹大小 0ms 秒开
+                    const isPermNow = !!(D.cachePolicy && D.cachePolicy.is_permanent);
+                    const mk = pageMemKey();
+                    if (mk) {
+                        putPageMem(mk, {
+                            ts: D.fetchedAt, isPerm: isPermNow, path: D.path, total: D.total,
+                            items: D.items.slice(), scope: D.scope, treeCached: true, treeOversized: false,
+                            sqliteIndex: false, cachePolicy: D.cachePolicy, cacheExpiresAt: D.cacheExpiresAt,
+                        });
+                    }
+                    const longTtlNow = !!(D.cachePolicy && D.cachePolicy.source !== "default" && Number(D.cachePolicy.effective_ttl || 0) >= 3600);
+                    if ((isPermNow || longTtlNow) && D.page === 1 && D.order === "file_name" && D.asc) {
+                        savePermSnap(curProvKey(), D.cid, {
+                            path: D.path, total: D.total, items: D.items, scope: D.scope,
+                            treeCached: true, sqliteIndex: false, cachePolicy: D.cachePolicy,
+                            expiresAt: (!isPermNow && D.cacheExpiresAt > 0) ? (D.cacheExpiresAt * 1000) : 0,
+                        });
+                    }
                     renderTable();
                     renderHeadStat();
                     renderPager();
@@ -2004,6 +2240,22 @@
             run: (c) => openDeleteModal(c.items.map((x) => x.id)),
         },
         {
+            id: "tidy", label: "媒体智能整理…", icon: "wand", key: "", group: "org", bar: false, more: true, provs: ["115"],
+            enabled: (c) => !c.searchMode && !c.cooldown && c.n === 1 && c.dirs.length === 1 && !c.anyLocked,
+            tip: (c) => (c.anyLocked ? "Emby 映射根目录受保护不可直接整理，请进入子目录" : "原地识别电影/剧集并目录内洗版（先预览再执行，支持回滚）"),
+            run: (c) => {
+                if (window.HubTidy) window.HubTidy.open({ cid: c.items[0].id, path: fullPathOf(c.items[0]) });
+            },
+        },
+        {
+            id: "merge", label: "合并入库 & 洗版…", icon: "merge", key: "", group: "org", bar: false, more: true, provs: ["115"],
+            enabled: (c) => !c.searchMode && !c.cooldown && c.n === 1 && c.dirs.length === 1 && !c.anyLocked,
+            tip: (c) => (c.anyLocked ? "Emby 映射根目录受保护不可作为合并源目录" : "跳过重整理，将已整理目录跨库自动洗版合入 Emby 媒体库或指定 115 文件夹"),
+            run: (c) => {
+                if (window.HubMerge) window.HubMerge.open({ cid: c.items[0].id, path: fullPathOf(c.items[0]) });
+            },
+        },
+        {
             id: "info", label: "详情", icon: "info", key: "I", group: "view", bar: true, provs: ["115", "gd"],
             enabled: (c) => c.n === 1,
             run: (c) => {
@@ -2124,6 +2376,9 @@
     }
 
     function enterDir(cid, page) {
+        // 双击进入目录时立即取消第 1 下单击触发的详情探测，避免在 PB 级大目录上白发 16s get_item_info！
+        if (D.insTimer) { clearTimeout(D.insTimer); D.insTimer = null; }
+        if (D.insAbort) { try { D.insAbort.abort(); } catch (_) {} D.insAbort = null; }
         if (isGD()) {
             D.src.folderId = String(cid || "root");
             D.src.pageToken = "";
@@ -2214,6 +2469,9 @@
         } else {
             groups.push([btnHtml("download")].filter(Boolean));
             groups.push([btnHtml("move"), btnHtml("move_mkdir"), btnHtml("copy"), btnHtml("rename"), btnHtml("delete")].filter(Boolean));
+            if (ctx.n === 1 && ctx.dirs.length === 1) {
+                groups.push([btnHtml("tidy"), btnHtml("merge")].filter(Boolean));
+            }
         }
         groups.push([btnHtml("info"), btnHtml("mediainfo"), btnHtml("compare")].filter(Boolean));
         groups.push([btnHtml("pin"), btnHtml("cache_policy")].filter(Boolean));
@@ -2253,6 +2511,10 @@
         const items = [];
         if (!isGD() && !D.searchMode) {
             items.push(`<button type="button" data-eact="mkdir">${ic("folder_plus")}<span class="ctx-lbl">新建文件夹</span><kbd>Shift+N</kbd></button>`);
+            if (D.cid && D.cid !== "0") {
+                items.push(`<button type="button" data-eact="tidy_here">${ic("wand")}<span class="ctx-lbl">媒体智能整理当前目录…</span></button>`);
+                items.push(`<button type="button" data-eact="merge_here">${ic("merge")}<span class="ctx-lbl">合并入库 &amp; 洗版当前目录…</span></button>`);
+            }
         }
         if (ctx.canPaste) {
             items.push(`<button type="button" data-eact="paste">${ic("copy")}<span class="ctx-lbl">粘贴 (${D.clip.fids.length} 项)</span><kbd>Ctrl+V</kbd></button>`);
@@ -2323,6 +2585,7 @@
         const fidsSnap = D.mkdirFids.slice();
         try {
             const r = await api("/api/drive/mkdir", { body: { parent_cid: originCid, name: nm } });
+            dropPermSnap("115", originCid);
             const newCid = r.cid;
             if (modeSnap === "move_mkdir" && fidsSnap.length && newCid) {
                 try {
@@ -2397,6 +2660,7 @@
         btn.disabled = true;
         try {
             const r = await api("/api/drive/rename", { body: { fid: it.id, from_cid: D.cid, name: nv, allow_ext_change: extChanged } });
+            dropPermSnap("115", D.cid);
             $("#drvRenameModal").classList.remove("show");
             D.insCache.clear();
             if (r.local && r.local.state === "queued" && r.op_id) pollLocalOp(r.op_id);
@@ -2483,7 +2747,7 @@
                 else if (srcCtrl && dstCtrl) hint = "将在受控 Emby 目录间迁移（零 API 同步本地 STRM 与 -mediainfo.json）";
                 else if (!srcCtrl && dstCtrl) hint = `将移入 Emby 映射「${D.mvScope.label || D.mvScope.mapping}」：文件即时生成 STRM，目录自动后台补拉子树`;
                 else if (srcCtrl && !dstCtrl) hint = "将移出 Emby 监控范围：本地对应 STRM 将被同步移除（点击确认前将预览影响量）";
-                else hint = "仅移动 115 云端位置，不影响本地 Emby 媒体库";
+                else hint = "仅移动 115 云端位置（同名文件夹自动递归合并，同名文件跳过防覆盖）";
             }
             $("#drvMoveHint").textContent = hint;
             $("#drvMoveSubmit").disabled = sameDir;
@@ -2496,17 +2760,29 @@
         const r = await api("/api/drive/move", {
             body: { fids, from_cid: D.cid, dst_cid: dstCid, confirm_local: Number(confirmLocal || 0), confirm_text: String(confirmText || "") },
         });
+        dropPermSnap("115", D.cid);
+        dropPermSnap("115", dstCid);
         $("#drvMoveModal").classList.remove("show");
         $("#drvDeleteModal").classList.remove("show");
         D.insCache.clear();
         D.dirSizes.delete(dirSizeKey(D.cid));
         D.dirSizes.delete(dirSizeKey(dstCid));
-        const skipN = (r.cloud && r.cloud.skipped_conflicts && r.cloud.skipped_conflicts.length) || 0;
-        if (skipN > 0) toast(`已跳过 ${skipN} 个目标目录同名冲突项`, "info");
+        const cl = r.cloud || {};
+        const doneN = (cl.done && cl.done.length) || 0;
+        const mergeN = (cl.merged_dirs && cl.merged_dirs.length) || 0;
+        const mergeItemsN = Number(cl.merged_items || 0);
+        const skipN = (cl.skipped_conflicts && cl.skipped_conflicts.length) || 0;
+        const failN = (cl.failed && cl.failed.length) || 0;
+        if (skipN > 0) toast(`另有 ${skipN} 个同名文件冲突已跳过（防覆盖）`, "info");
         if (r.local && r.local.state === "queued" && r.op_id) pollLocalOp(r.op_id);
-        else if (r.cloud && r.cloud.done && r.cloud.done.length) toast(`已移动 ${r.cloud.done.length} 项`, "ok");
-        const failN = (r.cloud && r.cloud.failed && r.cloud.failed.length) || 0;
-        fetchPage(failN > 0 ? { force: true } : undefined);
+        else if (doneN > 0 || mergeN > 0) {
+            const parts = [];
+            if (doneN > 0) parts.push(`移动 ${doneN} 项`);
+            if (mergeN > 0) parts.push(`合并 ${mergeN} 个同名文件夹` + (mergeItemsN > 0 ? `（移入 ${mergeItemsN} 项）` : ""));
+            toast(`已完成：${parts.join("，")}`, "ok");
+        }
+        if (mergeN > 0) invalidate("*");
+        else fetchPage(failN > 0 ? { force: true } : undefined);
     }
 
     async function submitMove() {
@@ -2612,6 +2888,7 @@
             const confirmLocal = Number((D.delPreview && D.delPreview.local && D.delPreview.local.strm) || 0);
             if (D.delMode === "move_out") { await executeMove(D.delFids, D.delDstCid, confirmLocal, typed); return; }
             const r = await api("/api/drive/delete", { body: { fids: D.delFids, from_cid: D.cid, confirm_local: confirmLocal, confirm_text: typed } });
+            dropPermSnap("115", D.cid);
             $("#drvDeleteModal").classList.remove("show");
             D.insCache.clear();
             D.delFids.forEach((f) => { D.dirSizes.delete(dirSizeKey(f)); });
@@ -3142,6 +3419,14 @@
                 const ea = eb.dataset.eact;
                 closeCtxMenu();
                 if (ea === "mkdir") openMkdirModal("mkdir", []);
+                else if (ea === "tidy_here") {
+                    const curP = (D.path && D.path.length) ? "/" + D.path.map((n) => n.name).join("/") : "";
+                    if (window.HubTidy && D.cid && D.cid !== "0") window.HubTidy.open({ cid: D.cid, path: curP });
+                }
+                else if (ea === "merge_here") {
+                    const curP = (D.path && D.path.length) ? "/" + D.path.map((n) => n.name).join("/") : "";
+                    if (window.HubMerge && D.cid && D.cid !== "0") window.HubMerge.open({ cid: D.cid, path: curP });
+                }
                 else if (ea === "paste") pasteFromClip();
                 else if (ea === "sel_all") { visibleItems().forEach((it) => D.selected.add(it.id)); renderTable(); renderActionState(); }
                 else if (ea === "new_tab") openNewTab();
@@ -3252,51 +3537,92 @@
         }
     }
 
-    async function load(sub) {
-        if (window.HubClouds) await window.HubClouds.loadDrives().catch(() => {});
+    let metaLoadedAt = 0;
+
+    async function prewarm() {
+        if (metaLoadedAt > 0) return;
+        metaLoadedAt = Date.now();
         await Promise.all([
+            window.HubClouds ? window.HubClouds.loadDrives().catch(() => {}) : Promise.resolve(),
             loadShortcuts().catch(() => {}),
             loadPins().catch(() => {}),
             window.HubMedia ? window.HubMedia.refreshStatus().catch(() => {}) : Promise.resolve(),
         ]);
+    }
 
+    async function load(sub) {
         const hasSub = Array.isArray(sub) && sub.length > 0;
+        const alreadyInited = D.tabs.length > 0 && D.fetchedAt > 0;
+
+        // 1) 从其他侧栏页签切回「云盘文件」且无新子路径：0ms 秒出，绝不弹骨架屏也不阻塞等网络！
+        if (!hasSub && alreadyInited) {
+            syncSourceChrome();
+            renderTabs();
+            renderActionState();
+            const metaStale = (Date.now() - metaLoadedAt) > 60000;
+            if (metaStale) {
+                metaLoadedAt = Date.now();
+                Promise.all([
+                    window.HubClouds ? window.HubClouds.loadDrives().catch(() => {}) : Promise.resolve(),
+                    loadShortcuts().catch(() => {}),
+                    loadPins().catch(() => {}),
+                    window.HubMedia ? window.HubMedia.refreshStatus().catch(() => {}) : Promise.resolve(),
+                ]).then(() => { renderCloudList(); renderActionState(); });
+            }
+            const isPermOrSq = !!(D.sqliteIndex || (D.cachePolicy && D.cachePolicy.is_permanent));
+            if (!isPermOrSq && (Date.now() - D.fetchedAt) > 60000) {
+                fetchPage({ silent: true });
+            }
+            return;
+        }
+
+        // 2) 首次打开或关网页重开：立即同步恢复上次标签位置，并把 fetchPage() 与元信息全并行发出（3 RTT -> 1 RTT）！
         if (!D.tabs.length) {
             restoreTabsFromStorage();
         }
         if (hasSub && sub[0] === "gd" && sub[1] && /^\d+$/.test(sub[1])) {
+            ensureAtLeastOneTab();
             const did = Number(sub[1]);
-            const fid = sub[2] ? decodeURIComponent(sub[2]) : "";
-            const drv = window.HubClouds ? window.HubClouds.getDrive(did) : null;
-            if (drv) {
-                ensureAtLeastOneTab();
-                await switchSource({ kind: "gd", driveId: did, folderId: fid || drv.root_id || "root", corpus: fid && fid !== "root" ? "folder" : (drv.root_kind || "my_drive") });
-                return;
-            }
-        }
-        if (hasSub && /^\d{1,20}$/.test(sub[0])) {
+            const fid = sub[2] ? decodeURIComponent(sub[2]) : "root";
+            D.src.kind = "gd";
+            D.src.driveId = did;
+            D.src.folderId = fid;
+            D.src.corpus = fid && fid !== "root" ? "folder" : "my_drive";
+            D.src.pageToken = "";
+            D.src.tokenStack = [];
+        } else if (hasSub && /^\d{1,20}$/.test(sub[0])) {
             ensureAtLeastOneTab();
             D.src.kind = "115";
             D.cid = sub[0];
-            if (sub[1] && /^\d+$/.test(sub[1])) D.page = Math.max(1, Number(sub[1]));
+            D.page = (sub[1] && /^\d+$/.test(sub[1])) ? Math.max(1, Number(sub[1])) : 1;
         }
         ensureAtLeastOneTab();
-        if (isGD()) {
-            const drv = window.HubClouds ? window.HubClouds.getDrive(D.src.driveId) : null;
-            if (drv) {
-                renderGdRailHeader(drv);
-                loadGdRoots(D.src.driveId, { refresh: false }).catch(() => {});
-            } else {
-                D.src.kind = "115";
-                D.src.driveId = 0;
-            }
-        }
         syncSourceChrome();
-        await fetchPage();
+
+        metaLoadedAt = Date.now();
+        const metaTask = Promise.all([
+            window.HubClouds ? window.HubClouds.loadDrives().catch(() => {}) : Promise.resolve(),
+            loadShortcuts().catch(() => {}),
+            loadPins().catch(() => {}),
+            window.HubMedia ? window.HubMedia.refreshStatus().catch(() => {}) : Promise.resolve(),
+        ]).then(() => {
+            renderCloudList();
+            if (isGD()) {
+                const drv = window.HubClouds ? window.HubClouds.getDrive(D.src.driveId) : null;
+                if (drv) {
+                    renderGdRailHeader(drv);
+                    loadGdRoots(D.src.driveId, { refresh: false }).catch(() => {});
+                }
+            }
+            renderActionState();
+        });
+
+        await Promise.all([fetchPage(), metaTask]);
     }
 
     async function refresh() {
         D.insCache.clear();
+        dropPermSnap(curProvKey(), isGD() ? (D.src.folderId || "root") : D.cid);
         if (window.HubClouds) await window.HubClouds.loadDrives().catch(() => {});
         if (window.HubMedia) window.HubMedia.refreshStatus().catch(() => {});
         loadPins().catch(() => {});
@@ -3327,8 +3653,38 @@
         }
     }
 
+    function invalidate(cids) {
+        D.insCache.clear();
+        if (cids === "*") {
+            dropPageMem("115", "*");
+        } else if (Array.isArray(cids)) {
+            cids.forEach((c) => dropPageMem("115", String(c || "")));
+        }
+        try {
+            const map = readPermSnapMap();
+            let changed = false;
+            if (cids === "*") {
+                for (const k of Object.keys(map)) {
+                    if (k.startsWith("115:")) { delete map[k]; changed = true; }
+                }
+            } else if (Array.isArray(cids)) {
+                for (const c of cids) {
+                    const k = permSnapKeyFor("115", String(c || ""));
+                    if (k in map) { delete map[k]; changed = true; }
+                }
+            }
+            if (changed) localStorage.setItem(PERM_SNAP_KEY, JSON.stringify(map));
+        } catch (_) {}
+        if (!isGD()) {
+            const hitCur = cids === "*" || (Array.isArray(cids) && (cids.includes(D.cid) || (D.path || []).some((n) => cids.includes(String(n.cid)))));
+            if (hitCur && D.tabs.length) {
+                fetchPage({ force: true });
+            }
+        }
+    }
+
     bindDrive();
-    window.HubDrive = { load, refresh, switchSource, onMasterSaved };
+    window.HubDrive = { load, refresh, switchSource, onMasterSaved, prewarm, invalidate };
     if (location.hash.startsWith("#drive")) {
         load(location.hash.slice(1).split("/").slice(1)).catch((e) => toast(e.message, "err"));
     }

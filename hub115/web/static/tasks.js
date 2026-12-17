@@ -170,6 +170,7 @@
         if (T.overview) {
             renderHeaderRates();
             renderKpiCards();
+            renderTidyStrip(T.overview.tidy);
             syncFilterBar();
             renderBody();
         } else {
@@ -234,6 +235,7 @@
 
             renderHeaderRates();
             renderKpiCards();
+            renderTidyStrip(ov.tidy);
             syncFilterBar();
 
             if (T.tab === "queue" || T.tab === "history") {
@@ -263,6 +265,47 @@
         } finally {
             T.ovInFlight = false;
         }
+    }
+
+    function renderTidyStrip(tidyOv) {
+        const box = $("#tkTidyBox");
+        if (!box) return;
+        const act = tidyOv && tidyOv.active;
+        const recent = (tidyOv && tidyOv.recent) || [];
+        if (!act && !recent.length) {
+            box.style.display = "none";
+            box.innerHTML = "";
+            return;
+        }
+        const KIND_MAP = { preview: "预览规划", apply: "正式整理", undo_cloud: "云端回滚", undo_writeback: "撤销沉淀", metadb_import: "在线导入库", metadb_adopt: "识别离线库", metadb_verify: "离线库体检" };
+        const MERGE_KIND_MAP = { preview: "合并预览", apply: "合并入库", undo_cloud: "云端回滚", undo_writeback: "撤销沉淀" };
+        const cur = act || recent[0];
+        const isMerge = !!(cur && cur.options && cur.options.task_mode === "merge");
+        const isAct = !!act;
+        const badgeCls = isAct ? "b-blue" : (cur.state === "done" ? "b-green" : (cur.state === "failed" ? "b-red" : "b-amber"));
+        const titleTxt = isMerge ? "115 合并入库 & 跨库洗版" : "115 媒体智能整理";
+        const kindTxt = (isMerge ? MERGE_KIND_MAP[cur.kind] : KIND_MAP[cur.kind]) || cur.kind;
+        box.style.display = "";
+        box.innerHTML = `<div class="tk-tidy-card">
+            <span class="h-ic violet">${ic(isMerge ? "merge" : "wand")}</span>
+            <div class="tk-tidy-info">
+                <div class="tk-tidy-t">
+                    <b>${titleTxt}</b>
+                    <span class="badge ${badgeCls}">${isAct ? "运行中" : esc(cur.state)}</span>
+                    <span class="badge b-gray">#${cur.id} · ${esc(kindTxt)}</span>
+                </div>
+                <div class="hint mono">${esc(cur.scan_path || (cur.progress && cur.progress.msg) || "点击查看详情与历史记录")}</div>
+            </div>
+            <button class="btn btn-ghost btn-sm" type="button" id="tkOpenTidyBtn">${isMerge ? "查看合并详情 / 历史" : "查看整理详情 / 历史"}</button>
+        </div>`;
+        const b = $("#tkOpenTidyBtn");
+        if (b) b.onclick = () => {
+            if (isMerge && window.HubMerge && typeof window.HubMerge.openHistory === "function") {
+                window.HubMerge.openHistory(cur.id);
+            } else if (window.HubTidy) {
+                window.HubTidy.openHistory(cur.id);
+            }
+        };
     }
 
     function updateJobDetailTabsInPlace(j) {
@@ -1238,10 +1281,22 @@
         }
     }
 
+    async function prewarm() {
+        if (T.overview || T.ovInFlight) return;
+        try {
+            const ov = await api("/api/tasks/overview?limit=40");
+            if (!T.overview) {
+                T.overview = ov;
+                updateNavBadge(ov);
+            }
+        } catch (_) {}
+    }
+
     bindTasks();
     window.HubTasks = {
         load,
         onLeave,
+        prewarm,
         refresh: () => refreshAll(),
         openJob: (jid) => go(`tasks/${jid}`),
         openTab: (tab) => go(`tasks/${tab}`),

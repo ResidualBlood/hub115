@@ -281,6 +281,83 @@ class MediaInfoCfg:
 
 
 @dataclass(frozen=True, slots=True)
+class TidyMetaDbCfg:
+    """离线元数据主库配置（支持 off 纯在线 / external 自有本地库 / managed 托管新建或在线导入库）。"""
+
+    mode: str = "off"                   # off | external | managed
+    external_path: str = ""             # mode=external 时的本地 emby_meta.sqlite 路径
+    managed_file: str = ""              # mode=managed 时的版本化文件名（位于 <data_dir>/tidy/metadb/）
+    writeback: bool = True              # 执行成功后自动回写主表与四层沉淀（只读库自动禁用）
+    writeback_min_votes: int = 20       # 无 ID 锚点时允许回写的最低 TMDB 票数门槛
+    trust_live_aliases: bool = True     # 允许高置信实时沉淀活别名在 L1 直接定案
+    allow_private_urls: bool = False    # 仅手工配置启用：允许在线导入内网/私有地址
+    max_download_mb: int = 8192         # 在线导入下载体积上限（MiB，64..65536）
+    max_uncompressed_mb: int = 16384    # 在线导入解压体积上限（MiB，128..131072）
+
+
+@dataclass(frozen=True, slots=True)
+class TidyDefaultsCfg:
+    """115 目录原地智能整理默认参数。"""
+
+    wash_versions: bool = True          # 目录内自动洗版与同 SHA-1 去重（淘汰项删至 115 回收站）
+    strip_movie_chinese: bool = True    # 电影及非华语/国漫剧集自动去除冗余中文前缀
+    keep_subtitles: bool = True         # 同步重命名并搬移外挂字幕
+    clean_junk: bool = False            # 清理 sample 与旧元数据小文件
+    use_name_size_l0: bool = False      # 启用 L0.5 名+大小/唯一大小零哈希匹配
+    align_movie_year: bool = False      # 是否改写电影文件名中的年份
+    sha1_use_std_filename: bool = True  # L0 命中时复用离线库标准文件名
+    movie_root_name: str = "电影"
+    concert_root_name: str = "演唱会"
+    series_root_name: str = "剧集"
+
+
+@dataclass(frozen=True, slots=True)
+class TidyMergeCfg:
+    """115 已整理目录合并入库与跨库自动洗版默认路由与策略配置。"""
+
+    configured: bool = False                            # 是否已显式保存过自定义路由（未保存时按当前映射智能自动推导）
+    default_mode: str = "emby"                          # emby | folder（无启用 Emby 映射时自动回落 folder）
+    movie_target_mapping: str = ""                      # 电影写入目标映射名（如 movies_new）
+    movie_compare_mappings: tuple[str, ...] = ()        # 参与电影跨库比对与洗删的映射列表（含写入目标与其他只删库）
+    concert_target_mapping: str = ""                    # 演唱会写入目标映射名（如 concert）
+    concert_compare_mappings: tuple[str, ...] = ()      # 参与演唱会跨库比对与洗删的映射列表
+    series_target_mappings: tuple[tuple[str, str], ...] = ()  # ((CAT, mapping_name), ...)，10 大分类各自映射
+    series_default_mapping: str = ""                    # 剧集兜底映射（面向单一剧集库用户）
+    series_compare_extra_mappings: tuple[str, ...] = () # 额外参与全剧集分类跨库比对洗删的映射（如 series_best）
+    custom_folder_cid: str = ""                         # 无 Emby 自定义 115 文件夹默认目标 CID
+    custom_folder_path: str = ""                        # 无 Emby 自定义 115 文件夹展示路径
+    coexist_policy: str = "target"                      # target(双版共存时新版统一入目标库) | existing(合入旧库同作品目录)
+    source_loser_action: str = "trash"                  # trash(源侧败者移入 115 回收站) | skip(保留在源目录)
+    clean_empty_source_dirs: bool = True                # 清理已搬空的源子目录（永不删源根目录本身）
+    keep_source_category_dirs: bool = False             # D6=B：默认连同空的电影/剧集/分类框架目录一并清空，仅保留源根
+    wash_versions: bool = True                          # 默认开启跨库自动洗版
+    hdr_wash_1080_web: bool = False                     # D5a：是否允许剧集 2160p.hdr/dv 洗掉非蓝光 1080p
+    sink_metadb: bool = True                            # 若离线库就绪且可写，顺带更新新入库指纹
+    emby_delete_prune_mode: str = "delayed"             # D4=A：delayed(延迟5m剪枝空本地壳以精准清旧) | immediate
+
+    def series_target_dict(self) -> dict[str, str]:
+        return {k: v for k, v in self.series_target_mappings if k and v}
+
+
+@dataclass(frozen=True, slots=True)
+class TidyCfg:
+    """115 网盘媒体智能整理配置（TMDB / 可选豆瓣 / 代理 / 离线元数据库 / 默认参数 / 合并路由）。"""
+
+    enabled: bool = True
+    tmdb_api_key: str = ""
+    tmdb_language: str = "zh-CN"
+    douban_api_key: str = ""
+    use_douban: bool = False
+    proxy: str = ""                     # 可选代理地址（http:// 或 socks5://），仅用于 TMDB/豆瓣与可选在线导入
+    max_workers: int = 6                # 刮削并发线程数（1..12）
+    plan_ttl_hours: int = 24            # 预览计划有效期（小时，1..168）
+    max_ops_per_job: int = 50000        # 单次整理最大操作数安全上限
+    metadb: TidyMetaDbCfg = TidyMetaDbCfg()
+    defaults: TidyDefaultsCfg = TidyDefaultsCfg()
+    merge: TidyMergeCfg = TidyMergeCfg()
+
+
+@dataclass(frozen=True, slots=True)
 class HubConfig:
     config_path: Path
     base_url: str
@@ -299,6 +376,7 @@ class HubConfig:
     rapid: RapidCfg = RapidCfg()
     backup: BackupCfg = BackupCfg()
     mediainfo: MediaInfoCfg = MediaInfoCfg()
+    tidy: TidyCfg = TidyCfg()
     warnings: tuple[str, ...] = ()
 
 
@@ -847,6 +925,138 @@ def load_config(config_path: str | Path = "") -> HubConfig:
         parse_speed=mi_ps,
     )
 
+    # ---- tidy (115 媒体智能整理与离线元数据库)
+    td_raw = raw.get("tidy") or {}
+    if not isinstance(td_raw, dict):
+        raise ConfigError("tidy 字段必须为对象")
+    td_mdb_raw = td_raw.get("metadb") or {}
+    if not isinstance(td_mdb_raw, dict):
+        raise ConfigError("tidy.metadb 字段必须为对象")
+    td_def_raw = td_raw.get("defaults") or {}
+    if not isinstance(td_def_raw, dict):
+        raise ConfigError("tidy.defaults 字段必须为对象")
+    td_mode = str(td_mdb_raw.get("mode") or "off").strip().lower()
+    if td_mode not in ("off", "external", "managed"):
+        raise ConfigError(f"tidy.metadb.mode 非法（仅支持 off / external / managed）: {td_mode!r}")
+    td_managed = str(td_mdb_raw.get("managed_file") or "").strip()
+    if td_managed and ("/" in td_managed or "\\" in td_managed or ".." in td_managed):
+        raise ConfigError(f"tidy.metadb.managed_file 不能包含路径分隔符: {td_managed!r}")
+    td_proxy = str(td_raw.get("proxy") or "").strip()
+    if td_proxy:
+        p_low = td_proxy.lower()
+        if "://" in p_low:
+            if p_low.startswith("https://"):
+                raise ConfigError("tidy.proxy 暂不支持 https:// 代理协议（Clash/Mihomo 本地代理请使用 http:// 或 socks5://）")
+            if not p_low.startswith(("http://", "socks5://", "socks5h://")):
+                raise ConfigError("tidy.proxy 仅支持 http:// 或 socks5:// 协议")
+
+    def _clean_root_name(val: Any, default_nm: str, field_nm: str) -> str:
+        s = str(val if val is not None else default_nm).strip() or default_nm
+        if any(ch in s for ch in ("/", "\\", "\x00", "\r", "\n")) or s in (".", ".."):
+            raise ConfigError(f"{field_nm} 不能包含斜杠或非法字符: {s!r}")
+        return s
+
+    td_metadb = TidyMetaDbCfg(
+        mode=td_mode,
+        external_path=str(td_mdb_raw.get("external_path") or "").strip(),
+        managed_file=td_managed,
+        writeback=bool(td_mdb_raw.get("writeback", True)),
+        writeback_min_votes=max(0, min(10000, _as_int(td_mdb_raw.get("writeback_min_votes"), 20, "tidy.metadb.writeback_min_votes"))),
+        trust_live_aliases=bool(td_mdb_raw.get("trust_live_aliases", True)),
+        allow_private_urls=bool(td_mdb_raw.get("allow_private_urls", False)),
+        max_download_mb=max(64, min(65536, _as_int(td_mdb_raw.get("max_download_mb"), 8192, "tidy.metadb.max_download_mb"))),
+        max_uncompressed_mb=max(128, min(131072, _as_int(td_mdb_raw.get("max_uncompressed_mb"), 16384, "tidy.metadb.max_uncompressed_mb"))),
+    )
+    td_defaults = TidyDefaultsCfg(
+        wash_versions=bool(td_def_raw.get("wash_versions", True)),
+        strip_movie_chinese=bool(td_def_raw.get("strip_movie_chinese", True)),
+        keep_subtitles=bool(td_def_raw.get("keep_subtitles", True)),
+        clean_junk=bool(td_def_raw.get("clean_junk", False)),
+        use_name_size_l0=bool(td_def_raw.get("use_name_size_l0", False)),
+        align_movie_year=bool(td_def_raw.get("align_movie_year", False)),
+        sha1_use_std_filename=bool(td_def_raw.get("sha1_use_std_filename", True)),
+        movie_root_name=_clean_root_name(td_def_raw.get("movie_root_name"), "电影", "tidy.defaults.movie_root_name"),
+        concert_root_name=_clean_root_name(td_def_raw.get("concert_root_name"), "演唱会", "tidy.defaults.concert_root_name"),
+        series_root_name=_clean_root_name(td_def_raw.get("series_root_name"), "剧集", "tidy.defaults.series_root_name"),
+    )
+    td_merge_raw = td_raw.get("merge")
+    if td_merge_raw is not None and not isinstance(td_merge_raw, dict):
+        raise ConfigError("tidy.merge 字段必须为对象")
+    td_m = td_merge_raw if isinstance(td_merge_raw, dict) else {}
+
+    def _clean_str_tuple(raw_v: Any, field_nm: str) -> tuple[str, ...]:
+        if raw_v is None:
+            return ()
+        if not isinstance(raw_v, (list, tuple)):
+            raise ConfigError(f"{field_nm} 必须为字符串数组")
+        seen: list[str] = []
+        for it in raw_v:
+            s = str(it or "").strip()
+            if s and s not in seen:
+                seen.append(s)
+        return tuple(seen)
+
+    mg_mode = str(td_m.get("default_mode") or "emby").strip().lower()
+    if mg_mode not in ("emby", "folder"):
+        raise ConfigError(f"tidy.merge.default_mode 非法（仅支持 emby / folder）: {mg_mode!r}")
+    mg_coexist = str(td_m.get("coexist_policy") or "target").strip().lower()
+    if mg_coexist not in ("target", "existing"):
+        raise ConfigError(f"tidy.merge.coexist_policy 非法（仅支持 target / existing）: {mg_coexist!r}")
+    mg_loser = str(td_m.get("source_loser_action") or "trash").strip().lower()
+    if mg_loser not in ("trash", "skip"):
+        raise ConfigError(f"tidy.merge.source_loser_action 非法（仅支持 trash / skip）: {mg_loser!r}")
+    mg_prune = str(td_m.get("emby_delete_prune_mode") or "delayed").strip().lower()
+    if mg_prune not in ("delayed", "immediate"):
+        raise ConfigError(f"tidy.merge.emby_delete_prune_mode 非法（仅支持 delayed / immediate）: {mg_prune!r}")
+    mg_series_raw = td_m.get("series_target_mappings") or {}
+    if not isinstance(mg_series_raw, dict):
+        raise ConfigError("tidy.merge.series_target_mappings 必须为对象")
+    mg_series_pairs = tuple(
+        (str(k).strip().upper(), str(v).strip())
+        for k, v in mg_series_raw.items()
+        if str(k or "").strip() and str(v or "").strip()
+    )
+    mg_custom_cid = str(td_m.get("custom_folder_cid") or "").strip()
+    if mg_custom_cid and not mg_custom_cid.isdigit():
+        raise ConfigError(f"tidy.merge.custom_folder_cid 必须为纯数字 CID: {mg_custom_cid!r}")
+    td_merge = TidyMergeCfg(
+        configured=bool(td_m.get("configured", bool(td_m))),
+        default_mode=mg_mode,
+        movie_target_mapping=str(td_m.get("movie_target_mapping") or "").strip(),
+        movie_compare_mappings=_clean_str_tuple(td_m.get("movie_compare_mappings"), "tidy.merge.movie_compare_mappings"),
+        concert_target_mapping=str(td_m.get("concert_target_mapping") or "").strip(),
+        concert_compare_mappings=_clean_str_tuple(td_m.get("concert_compare_mappings"), "tidy.merge.concert_compare_mappings"),
+        series_target_mappings=mg_series_pairs,
+        series_default_mapping=str(td_m.get("series_default_mapping") or "").strip(),
+        series_compare_extra_mappings=_clean_str_tuple(
+            td_m.get("series_compare_extra_mappings"), "tidy.merge.series_compare_extra_mappings"
+        ),
+        custom_folder_cid=mg_custom_cid,
+        custom_folder_path=str(td_m.get("custom_folder_path") or "").strip(),
+        coexist_policy=mg_coexist,
+        source_loser_action=mg_loser,
+        clean_empty_source_dirs=bool(td_m.get("clean_empty_source_dirs", True)),
+        keep_source_category_dirs=bool(td_m.get("keep_source_category_dirs", False)),
+        wash_versions=bool(td_m.get("wash_versions", True)),
+        hdr_wash_1080_web=bool(td_m.get("hdr_wash_1080_web", False)),
+        sink_metadb=bool(td_m.get("sink_metadb", True)),
+        emby_delete_prune_mode=mg_prune,
+    )
+    tidy = TidyCfg(
+        enabled=bool(td_raw.get("enabled", True)),
+        tmdb_api_key=str(td_raw.get("tmdb_api_key") or "").strip(),
+        tmdb_language=str(td_raw.get("tmdb_language") or "zh-CN").strip() or "zh-CN",
+        douban_api_key=str(td_raw.get("douban_api_key") or "").strip(),
+        use_douban=bool(td_raw.get("use_douban", False)),
+        proxy=td_proxy,
+        max_workers=max(1, min(12, _as_int(td_raw.get("max_workers"), 6, "tidy.max_workers"))),
+        plan_ttl_hours=max(1, min(168, _as_int(td_raw.get("plan_ttl_hours"), 24, "tidy.plan_ttl_hours"))),
+        max_ops_per_job=max(100, min(200000, _as_int(td_raw.get("max_ops_per_job"), 50000, "tidy.max_ops_per_job"))),
+        metadb=td_metadb,
+        defaults=td_defaults,
+        merge=td_merge,
+    )
+
     return HubConfig(
         config_path=path,
         base_url=base_url,
@@ -865,6 +1075,7 @@ def load_config(config_path: str | Path = "") -> HubConfig:
         rapid=rapid,
         backup=backup,
         mediainfo=mediainfo,
+        tidy=tidy,
         warnings=tuple(warnings),
     )
 
@@ -893,6 +1104,10 @@ __all__ = [
     "RapidCfg",
     "BackupCfg",
     "MediaInfoCfg",
+    "TidyMetaDbCfg",
+    "TidyDefaultsCfg",
+    "TidyMergeCfg",
+    "TidyCfg",
     "HubConfig",
     "resolve_config_path",
     "load_config",

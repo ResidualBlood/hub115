@@ -732,10 +732,65 @@ def build_parser() -> argparse.ArgumentParser:
     p_bk_gc.set_defaults(func=_cmd_backup)
     p_bk.set_defaults(func=_cmd_backup, backup_action="quota", json=False)
 
+    p_td = sub.add_parser("tidy", help="115 网盘媒体智能整理子进程入口、离线库自检与独立回滚")
+    td_sub = p_td.add_subparsers(dest="tidy_action")
+    p_td_run = td_sub.add_parser("run", help="执行 tidy_jobs 表中的指定整理或离线库导入作业")
+    p_td_run.add_argument("--job", type=int, required=True, help="tidy_jobs 表中的作业 ID")
+    p_td_run.set_defaults(func=_cmd_tidy)
+    p_td_st = td_sub.add_parser("selftest", help="检查媒体整理零依赖环境、SQLite FTS5 trigram 与繁简后端")
+    p_td_st.set_defaults(func=_cmd_tidy)
+    p_td_un = td_sub.add_parser("undo-cloud", help="按 ops_115_*.jsonl 执行 115 云端无损逆向回滚")
+    p_td_un.add_argument("ops_log", help="ops_115_*.jsonl 文件路径")
+    p_td_un.set_defaults(func=_cmd_tidy)
+    p_td.set_defaults(func=_cmd_tidy, tidy_action="selftest")
+
     return ap
 
 
-_SUBCOMMANDS = frozenset({"sync", "status", "serve", "proxy", "web", "life", "drive-apply", "gd-rapid", "gd", "backup"})
+def _cmd_tidy(args: argparse.Namespace) -> int:
+    act = getattr(args, "tidy_action", "selftest") or "selftest"
+    if act == "selftest":
+        from .tidy.selftest import run_selftest
+
+        res = run_selftest()
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+    cfg = load_config(args.config)
+    if act == "run":
+        from .tidy.worker import run_tidy_job
+
+        return int(run_tidy_job(cfg, int(args.job)))
+    if act == "undo-cloud":
+        from api115 import create_client
+        from api115.undo import undo_115_ops_log
+        from .core.locks import acquire_lock_with_wait
+
+        api, gate = create_client(
+            cookie_path=cfg.account.cookie_path,
+            auth_cookie_path=cfg.account.auth_cookie_path,
+            open_token_path=cfg.account.open_token_path,
+            open_app_id=cfg.account.open_app_id,
+            cookie_only=cfg.account.cookie_only,
+            rate=cfg.account.rate,
+        )
+        try:
+            acct_lock = acquire_lock_with_wait(
+                api.user_id,
+                wait_seconds=max(60.0, float(cfg.account.lock_wait_seconds or 0.0)),
+                busy_exc_cls=AccountLockBusyError,
+                label="115 账号锁",
+            )
+            try:
+                res = undo_115_ops_log(str(args.ops_log), api)
+            finally:
+                acct_lock.__exit__(None, None, None)
+            return 0 if int(res.get("failed") or 0) == 0 else 4
+        finally:
+            gate.close()
+    return 2
+
+
+_SUBCOMMANDS = frozenset({"sync", "status", "serve", "proxy", "web", "life", "drive-apply", "gd-rapid", "gd", "backup", "tidy"})
 
 
 def _configure_stdio_safe() -> None:

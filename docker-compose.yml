@@ -31,3 +31,5 @@ services:
       - ./config:/config
       # 可选：仅在使用 STRM 同步接入 Emby 时取消注释（请与 Emby 容器内路径保持一致）
       # - /mnt/strm:/strm
+      # 可选：如已有本地离线元数据库 emby_meta.sqlite，可挂载后在面板「系统设置 -> 媒体整理」选“自有本地库”填入 /meta/emby_meta.sqlite
+      # - /path/to/meta:/meta

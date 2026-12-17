@@ -902,7 +902,14 @@ class P115ApiClient:
                 dpid = str(raw.get("pid") or raw.get("parent_id") or "").strip()
                 if did and dname and did not in seen:
                     seen.add(did)
-                    out_dirs.append({"id": did, "name": dname, "parent_id": dpid})
+                    d_mt = parse_int_safe(raw.get("te") or raw.get("utime") or raw.get("mtime") or raw.get("t"), 0)
+                    d_ct = parse_int_safe(raw.get("tp") or raw.get("ptime") or raw.get("ctime"), 0)
+                    rec_d: dict[str, Any] = {"id": did, "name": dname, "parent_id": dpid}
+                    if d_mt > 0:
+                        rec_d["mtime"] = d_mt
+                    if d_ct > 0:
+                        rec_d["ctime"] = d_ct
+                    out_dirs.append(rec_d)
             if cap > 0 and len(out_dirs) > cap:
                 break
             has_next = bool(data.get("has_next_page")) if isinstance(data, Mapping) else False
@@ -1226,29 +1233,40 @@ class P115ApiClient:
                 to_move_all.append(fid)
 
             for part in chunked(to_move_all, min(max(1, int(chunk_size)), OPEN_MOVE_CHUNK)):
-                try:
-                    self._call_open(
-                        "fs_move_open",
-                        lambda c: c.fs_move_open,
-                        {"file_ids": ",".join(part), "to_cid": dst_s},
-                        idempotent=False,
-                    )
-                except BudgetExceededError:
-                    raise
-                except Exception as exc:
-                    if moved_fids or skipped_conflicts:
-                        raise PartialBatchError(
-                            f"batch_move(open) 第 {chunks + 1} 批失败（前 {len(moved_fids)} 项已移动）: {exc}",
-                            partial_result={
-                                "dst_cid": dst_s,
-                                "requested": len(ids),
-                                "moved_fids": moved_fids,
-                                "skipped_conflicts": skipped_conflicts,
-                                "chunks": chunks,
-                            },
-                            cause=exc,
-                        ) from exc
-                    raise
+                last_mv_exc: Optional[Exception] = None
+                for mv_try in range(4):
+                    try:
+                        self._call_open(
+                            "fs_move_open",
+                            lambda c: c.fs_move_open,
+                            {"file_ids": ",".join(part), "to_cid": dst_s},
+                            idempotent=False,
+                        )
+                        last_mv_exc = None
+                        break
+                    except BudgetExceededError:
+                        raise
+                    except Exception as exc:
+                        # 115 OpenAPI 移动队列并发互斥码 990019（上一移动尚未执行完成）：短退避重试
+                        if ("990019" in str(exc) or "尚未执行完成" in str(exc)) and mv_try < 3:
+                            last_mv_exc = exc
+                            time.sleep(1.8 * (mv_try + 1))
+                            continue
+                        if moved_fids or skipped_conflicts:
+                            raise PartialBatchError(
+                                f"batch_move(open) 第 {chunks + 1} 批失败（前 {len(moved_fids)} 项已移动）: {exc}",
+                                partial_result={
+                                    "dst_cid": dst_s,
+                                    "requested": len(ids),
+                                    "moved_fids": moved_fids,
+                                    "skipped_conflicts": skipped_conflicts,
+                                    "chunks": chunks,
+                                },
+                                cause=exc,
+                            ) from exc
+                        raise
+                if last_mv_exc is not None:
+                    raise last_mv_exc
                 moved_fids.extend(part)
                 chunks += 1
                 if on_chunk_done is not None:

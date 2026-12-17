@@ -35,7 +35,14 @@ web_tasks.json
 *.db
 *.db-wal
 *.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.sqlite.gz
 *.sqlite3
+*.part
+overrides.json
 tree_cache/
 hub115/config.json
 hub115/data/

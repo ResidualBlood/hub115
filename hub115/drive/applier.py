@@ -20,6 +20,7 @@ from typing import Optional
 
 from ..core.config import HubConfig
 from ..core.db import connect, fs_ops_has_pending
+from .linkage import flush_pending_prune_dirs
 
 
 class DriveApplier:
@@ -92,6 +93,10 @@ class DriveApplier:
         while not self._stop.is_set():
             try:
                 cfg = self._cfg_getter()
+                try:
+                    flush_pending_prune_dirs(cfg, logger=self._log)
+                except Exception:
+                    pass
                 if not self._has_pending(cfg):
                     fail_streak = 0
                     self._wakeup.wait(timeout=30.0)

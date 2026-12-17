@@ -84,6 +84,15 @@ class DirCachePolicyStore:
             self._ensure_loaded_locked()
             return self._policies.get((p, f))
 
+    def list_policy_folder_ids(self, provider: str) -> set[str]:
+        """返回指定云盘已配置自定义缓存策略的所有 folder_id 集合（轻量内存读取）。"""
+        p = str(provider or "").strip()
+        if not p:
+            return set()
+        with self._lock:
+            self._ensure_loaded_locked()
+            return {fid for (prov, fid) in self._policies if prov == p}
+
     def resolve(
         self,
         provider: str,
@@ -221,17 +230,25 @@ class DirCachePolicyStore:
             return False
         return effective_ttl == 0 or effective_ttl >= DISK_PERSIST_MIN_TTL_SEC
 
-    def save_disk_snapshot(self, provider: str, folder_id: str, payload: Mapping[str, Any]) -> None:
-        """将子树快照 gzip 原子落盘（重启服务后首次进入依然 0 API 瞬开）。"""
+    def save_disk_snapshot(
+        self,
+        provider: str,
+        folder_id: str,
+        payload: Mapping[str, Any],
+        *,
+        saved_at: Optional[float] = None,
+    ) -> None:
+        """将子树快照 gzip 原子落盘（重启服务后首次进入依然 0 API 瞬开；支持传入原始建树时刻防长效 TTL 无限续期）。"""
         cdir = self._cache_dir()
         cdir.mkdir(parents=True, exist_ok=True)
         target = cdir / _snapshot_filename(provider, folder_id)
         tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident() % 10000}.tmp")
+        ts_save = float(saved_at) if (saved_at is not None and float(saved_at) > 0.0) else time.time()
         wrapped = {
             "v": 1,
             "provider": str(provider),
             "folder_id": str(folder_id),
-            "saved_at": time.time(),
+            "saved_at": ts_save,
             "payload": dict(payload),
         }
         try:

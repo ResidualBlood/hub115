@@ -15,12 +15,17 @@ from __future__ import annotations
 import json
 import os
 from collections import defaultdict
-from typing import Any
+from typing import Any, Callable
 
 from .planner import FileMoveTask, compile_collision_free_schedule
 
 
-def undo_115_ops_log(ops_jsonl_path: str, api_client: Any) -> dict[str, int]:
+def undo_115_ops_log(
+    ops_jsonl_path: str,
+    api_client: Any,
+    *,
+    log: Callable[[str], None] = print,
+) -> dict[str, Any]:
     if not os.path.isfile(ops_jsonl_path):
         raise FileNotFoundError(f"115 回滚日志不存在: {ops_jsonl_path}")
 
@@ -75,16 +80,22 @@ def undo_115_ops_log(ops_jsonl_path: str, api_client: Any) -> dict[str, int]:
         )
 
     scan_cid = str(meta.get("scan_cid") or "0")
-    stats = {
+    stats: dict[str, Any] = {
         "restored": 0,
         "skipped": 0,
         "failed": 0,
         "dirs_removed": 0,
         "deleted_unrecoverable": deleted_files,
+        "touched_cids": [],
     }
+    touched_cids: set[str] = {scan_cid} if scan_cid and scan_cid != "0" else set()
+    out_cid_meta = str(meta.get("out_cid") or "").strip()
+    if out_cid_meta and out_cid_meta != "0":
+        touched_cids.add(out_cid_meta)
 
     if not fid_orig:
-        print("[115 回滚] 日志中无文件移动/改名记录，无需恢复。")
+        log("[115 回滚] 日志中无文件移动/改名记录，无需恢复。")
+        stats["touched_cids"] = sorted(touched_cids)
         return stats
 
     # 1. 按当前目录分组核验云端现状
@@ -102,7 +113,7 @@ def undo_115_ops_log(ops_jsonl_path: str, api_client: Any) -> dict[str, int]:
                 existing_names_by_dir[f"cid:{cpid}"].add(str(ch["name"]).lower())
                 live_by_fid[str(ch["id"])] = ch
         except Exception as exc:
-            print(f"  [警告] 列举目录 cid={cpid} 失败，该目录下文件将跳过: {exc}")
+            log(f"  [警告] 列举目录 cid={cpid} 失败，该目录下文件将跳过: {exc}")
 
     # 2. 核验目标原父目录仍存在（若已被 P6 连带删除或手动删除，自动按 orig_rel_dir 在 scan_cid 下重建）
     rebuilt_rel_cid: dict[str, str] = {"": scan_cid}
@@ -135,19 +146,23 @@ def undo_115_ops_log(ops_jsonl_path: str, api_client: Any) -> dict[str, int]:
             continue
         lv = live_by_fid.get(fid)
         if lv is None:
-            print(f"  [跳过-云端已不在原位] fid={fid} {cur['name']}")
+            log(f"  [跳过-云端已不在原位] fid={fid} {cur['name']}")
             stats["skipped"] += 1
             continue
         if str(lv["name"]) != cur["name"]:
-            print(f"  [跳过-文件名已变化] fid={fid} 期望 {cur['name']} 实际 {lv['name']}")
+            log(f"  [跳过-文件名已变化] fid={fid} 期望 {cur['name']} 实际 {lv['name']}")
             stats["skipped"] += 1
             continue
         if len(orig["sha1"]) == 40 and len(lv.get("sha1") or "") == 40 and lv["sha1"] != orig["sha1"]:
-            print(f"  [跳过-SHA1不符] fid={fid} {cur['name']}")
+            log(f"  [跳过-SHA1不符] fid={fid} {cur['name']}")
             stats["skipped"] += 1
             continue
 
         target_pid = _ensure_dst_dir_alive(orig["pid"], orig["rel_dir"])
+        if cur["pid"]:
+            touched_cids.add(cur["pid"])
+        if target_pid:
+            touched_cids.add(target_pid)
 
         undo_tasks.append(FileMoveTask(
             fid=fid,
@@ -164,13 +179,14 @@ def undo_115_ops_log(ops_jsonl_path: str, api_client: Any) -> dict[str, int]:
         ))
 
     if not undo_tasks:
-        print("[115 回滚] 所有记录均跳过或无需恢复。")
+        log("[115 回滚] 所有记录均跳过或无需恢复。")
+        stats["touched_cids"] = sorted(touched_cids)
         return stats
 
     # 3. 复用无碰撞调度器执行逆向 P1 -> P2 -> P3（自动拦截原目录同名冲突）
     sched = compile_collision_free_schedule(undo_tasks, existing_names_by_dir=existing_names_by_dir)
     for cst in sched.conflicts:
-        print(f"  [跳过-原目录已被同名文件占用] fid={cst.task.fid} {cst.task.final_name}")
+        log(f"  [跳过-原目录已被同名文件占用] fid={cst.task.fid} {cst.task.final_name}")
         stats["skipped"] += 1
     cur_names = {st.task.fid: st.task.old_name for st in sched.items}
     pre_ok: set[str] = set()
@@ -187,7 +203,7 @@ def undo_115_ops_log(ops_jsonl_path: str, api_client: Any) -> dict[str, int]:
                 if st.mode == "INPLACE":
                     stats["restored"] += 1
         except Exception as exc:
-            print(f"  [回滚失败-P1改名] {exc}")
+            log(f"  [回滚失败-P1改名] {exc}")
             stats["failed"] += len(sched.pre_renames)
 
     for dst_cid, grp in sched.moves_by_dst.items():
@@ -207,10 +223,10 @@ def undo_115_ops_log(ops_jsonl_path: str, api_client: Any) -> dict[str, int]:
             for fid in (mres.get("moved_fids") or []):
                 moved_ok.add(fid)
             for fid in (mres.get("skipped_conflicts") or []):
-                print(f"  [跳过-原目录已被同名文件占用] fid={fid}")
+                log(f"  [跳过-原目录已被同名文件占用] fid={fid}")
                 stats["skipped"] += 1
         except Exception as exc:
-            print(f"  [回滚失败-P2移动至 cid={dst_cid}] {exc}")
+            log(f"  [回滚失败-P2移动至 cid={dst_cid}] {exc}")
             stats["failed"] += len(todo)
 
     p3_todo = [
@@ -226,7 +242,7 @@ def undo_115_ops_log(ops_jsonl_path: str, api_client: Any) -> dict[str, int]:
             for st in p3_todo:
                 cur_names[st.task.fid] = st.post_name
         except Exception as exc:
-            print(f"  [回滚失败-P3改名] {exc}")
+            log(f"  [回滚失败-P3改名] {exc}")
             stats["failed"] += len(p3_todo)
 
     for st in sched.items:
@@ -258,15 +274,17 @@ def undo_115_ops_log(ops_jsonl_path: str, api_client: Any) -> dict[str, int]:
                 try:
                     dres = api_client.batch_delete(empty_cids)
                     stats["dirs_removed"] += int(dres.get("deleted", 0))
+                    touched_cids.update(empty_cids)
                 except Exception as exc:
-                    print(f"  [警告] 清理回滚后第 {depth + 1} 层空目录失败: {exc}")
+                    log(f"  [警告] 清理回滚后第 {depth + 1} 层空目录失败: {exc}")
 
-    print("=" * 90)
-    print(
+    stats["touched_cids"] = sorted(touched_cids)
+    log("=" * 90)
+    log(
         f" 115 回滚完成 ({os.path.basename(ops_jsonl_path)}): "
         f"恢复 {stats['restored']} | 跳过 {stats['skipped']} | 失败 {stats['failed']} | "
         f"清理新建空目录 {stats['dirs_removed']} | 已删杂项不可恢复 {stats['deleted_unrecoverable']}"
     )
-    print(f" {api_client.gate.summary_line()}")
-    print("=" * 90)
+    log(f" {api_client.gate.summary_line()}")
+    log("=" * 90)
     return stats

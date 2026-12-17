@@ -1,0 +1,25 @@
+{
+  "_comment": "人工别名/钉选规则表：解决流媒体自拟英文名未录入TMDB别名等纯文件名上限问题。键格式: 片名|年份|平台标签 或 片名|年份",
+  "rules": {
+    "The Fixer|2023|台区平台": {
+      "media_type": "movie",
+      "tmdb_id": 1145645,
+      "note": "CATCHPLAY自拟英文名 -> 双面人格 (Kamadora 2023)"
+    },
+    "Vice|2023|台区平台": {
+      "media_type": "movie",
+      "tmdb_id": 1137843,
+      "note": "CATCHPLAY自拟英文名 -> 罪恶纵横 (Bisyo! 2023)"
+    },
+    "Killer Angel|2024|台区平台": {
+      "media_type": "movie",
+      "tmdb_id": 1252342,
+      "note": "CATCHPLAY自拟英文名 -> 杀戮天使 (The Past Comes Knocking 2024)"
+    },
+    "Black Dawn|2012|台区平台": {
+      "media_type": "movie",
+      "tmdb_id": 1812948,
+      "note": "CATCHPLAY自拟英文名 -> 外事警察：不要被那个男人骗了 (2012)"
+    }
+  }
+}

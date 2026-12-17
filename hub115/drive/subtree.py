@@ -144,6 +144,8 @@ class P115SubtreeSnapshot:
 
         # folder_stats[cid] = (total_bytes, file_count, folder_count)
         self.folder_stats: dict[str, tuple[int, int, int]] = {}
+        # folder_mtime[cid] = 目录自身或子树内最新文件/子目录修改时间（0 API 补齐 list_dirs_flat 缺省时间戳）
+        self.folder_mtime: dict[str, int] = {}
         self._compute_folder_stats()
 
     def is_expired(self, now: Optional[float] = None) -> bool:
@@ -355,10 +357,13 @@ class P115SubtreeSnapshot:
                     visited.add(child_id)
                     stack.append(child_id)
 
+        self.folder_mtime = {}
         for cid in reversed(order):
             tot_bytes = 0
             tot_files = 0
             tot_dirs = 0
+            own_it = self.items_by_id.get(cid)
+            max_mt = self.root_mtime if cid == self.root_cid else (int(own_it["mtime"] or 0) if own_it else 0)
             for child_id in self.children_by_parent.get(cid, ()):
                 it = self.items_by_id.get(child_id)
                 if it is None:
@@ -369,10 +374,17 @@ class P115SubtreeSnapshot:
                     tot_bytes += sb
                     tot_files += sf
                     tot_dirs += sd
+                    cmt = max(int(it.get("mtime") or 0), int(self.folder_mtime.get(child_id, 0)))
+                    if cmt > max_mt:
+                        max_mt = cmt
                 else:
                     tot_files += 1
                     tot_bytes += it["size"]
+                    fmt = int(it.get("mtime") or 0) or int(it.get("ctime") or 0)
+                    if fmt > max_mt:
+                        max_mt = fmt
             self.folder_stats[cid] = (tot_bytes, tot_files, tot_dirs)
+            self.folder_mtime[cid] = max_mt
 
     def _decorate_item(self, it: dict[str, Any]) -> dict[str, Any]:
         out = dict(it)
@@ -382,6 +394,10 @@ class P115SubtreeSnapshot:
             out["file_count"] = sf
             out["folder_count"] = sd
             out["size_ready"] = True
+            if not out.get("mtime"):
+                out["mtime"] = int(self.folder_mtime.get(out["id"], 0))
+        elif not out.get("mtime") and out.get("ctime"):
+            out["mtime"] = int(out["ctime"])
         return out
 
     def get_ancestors(self, cid: str) -> list[dict[str, str]]:
@@ -424,7 +440,7 @@ class P115SubtreeSnapshot:
                     "folder_count": sd,
                     "size_ready": True,
                     "ctime": self.root_ctime,
-                    "mtime": self.root_mtime,
+                    "mtime": self.root_mtime or int(self.folder_mtime.get(fid_s, 0)),
                     "open_time": 0,
                     "play_long": 0,
                     "pickcode": "",
@@ -447,7 +463,7 @@ class P115SubtreeSnapshot:
                     "folder_count": sd,
                     "size_ready": True,
                     "ctime": it["ctime"],
-                    "mtime": it["mtime"],
+                    "mtime": it["mtime"] or int(self.folder_mtime.get(fid_s, 0)),
                     "open_time": 0,
                     "play_long": 0,
                     "pickcode": it["pickcode"],
@@ -627,15 +643,13 @@ class P115SubtreeCache:
             return tree
 
     def clear_volatile(self) -> int:
-        """仅淘汰非永久（ttl > 0）的内存子树，永久缓存（ttl=0）保持常驻直至手动刷新或写操作。"""
+        """仅淘汰非永久（ttl > 0）的内存子树，永久缓存（ttl=0）与进行中的后台预热不受影响（不递增 _gen 防误杀建树）。"""
         removed = 0
         with self._lock:
-            self._gen += 1
             for root_cid in list(self._trees.keys()):
                 if self._trees[root_cid].ttl > 0.0:
                     self._evict_locked(root_cid)
                     removed += 1
-            self._warming.clear()
         return removed
 
     def patch_rename(self, fid: str, new_name: str) -> list[P115SubtreeSnapshot]:

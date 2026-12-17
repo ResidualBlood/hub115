@@ -166,13 +166,16 @@ class DriveService:
         self._client_lock = threading.Lock()
         self._read_api: Optional[P115ApiClient] = None
         self._read_gate: Optional[P115Gate] = None
+        self._meta_api: Optional[P115ApiClient] = None
+        self._meta_gate: Optional[P115Gate] = None
         self._write_api: Optional[P115ApiClient] = None
         self._write_gate: Optional[P115Gate] = None
 
         self._read_lane = _LaneGate(max_waiters=_MAX_WAITERS)
+        self._meta_lane = _LaneGate(max_waiters=8)
         self._write_lane = _LaneGate(max_waiters=_MAX_WAITERS)
-        # 写操作与手动刷新均会精准失效，将单页列表缓存延长至 5 分钟（300s）大幅减少重复翻页请求
-        self.cache = PageCache(max_entries=160, list_ttl=300.0, search_ttl=20.0)
+        # 写操作与手动刷新均会精准失效；与默认策略 15 分钟（900s）对齐，大幅减少超大容器重复翻页
+        self.cache = PageCache(max_entries=240, list_ttl=900.0, search_ttl=20.0)
         self.registry = ItemRegistry(max_items=20000, max_paths=2000)
         # 非根目录子文件夹按需内存子树缓存（15 分钟 TTL，<=2.5 万文件自动平铺成树，0ms 瞬开 + 文件夹大小）
         self.subtree_cache = P115SubtreeCache(
@@ -202,7 +205,7 @@ class DriveService:
     def reset(self) -> None:
         """主账号 Cookie 变更或重新验证时调用：关闭双客户端并清空缓存。"""
         with self._client_lock:
-            for g in (self._read_gate, self._write_gate):
+            for g in (self._read_gate, self._meta_gate, self._write_gate):
                 if g is not None:
                     try:
                         g.close()
@@ -210,6 +213,8 @@ class DriveService:
                         pass
             self._read_api = None
             self._read_gate = None
+            self._meta_api = None
+            self._meta_gate = None
             self._write_api = None
             self._write_gate = None
         self.cache.clear()
@@ -334,11 +339,19 @@ class DriveService:
                 return False
             return True
 
+    def prewarm_emby_index(self) -> int:
+        """后台预热全部已启用 Emby 映射的本地统计索引（启动后约 1.5s 执行，首点 #Best_Media 毫秒秒开）。"""
+        cfg = self._cfg_getter()
+        with self._ro_conn() as conn:
+            if conn is None:
+                return 0
+            scopes = load_mapping_scopes(conn, cfg)
+            return self.emby_index.prewarm_all(conn, scopes)
+
     def invalidate_browse_caches(self) -> None:
-        """供外部同步/生活事件调用：仅清空非永久缓存与 SQLite 统计缓存，保留无关的永久（0）归档目录。"""
+        """供外部同步/生活事件调用：仅清空非永久缓存；EmbyLocalIndex 改由单映射数据库指纹精准感知变动，未变更大库永久保热。"""
         self.cache.invalidate_volatile()
         self.subtree_cache.clear_volatile()
-        self.emby_index.invalidate()
 
     def _invalidate_cids_deep(
         self,
@@ -382,9 +395,9 @@ class DriveService:
         all_cids.update(extra)
 
         self.policies.delete_disk_snapshots("115", all_cids)
+        self.policies.delete_disk_snapshots("115_page", all_cids)
         self.cache.invalidate_cids(all_cids)
         self.subtree_cache.invalidate_cids(all_cids)
-        self.emby_index.invalidate()
         self._forget_dir_stats(all_cids)
 
     def invalidate_target_dir(self, dst_cid: str) -> None:
@@ -393,6 +406,33 @@ class DriveService:
         if not cid_s:
             return
         self._invalidate_cids_deep([cid_s])
+
+    def invalidate_target_dirs(self, cids: Iterable[str]) -> None:
+        """批量定向失效 115 目录及其祖先缓存（供媒体整理执行/回滚完成后一次刷新全部变动目录）。"""
+        clean = [str(c).strip() for c in cids if str(c or "").strip()]
+        if not clean:
+            return
+        self._invalidate_cids_deep(clean)
+        self.emby_index.invalidate()
+
+    def get_ancestors_pairs(self, cid: str) -> list[tuple[str, str]]:
+        """只读获取 115 目录的完整祖先链 [(cid, name), ...]（优先命中内存路径缓存，否则走只读通道拉取）。"""
+        cid_s = _validate_cid(cid, field="cid", allow_root=True)
+        if cid_s == "0":
+            return []
+        cached = self.registry.get_dir_path(cid_s)
+        if cached:
+            return [(str(n.get("cid") or ""), str(n.get("name") or "")) for n in cached if n.get("cid")]
+        with self._read_lane.acquire():
+            api, _ = self._ensure_client("read")
+            try:
+                anc = api.get_dir_ancestors(cid_s)
+            except Exception as exc:
+                raise self._wrap_api_exc(exc) from exc
+        nodes = [{"cid": str(c), "name": str(nm)} for c, nm in anc if str(c) != "0" and str(nm)]
+        if nodes:
+            self.registry.remember_dir_path(cid_s, nodes)
+        return [(str(c), str(nm)) for c, nm in anc]
 
     def _sync_patched_trees_to_disk(
         self,
@@ -410,7 +450,14 @@ class DriveService:
         """
         if evicted_roots:
             self.policies.delete_disk_snapshots("115", evicted_roots)
+            self.policies.delete_disk_snapshots("115_page", evicted_roots)
+        if unloaded_check_cids:
+            self.policies.delete_disk_snapshots("115_page", unloaded_check_cids)
         patched_roots: set[str] = set()
+        policy_fids = self.policies.list_policy_folder_ids("115")
+        stale_desc_disks: set[str] = set()
+        now_wall = time.time()
+        now_mono = time.monotonic()
         for tree in modified_trees:
             patched_roots.add(tree.root_cid)
             pol = self._resolve_cache_policy(tree.root_cid, tree.root_path)
@@ -423,19 +470,27 @@ class DriveService:
                 ttl=0.0 if pol["is_permanent"] else float(pol["effective_ttl"]),
             )
             if DirCachePolicyStore.should_persist_disk(pol["effective_ttl"], pol["source"]):
-                self.policies.save_disk_snapshot("115", tree.root_cid, tree.to_disk_dict())
+                orig_saved_at = now_wall - max(0.0, now_mono - float(tree.built_at))
+                self.policies.save_disk_snapshot(
+                    "115", tree.root_cid, tree.to_disk_dict(), saved_at=orig_saved_at
+                )
+            # P1-8：若该被修补父树内部存在曾独立落盘的子目录快照，一律清盘防父树淘汰/重启后命中旧子盘
+            for pfid in policy_fids:
+                if pfid != tree.root_cid and pfid in tree.folder_ids:
+                    stale_desc_disks.add(pfid)
 
-        # 对于未加载进内存（因此无法原地修补）的持久化磁盘目录（例如移动目标目录尚未点开过），删盘防陈旧
-        stale_disk: set[str] = set()
+        # P1-8：对所有受影响但并非本次覆写根的目录与祖先，无论是否被上层内存树覆盖，一律清理其可能存在的旧磁盘快照
+        stale_disk: set[str] = set(stale_desc_disks)
         for raw in unloaded_check_cids:
             c = str(raw or "").strip()
-            if c and c != "0" and c not in patched_roots and self.subtree_cache.find_tree(c) is None:
+            if c and c != "0" and c not in patched_roots:
                 stale_disk.add(c)
         for pnodes in unloaded_path_nodes:
             for nd in (pnodes or ()):
                 nc = str(nd.get("cid") or "").strip()
-                if nc and nc != "0" and nc not in patched_roots and self.subtree_cache.find_tree(nc) is None:
+                if nc and nc != "0" and nc not in patched_roots:
                     stale_disk.add(nc)
+        stale_disk -= patched_roots
         if stale_disk:
             self.policies.delete_disk_snapshots("115", stale_disk)
 
@@ -476,8 +531,13 @@ class DriveService:
         with self._client_lock:
             if kind == "read" and self._read_api is not None and self._read_gate is not None:
                 return self._read_api, self._read_gate
+            if kind == "meta" and self._meta_api is not None and self._meta_gate is not None:
+                return self._meta_api, self._meta_gate
             if kind == "write" and self._write_api is not None and self._write_gate is not None:
                 return self._write_api, self._write_gate
+            # 交互翻页(read)短超时快速返回；统计/子树预热(meta)独立通道保留 1 次重试防偶发 fs_info_open 瞬时抖动中止建树
+            is_meta = kind == "meta"
+            is_read = kind == "read"
             api, gate = create_client(
                 cookie_path=cfg.account.cookie_path,
                 auth_cookie_path=cfg.account.auth_cookie_path,
@@ -486,12 +546,14 @@ class DriveService:
                 cookie_only=cfg.account.cookie_only,
                 rate=cfg.account.rate,
                 max_calls=0,
-                retries=2,
-                timeout=12.0,
+                retries=1 if is_meta else (1 if is_read else 2),
+                timeout=22.0 if is_meta else (10.0 if is_read else 15.0),
                 logger=self._logger,
             )
-            if kind == "read":
+            if is_read:
                 self._read_api, self._read_gate = api, gate
+            elif is_meta:
+                self._meta_api, self._meta_gate = api, gate
             else:
                 self._write_api, self._write_gate = api, gate
             return api, gate
@@ -500,7 +562,7 @@ class DriveService:
         rem = 0.0
         now = time.monotonic()
         with self._client_lock:
-            for g in (self._read_gate, self._write_gate):
+            for g in (self._read_gate, self._meta_gate, self._write_gate):
                 if g is not None and getattr(g, "pause", None) is not None:
                     rem = max(rem, float(getattr(g.pause, "until", 0.0) or 0.0) - now)
         return max(0, int(rem + 0.99)) if rem > 0.2 else 0
@@ -708,12 +770,31 @@ class DriveService:
                         }
 
         def _fetch() -> dict[str, Any]:
+            # 永久或长效缓存目录（含百万级 PB 超大容器如 萌新群_RIP / #Best_Media）：
+            # 首页列表直接落盘持久化，即使超限无法建整棵子树，服务重启依然 0 API 毫秒秒开！
+            should_disk_page = DirCachePolicyStore.should_persist_disk(pol["effective_ttl"], pol["source"])
+            is_disk_first_page = (
+                should_disk_page
+                and not force
+                and off == 0
+                and not dirs_only
+                and eff_order == "file_name"
+                and bool(asc)
+                and bool(folders_first)
+            )
+            if is_disk_first_page:
+                disk_pg = self.policies.load_disk_snapshot("115_page", cid_s, effective_ttl=pol["effective_ttl"])
+                if disk_pg is not None and isinstance(disk_pg[0], dict):
+                    cached_pg = dict(disk_pg[0])
+                    if int(cached_pg.get("limit") or 0) >= lim or int(cached_pg.get("count") or 0) <= len(cached_pg.get("items") or []):
+                        cached_pg["items"] = list(cached_pg.get("items") or [])[:lim]
+                        return cached_pg
             self._raise_if_cooldown()
             with self._read_lane.acquire():
                 self._raise_if_cooldown()
                 try:
                     api, _ = self._ensure_client("read")
-                    return api.list_dir_page(
+                    fetched = api.list_dir_page(
                         cid_s,
                         offset=off,
                         limit=lim,
@@ -724,6 +805,12 @@ class DriveService:
                     )
                 except Exception as exc:
                     raise self._wrap_api_exc(exc) from exc
+            if should_disk_page and off == 0 and not dirs_only and eff_order == "file_name" and bool(asc) and bool(folders_first):
+                try:
+                    self.policies.save_disk_snapshot("115_page", cid_s, {"limit": lim, **fetched})
+                except Exception:
+                    pass
+            return fetched
 
         page_ttl = (
             0.0
@@ -799,8 +886,23 @@ class DriveService:
             def _fetch_subtree_bundle(rcid: str, max_files: int, max_dirs: int) -> Optional[dict[str, Any]]:
                 if self._cooldown_seconds() > 0:
                     return {"aborted": True}
-                api, _ = self._ensure_client("read")
-                info = api.get_item_info(rcid)
+                # 0-API 快速超大预判：若持久化 _dir_stats 已记录该目录远超平铺上限（如 394 万文件的 PB 级容器），
+                # 立刻返回 None 熔断，绝不再白等 16 秒调用 get_item_info！
+                known_st = self._get_dir_stat(rcid)
+                if known_st is not None:
+                    kf = int(known_st.get("file_count") or 0)
+                    kd = int(known_st.get("folder_count") or 0)
+                    if kf > max_files or kd > max_dirs:
+                        return None
+                # 后台预热强制走独立 meta 通道，绝不阻塞前台交互式 list_dir_page！
+                api, _ = self._ensure_client("meta")
+                try:
+                    info = api.get_item_info(rcid)
+                except Exception as exc_info:
+                    # 百万级超大目录偶发 22s 仍超时：直接按超大熔断处理，避免每次进入重复打慢接口
+                    if "timed out" in str(exc_info).lower() or "timeout" in str(exc_info).lower():
+                        return None
+                    raise
                 f_cnt = int(info.get("file_count") or 0)
                 d_cnt = int(info.get("folder_count") or 0)
                 # 无论后续是否因超阈值跳过平铺或仍在后台慢速建树，立刻记住精确云端大小，返回父目录瞬间回显！
@@ -809,7 +911,7 @@ class DriveService:
                     size=int(info.get("size") or 0),
                     file_count=f_cnt,
                     folder_count=d_cnt,
-                    ttl=0.0 if is_perm_dir else float(pol["effective_ttl"]),
+                    ttl=0.0 if is_perm_dir else max(3600.0, float(pol["effective_ttl"])),
                 )
                 if f_cnt > max_files or d_cnt > max_dirs:
                     return None
@@ -871,7 +973,12 @@ class DriveService:
                     ttl=0.0 if pol["is_permanent"] else float(pol["effective_ttl"]),
                 )
                 if DirCachePolicyStore.should_persist_disk(pol["effective_ttl"], pol["source"]):
+                    if self.subtree_cache.current_gen() != start_gen:
+                        return
                     self.policies.save_disk_snapshot("115", snap.root_cid, snap.to_disk_dict())
+                    # 落盘期间若发生了写失效（gen 递增），立刻删盘防旧预热覆盖最新状态
+                    if self.subtree_cache.current_gen() != start_gen:
+                        self.policies.delete_disk_snapshot("115", snap.root_cid)
 
             tree_warming = self.subtree_cache.trigger_warmup(
                 cid_s,
@@ -994,22 +1101,31 @@ class DriveService:
         else:
             def _fetch() -> dict[str, Any]:
                 self._raise_if_cooldown()
-                with self._read_lane.acquire():
+                # 详情统计（对百万级目录可达 16s）走独立 _meta_lane + _meta_api，绝不堵死前台目录翻页！
+                with self._meta_lane.acquire():
                     self._raise_if_cooldown()
                     try:
-                        api, _ = self._ensure_client("read")
+                        api, _ = self._ensure_client("meta")
                         return api.get_item_info(fid_s)
                     except Exception as exc:
                         raise self._wrap_api_exc(exc) from exc
 
             info, from_cache = self.cache.get_or_fetch(
                 key,
-                ttl=120.0,
+                ttl=600.0,
                 force=bool(force),
                 owner_cid=fid_s,
                 fetch_fn=_fetch,
                 ancestors_fn=lambda d: [n.get("cid", "") for n in (d.get("paths") or [])],
             )
+            if info.get("is_dir"):
+                self._remember_dir_stat(
+                    fid_s,
+                    size=int(info.get("size") or 0),
+                    file_count=int(info.get("file_count") or 0),
+                    folder_count=int(info.get("folder_count") or 0),
+                    ttl=3600.0,
+                )
 
         # paths 是父级祖先链；计算目录自身或文件所在父目录的 Emby 受控状态与本地 STRM 数（0 API）
         parent_paths = info.get("paths") or []
@@ -1160,7 +1276,7 @@ class DriveService:
                     logger=self._logger,
                 )
             except AccountLockBusyError as exc:
-                raise DriveConflictError("全量同步任务正在进行中，Emby 受控目录暂时只读，请稍后再试") from exc
+                raise DriveConflictError("全量同步或媒体整理任务正在进行中，Emby 受控目录暂时只读，请稍后再试") from exc
         else:
             try:
                 lock = acquire_lock_with_wait(
@@ -1406,6 +1522,10 @@ class DriveService:
         skipped_conflicts: list[str] = []
         failed_fids: list[str] = []
         partial_err = ""
+        merged_top_dirs: list[str] = []
+        merged_moved_items: list[dict[str, Any]] = []
+        merged_file_conflicts: list[str] = []
+        emptied_src_parents: dict[str, str] = {}  # emptied_cid -> parent_cid
 
         all_move_inv = {from_s, dst_s}
         for it in movable_items:
@@ -1413,13 +1533,15 @@ class DriveService:
             if it["is_dir"]:
                 all_move_inv.add(it["id"])
 
+        item_by_id = {it["id"]: it for it in movable_items}
+
         self._raise_if_cooldown()
         try:
             with self._write_lane.acquire():
                 with self._account_lock_if_needed(controlled):
                     try:
                         api, _ = self._ensure_client("write")
-                        # 不传 fid_to_name，直接走 1 次 check_move_conflicts，绝不翻完万级目标目录
+                        # 1) 不传 fid_to_name，先走 1 次 check_move_conflicts 批量移走所有无冲突项
                         res = api.batch_move(movable_fids, dst_s, check_conflict=True)
                         moved_fids = list(res.get("moved_fids") or [])
                         skipped_conflicts = list(res.get("skipped_conflicts") or [])
@@ -1432,6 +1554,132 @@ class DriveService:
                         partial_err = str(exc)
                     except Exception as exc:
                         raise self._wrap_api_exc(exc) from exc
+
+                    # 2) 同名文件夹自动递归合并（仅同名文件跳过防覆盖，变空的源文件夹二次核验后清理）
+                    dir_conflict_items = [
+                        item_by_id[f] for f in skipped_conflicts if f in item_by_id and item_by_id[f]["is_dir"]
+                    ]
+                    non_dir_conflict_names = [
+                        item_by_id[f]["name"] for f in skipped_conflicts if f in item_by_id and not item_by_id[f]["is_dir"]
+                    ]
+                    merged_file_conflicts.extend(non_dir_conflict_names)
+
+                    if dir_conflict_items:
+                        def _list_sub_dir_map(parent_cid: str) -> dict[str, str]:
+                            ch_dirs = api.list_dir_children(parent_cid, dirs_only=True)
+                            return {str(d["name"]).casefold(): str(d["id"]) for d in ch_dirs if d.get("id") and d.get("name")}
+
+                        def _merge_dir_recursive(src_cid: str, src_parent: str, target_cid: str, rel_label: str, depth: int) -> bool:
+                            if depth > 16 or not src_cid or not target_cid or src_cid == target_cid:
+                                merged_file_conflicts.append(rel_label)
+                                return False
+                            all_move_inv.add(src_cid)
+                            all_move_inv.add(target_cid)
+                            src_children = api.list_dir_children(src_cid, dirs_only=False)
+                            if not src_children:
+                                emptied_src_parents[src_cid] = src_parent
+                                return True
+
+                            ch_by_id = {str(c["id"]): c for c in src_children if c.get("id")}
+                            ch_ids = list(ch_by_id.keys())
+                            sub_moved: list[str] = []
+                            sub_skipped: list[str] = []
+                            sub_failed = False
+                            try:
+                                mres = api.batch_move(ch_ids, target_cid, check_conflict=True)
+                                sub_moved = list(mres.get("moved_fids") or [])
+                                sub_skipped = list(mres.get("skipped_conflicts") or [])
+                            except PartialBatchError as exc_m:
+                                pr_m = exc_m.partial_result or {}
+                                sub_moved = list(pr_m.get("moved_fids") or [])
+                                sub_skipped = list(pr_m.get("skipped_conflicts") or [])
+                                sub_failed = True
+                                failed_fids.extend(x for x in ch_ids if x not in set(sub_moved) and x not in set(sub_skipped))
+                            except Exception:
+                                sub_failed = True
+                                failed_fids.extend(ch_ids)
+
+                            for mfid in sub_moved:
+                                ch = ch_by_id.get(mfid)
+                                if ch is None:
+                                    continue
+                                if ch.get("is_dir"):
+                                    all_move_inv.add(mfid)
+                                merged_moved_items.append(
+                                    {
+                                        "fid": mfid,
+                                        "is_dir": bool(ch.get("is_dir")),
+                                        "pid": src_cid,
+                                        "new_pid": target_cid,
+                                        "name": str(ch.get("name") or ""),
+                                        "new_name": str(ch.get("name") or ""),
+                                        "sha1": str(ch.get("sha1") or "").upper(),
+                                        "size": int(ch.get("size") or 0),
+                                        "pickcode": str(ch.get("pickcode") or ""),
+                                    }
+                                )
+
+                            all_cleared = not sub_failed
+                            dst_sub_map: Optional[dict[str, str]] = None
+                            for sfid in sub_skipped:
+                                ch = ch_by_id.get(sfid)
+                                if ch is None:
+                                    all_cleared = False
+                                    continue
+                                cname = str(ch.get("name") or sfid)
+                                if ch.get("is_dir"):
+                                    if dst_sub_map is None:
+                                        dst_sub_map = _list_sub_dir_map(target_cid)
+                                    sub_dst = dst_sub_map.get(cname.casefold())
+                                    if sub_dst and sub_dst != sfid:
+                                        ok_sub = _merge_dir_recursive(sfid, src_cid, sub_dst, f"{rel_label}/{cname}", depth + 1)
+                                        if not ok_sub:
+                                            all_cleared = False
+                                    else:
+                                        merged_file_conflicts.append(f"{rel_label}/{cname}")
+                                        all_cleared = False
+                                else:
+                                    # 同名文件不覆盖，保留源件与上级目录
+                                    merged_file_conflicts.append(f"{rel_label}/{cname}")
+                                    all_cleared = False
+
+                            if all_cleared:
+                                # 二次核验源目录确实已空，绝不误删任何残留项
+                                rem_ch = api.list_dir_children(src_cid, dirs_only=False)
+                                if not rem_ch:
+                                    emptied_src_parents[src_cid] = src_parent
+                                    return True
+                            return False
+
+                        try:
+                            top_dst_dirs = _list_sub_dir_map(dst_s)
+                            for d_it in dir_conflict_items:
+                                dst_match = top_dst_dirs.get(str(d_it["name"]).casefold())
+                                if dst_match and dst_match != d_it["id"]:
+                                    before_cnt = len(merged_moved_items)
+                                    emptied_ok = _merge_dir_recursive(
+                                        d_it["id"],
+                                        str(d_it.get("parent_id") or from_s),
+                                        dst_match,
+                                        d_it["name"],
+                                        depth=1,
+                                    )
+                                    if emptied_ok or len(merged_moved_items) > before_cnt:
+                                        merged_top_dirs.append(d_it["name"])
+                                else:
+                                    # 目标同名项是文件而非文件夹，无法合并
+                                    merged_file_conflicts.append(d_it["name"])
+
+                            # 仅删除每个已清空分支最顶层的源目录（父目录同样已空时由父目录一并清理）
+                            if emptied_src_parents:
+                                rm_targets = [
+                                    cid_e for cid_e, pid_e in emptied_src_parents.items()
+                                    if pid_e not in emptied_src_parents
+                                ]
+                                if rm_targets:
+                                    api.batch_delete(rm_targets)
+                        except Exception as exc_mg:
+                            partial_err = (partial_err + "; " if partial_err else "") + f"同名文件夹合并异常: {exc_mg}"
         except Exception:
             self._invalidate_cids_deep(
                 [*all_move_inv, *movable_fids],
@@ -1439,15 +1687,18 @@ class DriveService:
             )
             raise
 
-        item_by_id = {it["id"]: it for it in movable_items}
         moved_items = [item_by_id[f] for f in moved_fids if f in item_by_id]
-        if partial_err or failed_fids:
+        did_merge = bool(merged_top_dirs or merged_moved_items or emptied_src_parents)
+        if partial_err or failed_fids or did_merge:
             self._invalidate_cids_deep(
                 [*all_move_inv, *movable_fids],
                 path_nodes_list=[dst_path, *path_by_pid.values()],
             )
+            self.emby_index.invalidate()
+            if controlled or did_merge:
+                self._mark_live_bypass(all_move_inv, ttl=30.0)
         elif moved_items:
-            # 移动全部成功：原地增量修补源/目标内存子树并覆写持久化磁盘快照（0 API）
+            # 移动全部成功且无目录合并：原地增量修补源/目标内存子树并覆写持久化磁盘快照（0 API）
             self.cache.invalidate_cids(all_move_inv)
             self.emby_index.invalidate()
             if controlled:
@@ -1462,33 +1713,37 @@ class DriveService:
         if moved_fids:
             self.registry.update_moved(moved_fids, dst_s)
 
-        if not moved_items:
+        if not moved_items and not merged_moved_items and not emptied_src_parents:
             return {
                 "ok": True,
                 "op_id": 0,
                 "cloud": {
                     "done": [],
-                    "skipped_conflicts": [item_by_id[f]["name"] for f in skipped_conflicts if f in item_by_id],
+                    "merged_dirs": [],
+                    "merged_items": 0,
+                    "skipped_conflicts": merged_file_conflicts,
                     "failed": failed_fids,
                 },
                 "local": {"state": "skipped_outside"},
             }
 
+        payload_items = [
+            {
+                "fid": it["id"],
+                "is_dir": bool(it["is_dir"]),
+                "pid": str(it.get("parent_id") or from_s or "0"),
+                "new_pid": dst_s,
+                "name": it["name"],
+                "new_name": it["name"],
+                "sha1": it["sha1"],
+                "size": it["size"],
+                "pickcode": it["pickcode"],
+            }
+            for it in moved_items
+        ]
+        payload_items.extend(merged_moved_items)
         payload = {
-            "items": [
-                {
-                    "fid": it["id"],
-                    "is_dir": bool(it["is_dir"]),
-                    "pid": str(it.get("parent_id") or from_s or "0"),
-                    "new_pid": dst_s,
-                    "name": it["name"],
-                    "new_name": it["name"],
-                    "sha1": it["sha1"],
-                    "size": it["size"],
-                    "pickcode": it["pickcode"],
-                }
-                for it in moved_items
-            ],
+            "items": payload_items,
             "target_mappings": target_maps,
             "confirm_local": eff_confirm_local,
         }
@@ -1497,14 +1752,21 @@ class DriveService:
             payload=payload,
             controlled=controlled,
             cloud_state="partial" if failed_fids else "done",
-            cloud_detail={"moved": len(moved_fids), "skipped": len(skipped_conflicts), "error": partial_err},
+            cloud_detail={
+                "moved": len(moved_fids) + len(merged_moved_items),
+                "merged_dirs": len(merged_top_dirs),
+                "skipped": len(merged_file_conflicts),
+                "error": partial_err,
+            },
         )
         return {
             "ok": True,
             "op_id": op_id,
             "cloud": {
                 "done": moved_fids,
-                "skipped_conflicts": [item_by_id[f]["name"] for f in skipped_conflicts if f in item_by_id],
+                "merged_dirs": merged_top_dirs,
+                "merged_items": len(merged_moved_items),
+                "skipped_conflicts": merged_file_conflicts,
                 "failed": failed_fids,
                 "error": partial_err,
             },

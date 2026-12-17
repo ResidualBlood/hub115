@@ -23,7 +23,7 @@ from typing import Any, Iterator, Optional
 
 from .contracts import MasterFileRef
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 _VERIFIED_DB_KEYS: set[tuple[str, int]] = set()
 
 _MIGRATION_V1 = """
@@ -731,6 +731,46 @@ ALTER TABLE fs_ops_v7 RENAME TO fs_ops;
 CREATE INDEX IF NOT EXISTS idx_fs_ops_state ON fs_ops(local_state, id);
 """
 
+_MIGRATION_V8 = """
+-- ========== Phase 8：115 媒体智能整理作业与离线元数据库导入作业表 ==========
+CREATE TABLE IF NOT EXISTS tidy_jobs (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind          TEXT NOT NULL CHECK (kind IN (
+                  'preview','apply','undo_cloud','undo_writeback',
+                  'metadb_import','metadb_verify','metadb_adopt'
+                )),
+  parent_id     INTEGER REFERENCES tidy_jobs(id) ON DELETE SET NULL,
+  state         TEXT NOT NULL DEFAULT 'queued' CHECK (state IN (
+                  'queued','running','cancelling','cancelled','done','partial','failed','interrupted'
+                )),
+  control       TEXT NOT NULL DEFAULT '' CHECK (control IN ('','cancel')),
+  uid           TEXT NOT NULL DEFAULT '',
+  scan_cid      TEXT NOT NULL DEFAULT '',
+  scan_path     TEXT NOT NULL DEFAULT '',
+  out_cid       TEXT NOT NULL DEFAULT '',
+  out_path      TEXT NOT NULL DEFAULT '',
+  options_json  TEXT NOT NULL DEFAULT '{}',
+  phase         TEXT NOT NULL DEFAULT '',
+  progress_json TEXT NOT NULL DEFAULT '{}',
+  summary_json  TEXT NOT NULL DEFAULT '{}',
+  run_id        TEXT NOT NULL DEFAULT '',
+  plan_sha256   TEXT NOT NULL DEFAULT '',
+  metadb_fp     TEXT NOT NULL DEFAULT '',
+  cloud_seq     INTEGER NOT NULL DEFAULT 0,
+  undo_state    TEXT NOT NULL DEFAULT '',
+  wb_state      TEXT NOT NULL DEFAULT '',
+  pid           INTEGER,
+  heartbeat_at  TEXT,
+  created_at    TEXT NOT NULL,
+  started_at    TEXT,
+  finished_at   TEXT,
+  error         TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_tidy_jobs_state  ON tidy_jobs(state, id);
+CREATE INDEX IF NOT EXISTS idx_tidy_jobs_parent ON tidy_jobs(parent_id);
+CREATE INDEX IF NOT EXISTS idx_tidy_jobs_kind   ON tidy_jobs(kind, id);
+"""
+
 MIGRATIONS: list[tuple[int, str]] = [
     (1, _MIGRATION_V1),
     (2, _MIGRATION_V2),
@@ -739,6 +779,7 @@ MIGRATIONS: list[tuple[int, str]] = [
     (5, _MIGRATION_V5),
     (6, _MIGRATION_V6),
     (7, _MIGRATION_V7),
+    (8, _MIGRATION_V8),
 ]
 
 

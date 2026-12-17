@@ -69,9 +69,11 @@ class ExecResult:
     warnings: list[str] = field(default_factory=list)
     tripped: list[str] = field(default_factory=list)
     pruned_dirs: int = 0
+    deferred_prune_dirs: list[str] = field(default_factory=list)
     pending_sub_ops: list[Op] = field(default_factory=list)
     failed_vacate_keys: set[str] = field(default_factory=set)
     failed_move_dir_dsts: list[str] = field(default_factory=list)
+    newly_created_dirs: set[str] = field(default_factory=set)
 
 
 def _fork_write_shard(
@@ -347,6 +349,7 @@ def execute_plan(
     dry_run: bool,
     logger: Optional[LogFn] = None,
     defer_subtitles: bool = False,
+    defer_empty_dir_prune: bool = False,
 ) -> ExecResult:
     """执行（或预览）单个 mapping 的 SyncPlan。dry_run=True 时保证零本地 STRM/字幕/DB 写入。"""
     mcfg = plan.mapping
@@ -548,6 +551,21 @@ def execute_plan(
             if p_rel and p_rel not in known_dirs:
                 missing_parent_rels.add(p_rel)
 
+    # P1-6 在实际 ensure_dir 建目录写盘「之前」，快照每个 OpKind.CREATE 视频的目标父目录是否原本已存在：
+    # - 原本已存在（None）：Emby 库中已有该作品/季节点，按精确文件路径通知 Emby 仅刷这一部作品；
+    # - 首次新建目录（返回最近现存祖先 rel）：Emby 尚未收录该新目录，必定向上回溯至最近现存父目录，
+    #   因此同属同一现存祖先的新建作品仅发 1 条代表通知，彻底杜绝新入库 N 部片连刷 N 次父目录/库根！
+    create_new_ancestor: dict[str, Optional[str]] = {}
+    for op in runnable_ops:
+        if op.kind == OpKind.CREATE and op.file_type == "video" and op.dst_rel:
+            p_rel = _parent_rel(op.dst_rel)
+            if p_rel not in create_new_ancestor:
+                p_abs = _rel_to_path(mcfg.local_root, p_rel) if p_rel else mcfg.local_root
+                if p_abs.is_dir():
+                    create_new_ancestor[p_rel] = None
+                else:
+                    create_new_ancestor[p_rel] = nearest_existing_rel_dir(p_rel, mcfg.local_root)
+
     # 仅预创建磁盘上尚未存在的父目录（跳过 RealDiskProbe 已见过的全部现存目录）
     for p_rel in sorted(missing_parent_rels, key=lambda s: s.count("/")):
         try:
@@ -703,6 +721,7 @@ def execute_plan(
         else:
             write_outcomes = [_exec_write_one(op) for op in runnable_ops]
 
+    seen_new_emby_ancestors: set[str] = set()
     for op, fsize, fmtime_ns, need_emby, err_msg in write_outcomes:
         assert op.fid and op.dst_rel and op.remote_file is not None
         if err_msg is not None:
@@ -711,11 +730,19 @@ def execute_plan(
             continue
         if need_emby:
             utype = "Created" if op.kind == OpKind.CREATE else "Modified"
-            emby_raw_rel.append((_parent_rel(op.dst_rel), utype))
+            p_rel_e = _parent_rel(op.dst_rel)
+            emby_raw_rel.append((p_rel_e, utype))
             if op.kind == OpKind.CREATE and op.file_type == "video":
-                res.emby_items.append((op.dst_rel, "Created", True))
+                new_anc = create_new_ancestor.get(p_rel_e)
+                if new_anc is None:
+                    # 已有作品目录新增/升级文件：精确单文件通知，仅刷该作品本身
+                    res.emby_items.append((op.dst_rel, "Created", True))
+                elif new_anc not in seen_new_emby_ancestors:
+                    # 全新作品目录：同现存父目录（如 movies_new/2024）只发 1 条代表，防 Emby 重复刷屏 N 次
+                    seen_new_emby_ancestors.add(new_anc)
+                    res.emby_items.append((op.dst_rel, "Created", True))
             else:
-                res.emby_items.append((_parent_rel(op.dst_rel), "Modified", False))
+                res.emby_items.append((p_rel_e, "Modified", False))
         if op.kind == OpKind.REWRITE and _is_pure_inplace_meta_match(op, mapping_id):
             # 纯原地覆写：走轻量 UPDATE，完全不重建 uq_files_local/uq_files_pc/idx_files_sha1/idx_files_parent
             pending_inplace_updates.append(
@@ -833,6 +860,7 @@ def execute_plan(
     # ---- Step 6: SUB_FETCH（支持延后至全库 STRM 落盘后再统一走网盘限速拉取）
     res.failed_vacate_keys = failed_vacate_keys
     res.failed_move_dir_dsts = failed_move_dir_dsts
+    res.newly_created_dirs = {d for d, anc in create_new_ancestor.items() if anc is not None}
     if defer_subtitles:
         res.pending_sub_ops = list(sub_fetch_ops)
     elif sub_fetch_ops:
@@ -855,8 +883,17 @@ def execute_plan(
     for empty_rel in plan.empty_dir_candidates:
         prune_candidates.append(_rel_to_path(mcfg.local_root, empty_rel))
     if prune_candidates:
-        res.pruned_dirs = prune_empty_dirs(prune_candidates, mcfg.local_root)
-        res.stats["pruned_dirs"] = res.pruned_dirs
+        if defer_empty_dir_prune:
+            # D4 延迟剪枝：暂留刚被洗空的本地目录壳 5 分钟，让 Emby 只扫空目录即可精准清旧、绝不回溯扫大库根
+            seen_dp: set[str] = set()
+            for dp in prune_candidates:
+                dps = str(dp)
+                if dps not in seen_dp and dp != mcfg.local_root:
+                    seen_dp.add(dps)
+                    res.deferred_prune_dirs.append(dps)
+        else:
+            res.pruned_dirs = prune_empty_dirs(prune_candidates, mcfg.local_root)
+            res.stats["pruned_dirs"] = res.pruned_dirs
 
     # ---- Step 8: 汇总并折叠本 mapping 需刷新 Emby 的局部目录
     if emby_raw_rel:
@@ -897,6 +934,7 @@ def execute_subtitles(
     res: ExecResult,
     perms: Optional[FilePerms] = None,
     logger: Optional[LogFn] = None,
+    newly_created_dirs: Optional[set[str]] = None,
 ) -> list[tuple[str, str]]:
     """逐个经 api115.read_small_file 拉取外挂字幕（与 STRM 落盘彻底解耦，绝不阻塞全库 STRM 写入）。"""
     if not sub_fetch_ops:
@@ -947,8 +985,11 @@ def execute_subtitles(
             ts_now = utc_now_iso()
             if ok_sub and st is not None:
                 sub_ok_cnt += 1
-                emby_raw_rel.append((_parent_rel(op.dst_rel), "Created"))
-                res.emby_items.append((_parent_rel(op.dst_rel), "Modified", False))
+                sub_p_rel = _parent_rel(op.dst_rel)
+                emby_raw_rel.append((sub_p_rel, "Created"))
+                skip_dirs = newly_created_dirs if newly_created_dirs is not None else res.newly_created_dirs
+                if not skip_dirs or sub_p_rel not in skip_dirs:
+                    res.emby_items.append((sub_p_rel, "Modified", False))
                 sub_batch.append(
                     _build_upsert_dict(
                         rf,

@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>hub115</title>
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-    <link rel="stylesheet" href="/static/app.css?v=20261216m1">
+    <link rel="stylesheet" href="/static/app.css?v=20261217m7">
     <script>
         (function () {
             var t = localStorage.getItem("hub115_theme") || "dark";
@@ -57,7 +57,6 @@
             <button data-v="7d">7d</button>
             <button data-v="30d">30d</button>
         </div>
-        <button class="btn btn-warn btn-sm" id="reloadProxyBtn" style="display:none" title="通知 Emby 反代热重载配置"><i data-ic="refresh"></i>重载反代</button>
         <button class="icon-btn" id="refreshBtn" title="刷新"><i data-ic="refresh"></i></button>
     </header>
 
@@ -477,6 +476,9 @@
         <!-- 5 张彩色顶边实时 KPI 切换卡 -->
         <div class="tk-kpi-grid" id="tkKpiGrid"></div>
 
+        <!-- 115 媒体整理作业摘要条（有整理/离线库作业时展示） -->
+        <div id="tkTidyBox" style="display:none;margin-bottom:12px"></div>
+
         <!-- 统一搜索与筛选栏 -->
         <div class="tk-filter-bar">
             <div class="tk-search-wrap">
@@ -762,6 +764,240 @@
                     <label class="check"><input type="checkbox" data-k="mediainfo.enabled">启用云盘文件 MediaInfo 媒体探测与洗版对比</label>
                 </div>
                 <div class="set-foot"><button class="btn btn-primary btn-block" data-saveset>保存探测配置</button></div>
+            </div>
+
+            <!-- 卡片 4.6：115 媒体智能整理与离线元数据库 -->
+            <div class="card" id="setTidyCard">
+                <div class="card-h">
+                    <h3><span class="h-ic violet"><i data-ic="wand"></i></span>115 媒体智能整理 & 离线元数据库</h3>
+                    <span class="badge b-gray" id="setTidyStatusBadge">检测中…</span>
+                </div>
+                <div class="hint" style="margin-bottom:12px;line-height:1.6">
+                    在「云盘文件」115 目录右键直接发起原地智能整理与目录内洗版（先预览再执行，支持无损回滚）。<br>
+                    支持 <b>纯在线（TMDB）</b>、<b>自有本地库</b>、<b>一键新建空白库</b> 与 <b>URL 在线导入</b> 四种模式无缝切换。
+                </div>
+
+                <!-- 1. 刮削 API 与默认整理参数 -->
+                <div class="set-grid">
+                    <div class="field full">
+                        <label>TMDB API Key / v4 Bearer Token（无离线库时必填；有离线库时用于在线兜底与新片沉淀）</label>
+                        <div style="display:flex;gap:8px">
+                            <input class="input mono" type="password" autocomplete="off" data-k="tidy.tmdb_api_key" placeholder="填入 TMDB v3 Key 或 v4 Bearer Token">
+                            <button class="btn btn-ghost btn-sm" type="button" id="setTidyTestTmdbBtn" style="flex:none">测试连通</button>
+                        </div>
+                    </div>
+                    <div class="field"><label>TMDB 首选语言</label><input class="input mono" data-k="tidy.tmdb_language" placeholder="zh-CN"></div>
+                    <div class="field"><label>并发刮削线程 (1–12)</label><input class="input mono" type="number" min="1" max="12" data-k="tidy.max_workers"></div>
+                    <div class="field full"><label>代理地址（可选，仅用于 TMDB / 豆瓣 与在线导入离线库）</label><input class="input mono" data-k="tidy.proxy" placeholder="可选，如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7890"></div>
+                    <div class="field"><label>豆瓣 API Key（可选，留空不影响运行）</label><input class="input mono" type="password" autocomplete="off" data-k="tidy.douban_api_key" placeholder="可选"></div>
+                    <div class="field"><label>电影 / 演唱会 / 剧集 根目录名</label>
+                        <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px">
+                            <input class="input" data-k="tidy.defaults.movie_root_name" placeholder="电影" title="电影根目录名">
+                            <input class="input" data-k="tidy.defaults.concert_root_name" placeholder="演唱会" title="演唱会根目录名">
+                            <input class="input" data-k="tidy.defaults.series_root_name" placeholder="剧集" title="剧集根目录名">
+                        </div>
+                    </div>
+                </div>
+                <div class="set-toggles">
+                    <label class="check"><input type="checkbox" data-k="tidy.enabled">启用 115 目录右键「媒体智能整理」功能</label>
+                    <label class="check"><input type="checkbox" data-k="tidy.use_douban">启用豆瓣在线辅助复核</label>
+                    <label class="check"><input type="checkbox" data-k="tidy.defaults.wash_versions">默认开启目录内自动洗版与同 SHA-1 去重</label>
+                    <label class="check"><input type="checkbox" data-k="tidy.defaults.strip_movie_chinese">默认去除电影与非华语/国漫剧集的中文前缀</label>
+                    <label class="check"><input type="checkbox" data-k="tidy.metadb.writeback">整理成功后自动四层沉淀回写离线库（越整理越快）</label>
+                </div>
+                <div class="set-foot" style="margin-bottom:16px"><button class="btn btn-primary btn-block" data-saveset>保存整理与 API 配置</button></div>
+
+                <!-- 2. 离线元数据库 4 模式管理器 -->
+                <div class="td-mdb-sec">
+                    <div class="td-mdb-head">
+                        <b><i data-ic="database"></i> 离线元数据主库 (emby_meta.sqlite)</b>
+                        <button class="btn btn-ghost btn-xs" type="button" id="setTidyVerifyBtn">完整性体检 (quick_check)</button>
+                    </div>
+                    <div class="td-mdb-summary" id="setTidyMdbSummary">正在读取离线库状态…</div>
+
+                    <div class="td-mode-grid" id="setTidyMdbModes">
+                        <!-- 模式 1：自有本地库 -->
+                        <div class="td-mode-card" data-mdbmode="external">
+                            <div class="td-mc-h"><b>① 自有本地离线库</b><span class="hint">适合已有全量库 / Docker 挂载</span></div>
+                            <div class="td-mc-row">
+                                <input class="input mono" id="setTidyExtPath" placeholder="/opt/media_tidy/emby_meta.sqlite 或 /meta/emby_meta.sqlite">
+                                <button class="btn btn-primary btn-sm" type="button" id="setTidyUseExtBtn" style="flex:none">校验并启用</button>
+                            </div>
+                        </div>
+
+                        <!-- 模式 2：一键新建空白库 -->
+                        <div class="td-mode-card" data-mdbmode="create">
+                            <div class="td-mc-h"><b>② 一键新建空白离线库</b><span class="hint">全新冷启动，整理自动沉淀成长</span></div>
+                            <div class="td-mc-row">
+                                <span class="hint" style="flex:1">在数据目录自动初始化完整 Schema v1.4 空白库（含 FTS5 trigram 与四层沉淀表）。</span>
+                                <button class="btn btn-primary btn-sm" type="button" id="setTidyCreateBlankBtn" style="flex:none">一键新建空白库</button>
+                            </div>
+                        </div>
+
+                        <!-- 模式 3：在线 URL 导入 -->
+                        <div class="td-mode-card" data-mdbmode="import">
+                            <div class="td-mc-h"><b>③ 在线 URL 导入离线库</b><span class="hint">支持 .sqlite / .db / .gz / .zip / .xz</span></div>
+                            <div class="td-mc-col">
+                                <input class="input mono" id="setTidyImpUrl" placeholder="输入远程直链 URL（如 https://.../emby_meta.sqlite.gz）">
+                                <div class="td-mc-row">
+                                    <input class="input mono" id="setTidyImpSha" placeholder="可选：期望 SHA-256 校验值（64 位十六进制）">
+                                    <button class="btn btn-primary btn-sm" type="button" id="setTidyImportBtn" style="flex:none">开始在线导入</button>
+                                </div>
+                                <div class="td-mc-opts">
+                                    <label class="check"><input type="checkbox" id="setTidyImpMigrate" checked>保留并合并当前库的本地沉淀数据（推荐）</label>
+                                    <label class="check"><input type="checkbox" id="setTidyImpProxy">经由上方代理地址下载</label>
+                                </div>
+                                <div class="td-imp-prog" id="setTidyImportProg" style="display:none">
+                                    <div class="td-prog-top">
+                                        <span id="setTidyImpTxt">准备中…</span>
+                                        <button class="btn btn-ghost btn-xs" type="button" id="setTidyImpCancelBtn">取消</button>
+                                    </div>
+                                    <div class="td-bar"><div class="td-bar-fill" id="setTidyImpFill" style="width:0%"></div></div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- 模式 4：纯在线模式 -->
+                        <div class="td-mode-card" data-mdbmode="off">
+                            <div class="td-mc-h"><b>④ 纯在线模式（停用离线库）</b><span class="hint">零磁盘占用，仅靠 TMDB + 持久缓存</span></div>
+                            <div class="td-mc-row">
+                                <span class="hint" style="flex:1">不加载本地离线主库，直接通过 TMDB API 与独立响应缓存刮削整理。</span>
+                                <button class="btn btn-ghost btn-sm" type="button" id="setTidyUseOffBtn" style="flex:none">切换为纯在线</button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- 托管版本管理 & inbox 投递 -->
+                    <details class="td-sub-det">
+                        <summary>托管库版本回退与 <code>inbox/</code> 本地投递识别</summary>
+                        <div class="td-sub-body">
+                            <div class="hint" style="margin-bottom:6px"><b>已托管版本</b>（自动保留 1 份上一版本，支持随时切换回退）：</div>
+                            <div id="setTidyManagedList" class="td-ver-list"></div>
+                            <div class="hint" style="margin:10px 0 6px"><b>本地 <code>inbox/</code> 投递目录</b>：</div>
+                            <div id="setTidyInboxList" class="td-ver-list"></div>
+                        </div>
+                    </details>
+
+                    <!-- 人工别名钉选 overrides.json -->
+                    <details class="td-sub-det">
+                        <summary>人工别名钉选表 (<code>overrides.json</code>) · <span id="setTidyOvCnt" class="hint">0 条</span></summary>
+                        <div class="td-sub-body">
+                            <div class="hint" style="margin-bottom:6px">格式：<code>{"片名或发布名": {"media_type": "movie|tv", "tmdb_id": 12345, "note": "备注"}}</code></div>
+                            <textarea class="input mono" id="setTidyOverridesTxt" rows="6" placeholder="{}"></textarea>
+                            <div style="margin-top:8px;text-align:right">
+                                <button class="btn btn-ghost btn-sm" type="button" id="setTidyOverridesSaveBtn">保存钉选规则</button>
+                            </div>
+                        </div>
+                    </details>
+
+                    <!-- 合并入库默认路由与跨库洗版配置 -->
+                    <div class="td-mdb-sec" id="setMergeSec" style="margin-top:16px">
+                        <div class="td-mdb-head">
+                            <b><i data-ic="merge"></i> 115 合并入库默认路由与跨库洗版策略</b>
+                            <div style="display:flex;gap:6px">
+                                <button class="btn btn-ghost btn-xs" type="button" id="setMgAutoBtn">恢复智能推导</button>
+                                <button class="btn btn-primary btn-xs" type="button" id="setMgSaveBtn">保存合并路由</button>
+                            </div>
+                        </div>
+                        <div class="td-mdb-summary" id="setMgSummary">正在读取合并路由配置…</div>
+                        <div class="set-grid">
+                            <div class="field">
+                                <label>默认目标模式</label>
+                                <select class="input" id="setMgModeSel">
+                                    <option value="emby">Emby 媒体库（自动同步 STRM + 局部刷新）</option>
+                                    <option value="folder">自定义 115 文件夹（无 Emby 依赖）</option>
+                                </select>
+                            </div>
+                            <div class="field">
+                                <label>电影跨库双版共存落点</label>
+                                <select class="input" id="setMgCoexistSel">
+                                    <option value="target">统一存入电影入库位置（其他电影库只删旧不写新，推荐）</option>
+                                    <option value="existing">若旧库未删空则就地合入旧库目录</option>
+                                </select>
+                            </div>
+                        </div>
+
+                        <div class="mg-grp-stack">
+                            <div class="mg-grp-sec">
+                                <div class="mg-grp-sec-h"><span>电影</span><small>新片与升级片存入入库位置；已选洗删库仅比对并删除旧版</small></div>
+                                <div class="set-grid">
+                                    <div class="field">
+                                        <label>电影入库位置</label>
+                                        <select class="input" id="setMgMovieTarget"></select>
+                                    </div>
+                                    <div class="field full">
+                                        <label>电影旧版洗删范围</label>
+                                        <div class="mg-chips" id="setMgMovieCmp"></div>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div class="mg-grp-sec">
+                                <div class="mg-grp-sec-h"><span>演唱会</span><small>演唱会目录合并与洗版位置</small></div>
+                                <div class="set-grid">
+                                    <div class="field">
+                                        <label>演唱会入库位置</label>
+                                        <select class="input" id="setMgConcertTarget"></select>
+                                    </div>
+                                    <div class="field full">
+                                        <label>演唱会旧版洗删范围</label>
+                                        <div class="mg-chips" id="setMgConcertCmp"></div>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div class="mg-grp-sec">
+                                <div class="mg-grp-sec-h"><span>剧集</span><small>按 10 大分类自动入库并同库洗版；额外洗删库只删旧不写入</small></div>
+                                <div class="set-grid">
+                                    <div class="field full">
+                                        <label>剧集按分类入库</label>
+                                        <div class="mg-cat-grid" id="setMgSeriesGrid"></div>
+                                    </div>
+                                    <div class="field">
+                                        <label>未匹配分类默认位置（可选，单剧集库用户填写）</label>
+                                        <select class="input" id="setMgSeriesDef"></select>
+                                    </div>
+                                    <div class="field full">
+                                        <label>剧集额外洗删库（仅比对删旧不写入，如精选库 <code>series_best</code>）</label>
+                                        <div class="mg-chips" id="setMgSeriesExtra"></div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="set-grid" style="margin-top:12px">
+                            <div class="field">
+                                <label>源侧被洗掉 / 重复文件默认处理</label>
+                                <select class="input" id="setMgLoserSel">
+                                    <option value="trash">移入 115 回收站（推荐，合并完源目录干净）</option>
+                                    <option value="skip">保留在源目录跳过不删</option>
+                                </select>
+                            </div>
+                            <div class="field">
+                                <label>大旧库整部洗空时的 Emby 局部刷新策略</label>
+                                <select class="input" id="setMgPruneSel">
+                                    <option value="delayed">延迟 5 分钟静默清理本地空壳（立刻精准清旧、绝不扫库根，推荐）</option>
+                                    <option value="immediate">立即删除本地空目录（大库守卫跳过通知，待 Emby 计划任务清理）</option>
+                                </select>
+                            </div>
+                            <div class="field full">
+                                <label>自定义文件夹模式默认目标目录（仅无 Emby 模式使用）</label>
+                                <div style="display:flex;gap:6px">
+                                    <input type="hidden" id="setMgFolderCid">
+                                    <input class="input mono" id="setMgFolderPath" readonly placeholder="未选择（点击右侧选择）">
+                                    <button class="btn btn-ghost btn-sm" type="button" id="setMgFolderPickBtn" style="flex:none">选择目录…</button>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="set-checks" style="margin-top:8px">
+                            <label class="check"><input type="checkbox" id="setMgWashChk">默认开启跨库自动洗版与同 SHA-1 去重</label>
+                            <label class="check"><input type="checkbox" id="setMgHdr1080Chk">剧集允许 2160p HDR/DV 直接洗掉非蓝光 1080p（仍严保 1080p BluRay/Remux）</label>
+                            <label class="check"><input type="checkbox" id="setMgCleanEmptyChk">合并后自动清理源目录下已搬空的全部子目录（仅保留源根本身）</label>
+                            <label class="check"><input type="checkbox" id="setMgKeepCatChk">保留空的电影/剧集/分类框架目录</label>
+                            <label class="check"><input type="checkbox" id="setMgSinkChk">入库成功后顺带沉淀 SHA-1 指纹至离线元数据库</label>
+                        </div>
+                    </div>
+                </div>
             </div>
 
             <!-- 卡片 5：管理员密码 -->
@@ -1830,6 +2066,338 @@
     </div>
 </div>
 
+<!-- ================= 115 媒体智能整理三步弹窗 ================= -->
+<div class="modal" id="tidyModal">
+    <div class="modal-box td-modal-box">
+        <div class="modal-h">
+            <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1">
+                <h3 style="display:flex;align-items:center;gap:8px;white-space:nowrap"><i data-ic="wand"></i>115 媒体智能整理</h3>
+                <div class="td-ready-bar" id="tdReadyBar"></div>
+            </div>
+            <button class="btn btn-ghost btn-xs" id="tdGotoSetBtn" type="button" style="margin-right:6px"><i data-ic="settings"></i>整理设置</button>
+            <button class="icon-btn x" data-close><i data-ic="x"></i></button>
+        </div>
+        <div class="modal-b td-modal-b">
+            <div class="bk-steps" id="tdSteps">
+                <button type="button" class="bk-step on" data-tdtab="start"><span>1</span>发起整理</button>
+                <button type="button" class="bk-step" data-tdtab="preview"><span>2</span>预览审阅</button>
+                <button type="button" class="bk-step" data-tdtab="exec"><span>3</span>执行与历史</button>
+            </div>
+
+            <div class="td-alert warn" id="tdNotReadyGuide" style="display:none;margin-bottom:10px"></div>
+            <div class="td-alert info" id="tdActiveBanner" style="display:none;margin-bottom:10px"></div>
+
+            <!-- Tab 1: 发起整理 -->
+            <div id="tdPaneStart">
+                <div class="td-src-card">
+                    <div class="td-src-top">
+                        <span class="badge b-blue">115 原地整理</span>
+                        <code id="tdSrcPath" class="td-src-path">—</code>
+                        <span class="hint mono" id="tdSrcCid" style="margin-left:auto"></span>
+                    </div>
+                    <div id="tdScopeBox" style="margin-top:8px"></div>
+                </div>
+
+                <div class="td-opts-card">
+                    <div class="td-opt-row">
+                        <span class="td-opt-k">识别模式</span>
+                        <div class="seg" id="tdOnlySeg">
+                            <button type="button" class="on" data-v="auto">自动混排</button>
+                            <button type="button" data-v="movie">仅电影</button>
+                            <button type="button" data-v="tv">仅剧集</button>
+                        </div>
+                    </div>
+                    <div class="td-checks">
+                        <label class="check"><input type="checkbox" id="tdOptWash" checked>目录内自动洗版与同 SHA-1 去重（仅比对当前目录及子目录，淘汰项删至 115 回收站）</label>
+                        <label class="check"><input type="checkbox" id="tdOptKeepCn">保留视频文件名中的中文前缀（默认电影与非华语/国漫剧集仅留纯英文）</label>
+                        <label class="check"><input type="checkbox" id="tdOptJunk">清理 sample 与旧元数据小文件（&lt;50MB）</label>
+                        <label class="check"><input type="checkbox" id="tdOptL05">启用 L0.5（文件名+大小 / 唯一大小）零哈希快速匹配</label>
+                        <label class="check"><input type="checkbox" id="tdOptSink" checked>整理成功后四层沉淀回写离线库 <span class="hint" id="tdOptSinkHint"></span></label>
+                        <label class="check"><input type="checkbox" id="tdOptNfo">对未匹配/待复核单元按需补读云端 NFO（最多 50 个）</label>
+                    </div>
+                    <details class="td-sub-det" style="margin-top:8px">
+                        <summary>高级选项（排除通配符 / 重试未匹配）</summary>
+                        <div class="td-sub-body">
+                            <div class="field">
+                                <label>排除目录/文件通配符（每行一个，如 <code>*remux*</code>）</label>
+                                <textarea class="input mono" id="tdOptExclude" rows="2" placeholder="*remux*"></textarea>
+                            </div>
+                            <div class="td-checks" style="margin-top:8px">
+                                <label class="check"><input type="checkbox" id="tdOptIncUnm">重新扫描已有 <code>_unmatched</code> 目录</label>
+                                <label class="check"><input type="checkbox" id="tdOptIgnNeg">忽略离线库 API 负缓存重新检索</label>
+                            </div>
+                        </div>
+                    </details>
+                </div>
+
+                <div class="td-prog-box" id="tdPreviewProgress" style="display:none">
+                    <div class="td-prog-top">
+                        <span id="tdPrevProgTxt">正在准备…</span>
+                        <button class="btn btn-soft-danger btn-xs" type="button" id="tdCancelPrevBtn">取消预览</button>
+                    </div>
+                    <div class="td-bar"><div class="td-bar-fill" id="tdPrevBarFill" style="width:10%"></div></div>
+                    <pre class="console-box td-mini-log" id="tdPrevLogTail"></pre>
+                </div>
+
+                <div class="td-foot-bar">
+                    <span class="hint">安全两步流：预览完全只读，绝不移动、删除文件或写库。</span>
+                    <button class="btn btn-primary" id="tdStartBtn" type="button" style="margin-left:auto"><i data-ic="eye"></i>生成预览计划（只读）</button>
+                </div>
+            </div>
+
+            <!-- Tab 2: 预览审阅 -->
+            <div id="tdPanePreview" style="display:none">
+                <div class="td-kpi-grid" id="tdPrevCards"></div>
+                <div class="td-tv-cats" id="tdTvCatBar" style="display:none"></div>
+                <div class="td-src-stats" id="tdSrcStats"></div>
+
+                <div class="td-filter-row">
+                    <input class="input" id="tdUnitSearch" placeholder="搜索片名、文件夹名或文件路径…">
+                </div>
+                <div class="td-unit-list" id="tdUnitList"></div>
+                <div class="td-pager" id="tdUnitPager"></div>
+
+                <div class="td-wash-confirm" id="tdWashConfirmWrap" style="display:none">
+                    <label class="check"><input type="checkbox" id="tdWashConfirmChk"><span id="tdWashConfirmText"></span></label>
+                </div>
+                <div class="td-foot-bar">
+                    <button class="btn btn-ghost" id="tdBackStartBtn" type="button">← 重新调整参数</button>
+                    <span class="hint" id="tdApplyDisNote" style="color:#fbbf24;display:none"></span>
+                    <button class="btn btn-primary" id="tdApplyBtn" type="button" style="margin-left:auto" disabled><i data-ic="check"></i>确认执行计划</button>
+                </div>
+            </div>
+
+            <!-- Tab 3: 执行与历史 -->
+            <div id="tdPaneExec" style="display:none">
+                <div class="td-exec-live" id="tdExecLiveBox" style="display:none">
+                    <div class="td-exec-h">
+                        <div>
+                            <div id="tdExecTitle" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"></div>
+                            <div class="hint" id="tdExecSub" style="margin-top:3px"></div>
+                        </div>
+                        <button class="btn btn-soft-danger btn-xs" id="tdExecCancelBtn" type="button" style="display:none">安全取消</button>
+                    </div>
+                    <div id="tdExecPhases"></div>
+                    <pre class="console-box td-exec-log" id="tdExecLog"></pre>
+                </div>
+
+                <div class="td-hist-head">
+                    <b>最近整理与离线库作业</b>
+                    <div style="margin-left:auto;display:flex;gap:8px;align-items:center">
+                        <select class="input" id="tdHistFilterSel" style="height:30px;padding:2px 8px;font-size:12px;width:auto">
+                            <option value="">全部类型</option>
+                            <option value="preview">仅预览</option>
+                            <option value="apply">仅正式整理</option>
+                            <option value="undo_cloud">云端回滚</option>
+                            <option value="metadb_import">在线导入库</option>
+                        </select>
+                        <button class="btn btn-ghost btn-xs" id="tdHistRefreshBtn" type="button"><i data-ic="refresh"></i>刷新</button>
+                    </div>
+                </div>
+                <div class="td-hist-list" id="tdHistList"></div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- ================= 115 已整理目录合并入库与跨库洗版弹窗 ================= -->
+<div class="modal" id="mergeModal">
+    <div class="modal-box td-modal-box">
+        <div class="modal-h">
+            <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1">
+                <h3 style="display:flex;align-items:center;gap:8px;white-space:nowrap"><i data-ic="merge"></i>115 合并入库 &amp; 跨库自动洗版</h3>
+                <div class="td-ready-bar" id="mgTopBadges"></div>
+            </div>
+            <button class="btn btn-ghost btn-xs" id="mgOpenSettingsBtn" type="button" style="margin-right:6px"><i data-ic="settings"></i>路由设置</button>
+            <button class="icon-btn x" id="mgCloseBtn" type="button" title="关闭"><i data-ic="x"></i></button>
+        </div>
+        <div class="modal-b td-modal-b">
+            <div class="bk-steps" id="mgStepBar">
+                <button type="button" class="bk-step on" data-mgstep="start"><span>1</span>发起合并</button>
+                <button type="button" class="bk-step" data-mgstep="preview"><span>2</span>预览审阅</button>
+                <button type="button" class="bk-step" data-mgstep="exec"><span>3</span>执行与联动</button>
+            </div>
+
+            <!-- Step 1: 发起配置 -->
+            <div id="mgStepStart">
+                <div class="td-src-card">
+                    <div class="td-src-top">
+                        <span class="badge b-blue" id="mgEntryBadge">已整理目录</span>
+                        <code class="td-src-path" id="mgSrcPath">—</code>
+                        <span class="hint mono" id="mgSrcCid" style="margin-left:auto"></span>
+                    </div>
+                    <div class="td-alert info" id="mgScopeMsg" style="margin-top:8px">正在核验目录结构与防环护栏…</div>
+                </div>
+
+                <div class="mg-route-card" id="mgSingleOverride" style="display:none">
+                    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+                        <b>单作品归类：</b>
+                        <select class="input" id="mgSingleKind" style="width:auto;height:30px;padding:2px 8px;font-size:12px">
+                            <option value="">自动判别（按季目录/季集特征）</option>
+                            <option value="movie">电影</option>
+                            <option value="concert">演唱会</option>
+                            <option value="tv">剧集</option>
+                        </select>
+                        <select class="input" id="mgSingleCat" style="width:auto;height:30px;padding:2px 8px;font-size:12px">
+                            <option value="">自动 / OTS</option>
+                            <option value="ANI">ANI 动漫</option>
+                            <option value="DOC">DOC 纪录片</option>
+                            <option value="SHOW">SHOW 综艺</option>
+                            <option value="CHN">CHN 国产剧</option>
+                            <option value="HKG">HKG 港剧</option>
+                            <option value="TWN">TWN 台剧</option>
+                            <option value="JPN">JPN 日剧</option>
+                            <option value="KOR">KOR 韩剧</option>
+                            <option value="ENG">ENG 欧美剧</option>
+                            <option value="OTS">OTS 其他剧</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div class="td-opt-row" style="margin-top:12px">
+                    <span class="td-opt-lbl">合并目标</span>
+                    <div class="seg" id="mgModeSeg">
+                        <button type="button" class="on" data-mgmode="emby">Emby 媒体库（自动 STRM + 局部刷新）</button>
+                        <button type="button" data-mgmode="folder">自定义 115 文件夹（无 Emby）</button>
+                    </div>
+                </div>
+
+                <div id="mgEmbyRouteBox" class="mg-route-card">
+                    <div id="mgEmbyRouteSummary"></div>
+                    <details class="td-sub-det" style="margin-top:8px">
+                        <summary>临时调整本次入库位置（不影响全局设置）</summary>
+                        <div class="td-sub-body">
+                            <div class="mg-grp-stack">
+                                <div class="mg-grp-sec" id="mgOvSecMovie">
+                                    <div class="mg-grp-sec-h"><span>电影</span><small>新片与升级片存入上方目标，已选洗删库仅比对删旧</small></div>
+                                    <div class="set-grid">
+                                        <div class="field"><label>电影入库位置</label><select class="input" id="mgOvMovieTarget"></select></div>
+                                        <div class="field"><label>演唱会入库位置</label><select class="input" id="mgOvConcertTarget"></select></div>
+                                        <div class="field full"><label>电影旧版洗删范围</label><div class="mg-chips" id="mgOvMovieCmp"></div></div>
+                                    </div>
+                                </div>
+                                <div class="mg-grp-sec" id="mgOvSecSeries">
+                                    <div class="mg-grp-sec-h"><span>剧集</span><small>按 10 大分类自动入库洗版，额外洗删库只删旧不写入</small></div>
+                                    <div class="set-grid">
+                                        <div class="field full"><label>剧集按分类入库</label><div class="mg-cat-grid" id="mgOvSeriesGrid"></div></div>
+                                        <div class="field"><label>未匹配分类默认位置（可选）</label><select class="input" id="mgOvSeriesDef"></select></div>
+                                        <div class="field full"><label>剧集额外洗删库（仅删旧不写入）</label><div class="mg-chips" id="mgOvSeriesExtra"></div></div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </details>
+                </div>
+
+                <div id="mgFolderRouteBox" class="mg-route-card" style="display:none">
+                    <div class="hint" style="margin-bottom:6px">将已整理作品直接合并洗版至指定 115 文件夹（自动按目标结构匹配已有 <code>{tmdb-ID}</code>，零 Emby / STRM 依赖）：</div>
+                    <div style="display:flex;gap:8px;align-items:center">
+                        <input class="input mono" id="mgFolderPathInp" readonly placeholder="请选择目标 115 文件夹…" style="flex:1">
+                        <button class="btn btn-primary btn-sm" type="button" id="mgFolderPickBtn" style="flex:none">选择目标目录…</button>
+                    </div>
+                </div>
+
+                <div class="set-grid" style="margin-top:12px">
+                    <div class="field">
+                        <label>源侧被洗掉 / 重复文件处理</label>
+                        <select class="input" id="mgOptLoserSel">
+                            <option value="trash">移入 115 回收站（推荐，合并后源目录清空）</option>
+                            <option value="skip">保留在源目录跳过不删</option>
+                        </select>
+                    </div>
+                    <div class="field">
+                        <label>电影跨库双版共存落点</label>
+                        <select class="input" id="mgOptCoexistSel">
+                            <option value="target">统一写入电影目标库（旧库只删不写）</option>
+                            <option value="existing">若旧库未删空则合入旧库目录</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div class="td-checks" style="margin-top:8px">
+                    <label class="check"><input type="checkbox" id="mgOptWash" checked>开启跨库自动洗版与同 SHA-1 去重（严格遵循电影 Encode/Remux 与剧集按集覆盖铁律）</label>
+                    <label class="check"><input type="checkbox" id="mgOptCleanEmpty" checked>合并完成后清空源目录下已搬空的全部子目录（仅保留源根目录本身）</label>
+                    <label class="check"><input type="checkbox" id="mgOptKeepCat">保留空的电影/演唱会/剧集/分类框架目录</label>
+                    <label class="check"><input type="checkbox" id="mgOptSink" checked>入库成功后顺带将新入库 SHA-1 指纹沉淀回写离线元数据库</label>
+                </div>
+
+                <div class="td-foot-bar">
+                    <span class="hint">安全两步流：跳过重整理直接 0-API 比对本地索引；预览完全只读，绝不移动、删除或写 STRM。</span>
+                    <button class="btn btn-primary" id="mgStartPreviewBtn" type="button" style="margin-left:auto"><i data-ic="eye"></i>生成合并预览（只读）</button>
+                </div>
+            </div>
+
+            <!-- Step 2: 预览审阅 -->
+            <div id="mgStepPreview" style="display:none">
+                <div class="td-prev-head" style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:10px">
+                    <div id="mgPreviewMeta"></div>
+                    <button class="btn btn-ghost btn-xs" id="mgDownloadReportBtn" type="button" style="flex:none"><i data-ic="download"></i>下载报告</button>
+                </div>
+                <div class="td-kpi-grid" id="mgPreviewKpis"></div>
+                <div class="td-tv-cats" id="mgGroupPills" style="margin-top:8px"></div>
+                <div class="td-filter-row" style="margin-top:8px">
+                    <input class="input" id="mgSearchInp" placeholder="按片名 / TMDB / 路径 / 文件名筛选…">
+                </div>
+                <div class="td-unit-list" id="mgItemsList"></div>
+                <div class="td-pager" id="mgPager"></div>
+
+                <div class="td-wash-confirm" id="mgWashConfirmBox" style="display:none">
+                    <label class="check">
+                        <input type="checkbox" id="mgWashReviewedChk">
+                        <span id="mgWashConfirmTxt">我已核对洗版与清理删除明细</span>
+                    </label>
+                </div>
+
+                <div class="td-foot-bar">
+                    <button class="btn btn-ghost" id="mgBackStartBtn" type="button">返回调整路由</button>
+                    <button class="btn btn-primary" id="mgApplyBtn" type="button" style="margin-left:auto"><i data-ic="check"></i>确认开始合并入库</button>
+                </div>
+            </div>
+
+            <!-- Step 3: 执行进度、STRM/Emby 联动与历史 -->
+            <div id="mgStepExec" style="display:none">
+                <div class="td-exec-card" id="mgExecCard" style="display:none">
+                    <div class="td-exec-h">
+                        <div>
+                            <div id="mgExecTitle" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"></div>
+                            <div class="hint" id="mgExecSub" style="margin-top:3px"></div>
+                        </div>
+                        <button class="btn btn-soft-danger btn-xs" id="mgExecCancelBtn" type="button" style="display:none">安全取消</button>
+                    </div>
+                    <div id="mgExecPhases"></div>
+                    <div class="mg-linkage-box" id="mgLinkageBox" style="display:none"></div>
+                    <pre class="console-box mg-exec-log" id="mgExecLog"></pre>
+                </div>
+
+                <div class="td-hist-head">
+                    <b>最近合并入库作业</b>
+                    <button class="btn btn-ghost btn-xs" id="mgHistRefreshBtn" type="button" style="margin-left:auto"><i data-ic="refresh"></i>刷新</button>
+                </div>
+                <div class="td-hist-list" id="mgHistList"></div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- ================= 115 目标文件夹选择器弹窗 ================= -->
+<div class="modal" id="mgDirPickModal">
+    <div class="modal-box" style="max-width:560px">
+        <div class="modal-h">
+            <h3>选择 115 目标文件夹</h3>
+            <button class="icon-btn x" id="mgDpCloseBtn" type="button"><i data-ic="x"></i></button>
+        </div>
+        <div class="modal-b">
+            <div class="mg-dp-bread" id="mgDpBread"></div>
+            <div class="hint" style="margin-bottom:6px">当前位置：<code id="mgDpCurPath">/</code></div>
+            <div class="mg-dp-list" id="mgDpList"></div>
+        </div>
+        <div class="modal-f">
+            <button class="btn btn-ghost" id="mgDpCancelBtn" type="button">取消</button>
+            <button class="btn btn-primary" id="mgDpConfirmBtn" type="button" disabled>选择当前文件夹</button>
+        </div>
+    </div>
+</div>
+
 <!-- ================= 通用确认弹窗 ================= -->
 <div class="modal" id="confirmModal">
     <div class="modal-box" style="max-width:440px">
@@ -1840,12 +2408,14 @@
 </div>
 
 <div class="toasts" id="toasts"></div>
-<script src="/static/app.js?v=20261216m1"></script>
+<script src="/static/app.js?v=20261217geo1"></script>
 <script src="/static/clouds.js?v=20261215gd11"></script>
 <script src="/static/rapid.js?v=20261216tk4"></script>
 <script src="/static/media.js?v=20261216m1"></script>
-<script src="/static/drive.js?v=20261216m1"></script>
-<script src="/static/backup.js?v=20261216w1"></script>
-<script src="/static/tasks.js?v=20261216w2"></script>
+<script src="/static/tidy.js?v=20261217m5"></script>
+<script src="/static/merge.js?v=20261217m7"></script>
+<script src="/static/drive.js?v=20261217m7"></script>
+<script src="/static/backup.js?v=20261217p1"></script>
+<script src="/static/tasks.js?v=20261217geo1"></script>
 </body>
 </html>

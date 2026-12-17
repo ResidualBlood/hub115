@@ -344,6 +344,7 @@ def apply_trees_locked(
     no_emby: bool = False,
     adopt_strm: bool = False,
     force_delete: bool = False,
+    defer_empty_dir_prune: bool = False,
     trigger: str = "sync",
     logger: Optional[LogFn] = None,
 ) -> tuple[
@@ -470,6 +471,7 @@ def apply_trees_locked(
                 dry_run=dry_run,
                 logger=logger,
                 defer_subtitles=not dry_run,
+                defer_empty_dir_prune=(defer_empty_dir_prune and not dry_run),
             )
         except (sqlite3.Error, OSError) as exc:
             has_partial_err = True

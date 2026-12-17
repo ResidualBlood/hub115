@@ -95,7 +95,65 @@ _SECTION_KEYS: dict[str, tuple[str, ...]] = {
         "p115_probes_per_hour",
         "parse_speed",
     ),
+    "tidy": (
+        "enabled",
+        "tmdb_api_key",
+        "tmdb_language",
+        "douban_api_key",
+        "use_douban",
+        "proxy",
+        "max_workers",
+        "plan_ttl_hours",
+        "max_ops_per_job",
+        "metadb",
+        "defaults",
+        "merge",
+    ),
 }
+
+_TIDY_METADB_KEYS: tuple[str, ...] = (
+    "mode",
+    "external_path",
+    "managed_file",
+    "writeback",
+    "writeback_min_votes",
+    "trust_live_aliases",
+    "max_download_mb",
+    "max_uncompressed_mb",
+)
+_TIDY_DEFAULTS_KEYS: tuple[str, ...] = (
+    "wash_versions",
+    "strip_movie_chinese",
+    "keep_subtitles",
+    "clean_junk",
+    "use_name_size_l0",
+    "align_movie_year",
+    "sha1_use_std_filename",
+    "movie_root_name",
+    "concert_root_name",
+    "series_root_name",
+)
+_TIDY_MERGE_KEYS: tuple[str, ...] = (
+    "configured",
+    "default_mode",
+    "movie_target_mapping",
+    "movie_compare_mappings",
+    "concert_target_mapping",
+    "concert_compare_mappings",
+    "series_target_mappings",
+    "series_default_mapping",
+    "series_compare_extra_mappings",
+    "custom_folder_cid",
+    "custom_folder_path",
+    "coexist_policy",
+    "source_loser_action",
+    "clean_empty_source_dirs",
+    "keep_source_category_dirs",
+    "wash_versions",
+    "hdr_wash_1080_web",
+    "sink_metadb",
+    "emby_delete_prune_mode",
+)
 
 _MAPPING_KEYS: tuple[str, ...] = (
     "name",
@@ -133,6 +191,26 @@ class ConfigStore:
         emby = out["emby"]
         emby["api_key_set"] = bool(str(emby.get("api_key") or "").strip())
         emby["api_key"] = SECRET_PLACEHOLDER if emby["api_key_set"] else ""
+        td = out.get("tidy")
+        if isinstance(td, dict):
+            tk = str(td.get("tmdb_api_key") or "").strip()
+            dk = str(td.get("douban_api_key") or "").strip()
+            px = str(td.get("proxy") or "").strip()
+            td["tmdb_api_key_set"] = bool(tk)
+            td["tmdb_api_key"] = SECRET_PLACEHOLDER if tk else ""
+            td["douban_api_key_set"] = bool(dk)
+            td["douban_api_key"] = SECRET_PLACEHOLDER if dk else ""
+            if px:
+                from ..tidy.net import proxy_safe_info
+
+                pi = proxy_safe_info(px)
+                td["proxy_auth_set"] = bool(pi.get("auth_set"))
+                td["proxy_display"] = str(pi.get("display") or "")
+                td["proxy"] = SECRET_PLACEHOLDER if pi.get("auth_set") else str(pi.get("display") or px)
+            else:
+                td["proxy_auth_set"] = False
+                td["proxy_display"] = ""
+                td["proxy"] = ""
         acc = raw.get("account") or {}
         out["account"] = {
             "cookie_path": acc.get("cookie_path", ""),
@@ -190,13 +268,94 @@ class ConfigStore:
                     if k not in sp:
                         continue
                     val = sp[k]
-                    if sec in ("emby", "proxy") and k == "api_key" or (sec == "proxy" and k == "emby_api_key"):
+                    if (sec in ("emby", "proxy") and k == "api_key") or (sec == "proxy" and k == "emby_api_key"):
                         s = str(val or "").strip()
                         if not s or s == SECRET_PLACEHOLDER:
                             continue
                         val = s
+                    elif sec == "tidy" and k in ("tmdb_api_key", "douban_api_key"):
+                        s = str(val or "").strip()
+                        if not s or s == SECRET_PLACEHOLDER:
+                            continue
+                        val = s
+                    elif sec == "tidy" and k == "proxy":
+                        s = str(val or "").strip()
+                        if s == SECRET_PLACEHOLDER:
+                            continue
+                        if not s and not sp.get("clear_proxy"):
+                            # 若当前代理含认证凭据，留空默认保留旧值（显式勾选清除才置空）
+                            if "@" in str(cur.get("proxy") or ""):
+                                continue
+                        val = s
+                    elif sec == "tidy" and k == "metadb" and isinstance(val, dict):
+                        # 安全约束：mode / external_path / managed_file 必须经 /api/tidy/metadb/switch 路径与触发器校验写入，
+                        # 禁止通过通用 /api/settings 直接覆盖绕过 UNC 与触发器安全检查
+                        sub_cur = dict(cur.get("metadb") or {}) if isinstance(cur.get("metadb"), dict) else {}
+                        for mk in _TIDY_METADB_KEYS:
+                            if mk in ("mode", "external_path", "managed_file"):
+                                continue
+                            if mk in val:
+                                sub_cur[mk] = val[mk]
+                        val = sub_cur
+                    elif sec == "tidy" and k == "defaults" and isinstance(val, dict):
+                        sub_cur = dict(cur.get("defaults") or {}) if isinstance(cur.get("defaults"), dict) else {}
+                        for dk in _TIDY_DEFAULTS_KEYS:
+                            if dk in val:
+                                sub_cur[dk] = val[dk]
+                        val = sub_cur
+                    elif sec == "tidy" and k == "merge" and isinstance(val, dict):
+                        sub_cur = dict(cur.get("merge") or {}) if isinstance(cur.get("merge"), dict) else {}
+                        touched_route = False
+                        for mgk in _TIDY_MERGE_KEYS:
+                            if mgk in val:
+                                sub_cur[mgk] = val[mgk]
+                                if mgk in (
+                                    "movie_target_mapping",
+                                    "concert_target_mapping",
+                                    "series_target_mappings",
+                                    "series_default_mapping",
+                                    "custom_folder_cid",
+                                ) and val[mgk]:
+                                    touched_route = True
+                        if touched_route:
+                            sub_cur["configured"] = True
+                        val = sub_cur
                     cur[k] = val
+                if sec == "tidy":
+                    if sp.get("clear_tmdb_api_key"):
+                        cur["tmdb_api_key"] = ""
+                    if sp.get("clear_douban_api_key"):
+                        cur["douban_api_key"] = ""
+                    if sp.get("clear_proxy"):
+                        cur["proxy"] = ""
                 raw[sec] = cur
+            return self._commit(raw)
+
+    def update_tidy_metadb(self, patch: dict[str, Any]) -> HubConfig:
+        """原子更新 tidy.metadb 指针配置（mode / external_path / managed_file 等）。"""
+        with self._lock:
+            raw = self.read_raw()
+            td = dict(raw.get("tidy") or {}) if isinstance(raw.get("tidy"), dict) else {}
+            mdb = dict(td.get("metadb") or {}) if isinstance(td.get("metadb"), dict) else {}
+            for k in _TIDY_METADB_KEYS:
+                if k in patch:
+                    mdb[k] = patch[k]
+            td["metadb"] = mdb
+            raw["tidy"] = td
+            return self._commit(raw)
+
+    def update_tidy_merge(self, patch: dict[str, Any]) -> HubConfig:
+        """原子更新 tidy.merge 合并入库默认路由与策略配置。"""
+        with self._lock:
+            raw = self.read_raw()
+            td = dict(raw.get("tidy") or {}) if isinstance(raw.get("tidy"), dict) else {}
+            mg = dict(td.get("merge") or {}) if isinstance(td.get("merge"), dict) else {}
+            for k in _TIDY_MERGE_KEYS:
+                if k in patch:
+                    mg[k] = patch[k]
+            mg["configured"] = True
+            td["merge"] = mg
+            raw["tidy"] = td
             return self._commit(raw)
 
     def save_schedules(self, schedules: list[dict[str, Any]]) -> HubConfig:

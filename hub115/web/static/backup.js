@@ -69,9 +69,36 @@
         return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
     }
 
-    // ============================================================ 页面加载与轮询
+    // ============================================================ 页面加载与轮询（0ms 缓存秒出 + 后台静默更新）
+    async function prewarm() {
+        if (B.quota) return;
+        try {
+            const [qRes, rRes, tRes, cRes] = await Promise.all([
+                api("/api/backup/quota"),
+                api("/api/backup/rules"),
+                api("/api/backup/transfers"),
+                api("/api/clouds").catch(() => ({ drives: [] })),
+            ]);
+            B.quota = qRes;
+            B.limits = qRes.limits || B.limits;
+            B.rules = rRes.rules || [];
+            B.transfers = tRes.transfers || [];
+            B.liveSummary = tRes.live_summary || null;
+            B.activeJobs = tRes.active_jobs || [];
+            B.drives = cRes.drives || [];
+        } catch (_) {}
+    }
+
     async function load() {
         B.active = true;
+        // 0ms 秒出：若已有内存缓存（或已被后台预热），先立即渲染，再后台静默拉新
+        if (B.quota) {
+            renderQuota();
+            renderLimitsBar();
+            renderActiveBadge();
+            renderRules();
+            startTimers();
+        }
         const [qRes, rRes, tRes, cRes] = await Promise.all([
             api("/api/backup/quota"),
             api("/api/backup/rules"),
@@ -1173,7 +1200,7 @@
 
     bindBackup();
 
-    window.HubBackup = { load, onLeave };
+    window.HubBackup = { load, onLeave, prewarm };
 
     if (location.hash === "#backup" || location.hash.startsWith("#backup/")) {
         load().catch((e) => toast(e.message, "err"));

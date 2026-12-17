@@ -1,0 +1,96 @@
+{
+  "source": "media_tidy/core",
+  "files": {
+    "parser.py": {
+      "upstream_rel": "core/parser.py",
+      "upstream_sha256": "c035799e321c50986d0dbe4b26b7909c6a27e4a6e639533a3dd58823b9ae047c",
+      "ported_sha256": "c035799e321c50986d0dbe4b26b7909c6a27e4a6e639533a3dd58823b9ae047c",
+      "patches": []
+    },
+    "resolver.py": {
+      "upstream_rel": "core/resolver.py",
+      "upstream_sha256": "55f570720f4ec4ed1349226927712ab12167f4c3fa75b587ec3312ff8a8c1f4a",
+      "ported_sha256": "55f570720f4ec4ed1349226927712ab12167f4c3fa75b587ec3312ff8a8c1f4a",
+      "patches": []
+    },
+    "wash.py": {
+      "upstream_rel": "core/wash.py",
+      "upstream_sha256": "ce4523d31ac4d98967fbd7d400674b815bd5c7ff7c795fbc41009880ccc5313f",
+      "ported_sha256": "48a2271b5f9815132f19477851a1be2cffd3c8fff6b0ef599950e137453a2e33",
+      "patches": [
+        "neutralize_comments"
+      ]
+    },
+    "release_alias.py": {
+      "upstream_rel": "core/release_alias.py",
+      "upstream_sha256": "0996358c3034576c2c916bd7870834decdf22cd40fd69492fe953824a644c5ca",
+      "ported_sha256": "0996358c3034576c2c916bd7870834decdf22cd40fd69492fe953824a644c5ca",
+      "patches": []
+    },
+    "sha1_schema.py": {
+      "upstream_rel": "core/sha1_schema.py",
+      "upstream_sha256": "44a397d16acd8d7370b2edcfacf4e9a6c001e86f4a86e6a77c083304c65b2248",
+      "ported_sha256": "44a397d16acd8d7370b2edcfacf4e9a6c001e86f4a86e6a77c083304c65b2248",
+      "patches": []
+    },
+    "overrides.py": {
+      "upstream_rel": "core/overrides.py",
+      "upstream_sha256": "0ad7704e7f3ee391973274e0059cdaa7192bfc4de9d5e66e09c59dcdc526b049",
+      "ported_sha256": "0ad7704e7f3ee391973274e0059cdaa7192bfc4de9d5e66e09c59dcdc526b049",
+      "patches": []
+    },
+    "tmdb_cache.py": {
+      "upstream_rel": "core/tmdb_cache.py",
+      "upstream_sha256": "ba17a9db899f50b02a223e8cef6de2002ae317b62232ba2c3cf2422601bb04c1",
+      "ported_sha256": "ba17a9db899f50b02a223e8cef6de2002ae317b62232ba2c3cf2422601bb04c1",
+      "patches": []
+    },
+    "online_api.py": {
+      "upstream_rel": "core/online_api.py",
+      "upstream_sha256": "ecf621126d84145146f000c543d66787a196a87c4d4038776538268ebd1ab5e3",
+      "ported_sha256": "3cd293606e923148e43e5aee2feec4a21b7b597a75425a197d9c6cab6f544db1",
+      "patches": [
+        "stdlib_http_session",
+        "http_date_retry_after"
+      ]
+    },
+    "meta_store.py": {
+      "upstream_rel": "core/meta_store.py",
+      "upstream_sha256": "b70682646fade3cdf85f9fb4661f5bdf19b4934de7d044c31be63f580e074e3f",
+      "ported_sha256": "86c6be9b7f8f66b29c4d4d6e790da196bf37ce842c312f970ba9f6b10111265a",
+      "patches": [
+        "ro_immutable_fallback",
+        "configurable_cache_size"
+      ]
+    },
+    "organizer.py": {
+      "upstream_rel": "core/organizer.py",
+      "upstream_sha256": "8fdc6760bf4508027be163f8d23f368b003d34ebe9e3e536bf9966af38a5d0ce",
+      "ported_sha256": "831f4d993055cd7a835e1b8b43e5f1f5c875663ea2de4698ed3a986e0aab6acd",
+      "patches": [
+        "p115_mediafs_only",
+        "progress_cancel_hooks",
+        "plan_ui_metadata",
+        "rich_summary"
+      ]
+    },
+    "p115_fs.py": {
+      "upstream_rel": "core/p115/tree.py",
+      "upstream_sha256": "e752841c77ac9917890b5aaf91113b197c99ae9acca5588c7f7074d5c8ce3e90",
+      "ported_sha256": "1d9d115bc832401242003fdd2a6ead572f10d891cf9de67feaf6e4f107202144",
+      "patches": [
+        "direct_api115_import",
+        "windows_vpath_escape"
+      ]
+    },
+    "p115_executor.py": {
+      "upstream_rel": "core/p115/executor.py",
+      "upstream_sha256": "32586bf3530225723a0441ac1073052185822591eea928d8e714eb7ce266155e",
+      "ported_sha256": "3824b1c5d084fea663f4961b67b92dbde525f72675b4198c22dac7ee5e8f0093",
+      "patches": [
+        "direct_api115_import",
+        "phase_cancel_guard_notify_hooks"
+      ]
+    }
+  }
+}

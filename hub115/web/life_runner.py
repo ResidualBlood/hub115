@@ -39,12 +39,14 @@ class LifeRunner:
         *,
         logger: Optional[Callable[[str], None]] = None,
         on_applied: Optional[Callable[[], None]] = None,
+        extra_busy_fn: Optional[Callable[[], bool]] = None,
     ):
         self._cfg_getter = cfg_getter
         self._tasks = tasks
         self._repo_root = Path(repo_root)
         self._logger = logger
         self._on_applied = on_applied
+        self._extra_busy_fn = extra_busy_fn
 
         self._stop = threading.Event()
         self._wakeup = threading.Event()
@@ -143,8 +145,8 @@ class LifeRunner:
                     self._wait(15.0)
                     continue
 
-                if self._tasks.busy:
-                    # 已有全量/手动同步任务运行时主动让行（全量结束后 on_finish 会调用 kick）
+                if self._tasks.busy or (self._extra_busy_fn is not None and self._extra_busy_fn()):
+                    # 已有全量/手动同步或媒体整理写入任务运行时主动让行
                     self._wait(5.0)
                     continue
 

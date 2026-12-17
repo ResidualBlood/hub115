@@ -20,7 +20,7 @@ from api115.utils import extract_file_ext
 
 from .scope import MappingScopeInfo
 
-_STATS_CACHE_TTL = 180.0  # 内存统计汇总缓存 3 分钟（任何外部同步/生活事件/写操作立即清空）
+_STATS_FINGERPRINT_CHECK_INTERVAL = 2.0  # 2 秒内连续浏览直接复用，超过 2 秒做一次 0.15ms 单行指纹核验
 
 
 class EmbyLocalIndex:
@@ -28,8 +28,8 @@ class EmbyLocalIndex:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        # mapping_id -> (built_at, {cid: (total_bytes, file_count, folder_count)})
-        self._stats_cache: dict[int, tuple[float, dict[str, tuple[int, int, int]]]] = {}
+        # mapping_id -> (db_fingerprint, checked_at, {cid: (total_bytes, file_count, folder_count, max_mtime)})
+        self._stats_cache: dict[int, tuple[tuple[Any, ...], float, dict[str, tuple[int, int, int, int]]]] = {}
 
     def invalidate(self, mapping_id: Optional[int] = None) -> None:
         with self._lock:
@@ -38,18 +38,50 @@ class EmbyLocalIndex:
             else:
                 self._stats_cache.pop(int(mapping_id), None)
 
+    @staticmethod
+    def _read_mapping_fingerprint(conn: sqlite3.Connection, mid: int) -> tuple[Any, ...]:
+        """0.1ms 主键单行查询，精准感知单个 mapping 是否发生过同步/生活事件/面板写盘。"""
+        row = conn.execute(
+            "SELECT COALESCE(last_run_id, 0) AS rid, COALESCE(updated_at, '') AS ua, "
+            "COALESCE(tree_life_id, 0) AS lid FROM mappings WHERE id = ?",
+            (int(mid),),
+        ).fetchone()
+        if row is None:
+            return (0, "", 0)
+        return (int(row["rid"] or 0), str(row["ua"] or ""), int(row["lid"] or 0))
+
+    def prewarm_all(self, conn: sqlite3.Connection, scopes: Sequence[MappingScopeInfo]) -> int:
+        """后台静默预热全部已启用 Emby 映射的目录统计树，使服务启动后的第一次点击也是 0.04ms。"""
+        warmed = 0
+        for s in scopes:
+            if s.enabled and s.has_baseline and s.db_id is not None and s.cloud_cid:
+                try:
+                    self._get_mapping_stats(conn, s.db_id, s.cloud_cid)
+                    warmed += 1
+                except sqlite3.Error:
+                    continue
+        return warmed
+
     def _get_mapping_stats(
         self,
         conn: sqlite3.Connection,
         mapping_id: int,
         root_cid: str,
-    ) -> dict[str, tuple[int, int, int]]:
+    ) -> dict[str, tuple[int, int, int, int]]:
         mid = int(mapping_id)
         now = time.monotonic()
         with self._lock:
             hit = self._stats_cache.get(mid)
-            if hit is not None and (now - hit[0]) <= _STATS_CACHE_TTL:
-                return hit[1]
+            if hit is not None and (now - hit[1]) <= _STATS_FINGERPRINT_CHECK_INTERVAL:
+                return hit[2]
+
+        cur_fp = self._read_mapping_fingerprint(conn, mid)
+        with self._lock:
+            hit = self._stats_cache.get(mid)
+            if hit is not None and hit[0] == cur_fp:
+                # 只要该 mapping 在 SQLite 中无任何新同步/变动，永久常驻内存永不因 3 分钟 TTL 过期！
+                self._stats_cache[mid] = (cur_fp, now, hit[2])
+                return hit[2]
 
         children: dict[str, list[str]] = {}
         for r in conn.execute(
@@ -61,15 +93,15 @@ class EmbyLocalIndex:
             if c and p:
                 children.setdefault(p, []).append(c)
 
-        direct_files: dict[str, tuple[int, int]] = {}
+        direct_files: dict[str, tuple[int, int, int]] = {}
         for r in conn.execute(
-            "SELECT parent_cid, COUNT(*) AS cnt, COALESCE(SUM(size), 0) AS sz "
+            "SELECT parent_cid, COUNT(*) AS cnt, COALESCE(SUM(size), 0) AS sz, COALESCE(MAX(mtime), 0) AS max_mt "
             "FROM master_files WHERE mapping_id = ? GROUP BY parent_cid",
             (mid,),
         ).fetchall():
             p = str(r["parent_cid"] or "")
             if p:
-                direct_files[p] = (int(r["sz"] or 0), int(r["cnt"] or 0))
+                direct_files[p] = (int(r["sz"] or 0), int(r["cnt"] or 0), max(0, int(r["max_mt"] or 0)))
 
         order: list[str] = []
         visited: set[str] = {root_cid}
@@ -82,20 +114,22 @@ class EmbyLocalIndex:
                     visited.add(ch)
                     stack.append(ch)
 
-        stats: dict[str, tuple[int, int, int]] = {}
+        stats: dict[str, tuple[int, int, int, int]] = {}
         for cid in reversed(order):
-            tot_b, tot_f = direct_files.get(cid, (0, 0))
+            tot_b, tot_f, max_mt = direct_files.get(cid, (0, 0, 0))
             tot_d = 0
             for ch in children.get(cid, ()):
                 tot_d += 1
-                sb, sf, sd = stats.get(ch, (0, 0, 0))
+                sb, sf, sd, smt = stats.get(ch, (0, 0, 0, 0))
                 tot_b += sb
                 tot_f += sf
                 tot_d += sd
-            stats[cid] = (tot_b, tot_f, tot_d)
+                if smt > max_mt:
+                    max_mt = smt
+            stats[cid] = (tot_b, tot_f, tot_d, max_mt)
 
         with self._lock:
-            self._stats_cache[mid] = (time.monotonic(), stats)
+            self._stats_cache[mid] = (cur_fp, time.monotonic(), stats)
         return stats
 
     def backfill_mapping_root_sizes(
@@ -130,11 +164,13 @@ class EmbyLocalIndex:
             if ms is not None and ms.db_id is not None:
                 try:
                     stats = self._get_mapping_stats(conn, ms.db_id, ms.cloud_cid)
-                    sb, sf, sd = stats.get(ms.cloud_cid, (0, 0, 0))
+                    sb, sf, sd, smt = stats.get(ms.cloud_cid, (0, 0, 0, 0))
                     it["size"] = sb
                     it["file_count"] = sf
                     it["folder_count"] = sd
                     it["size_ready"] = True
+                    if not it.get("mtime") and smt > 0:
+                        it["mtime"] = smt
                 except sqlite3.Error:
                     pass
                 continue
@@ -148,20 +184,24 @@ class EmbyLocalIndex:
             matched = [s for s in enabled_scopes if s.cloud_path and (s.cloud_path == item_p or s.cloud_path.startswith(prefix))]
             if not matched:
                 continue
-            tot_b = tot_f = tot_d = 0
+            tot_b = tot_f = tot_d = max_mt = 0
             try:
                 for m in matched:
                     if m.db_id is None:
                         continue
                     stats = self._get_mapping_stats(conn, m.db_id, m.cloud_cid)
-                    sb, sf, sd = stats.get(m.cloud_cid, (0, 0, 0))
+                    sb, sf, sd, smt = stats.get(m.cloud_cid, (0, 0, 0, 0))
                     tot_b += sb
                     tot_f += sf
                     tot_d += sd + 1
+                    if smt > max_mt:
+                        max_mt = smt
                 it["size"] = tot_b
                 it["file_count"] = tot_f
                 it["folder_count"] = tot_d
                 it["size_ready"] = True
+                if not it.get("mtime") and max_mt > 0:
+                    it["mtime"] = max_mt
             except sqlite3.Error:
                 continue
 
@@ -257,7 +297,7 @@ class EmbyLocalIndex:
             dname = str(r["name"] or "")
             if not dcid or not dname:
                 continue
-            sb, sf, sd = stats.get(dcid, (0, 0, 0))
+            sb, sf, sd, smt = stats.get(dcid, (0, 0, 0, 0))
             raw_items.append(
                 {
                     "id": dcid,
@@ -268,7 +308,7 @@ class EmbyLocalIndex:
                     "file_count": sf,
                     "folder_count": sd,
                     "size_ready": True,
-                    "mtime": 0,
+                    "mtime": smt,
                     "ctime": 0,
                     "pickcode": "",
                     "sha1": "",
@@ -355,7 +395,7 @@ class EmbyLocalIndex:
         ms_dir = self._resolve_dir_mapping(conn, scopes, fid)
         if ms_dir is not None and ms_dir.db_id is not None:
             stats = self._get_mapping_stats(conn, ms_dir.db_id, ms_dir.cloud_cid)
-            sb, sf, sd = stats.get(fid, (0, 0, 0))
+            sb, sf, sd, smt = stats.get(fid, (0, 0, 0, 0))
             full_nodes = self._build_path_nodes(conn, ms_dir, fid, root_ancestors_fn=root_ancestors_fn)
             name = full_nodes[-1]["name"] if full_nodes else (ms_dir.label or ms_dir.name)
             return {
@@ -368,7 +408,7 @@ class EmbyLocalIndex:
                 "folder_count": sd,
                 "size_ready": True,
                 "ctime": 0,
-                "mtime": 0,
+                "mtime": smt,
                 "open_time": 0,
                 "play_long": 0,
                 "pickcode": "",

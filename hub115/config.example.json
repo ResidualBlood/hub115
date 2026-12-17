@@ -171,5 +171,59 @@
     "range_cache_ttl": 60,
     "p115_probes_per_hour": 30,
     "parse_speed": "0"
+  },
+  "tidy": {
+    "enabled": true,
+    "tmdb_api_key": "",
+    "tmdb_language": "zh-CN",
+    "douban_api_key": "",
+    "use_douban": false,
+    "proxy": "",
+    "max_workers": 6,
+    "plan_ttl_hours": 24,
+    "max_ops_per_job": 50000,
+    "metadb": {
+      "mode": "off",
+      "external_path": "",
+      "managed_file": "",
+      "writeback": true,
+      "writeback_min_votes": 20,
+      "trust_live_aliases": true,
+      "max_download_mb": 8192,
+      "max_uncompressed_mb": 16384
+    },
+    "defaults": {
+      "wash_versions": true,
+      "strip_movie_chinese": true,
+      "keep_subtitles": true,
+      "clean_junk": false,
+      "use_name_size_l0": false,
+      "align_movie_year": false,
+      "sha1_use_std_filename": true,
+      "movie_root_name": "电影",
+      "concert_root_name": "演唱会",
+      "series_root_name": "剧集"
+    },
+    "merge": {
+      "configured": false,
+      "default_mode": "emby",
+      "movie_target_mapping": "",
+      "movie_compare_mappings": [],
+      "concert_target_mapping": "",
+      "concert_compare_mappings": [],
+      "series_target_mappings": {},
+      "series_default_mapping": "",
+      "series_compare_extra_mappings": [],
+      "custom_folder_cid": "",
+      "custom_folder_path": "",
+      "coexist_policy": "target",
+      "source_loser_action": "trash",
+      "clean_empty_source_dirs": true,
+      "keep_source_category_dirs": false,
+      "wash_versions": true,
+      "hdr_wash_1080_web": false,
+      "sink_metadb": true,
+      "emby_delete_prune_mode": "delayed"
+    }
   }
 }

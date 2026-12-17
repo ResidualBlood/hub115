@@ -63,6 +63,7 @@
         moon: '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>',
         sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>',
         logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/>',
+        merge: '<circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M6 21V9a9 9 0 0 0 9 9"/><path d="M6 9v0"/>',
         menu: '<line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="18" y2="18"/>',
         refresh: '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
         zap: '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>',
@@ -86,6 +87,8 @@
         edit: '<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
         hdd: '<line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/>',
         download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/>',
+        wand: '<path d="m21.64 3.64-1.28-1.28a1.21 1.21 0 0 0-1.72 0L2.36 18.64a1.21 1.21 0 0 0 0 1.72l1.28 1.28a1.2 1.2 0 0 0 1.72 0L21.64 5.36a1.2 1.2 0 0 0 0-1.72Z"/><path d="m14 7 3 3"/><path d="M5 6v4"/><path d="M19 14v4"/><path d="M10 2v2"/><path d="M7 8H3"/><path d="M21 16h-4"/><path d="M11 3H9"/>',
+        database: '<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/>',
         upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/>',
         up: '<path d="m18 15-6-6-6 6"/>',
         camera: '<path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/>',
@@ -249,6 +252,8 @@
         settings: { title: "系统设置", load: () => loadSettings() },
     };
 
+    const pageLoadedAt = {};
+
     function go(rawPage, fromHash) {
         const parts = String(rawPage || "dashboard").split("/");
         let page = parts[0] || "dashboard";
@@ -269,8 +274,15 @@
         $$(".page").forEach((p) => p.classList.toggle("active", p.id === "page-" + page));
         $("#pageTitle").textContent = PAGES[page].title;
         $("#dashRangeSeg").style.display = page === "dashboard" ? "" : "none";
-        $("#reloadProxyBtn").style.display = page === "settings" ? "" : "none";
         document.body.classList.remove("mobile-open");
+
+        // 高频来回切侧栏（<8s 且非 drive/tasks/backup 自管轮询页）直接复用已渲染 DOM，消除跨洲重复等待
+        const selfManaged = page === "drive" || page === "tasks" || page === "backup";
+        const lastTs = pageLoadedAt[page] || 0;
+        if (!selfManaged && !sub.length && lastTs > 0 && (Date.now() - lastTs) < 8000) {
+            return;
+        }
+        pageLoadedAt[page] = Date.now();
         PAGES[page].load(sub).catch((e) => toast(e.message, "err"));
     }
 
@@ -1088,7 +1100,13 @@
 
                 const plays30 = Number(u.month_plays || 0);
                 const pct = plays30 > 0 ? Math.max(8, Math.min(100, Math.round((plays30 / maxPlays) * 100))) : 0;
-                const locTxt = u.last_ip ? `${u.last_region || ""} ${u.last_client || ""} · ${u.last_ip}` : "暂无记录";
+                const reg = (u.last_region || "").trim();
+                const cli = (u.last_client || "").trim();
+                const hasGeo = reg && reg !== "公网" && reg !== "未知位置";
+                const locTxt = u.last_ip
+                    ? (hasGeo ? `${reg}${cli ? ` · ${cli}` : ""}` : `${reg || "公网"}${cli ? ` ${cli}` : ""} · ${u.last_ip}`)
+                    : "暂无记录";
+                const locTip = u.last_ip ? `${reg || "公网"}${cli ? ` · ${cli}` : ""} · ${u.last_ip}（点击查看播放记录与 IP 分布）` : "查看播放记录与 IP";
                 const expBad = u.expires_at && Date.parse(u.expires_at) < Date.now();
                 const expTxt = u.expires_at ? `<span class="${expBad ? "badge b-red" : "nowrap"}">${fmtIso(u.expires_at).slice(0, 10)}</span>` : '<span class="hint">永不过期</span>';
                 return `<tr${u.enabled ? "" : ' style="opacity:.52"'}>
@@ -1108,7 +1126,7 @@
                     </div></td>
                     <td>${expTxt}</td>
                     <td>${target}</td>
-                    <td><div class="u-act" data-userdetail="${esc(u.emby_user_id)}" title="查看播放记录与 IP"><div class="u-bar"><i style="width:${pct}%"></i></div><div class="u-act-sub">${esc(locTxt)}</div></div></td>
+                    <td><div class="u-act" data-userdetail="${esc(u.emby_user_id)}" title="${esc(locTip)}"><div class="u-bar"><i style="width:${pct}%"></i></div><div class="u-act-sub">${esc(locTxt)}</div></div></td>
                     <td class="num"><b>${fmtNum(u.today_plays || 0)}</b> / ${fmtNum(u.today_xfers || 0)}<div class="hint" style="font-size:11px">累计 ${fmtNum(u.total_plays || 0)}</div></td>
                     <td><div class="act-row">
                         <button class="btn btn-ghost btn-xs" data-userdetail="${esc(u.emby_user_id)}">${ic("history")}记录</button>
@@ -1249,7 +1267,7 @@
                         <div style="min-width:0"><div class="hist-title" title="${esc(it.name || "")}">${esc(cleanMediaTitle(it.name || "-"))}</div>
                         <div class="hist-sub"><span class="badge ${ok ? tc : "b-red"}" style="padding:1px 6px;font-size:10.5px">${ok ? tl : `失败 ${it.status}`}</span><span>${esc(it.account_name || "-")}</span><span>${it.ms || 0}ms</span></div></div>
                         <div class="hist-time">${ic("clock")} ${fmtShortTs(it.ts)}</div>
-                        <div class="hist-meta"><div>${esc(it.client_type || "其他")}</div><div class="hint" style="font-size:11px">${esc(it.region || "")} ${esc(it.ip || "")}</div></div>
+                        <div class="hist-meta"><div>${esc(it.client_type || "其他")}</div><div class="hint" style="font-size:11px" title="${esc(it.ip || "")}">${esc(it.region || it.ip || "")}${it.region && it.ip ? ` <span class="mono" style="opacity:.72">${esc(it.ip)}</span>` : ""}</div></div>
                     </div>`;
                 }).join("")
                 : `<div class="empty" style="padding:26px 0">暂无播放记录</div>`;
@@ -1515,7 +1533,24 @@
         if (pk) { pk.value = ""; pk.placeholder = (st.proxy && st.proxy.emby_api_key_set) || (st.emby && st.emby.api_key_set) ? "已配置（留空保持不变）" : "请填入 Emby API Key"; }
         const ek = $('[data-k="emby.api_key"]');
         if (ek) { ek.value = ""; ek.placeholder = st.emby && st.emby.api_key_set ? "已配置（留空保持不变）" : "留空则复用上方 API Key"; }
+        const tk = $('[data-k="tidy.tmdb_api_key"]');
+        if (tk) { tk.value = ""; tk.placeholder = st.tidy && st.tidy.tmdb_api_key_set ? "已配置（留空保持不变）" : "填入 TMDB v3 Key 或 v4 Bearer Token"; }
+        const dk = $('[data-k="tidy.douban_api_key"]');
+        if (dk) { dk.value = ""; dk.placeholder = st.tidy && st.tidy.douban_api_key_set ? "已配置（留空保持不变）" : "可选：豆瓣 IMDb 反查 API Key"; }
+        const tpx = $('[data-k="tidy.proxy"]');
+        if (tpx && st.tidy && st.tidy.proxy_auth_set) {
+            tpx.value = "";
+            tpx.placeholder = `已配置带认证代理 (${st.tidy.proxy_display || ""})，留空保持不变`;
+        } else if (tpx) {
+            tpx.placeholder = "可选，如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7890";
+        }
         $("#envSummary").textContent = `配置：${st.config_path || "config.json"}`;
+        if (window.HubTidy && typeof window.HubTidy.loadSettingsCard === "function") {
+            window.HubTidy.loadSettingsCard();
+        }
+        if (window.HubMerge && typeof window.HubMerge.loadSettingsCard === "function") {
+            window.HubMerge.loadSettingsCard();
+        }
         S.schedDraft = JSON.parse(JSON.stringify((st.web && st.web.schedules) || []));
         renderSchedEditor();
         api("/api/media/status").then((ms) => {
@@ -1553,7 +1588,8 @@
             } else if (el.dataset.type === "list") v = el.value.split(/[,\n，]/).map((s) => s.trim()).filter(Boolean);
             else if (el.dataset.type === "lines") v = el.value.split("\n").map((s) => s.trim()).filter(Boolean);
             else v = el.value.trim();
-            if ((k === "emby.api_key" || k === "proxy.emby_api_key") && !v) continue;
+            if ((k === "emby.api_key" || k === "proxy.emby_api_key" || k === "tidy.tmdb_api_key" || k === "tidy.douban_api_key") && !v) continue;
+            if (k === "tidy.proxy" && !v && S.settings && S.settings.tidy && S.settings.tidy.proxy_auth_set) continue;
             setPath(patch, k, v);
         }
         try {
@@ -2185,7 +2221,6 @@
         };
 
         // 系统设置（定时计划 + 密码 + 热重载反代）
-        $("#reloadProxyBtn").onclick = () => api("/api/proxy/reload", { body: {} }).then(() => toast("已通知反代服务热重载配置", "ok")).catch((e) => toast(e.message, "err"));
         $("#schedAddBtn").onclick = () => { S.schedDraft.push({ name: `计划${S.schedDraft.length + 1}`, cron: "*/30 * * * *", mappings: [], groups: [], enabled: true, subs: true, emby: true }); renderSchedEditor(); };
         $("#schedSaveBtn").onclick = async () => {
             try { await api("/api/schedules", { body: { schedules: S.schedDraft } }); toast("定时计划已保存", "ok"); loadSettings(); }
@@ -2242,7 +2277,7 @@
             localStorage.setItem("hub115_theme", next);
             setThemeIcon();
         };
-        $("#logoutBtn").onclick = async () => { try { await api("/api/auth/logout", { body: {} }); } catch (e) {} location.href = "/login"; };
+        $("#logoutBtn").onclick = async () => { try { localStorage.removeItem("hub115_drv_perm_snap_v1"); await api("/api/auth/logout", { body: {} }); } catch (e) {} location.href = "/login"; };
         window.addEventListener("hashchange", () => go(location.hash.slice(1) || "dashboard", true));
         window.addEventListener("resize", () => { if (S.page === "dashboard" && S.dash) renderDashChart(S.dash.timeline || []); });
         document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") $$(".modal.show").forEach((m) => { if (m.id !== "confirmModal") m.classList.remove("show"); }); });
@@ -2280,4 +2315,13 @@
     connectSSE();
     heartbeat();
     go(location.hash.slice(1) || "dashboard", true);
+
+    // 首屏渲染稳定 1.2s 后，后台低优先级静默预热最常用侧栏页签数据（跨洲高延迟机器点切侧栏也能 0ms 秒开）
+    setTimeout(() => {
+        if (document.hidden) return;
+        if (S.page !== "tasks" && window.HubTasks && window.HubTasks.prewarm) window.HubTasks.prewarm().catch(() => {});
+        if (S.page !== "backup" && window.HubBackup && window.HubBackup.prewarm) window.HubBackup.prewarm().catch(() => {});
+        if (S.page !== "drive" && window.HubDrive && window.HubDrive.prewarm) window.HubDrive.prewarm().catch(() => {});
+        if (S.page !== "settings" && !S.settings) loadSettings().then(() => { pageLoadedAt.settings = Date.now(); }).catch(() => {});
+    }, 1200);
 })();
