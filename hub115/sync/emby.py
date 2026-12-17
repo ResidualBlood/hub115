@@ -91,14 +91,29 @@ def _dir_exceeds_strm_limit(local_dir: str, max_items: int) -> bool:
     return False
 
 
+def highest_missing_rel_dir(rel_dir: str, local_root: Path) -> tuple[str, str]:
+    """
+    对已删除/剪枝的相对目录，返回 (highest_missing_rel, nearest_existing_parent_rel)：
+      - 若整部剧/整季目录已被剪枝（例如 `此刻的生活/S01` 整棵目录已不存在，仅库根存在），
+        返回 `("此刻的生活", "")`，避免 48 集删剧向 Emby 发送 48 条死路径导致库根反复刷新 48 次；
+      - 若目标目录本身仍存在，返回 `("", clean_rel)`。
+    """
+    parts = [p for p in str(rel_dir or "").replace("\\", "/").strip("/").split("/") if p]
+    for i in range(len(parts)):
+        cand = local_root.joinpath(*parts[: i + 1])
+        if not os.path.isdir(cand):
+            return "/".join(parts[: i + 1]), "/".join(parts[:i])
+    return "", "/".join(parts)
+
+
 class EmbyQueue:
     """
     持久化 Emby 精准局部刷新队列（基于 SQLite emby_pending，重启不丢）：
-      - 新增 STRM 提交文件路径 + Created（确保新建一级目录 Emby 立即入库）；
-      - 删除 STRM 提交文件路径 + Deleted；
+      - 新增 STRM 提交文件路径 + Created（同父目录多集自动折叠为 1 条代表文件，确保新建一级目录立即可入库且不重复刷新）；
+      - 删除 STRM 若其父/剧集目录已剪枝，自动归并至最高被删目录并按现存父目录去重（48 集删剧仅发 1 条，绝不刷屏 48 次库根）；
       - 改写 / 字幕 / 目录变更提交目录 + Modified；
       - 去抖策略：最后一次变更后安静满 delay 秒提交，持续变更时最早条目等满 5*delay 强制提交；
-      - 防大扫守卫：单目录 .strm > max_items 跳过该目录（其子目录照常提交），单批超限告警保护，永不扫全库。
+      - 防大扫守卫：现存刷新目录 .strm > max_items 跳过该目录（含已删目录向上回溯到的超大库根），永不惊扰全库。
     """
 
     def __init__(
@@ -127,16 +142,47 @@ class EmbyQueue:
         if not self.cfg.enabled or not items:
             return 0
         rows: list[tuple[str, Optional[int], str, bool, str]] = []
+        seen_keys: set[tuple[str, str]] = set()
         for rel, kind, is_file in items:
             clean_rel = str(rel or "").replace("\\", "/").strip("/")
-            if is_file:
+            parts = [p for p in clean_rel.split("/") if p]
+            if is_file and kind == "Deleted":
+                parent_rel = "/".join(parts[:-1])
+                miss_rel, exist_rel = highest_missing_rel_dir(parent_rel, local_root)
+                if miss_rel:
+                    # 整个季/剧/电影目录已被剪枝：归并到最高被删目录（local_path 记现存父目录供大库守卫与去重）
+                    ep, _, _ = map_rel_dir_to_emby(miss_rel, local_root, emby_root)
+                    lpath = str(local_root.joinpath(*exist_rel.split("/"))) if exist_rel else str(local_root)
+                    row_is_file = False
+                else:
+                    ep, _, _ = map_rel_path_to_emby(clean_rel, local_root, emby_root)
+                    lpath = str(local_root.joinpath(*parts[:-1])) if len(parts) > 1 else str(local_root)
+                    row_is_file = True
+            elif is_file:
                 ep, _, _ = map_rel_path_to_emby(clean_rel, local_root, emby_root)
-                lpath = str(local_root.joinpath(*clean_rel.split("/"))) if clean_rel else str(local_root)
+                lpath = str(local_root.joinpath(*parts[:-1])) if len(parts) > 1 else str(local_root)
+                row_is_file = True
+            elif kind == "Deleted":
+                miss_rel, exist_rel = highest_missing_rel_dir(clean_rel, local_root)
+                if miss_rel:
+                    ep, _, _ = map_rel_dir_to_emby(miss_rel, local_root, emby_root)
+                    lpath = str(local_root.joinpath(*exist_rel.split("/"))) if exist_rel else str(local_root)
+                else:
+                    eff_rel = nearest_existing_rel_dir(clean_rel, local_root)
+                    ep, _, _ = map_rel_dir_to_emby(eff_rel, local_root, emby_root)
+                    lpath = str(local_root.joinpath(*eff_rel.split("/"))) if eff_rel else str(local_root)
+                row_is_file = False
             else:
                 eff_rel = nearest_existing_rel_dir(clean_rel, local_root)
                 ep, _, _ = map_rel_dir_to_emby(eff_rel, local_root, emby_root)
                 lpath = str(local_root.joinpath(*eff_rel.split("/"))) if eff_rel else str(local_root)
-            rows.append((ep, mapping_id, kind, is_file, lpath))
+                row_is_file = False
+
+            dk = (ep, kind)
+            if dk in seen_keys:
+                continue
+            seen_keys.add(dk)
+            rows.append((ep, mapping_id, kind, row_is_file, lpath))
         return emby_enqueue(conn, rows)
 
     def flush(
@@ -167,6 +213,32 @@ class EmbyQueue:
         drop_paths: list[str] = []
         send_pairs: list[tuple[str, str]] = []
         send_paths: list[str] = []
+        accepted_dirs: list[str] = []
+        guarded_local_dirs: set[str] = set()
+        sent_deleted_parents: set[str] = set()
+
+        def _nearest_existing_local(p_str: str) -> str:
+            cur = os.path.normpath(p_str) if p_str else ""
+            if not cur:
+                return ""
+            # 若记录的是文件路径则先取其父目录
+            if not os.path.isdir(cur):
+                parent = os.path.dirname(cur)
+                while parent and parent != cur and not os.path.isdir(parent):
+                    cur = parent
+                    parent = os.path.dirname(cur)
+                return parent if (parent and os.path.isdir(parent)) else ""
+            return cur
+
+        def _is_huge_dir(local_dir: str) -> bool:
+            if not local_dir:
+                return False
+            if local_dir in guarded_local_dirs:
+                return True
+            if _dir_exceeds_strm_limit(local_dir, self.max_items):
+                guarded_local_dirs.add(local_dir)
+                return True
+            return False
 
         # 1. 大批量文件守卫（超过 max_items 放弃提交避免压垮 Emby，交给计划扫库）
         if len(file_rows) > self.max_items:
@@ -177,7 +249,7 @@ class EmbyQueue:
             drop_paths.extend(str(r["path"]) for r in file_rows)
             file_rows = []
 
-        # 2. 目录大目录守卫 + 祖先去重
+        # 2. 目录大目录守卫 + 祖先去重 + 同现存父目录的 Deleted 折叠（防止删多部剧导致库根重复刷新）
         max_dirs = max(20, int(self.cfg.batch_size) * 2)
         if len(dir_rows) > max_dirs:
             if self.logger:
@@ -189,32 +261,69 @@ class EmbyQueue:
         else:
             safe_dirs: list[dict] = []
             for r in dir_rows:
-                lpath = str(r.get("local_path") or "")
-                if lpath and _dir_exceeds_strm_limit(lpath, self.max_items):
+                eff_local = _nearest_existing_local(str(r.get("local_path") or ""))
+                if eff_local and _is_huge_dir(eff_local):
                     if self.logger:
                         self.logger(
-                            f"[hub115-emby] 跳过超大目录刷新 (>{self.max_items} STRM): {r['path']}"
+                            f"[hub115-emby] 跳过超大目录刷新 (>{self.max_items} STRM): {r['path']} (现存父目录 {eff_local})"
                         )
                     drop_paths.append(str(r["path"]))
                     continue
+                r["_eff_local"] = eff_local
                 safe_dirs.append(r)
             # 按路径深度排序做祖先覆盖去重
             safe_dirs.sort(key=lambda x: (str(x["path"]).count("/"), str(x["path"])))
-            accepted_dirs: list[str] = []
             for r in safe_dirs:
                 p = str(r["path"]).rstrip("/\\") or "/"
+                kind = str(r["kind"])
                 sep = "\\" if _WIN_PATH_RE.match(p) else "/"
                 covered = any(p == anc or p.startswith(anc.rstrip("/\\") + sep) for anc in accepted_dirs)
                 if covered:
                     drop_paths.append(str(r["path"]))
                     continue
+                # 对 Deleted 目录：Emby 会把不存在的子目录回溯到现存父目录，同父目录只发 1 条代表即可
+                eff_local = str(r.get("_eff_local") or "")
+                if kind == "Deleted" and eff_local:
+                    if eff_local in sent_deleted_parents:
+                        drop_paths.append(str(r["path"]))
+                        continue
+                    sent_deleted_parents.add(eff_local)
                 accepted_dirs.append(p)
-                send_pairs.append((str(r["path"]), str(r["kind"])))
+                send_pairs.append((str(r["path"]), kind))
                 send_paths.append(str(r["path"]))
 
+        # 3. 文件级折叠去重：同 (父目录, kind) 仅提交 1 条代表路径（Emby 按父目录刷新，发 48 条只会反复刷 48 次！）
+        seen_file_group: set[tuple[str, str]] = set()
         for r in file_rows:
-            send_pairs.append((str(r["path"]), str(r["kind"])))
-            send_paths.append(str(r["path"]))
+            p = str(r["path"])
+            kind = str(r["kind"])
+            sep = "\\" if _WIN_PATH_RE.match(p) else "/"
+            par_emby = _parent_emby(p, sep) or p
+            # 若已被已受理目录覆盖，直接去重丢弃
+            if any(p == anc or p.startswith(anc.rstrip("/\\") + sep) for anc in accepted_dirs):
+                drop_paths.append(p)
+                continue
+            eff_local = _nearest_existing_local(str(r.get("local_path") or ""))
+            if kind == "Deleted":
+                if eff_local and _is_huge_dir(eff_local):
+                    if self.logger:
+                        self.logger(
+                            f"[hub115-emby] 跳过超大目录删除刷新 (>{self.max_items} STRM): {p} (现存父目录 {eff_local})"
+                        )
+                    drop_paths.append(p)
+                    continue
+                if eff_local and eff_local in sent_deleted_parents:
+                    drop_paths.append(p)
+                    continue
+                if eff_local:
+                    sent_deleted_parents.add(eff_local)
+            grp_key = (eff_local or par_emby, kind)
+            if grp_key in seen_file_group:
+                drop_paths.append(p)
+                continue
+            seen_file_group.add(grp_key)
+            send_pairs.append((p, kind))
+            send_paths.append(p)
 
         if drop_paths:
             emby_delete_paths(conn, drop_paths)
@@ -387,6 +496,7 @@ __all__ = [
     "map_rel_dir_to_emby",
     "map_rel_path_to_emby",
     "nearest_existing_rel_dir",
+    "highest_missing_rel_dir",
     "collapse_emby_updates",
     "notify_emby",
     "EmbyQueue",
