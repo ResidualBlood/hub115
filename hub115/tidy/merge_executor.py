@@ -1019,8 +1019,9 @@ def apply_saved_merge_plan(
     )
     old_empty_rm = 0
     if old_prune_cands:
-        _phase("rmdir", 0, len(old_prune_cands), f"M5 核验并清理旧库空目录 ({len(old_prune_cands)} 候选)…")
-        for pd in old_prune_cands:
+        tot_old_p = len(old_prune_cands)
+        _phase("rmdir", 0, tot_old_p, f"M5 核验并清理旧库空目录 ({tot_old_p} 候选)…")
+        for idx_p, pd in enumerate(old_prune_cands, 1):
             _check_cancel()
             dcid = str(pd["cid"])
             if guard_fn and not guard_fn("rmdir", dcid):
@@ -1028,6 +1029,8 @@ def apply_saved_merge_plan(
             try:
                 ch = api.list_dir_children(dcid, dirs_only=False)
                 if ch:
+                    if idx_p % 10 == 0 or idx_p == tot_old_p:
+                        _phase("rmdir", idx_p, tot_old_p, f"M5 核验旧库空目录 {idx_p}/{tot_old_p}（已清 {old_empty_rm}）")
                     continue
                 api.batch_delete([dcid])
                 cloud_ops_count += 1
@@ -1052,59 +1055,159 @@ def apply_saved_merge_plan(
                 pass
             except Exception as exc:
                 _log(f"  [警告] 清理旧库空目录 cid={dcid} ({pd.get('name')}) 失败: {exc}")
+            if idx_p % 10 == 0 or idx_p == tot_old_p:
+                _phase("rmdir", idx_p, tot_old_p, f"M5 核验旧库空目录 {idx_p}/{tot_old_p}（已清 {old_empty_rm}）")
 
-    # 5B. 源目录空子目录清理（D6=B：仅保留 scan_cid 本身，其余搬空子目录按深度逐层核验清空）
+    # 5B. 源目录空子目录清理（D6=B：2 次平铺实查替代逐个目录查询，3 秒极速折叠删除并严防误删非空/并发新建目录）
     src_empty_rm = 0
     if clean_empty_src and src_dir_map:
-        by_depth: dict[int, list[tuple[str, str, str]]] = defaultdict(list)
-        for dcid, info_l in src_dir_map.items():
-            if not dcid or dcid == scan_cid or dcid in resume_st["rmdirs"]:
-                continue
-            dpid = str(info_l[0] or "")
-            drel = _norm_rel(info_l[1] if len(info_l) > 1 else "")
-            depth = drel.count("/") if drel else 0
-            by_depth[depth].append((dcid, dpid, drel))
+        cand_src_cids: set[str] = {
+            dcid for dcid in src_dir_map
+            if dcid and dcid != scan_cid and dcid not in resume_st["rmdirs"]
+        }
+        total_src_cands = len(cand_src_cids)
+        if total_src_cands > 0:
+            _phase("rmdir", 0, total_src_cands, f"M5 平铺实查源目录剩余文件 ({total_src_cands} 候选)…")
+            fast_ok = False
+            try:
+                _check_cancel()
+                rem_files, _, rem_reported = api.list_files_flat(scan_cid)
+                live_dirs = api.list_dirs_flat(scan_cid)
+                if rem_reported > 0 and len(rem_files) != rem_reported:
+                    _log(
+                        f"  [M5 降级] 剩余文件数 {len(rem_files)} 与接口 count {rem_reported} 不一致，改走逐层核验防误删"
+                    )
+                else:
+                    fast_ok = True
+                    live_parent: dict[str, str] = {}
+                    live_dir_ids: set[str] = set()
+                    for ld in live_dirs:
+                        lid = str(ld.get("id") or ld.get("cid") or "").strip()
+                        lpid = str(ld.get("parent_id") or ld.get("pid") or "").strip()
+                        if lid and lid != scan_cid:
+                            live_dir_ids.add(lid)
+                            live_parent[lid] = lpid or scan_cid
+                    for dcid, info_l in src_dir_map.items():
+                        if dcid and dcid not in live_parent:
+                            live_parent[dcid] = str(info_l[0] or "")
 
-        total_src_cands = sum(len(v) for v in by_depth.values())
-        _phase("rmdir", 0, max(1, total_src_cands), f"M5 核验并清理已搬空的源子目录 ({total_src_cands} 候选)…")
-        checked_n = 0
-        for depth in sorted(by_depth.keys(), reverse=True):
-            _check_cancel()
-            level_empty: list[tuple[str, str]] = []
-            for dcid, dpid, _ in by_depth[depth]:
-                checked_n += 1
-                if guard_fn and not guard_fn("rmdir", dcid):
-                    continue
-                try:
-                    ch = api.list_dir_children(dcid, dirs_only=False)
-                    if not ch:
-                        level_empty.append((dcid, dpid))
-                except FileNotFoundError:
-                    pass
-                except Exception:
-                    pass
-            if level_empty:
-                for off in range(0, len(level_empty), 200):
-                    chunk = level_empty[off : off + 200]
-                    cids_del = [c for c, _ in chunk]
-                    try:
-                        api.batch_delete(cids_del)
-                        cloud_ops_count += len(cids_del)
-                        own_event_ids.update(cids_del)
-                        src_empty_rm += len(cids_del)
-                        done_counts["src_empty_rm"] += len(cids_del)
-                        b_touch = set()
-                        for dc, dp in chunk:
-                            _append_op({"phase": "rmdir", "cid": dc, "parent_cid": dp, "scope": "src"})
-                            rel_rm = (src_dir_map.get(dc) or ["", dc, ""])[1] or dc
-                            exec_empty_rm_lines.append(f"[清空源子目录] {rel_rm} (cid={dc})")
-                            b_touch.add(dc)
-                            b_touch.add(dp)
-                        _log(f"  [清空源子目录] 第 {depth + 1} 层已清理 {len(chunk)} 个空目录")
-                        _notify_cloud(b_touch)
-                    except Exception as exc:
-                        _log(f"  [警告] 批量清理源目录第 {depth + 1} 层空目录失败: {exc}")
-            _phase("rmdir", checked_n, max(1, total_src_cands), f"M5 已核验 {checked_n}/{total_src_cands} 个源目录")
+                    non_empty_cids: set[str] = {scan_cid, "0"} | protected_moved_dst_cids
+
+                    def _mark_ancestors(start_c: str) -> None:
+                        cur_c = str(start_c or "").strip()
+                        for _ in range(64):
+                            if not cur_c or cur_c in non_empty_cids:
+                                break
+                            non_empty_cids.add(cur_c)
+                            cur_c = live_parent.get(cur_c, "")
+
+                    # 1) 任何剩余文件的父目录及祖先均不可删
+                    for rf in rem_files:
+                        _mark_ancestors(str(rf.get("parent_id") or rf.get("pid") or ""))
+                    # 2) 云端存在但不在本轮候选白名单中的目录（含并发新建目录或 keep_source_category_dirs 保留目录）及其祖先均不可删
+                    for lid in live_dir_ids:
+                        if lid not in cand_src_cids:
+                            _mark_ancestors(lid)
+
+                    confirmed_empty: set[str] = {
+                        dcid for dcid in cand_src_cids
+                        if dcid in live_dir_ids
+                        and dcid not in non_empty_cids
+                        and (not guard_fn or guard_fn("rmdir", dcid))
+                    }
+                    # 折叠为最顶层彻底为空的目录（删顶层即连同其下全空子树一并清空，大幅减少 API 次数）
+                    top_empty: list[tuple[str, str]] = [
+                        (dcid, live_parent.get(dcid) or str((src_dir_map.get(dcid) or [""])[0] or ""))
+                        for dcid in sorted(confirmed_empty)
+                        if (live_parent.get(dcid) or "") not in confirmed_empty
+                    ]
+                    if top_empty:
+                        _log(
+                            f"  [M5 平铺实查] 确认彻底为空顶层源目录 {len(top_empty)} 个"
+                            f"（含嵌套子树共 {len(confirmed_empty)} 个），开始分批清理…"
+                        )
+                        done_del = 0
+                        for off in range(0, len(top_empty), 200):
+                            _check_cancel()
+                            chunk = top_empty[off : off + 200]
+                            cids_del = [c for c, _ in chunk]
+                            try:
+                                api.batch_delete(cids_del)
+                                cloud_ops_count += len(cids_del)
+                                own_event_ids.update(cids_del)
+                                src_empty_rm += len(cids_del)
+                                done_counts["src_empty_rm"] += len(cids_del)
+                                done_del += len(cids_del)
+                                b_touch: set[str] = set()
+                                for dc, dp in chunk:
+                                    _append_op({"phase": "rmdir", "cid": dc, "parent_cid": dp, "scope": "src"})
+                                    rel_rm = (src_dir_map.get(dc) or ["", dc, ""])[1] or dc
+                                    exec_empty_rm_lines.append(f"[清空源子目录] {rel_rm} (cid={dc})")
+                                    b_touch.add(dc)
+                                    if dp:
+                                        b_touch.add(dp)
+                                _log(f"  [清空源子目录] 已批量清理 {done_del}/{len(top_empty)} 个空目录")
+                                _notify_cloud(b_touch)
+                                _phase("rmdir", done_del, len(top_empty), f"M5 已清理 {done_del}/{len(top_empty)} 个空源目录")
+                            except Exception as exc:
+                                _log(f"  [警告] 批量清理源空目录失败: {exc}")
+                    else:
+                        _phase("rmdir", total_src_cands, total_src_cands, "M5 核验完成（无残留空源目录）")
+            except MergeCancelledError:
+                raise
+            except Exception as exc:
+                _log(f"  [M5 降级] 平铺实查异常（{exc}），回退逐层核验")
+                fast_ok = False
+
+            if not fast_ok:
+                by_depth: dict[int, list[tuple[str, str, str]]] = defaultdict(list)
+                for dcid in cand_src_cids:
+                    info_l = src_dir_map[dcid]
+                    dpid = str(info_l[0] or "")
+                    drel = _norm_rel(info_l[1] if len(info_l) > 1 else "")
+                    depth = drel.count("/") if drel else 0
+                    by_depth[depth].append((dcid, dpid, drel))
+                checked_n = 0
+                for depth in sorted(by_depth.keys(), reverse=True):
+                    _check_cancel()
+                    level_empty: list[tuple[str, str]] = []
+                    for dcid, dpid, _ in by_depth[depth]:
+                        _check_cancel()
+                        checked_n += 1
+                        if guard_fn and not guard_fn("rmdir", dcid):
+                            continue
+                        try:
+                            ch = api.list_dir_children(dcid, dirs_only=False)
+                            if not ch:
+                                level_empty.append((dcid, dpid))
+                        except FileNotFoundError:
+                            pass
+                        except Exception:
+                            pass
+                        if checked_n % 20 == 0 or checked_n == total_src_cands:
+                            _phase("rmdir", checked_n, max(1, total_src_cands), f"M5 逐层核验 {checked_n}/{total_src_cands} 个源目录")
+                    if level_empty:
+                        for off in range(0, len(level_empty), 200):
+                            chunk = level_empty[off : off + 200]
+                            cids_del = [c for c, _ in chunk]
+                            try:
+                                api.batch_delete(cids_del)
+                                cloud_ops_count += len(cids_del)
+                                own_event_ids.update(cids_del)
+                                src_empty_rm += len(cids_del)
+                                done_counts["src_empty_rm"] += len(cids_del)
+                                b_touch = set()
+                                for dc, dp in chunk:
+                                    _append_op({"phase": "rmdir", "cid": dc, "parent_cid": dp, "scope": "src"})
+                                    rel_rm = (src_dir_map.get(dc) or ["", dc, ""])[1] or dc
+                                    exec_empty_rm_lines.append(f"[清空源子目录] {rel_rm} (cid={dc})")
+                                    b_touch.add(dc)
+                                    b_touch.add(dp)
+                                _log(f"  [清空源子目录] 第 {depth + 1} 层已清理 {len(chunk)} 个空目录")
+                                _notify_cloud(b_touch)
+                            except Exception as exc:
+                                _log(f"  [警告] 批量清理源目录第 {depth + 1} 层空目录失败: {exc}")
+                    _phase("rmdir", checked_n, max(1, total_src_cands), f"M5 已核验 {checked_n}/{total_src_cands} 个源目录")
 
     # ============================================================ M6: 可选沉淀回写离线元数据库
     if sink_metadb and meta_store is not None and getattr(meta_store, "writeback", False):
