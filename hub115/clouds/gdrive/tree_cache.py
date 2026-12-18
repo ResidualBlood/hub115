@@ -11,6 +11,7 @@ Google Drive 子目录按需内存树缓存（SubtreeCache）：
 
 from __future__ import annotations
 
+import itertools
 import threading
 import time
 from collections import OrderedDict, deque
@@ -31,6 +32,10 @@ _PERM_MY_DRIVE_MAX_ITEMS = 200_000
 _BUILD_TIMEOUT_SEC = 35.0
 _PERM_BUILD_TIMEOUT_SEC = 180.0
 _BFS_WORKERS = 6
+_PERM_LOCK_WAIT_SEC = 900.0      # 永久大树建树排队等待上限（排队而不是静默丢弃，期间 warming 保持 True）
+
+# 每次构造 / 嫁接出新快照都分配全局单调递增 rev，供前端 cache_rev 对比是否需要重绘
+_REV_COUNTER = itertools.count(1)
 
 
 class SubtreeSnapshot:
@@ -55,6 +60,7 @@ class SubtreeSnapshot:
         self.shared_drive_id = str(shared_drive_id or "")
         self.ttl = max(0.0, float(ttl))  # 0.0 表示永久缓存（除非手动强制刷新）
         self.built_at = float(built_at) if built_at is not None else time.monotonic()
+        self.rev = next(_REV_COUNTER)
 
         self.items_by_id: dict[str, dict[str, Any]] = {}
         self.children_by_parent: dict[str, list[str]] = {}
@@ -242,6 +248,47 @@ class SubtreeSnapshot:
             "path": self.get_ancestors(fid),
         }
 
+    def with_replaced_folder(self, folder_id: str, items: list[dict[str, Any]]) -> Optional["SubtreeSnapshot"]:
+        """
+        写时复制嫁接：用 folder_id 子树的最新全量节点（items，均为其后代）替换旧后代，返回新快照（旧快照保持不变继续服务）。
+        folder_id 不在本树内时返回 None。
+        """
+        fid = str(folder_id)
+        if fid not in self.folder_ids:
+            return None
+        removed: set[str] = set()
+        stack: list[str] = [fid]
+        seen_dirs: set[str] = {fid}
+        while stack:
+            cur = stack.pop()
+            for cid in self.children_by_parent.get(cur, ()):
+                if cid in removed:
+                    continue
+                removed.add(cid)
+                it = self.items_by_id.get(cid)
+                if it is not None and it.get("is_dir") and cid not in seen_dirs:
+                    seen_dirs.add(cid)
+                    stack.append(cid)
+        fresh: dict[str, dict[str, Any]] = {}
+        for it in items:
+            if it.get("trashed"):
+                continue
+            nid = str(it.get("id") or "").strip()
+            if nid and nid != self.root_folder_id:
+                fresh[nid] = dict(it)
+        merged = [it for k, it in self.items_by_id.items() if k not in removed and k not in fresh]
+        merged.extend(fresh.values())
+        return SubtreeSnapshot(
+            drive_id=self.drive_id,
+            root_folder_id=self.root_folder_id,
+            root_name=self.root_name,
+            root_path=self.root_path,
+            shared_drive_id=self.shared_drive_id,
+            items=merged,
+            ttl=self.ttl,
+            built_at=self.built_at,  # 局部嫁接不延长整树 TTL
+        )
+
 
 class SubtreeCache:
     """按进入的子目录异步预热（BFS -> 超 24 子目录且为共享盘自动升级 Gzip fast-list，巨盘优雅降级不丢部分统计）。"""
@@ -260,7 +307,51 @@ class SubtreeCache:
         self._folder_to_root: dict[tuple[int, str], str] = {}
         self._warming: dict[tuple[int, str], int] = {}
         self._oversized: dict[tuple[int, str], float] = {}
-        self._gen = 0
+        # 版本隔离（替代旧全局 _gen 互相误杀建树）：
+        #   _epoch       仅 clear()（服务关闭）递增，终止全部在途建树；
+        #   _drive_epoch 仅 invalidate(drive_id) 整盘淘汰（改/删云盘配置）递增，只影响该盘；
+        #   _ver         按 (drive_id, root_id) 隔离，只有显式淘汰该树根才递增。
+        self._epoch = 0
+        self._drive_epoch: dict[int, int] = {}
+        self._ver: dict[tuple[int, str], int] = {}
+        # (drive_id, folder_id) -> 所属树根：子文件夹强制刷新的后台局部重扫嫁接（单飞）
+        self._grafting: dict[tuple[int, str], str] = {}
+
+    def _token_locked(self, key: tuple[int, str]) -> tuple[int, int, int]:
+        return (self._epoch, self._drive_epoch.get(int(key[0]), 0), self._ver.get(key, 0))
+
+    def get_tree(self, drive_id: int, root_folder_id: str) -> Optional[SubtreeSnapshot]:
+        """按树根精确取内存树（未过期）。"""
+        key = (int(drive_id), str(root_folder_id))
+        with self._lock:
+            tree = self._trees.get(key)
+            if tree is None:
+                return None
+            if tree.is_expired():
+                self._evict_locked(key)
+                return None
+            self._trees.move_to_end(key)
+            return tree
+
+    def is_refreshing(self, drive_id: int, root_folder_id: str) -> bool:
+        """该树根正在后台全量重建（继续用旧树服务）或有子文件夹局部重扫嫁接进行中。"""
+        did = int(drive_id)
+        r = str(root_folder_id)
+        with self._lock:
+            if (did, r) in self._warming:
+                return True
+            return any(k[0] == did and v == r for k, v in self._grafting.items())
+
+    def is_grafting(self, drive_id: int, root_folder_id: str) -> bool:
+        did = int(drive_id)
+        r = str(root_folder_id)
+        with self._lock:
+            return any(k[0] == did and v == r for k, v in self._grafting.items())
+
+    def has_warming(self, drive_id: int) -> bool:
+        did = int(drive_id)
+        with self._lock:
+            return any(k[0] == did for k in self._warming) or any(k[0] == did for k in self._grafting)
 
     def find_tree_for_folder(self, drive_id: int, folder_id: str) -> Optional[SubtreeSnapshot]:
         did = int(drive_id)
@@ -299,15 +390,24 @@ class SubtreeCache:
         with self._lock:
             return self._folder_to_root.get((int(drive_id), str(folder_id)), "")
 
-    def put_loaded_snapshot(self, drive_id: int, root_folder_id: str, snap: SubtreeSnapshot) -> None:
+    def put_loaded_snapshot(self, drive_id: int, root_folder_id: str, snap: SubtreeSnapshot) -> SubtreeSnapshot:
+        """
+        把磁盘回灌的快照装入内存；若内存中已有同根未过期的树（建树 / 嫁接更新，比磁盘更新），
+        保留内存版本并返回它，绝不用旧盘数据覆盖。返回实际生效的快照。
+        """
         key = (int(drive_id), str(root_folder_id))
         with self._lock:
+            cur = self._trees.get(key)
+            if cur is not None and not cur.is_expired():
+                self._trees.move_to_end(key)
+                return cur
             self._evict_locked(key)
             self._trees[key] = snap
             self._trees.move_to_end(key)
             for f in snap.folder_ids:
                 self._folder_to_root[(key[0], f)] = key[1]
             self._trim_lru_locked()
+            return snap
 
     def update_ttl_for_folder(self, drive_id: int, folder_id: str, new_ttl: float) -> Optional[SubtreeSnapshot]:
         did = int(drive_id)
@@ -361,32 +461,44 @@ class SubtreeCache:
                     self._oversized.pop(k, None)
 
     def invalidate(self, drive_id: int, folder_id: Optional[str] = None) -> None:
+        """
+        仅淘汰内存（绝不触碰磁盘快照，磁盘仍可回灌）：
+          - 指定 folder_id：只递增其所属树根的版本并淘汰该树，不影响同盘其他树的在途建树；
+          - 不指定：整盘淘汰（改 / 删云盘配置），只递增该盘 epoch。
+        """
         did = int(drive_id)
         with self._lock:
-            self._gen += 1
             if folder_id:
                 fid = str(folder_id)
                 root_id = self._folder_to_root.get((did, fid)) or fid
+                for k in {(did, root_id), (did, fid)}:
+                    self._ver[k] = self._ver.get(k, 0) + 1
                 self._evict_locked((did, root_id))
                 self._warming.pop((did, root_id), None)
                 self._warming.pop((did, fid), None)
                 self._oversized.pop((did, root_id), None)
                 self._oversized.pop((did, fid), None)
+                for gk in [gk for gk, r in self._grafting.items() if gk[0] == did and r == root_id]:
+                    self._grafting.pop(gk, None)
             else:
+                self._drive_epoch[did] = self._drive_epoch.get(did, 0) + 1
                 for k in [k for k in self._trees if k[0] == did]:
                     self._evict_locked(k)
                 for k in [k for k in self._warming if k[0] == did]:
                     self._warming.pop(k, None)
                 for k in [k for k in self._oversized if k[0] == did]:
                     self._oversized.pop(k, None)
+                for k in [k for k in self._grafting if k[0] == did]:
+                    self._grafting.pop(k, None)
 
     def clear(self) -> None:
         with self._lock:
-            self._gen += 1
+            self._epoch += 1
             self._trees.clear()
             self._folder_to_root.clear()
             self._warming.clear()
             self._oversized.clear()
+            self._grafting.clear()
 
     def trigger_warmup(
         self,
@@ -403,9 +515,11 @@ class SubtreeCache:
         on_partial_stats=None,
         ttl: Optional[float] = None,
         on_stored=None,
+        force: bool = False,
     ) -> bool:
         """
         对刚进入的非根目录子文件夹启动后台轻量建树（单飞防重）。
+        force=True：用户对树根显式强制刷新——即使内存已有该树也后台重建，期间旧树继续服务，建完原子替换。
         若当前子目录属于共享盘且子文件夹数 > 24，自动升级为 Gzip fast-list（1,000 项/页，上限 30 页），
         1 秒内建完中小型团队盘全量树；超大盘超 30 页熔断并回调 on_partial_stats 保留已统计大小。
         """
@@ -421,18 +535,23 @@ class SubtreeCache:
         now = time.monotonic()
 
         with self._lock:
-            if (did, rfid) in self._folder_to_root:
-                existing_root = self._folder_to_root[(did, rfid)]
-                t = self._trees.get((did, existing_root))
-                if t is not None and not t.is_expired(now):
+            if not force:
+                if (did, rfid) in self._folder_to_root:
+                    existing_root = self._folder_to_root[(did, rfid)]
+                    t = self._trees.get((did, existing_root))
+                    if t is not None and not t.is_expired(now):
+                        return False
+                ov = self._oversized.get(key)
+                if ov is not None and (now - ov) < self._ttl:
                     return False
-            ov = self._oversized.get(key)
-            if ov is not None and (now - ov) < self._ttl:
-                return False
             if key in self._warming:
                 return True
-            my_gen = self._gen
+            my_gen = self._token_locked(key)
             self._warming[key] = my_gen
+
+        def _stale() -> bool:
+            with self._lock:
+                return self._token_locked(key) != my_gen
 
         if initial_complete and initial_items is not None and not any(it.get("is_dir") for it in initial_items):
             snap = SubtreeSnapshot(
@@ -451,7 +570,7 @@ class SubtreeCache:
                     pass
             return False
 
-        def _worker() -> None:
+        def _worker_body() -> None:
             t0 = time.monotonic()
             corpus = "shared_drive" if shared_drive_id else "my_drive"
             collected: list[dict[str, Any]] = []
@@ -526,12 +645,14 @@ class SubtreeCache:
                     ov_sd = self._oversized.get(sd_key)
                     if ov_sd is not None and (time.monotonic() - ov_sd) < self._ttl:
                         return False
+                with self._lock:
+                    sd_gen = self._token_locked(sd_key)
                 all_items: list[dict[str, Any]] = []
                 pt = ""
                 pages = 0
                 while pages < eff_fast_pages:
                     with self._lock:
-                        if self._gen != my_gen:
+                        if self._token_locked(key) != my_gen or self._token_locked(sd_key) != sd_gen:
                             return True  # 已失效，静默退出
                     pg = cli.list_drive_flat_page(shared_drive_id, page_token=pt, page_size=1000)
                     pages += 1
@@ -549,7 +670,10 @@ class SubtreeCache:
                             items=all_items,
                             ttl=eff_ttl,
                         )
-                        if self._store_tree(sd_key, snap, my_gen, extra_warming_key=key) and on_stored is not None:
+                        if (
+                            self._store_tree(sd_key, snap, sd_gen, extra_warming_key=key, extra_warming_gen=my_gen)
+                            and on_stored is not None
+                        ):
                             try:
                                 on_stored(snap)
                             except Exception:
@@ -583,12 +707,16 @@ class SubtreeCache:
             held_large_lock = False
             try:
                 if is_perm:
-                    if not self._large_perm_lock.acquire(blocking=False):
-                        with self._lock:
-                            if self._warming.get(key) == my_gen:
-                                self._warming.pop(key, None)
-                        return
+                    # 永久大树串行建树：排队等待而不是静默丢弃（期间 warming 保持 True，前端继续轮询）
+                    t_wait = time.monotonic()
+                    while not self._large_perm_lock.acquire(timeout=2.0):
+                        if _stale() or (time.monotonic() - t_wait) > _PERM_LOCK_WAIT_SEC:
+                            with self._lock:
+                                if self._warming.get(key) == my_gen:
+                                    self._warming.pop(key, None)
+                            return
                     held_large_lock = True
+                    t0 = time.monotonic()
                 # 若一开始子目录数就超过 24 且属于共享盘，直接一跳 fast-list（1~2 次请求搞定，不再发上百次 BFS！）
                 if shared_drive_id and len(queue) >= _BFS_UPGRADE_DIRS:
                     if _try_fast_list_shared_drive():
@@ -597,9 +725,11 @@ class SubtreeCache:
 
                 with ThreadPoolExecutor(max_workers=_BFS_WORKERS, thread_name_prefix=f"hub115-gdsub-{did}") as pool:
                     while queue:
-                        with self._lock:
-                            if self._gen != my_gen:
-                                return
+                        if _stale():
+                            with self._lock:
+                                if self._warming.get(key) == my_gen:
+                                    self._warming.pop(key, None)
+                            return
                         if shared_drive_id and (scanned_dirs + len(queue)) >= _BFS_UPGRADE_DIRS:
                             if _try_fast_list_shared_drive():
                                 return
@@ -667,6 +797,15 @@ class SubtreeCache:
                 except Exception:
                     pass
 
+        def _worker() -> None:
+            try:
+                _worker_body()
+            finally:
+                # 兜底：任何退出路径（含 fast-list 被中止静默返回）都释放本轮 warming 标记，避免前端永远轮询
+                with self._lock:
+                    if self._warming.get(key) == my_gen:
+                        self._warming.pop(key, None)
+
         t = threading.Thread(target=_worker, name=f"hub115-gdwarm-{did}", daemon=True)
         t.start()
         return True
@@ -675,25 +814,198 @@ class SubtreeCache:
         self,
         key: tuple[int, str],
         snap: SubtreeSnapshot,
-        expected_gen: int,
+        expected_gen: tuple[int, int, int],
         *,
         extra_warming_key: Optional[tuple[int, str]] = None,
+        extra_warming_gen: Optional[tuple[int, int, int]] = None,
     ) -> bool:
+        """原子替换入库：只校验本树根自己的版本，同盘其他树的写入 / 淘汰绝不误杀本次建树。"""
         did, rfid = key
         with self._lock:
             if self._warming.get(key) == expected_gen:
                 self._warming.pop(key, None)
-            if extra_warming_key and self._warming.get(extra_warming_key) == expected_gen:
+            if extra_warming_key and self._warming.get(extra_warming_key) == (
+                extra_warming_gen if extra_warming_gen is not None else expected_gen
+            ):
                 self._warming.pop(extra_warming_key, None)
-            if self._gen != expected_gen:
+            if self._token_locked(key) != expected_gen:
                 return False
             self._evict_locked(key)
+            # 新树完整覆盖的旧子树（如子目录树被整盘 fast-list 树包含）一并淘汰，避免陈旧子树残留
+            for k in [
+                k for k in self._trees
+                if k[0] == did and k[1] != rfid and k[1] in snap.folder_ids and k not in self._warming
+            ]:
+                self._evict_locked(k)
             self._trees[key] = snap
             self._trees.move_to_end(key)
             for f in snap.folder_ids:
                 self._folder_to_root[(did, f)] = rfid
             self._trim_lru_locked()
             return True
+
+    def trigger_graft(
+        self,
+        drive_id: int,
+        root_folder_id: str,
+        folder_id: str,
+        cli: GDriveClient,
+        *,
+        shared_drive_id: str = "",
+        on_stored=None,
+        on_fallback=None,
+    ) -> bool:
+        """
+        子文件夹强制刷新：后台只重扫 folder_id 这一子树（6 线程有界 BFS），写时复制嫁接回所属树根并回调 on_stored 落盘；
+        嫁接完成前旧树继续服务，绝不删盘、绝不淘汰整棵父树。
+        子树超出 BFS 上限时回调 on_fallback()（由调用方降级为「后台整树重建 + 旧树继续服务」）。
+        返回是否已在后台进行。
+        """
+        did = int(drive_id)
+        root = str(root_folder_id)
+        fid = str(folder_id)
+        rkey = (did, root)
+        gkey = (did, fid)
+        with self._lock:
+            tree0 = self._trees.get(rkey)
+            if tree0 is None or fid not in tree0.folder_ids:
+                return False
+            if gkey in self._grafting:
+                return True
+            my_gen = self._token_locked(rkey)
+            self._grafting[gkey] = root
+            is_perm = tree0.ttl == 0.0
+        max_dirs = _PERM_MY_DRIVE_MAX_DIRS if is_perm else _MY_DRIVE_MAX_DIRS
+        max_items = _PERM_MY_DRIVE_MAX_ITEMS if is_perm else _MY_DRIVE_MAX_ITEMS
+        timeout = _PERM_BUILD_TIMEOUT_SEC if is_perm else _BUILD_TIMEOUT_SEC
+
+        def _stale() -> bool:
+            with self._lock:
+                return self._token_locked(rkey) != my_gen or self._grafting.get(gkey) != root
+
+        def _worker() -> None:
+            fallback = False
+            stored: Optional[SubtreeSnapshot] = None
+            try:
+                collected = _bfs_collect(
+                    cli,
+                    fid,
+                    shared_drive_id=shared_drive_id,
+                    max_dirs=max_dirs,
+                    max_items=max_items,
+                    timeout_sec=timeout,
+                    abort_fn=_stale,
+                    thread_prefix=f"hub115-gdgraft-{did}",
+                )
+                if collected is None:
+                    fallback = not _stale()
+                    return
+                for _ in range(4):
+                    with self._lock:
+                        if self._token_locked(rkey) != my_gen:
+                            return
+                        cur = self._trees.get(rkey)
+                    if cur is None:
+                        return
+                    new_snap = cur.with_replaced_folder(fid, collected)
+                    if new_snap is None:
+                        return
+                    with self._lock:
+                        if self._token_locked(rkey) != my_gen:
+                            return
+                        if self._trees.get(rkey) is not cur:
+                            continue  # 期间被整树重建 / 其他嫁接替换：基于最新树重试
+                        self._trees[rkey] = new_snap
+                        self._trees.move_to_end(rkey)
+                        for f in cur.folder_ids - new_snap.folder_ids:
+                            if self._folder_to_root.get((did, f)) == root:
+                                self._folder_to_root.pop((did, f), None)
+                        for f in new_snap.folder_ids:
+                            self._folder_to_root[(did, f)] = root
+                    stored = new_snap
+                    break
+            except Exception:
+                return
+            finally:
+                with self._lock:
+                    if self._grafting.get(gkey) == root:
+                        self._grafting.pop(gkey, None)
+                if stored is not None and on_stored is not None:
+                    try:
+                        on_stored(stored)
+                    except Exception:
+                        pass
+                if fallback and on_fallback is not None:
+                    try:
+                        on_fallback()
+                    except Exception:
+                        pass
+
+        threading.Thread(target=_worker, name=f"hub115-gdgraft-{did}", daemon=True).start()
+        return True
+
+
+def _bfs_collect(
+    cli: GDriveClient,
+    start_folder_id: str,
+    *,
+    shared_drive_id: str,
+    max_dirs: int,
+    max_items: int,
+    timeout_sec: float,
+    abort_fn=None,
+    thread_prefix: str = "hub115-gdbfs",
+) -> Optional[list[dict[str, Any]]]:
+    """6 线程有界 BFS 收集 start_folder_id 的全部后代节点；超限 / 被中止返回 None（调用方保留旧数据）。"""
+    corpus = "shared_drive" if shared_drive_id else "my_drive"
+    t0 = time.monotonic()
+    collected: list[dict[str, Any]] = []
+    seen_dirs: set[str] = {str(start_folder_id)}
+    queue: deque[str] = deque([str(start_folder_id)])
+    scanned = 0
+
+    def _fetch_dir(fid_c: str) -> list[dict[str, Any]]:
+        out_c: list[dict[str, Any]] = []
+        pt = ""
+        while True:
+            pg = cli.list_folder(
+                fid_c,
+                drive_id=shared_drive_id,
+                corpus_kind=corpus,
+                page_token=pt,
+                page_size=1000,
+                order_by="",
+            )
+            out_c.extend(pg["items"])
+            pt = str(pg.get("next_page_token") or "")
+            if not pt or len(out_c) > max_items:
+                break
+        return out_c
+
+    with ThreadPoolExecutor(max_workers=_BFS_WORKERS, thread_name_prefix=thread_prefix) as pool:
+        while queue:
+            if abort_fn is not None and abort_fn():
+                return None
+            if scanned >= max_dirs or len(collected) >= max_items or (time.monotonic() - t0) > timeout_sec:
+                return None
+            batch: list[str] = []
+            while queue and len(batch) < _BFS_WORKERS:
+                batch.append(queue.popleft())
+            futs = [pool.submit(_fetch_dir, fc) for fc in batch]
+            scanned += len(batch)
+            for fut in futs:
+                for it in fut.result():
+                    if it.get("trashed"):
+                        continue
+                    collected.append(it)
+                    if it.get("is_dir"):
+                        cid_s = str(it.get("id") or "")
+                        if cid_s and cid_s not in seen_dirs:
+                            seen_dirs.add(cid_s)
+                            queue.append(cid_s)
+            if len(collected) >= max_items:
+                return None
+    return collected
 
 
 __all__ = ["SubtreeSnapshot", "SubtreeCache"]

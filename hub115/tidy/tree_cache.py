@@ -8,7 +8,10 @@
 
 安全保证：
   - 仅用于只读预览阶段；正式执行（apply）仍严格执行 M1/P1 实盘校验（Fail-Closed）；
-  - 面板内任何移动/删除/重命名/合并/整理写入均会实时修补或失效对应内存与磁盘快照，不会复用旧写结果。
+  - 面板内任何移动/删除/重命名/合并/整理写入均会实时修补对应内存与磁盘快照；无法原地修补的目录被标记为 dirty_cids
+    并排队后台对账（缓存根治后不再删盘）。
+  - P1-5 防线：复用前校验树的 dirty_cids / needs_full_rebuild 与本次扫描范围是否相交，相交则拒绝复用、走实时扫描，
+    保证「不删盘」之后整理/合并预览 100% 正确。
 """
 
 from __future__ import annotations
@@ -184,6 +187,17 @@ def slice_tree_snapshot_from_subtree(
     return snap, scan_ancestors
 
 
+def _dirty_hits_in_slice(payload: Mapping[str, Any], snap: P115TreeSnapshot) -> int:
+    """返回快照 payload 的待对账目录与切片范围（扫描根及其全部后代目录）的交集大小；整树待重建返回 -1。"""
+    if payload.get("needs_full_rebuild"):
+        return -1
+    dirty = {str(c) for c in (payload.get("dirty_cids") or []) if c}
+    if not dirty:
+        return 0
+    in_scope = {str(d.get("cid") or "") for d in (snap.dirs or [])}
+    return len(dirty & in_scope)
+
+
 def stage_memory_tree_cache(
     drive_svc: Any,
     scan_cid: str,
@@ -202,6 +216,10 @@ def stage_memory_tree_cache(
     try:
         tree = drive_svc.subtree_cache.find_tree(scan_s)
         if tree is None:
+            return None
+        # P1-5：扫描范围内存在待对账目录（或整树待重建）时拒绝复用，交由预览作业实时扫描
+        dirty_fn = getattr(tree, "is_dirty_within", None)
+        if dirty_fn is not None and dirty_fn(scan_s):
             return None
         disk_dict = tree.to_disk_dict()
         sliced = slice_tree_snapshot_from_subtree(disk_dict, scan_s, user_id=user_id)
@@ -375,6 +393,13 @@ def try_load_cached_tree_snapshot(
         if sliced is None:
             continue
         snap, resolved_anc = sliced
+        # P1-5：该磁盘快照在本次扫描范围内存在待对账目录（写后尚未对账完成）-> 拒绝复用，走实时扫描
+        d_hits = _dirty_hits_in_slice(payload, snap)
+        if d_hits != 0:
+            if emit:
+                why = "整树待后台重建" if d_hits < 0 else f"扫描范围内有 {d_hits} 个目录待对账"
+                emit(f"[目录树缓存跳过] 缓存树（根={cand_cid}）{why}，为保证正确性改走实时扫描")
+            continue
         is_perm = bool(pol["is_permanent"])
         eff_ttl = int(pol["effective_ttl"])
         rem_sec = 0.0 if is_perm else max(0.0, float(eff_ttl) - float(age_sec))

@@ -77,14 +77,33 @@ class GDriveBrowseService:
         self.tree_cache = SubtreeCache(ttl=900.0, max_subtrees=12)
         # 文件夹按需统计缓存 (drive_id, folder_id) -> (stats_dict, monotonic_ts)
         self._folder_stat_cache: OrderedDict[tuple[int, str], tuple[dict[str, Any], float]] = OrderedDict()
+        # (drive_id, folder_id) -> 面包屑路径提示（冷启动 / 未入树的子文件夹在首次 API 前即可按祖先继承解析策略）
+        self._path_hint: OrderedDict[tuple[int, str], list[dict[str, str]]] = OrderedDict()
+        self._path_hint_max = 4000
+        # 磁盘快照读盘单飞：(drive_id, root_id) -> Lock，避免同一大快照被并发重复解压
+        self._disk_load_locks: dict[tuple[int, str], threading.Lock] = {}
         self.oauth_pkce = OAuthPKCEStore()
 
     def _log(self, msg: str) -> None:
         if self._logger:
             self._logger(msg)
 
+    def _drop_client(self, did: int) -> None:
+        """仅重建客户端连接（不淘汰任何树 / 分页缓存）；该盘有在途建树时不主动 close 旧连接，交给 GC 回收。"""
+        with self._lock:
+            pair = self._clients.pop(int(did), None)
+        if pair is not None and not self.tree_cache.has_warming(int(did)):
+            try:
+                pair[0].close()
+            except Exception:
+                pass
+
     def invalidate_drive(self, drive_id: int) -> None:
-        """修改或删除云盘配置后立即关闭旧连接池并清理对应缓存。"""
+        """
+        修改云盘配置后关闭旧连接池并淘汰该盘内存缓存。
+        只淘汰内存，绝不删磁盘快照：下次进入永久 / 长效目录时通过轻量索引直接从磁盘回灌（0 API）。
+        （删除云盘请用 purge_drive，会一并删除磁盘快照。）
+        """
         did = int(drive_id)
         with self._lock:
             pair = self._clients.pop(did, None)
@@ -101,6 +120,197 @@ class GDriveBrowseService:
                 pass
         self.tree_cache.invalidate(did)
         self.cache.clear()
+
+    def purge_drive(self, drive_id: int) -> None:
+        """明确删除云盘：淘汰内存并删除该盘全部磁盘子树快照（唯一允许整盘删盘的入口之一）。"""
+        did = int(drive_id)
+        self.invalidate_drive(did)
+        with self._lock:
+            for k in [k for k in self._path_hint if k[0] == did]:
+                self._path_hint.pop(k, None)
+        if self.policies is not None:
+            prov = f"gd:{did}"
+            try:
+                roots = self.policies.list_disk_roots(prov)
+            except Exception:
+                roots = []
+            self.policies.delete_disk_snapshots(prov, roots, reason="gd-drive-deleted")
+
+    # ---------- 路径提示 / 磁盘树回灌（内存 -> 轻量索引 find_disk_root -> 单飞读盘），用快照自带 root_path 解析策略
+
+    def _remember_path(self, did: int, fid: str, path: Optional[list[dict[str, Any]]]) -> None:
+        if not path:
+            return
+        key = (int(did), str(fid))
+        nodes = [
+            {"id": str(n.get("id") or n.get("cid") or ""), "name": str(n.get("name") or "")}
+            for n in path
+            if str(n.get("id") or n.get("cid") or "").strip()
+        ]
+        if not nodes:
+            return
+        with self._lock:
+            self._path_hint[key] = nodes
+            self._path_hint.move_to_end(key)
+            while len(self._path_hint) > self._path_hint_max:
+                self._path_hint.popitem(last=False)
+
+    def _get_path_hint(self, did: int, fid: str) -> Optional[list[dict[str, str]]]:
+        with self._lock:
+            hit = self._path_hint.get((int(did), str(fid)))
+            return [dict(n) for n in hit] if hit else None
+
+    def _tree_persist_policy(self, did: int, snap: SubtreeSnapshot) -> Optional[dict[str, Any]]:
+        """
+        该内存树是否应持久化落盘，返回决定落盘 / TTL 的策略（None 表示不落盘）：
+          1) 树根自身（用快照 root_path 解析继承）为永久 / 长效；
+          2) 否则树内含有显式设为永久 / 长效的策略文件夹（如整盘 fast-list 树内的某个子文件夹）。
+        """
+        if self.policies is None:
+            return None
+        root_pol = self._resolve_cache_policy(did, snap.root_folder_id, snap.root_path)
+        if DirCachePolicyStore.should_persist_disk(root_pol["effective_ttl"], root_pol["source"]):
+            return root_pol
+        try:
+            pids = self.policies.list_policy_folder_ids(f"gd:{int(did)}") & snap.folder_ids
+        except Exception:
+            pids = set()
+        best: Optional[dict[str, Any]] = None
+        for p in pids:
+            pp = self._resolve_cache_policy(did, p, snap.get_ancestors(p))
+            if not DirCachePolicyStore.should_persist_disk(pp["effective_ttl"], pp["source"]):
+                continue
+            if best is None or pp["effective_ttl"] == 0 or (
+                best["effective_ttl"] != 0 and pp["effective_ttl"] > best["effective_ttl"]
+            ):
+                best = pp
+        return best
+
+    def _persist_tree(self, did: int, snap: SubtreeSnapshot, pol_hint: Optional[dict[str, Any]] = None) -> None:
+        """按策略原子覆盖落盘（save_disk_snapshot 内部 os.replace + 同步写索引），并清理被其完整覆盖的冗余子树快照。"""
+        if self.policies is None:
+            return
+        persist = bool(
+            pol_hint is not None
+            and DirCachePolicyStore.should_persist_disk(pol_hint["effective_ttl"], pol_hint["source"])
+        ) or self._tree_persist_policy(did, snap) is not None
+        if not persist:
+            return
+        prov = f"gd:{int(did)}"
+        self.policies.save_disk_snapshot(prov, snap.root_folder_id, snap.to_disk_dict())
+        try:
+            self.policies.cleanup_covered_snapshots(prov, snap.root_folder_id, snap.folder_ids)
+        except Exception:
+            pass
+
+    def _disk_root_ttl(self, did: int, root_id: str, root_path: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+        """读盘前（0 解压）判断磁盘树根是否仍受永久 / 长效策略保护，返回用于 TTL 校验的策略。"""
+        if self.policies is None:
+            return None
+        prov = f"gd:{int(did)}"
+        root_pol = self._resolve_cache_policy(did, root_id, root_path)
+        if DirCachePolicyStore.should_persist_disk(root_pol["effective_ttl"], root_pol["source"]):
+            return root_pol
+        best: Optional[dict[str, Any]] = None
+        try:
+            pids = self.policies.list_policy_folder_ids(prov)
+        except Exception:
+            pids = set()
+        for p in pids:
+            if p == root_id:
+                continue
+            own = self.policies.get_own(prov, p)
+            if own is None or not DirCachePolicyStore.should_persist_disk(int(own), "self"):
+                continue
+            rec = self.policies.find_disk_root(prov, p)
+            if not rec or str(rec.get("root_cid") or "") != str(root_id):
+                continue
+            cand = {"effective_ttl": int(own), "source": "self"}
+            if best is None or int(own) == 0 or (best["effective_ttl"] != 0 and int(own) > best["effective_ttl"]):
+                best = cand
+        return best
+
+    def _load_tree_from_disk(self, did: int, fid: str) -> Optional[SubtreeSnapshot]:
+        """
+        冷启动 / 内存被淘汰后，通过持久化轻量索引定位包含 fid 的磁盘树根并单飞回灌：
+        策略按快照自身 root_path 解析（不依赖内存路径），命中后回填面包屑路径提示。
+        """
+        if self.policies is None:
+            return None
+        prov = f"gd:{int(did)}"
+        try:
+            rec = self.policies.find_disk_root(prov, fid)
+        except Exception:
+            rec = None
+        if not rec:
+            return None
+        root = str(rec.get("root_cid") or "")
+        if not root:
+            return None
+        mem = self.tree_cache.get_tree(did, root)
+        if mem is not None and fid in mem.folder_ids:
+            return mem
+        root_path = [
+            {"id": str(n.get("cid") or n.get("id") or ""), "name": str(n.get("name") or "")}
+            for n in (rec.get("root_path") or [])
+        ]
+        pol = self._disk_root_ttl(did, root, root_path)
+        if pol is None:
+            return None
+        lk_key = (int(did), root)
+        with self._lock:
+            lk = self._disk_load_locks.get(lk_key)
+            if lk is None:
+                lk = threading.Lock()
+                self._disk_load_locks[lk_key] = lk
+        with lk:
+            mem = self.tree_cache.get_tree(did, root)
+            if mem is not None and fid in mem.folder_ids:
+                return mem
+            disk_hit = self.policies.load_disk_snapshot(prov, root, effective_ttl=int(pol["effective_ttl"]))
+            if disk_hit is None:
+                return None
+            snap = SubtreeSnapshot.from_disk_dict(disk_hit[0], ttl=float(pol["effective_ttl"]), age_sec=disk_hit[1])
+            if not snap.root_folder_id or fid not in snap.folder_ids:
+                return None
+            snap = self.tree_cache.put_loaded_snapshot(did, snap.root_folder_id, snap)
+        self._remember_path(did, fid, snap.get_ancestors(fid))
+        return snap
+
+    def _find_tree(self, did: int, fid: str) -> Optional[SubtreeSnapshot]:
+        hit = self.tree_cache.find_tree_for_folder(did, fid)
+        if hit is not None:
+            return hit
+        return self._load_tree_from_disk(did, fid)
+
+    def _start_tree_rebuild(self, did: int, cli: GDriveClient, tree: SubtreeSnapshot) -> bool:
+        """树根强制刷新：后台以树根重建（旧树继续服务），建完原子替换内存并原子覆盖落盘，绝不预先删盘。"""
+        root_pol = self._resolve_cache_policy(did, tree.root_folder_id, tree.root_path)
+        persist_pol = self._tree_persist_policy(did, tree)
+        eff_ttl = float(persist_pol["effective_ttl"]) if persist_pol is not None else float(root_pol["effective_ttl"])
+        sdid = tree.shared_drive_id
+        sd_nm = self._resolve_shared_drive_name(did, cli, sdid) if sdid else ""
+        self.tree_cache.clear_oversized(did, tree.root_folder_id)
+        self._log(
+            f"[hub115-gd] 树根强制刷新：后台重建 drive={did} root={tree.root_folder_id}（{tree.root_name}），"
+            f"期间继续使用旧树，完成后原子替换落盘"
+        )
+
+        def _on_stored(snap: SubtreeSnapshot) -> None:
+            self._persist_tree(did, snap, persist_pol)
+
+        return self.tree_cache.trigger_warmup(
+            did,
+            tree.root_folder_id,
+            tree.root_name,
+            tree.root_path,
+            sdid,
+            sd_nm,
+            cli,
+            ttl=eff_ttl,
+            on_stored=_on_stored,
+            force=True,
+        )
 
     def close(self) -> None:
         with self._lock:
@@ -289,7 +499,8 @@ class GDriveBrowseService:
                     email=info.get("email", ""),
                     quota=info.get("quota") or {},
                 )
-                self.invalidate_drive(rt.id)
+                # 测试连接仅重建客户端连接（刷新令牌 / 代理），绝不淘汰该盘已缓存的树与分页
+                self._drop_client(rt.id)
             return {
                 "ok": True,
                 "stages": {
@@ -443,13 +654,18 @@ class GDriveBrowseService:
         if eff_own == 0:
             # 清除该盘所有 oversized 黑名单，允许按永久缓存大盘上限（25 万项）重建完整树并落盘
             self.tree_cache.clear_oversized(did)
-        pol = self._resolve_cache_policy(did, fid)
+        cont = self.tree_cache.find_tree_for_folder(did, fid)
+        path_nodes = cont.get_ancestors(fid) if cont is not None else self._get_path_hint(did, fid)
+        pol = self._resolve_cache_policy(did, fid, path_nodes)
         tree = self.tree_cache.update_ttl_for_folder(did, fid, float(pol["effective_ttl"]))
         if tree is not None:
             if DirCachePolicyStore.should_persist_disk(pol["effective_ttl"], pol["source"]):
-                self.policies.save_disk_snapshot(prov, tree.root_folder_id, tree.to_disk_dict())
+                self._persist_tree(did, tree, pol)
             elif eff_own is None:
-                self.policies.delete_disk_snapshot(prov, tree.root_folder_id)
+                self.policies.delete_disk_snapshot(prov, tree.root_folder_id, reason="user-policy-reset")
+        elif cont is not None and eff_own == 0:
+            # 在已缓存的父树内把子文件夹设为永久：父树整体落盘（之后冷启动可经索引直接回灌）
+            self._persist_tree(did, cont, pol)
         if eff_own is None or eff_own > 0:
             self.cache.clear()
         return pol
@@ -490,68 +706,86 @@ class GDriveBrowseService:
         ptok = str(page_token or "").strip()
 
         cli, rt = self._get_client(did)
-        prov = f"gd:{did}"
-        pol = self._resolve_cache_policy(did, fid)
 
-        # 1) 若目标文件夹已被内存或磁盘持久化子树缓存覆盖（且非强制刷新），直接 0-API / 0ms 返回（自带全量文件夹递归大小）
-        if refresh:
-            del_ids: set[str] = {fid}
-            hit_old = self.tree_cache.find_tree_for_folder(did, fid)
-            if hit_old is not None:
-                del_ids.add(hit_old.root_folder_id)
-                for nd in (hit_old.root_path or ()):
-                    if nd.get("id"):
-                        del_ids.add(str(nd["id"]))
-            if pol.get("inherited_from"):
-                del_ids.add(str(pol["inherited_from"]))
-            if self.policies is not None:
-                self.policies.delete_disk_snapshots(prov, del_ids)
-            self.tree_cache.invalidate(did, fid)
+        # 0) 定位所属树：内存 -> 持久化轻量索引 find_disk_root 回灌（冷启动直接进孙文件夹也能命中父树快照）；
+        #    策略一律按树 / 快照自带的 root_path + 树内相对链解析，未入树时退回路径提示，不再「不传路径」。
+        is_virtual = fid in ("__shared_with_me__", "__starred__")
+        hit_tree: Optional[SubtreeSnapshot] = None if is_virtual else self._find_tree(did, fid)
+        if hit_tree is not None:
+            pol = self._resolve_cache_policy(did, fid, hit_tree.get_ancestors(fid))
         else:
-            hit_tree = self.tree_cache.find_tree_for_folder(did, fid)
-            if (
-                hit_tree is None
-                and self.policies is not None
-                and DirCachePolicyStore.should_persist_disk(pol["effective_ttl"], pol["source"])
-            ):
-                for cand_id in (fid, pol.get("inherited_from") or ""):
-                    if not cand_id:
-                        continue
-                    disk_hit = self.policies.load_disk_snapshot(prov, cand_id, effective_ttl=pol["effective_ttl"])
-                    if disk_hit is not None:
-                        snap_disk = SubtreeSnapshot.from_disk_dict(
-                            disk_hit[0], ttl=float(pol["effective_ttl"]), age_sec=disk_hit[1]
-                        )
-                        if fid in snap_disk.folder_ids:
-                            self.tree_cache.put_loaded_snapshot(did, snap_disk.root_folder_id, snap_disk)
-                            hit_tree = snap_disk
-                            break
-            if hit_tree is not None:
-                mem_off = 0
-                if ptok.startswith("mem:") and ptok[4:].isdigit():
-                    mem_off = int(ptok[4:])
-                pg = hit_tree.list_folder(fid, offset=mem_off, limit=lim, order=ord_key, asc=bool(asc))
-                pol = self._resolve_cache_policy(did, fid, pg["path"])
-                rem_tree = hit_tree.remaining_ttl()
-                exp_ts = int(time.time() + rem_tree) if rem_tree > 0.0 else 0
-                return {
-                    "drive_id": did,
-                    "drive_name": rt.name,
-                    "corpus_kind": "shared_drive" if hit_tree.shared_drive_id else ck,
-                    "shared_drive_id": hit_tree.shared_drive_id or sdid,
-                    "folder_id": fid,
-                    "path": pg["path"],
-                    "items": pg["items"],
-                    "total": pg["total"],
-                    "next_page_token": pg["next_page_token"],
-                    "limit": lim,
-                    "cached": True,
-                    "tree_cached": True,
-                    "tree_warming": False,
-                    "tree_oversized": False,
-                    "cache_policy": pol,
-                    "cache_expires_at": exp_ts,
-                }
+            pol = self._resolve_cache_policy(did, fid, self._get_path_hint(did, fid))
+
+        # 1) 强制刷新（refresh=1）绝不预先删盘、绝不淘汰整棵父树：
+        #    - 目标在树内且非树根：后台只重扫该文件夹子树并嫁接；本次直接走 API 返回最新直接子项；
+        #    - 目标就是树根：后台重建（旧树继续服务），完成后原子替换内存并覆盖落盘；
+        #    - 不在任何树内：按普通分页强制回源（并允许重新尝试此前被判定为超大的目录）。
+        graft_started = False
+        if refresh:
+            if hit_tree is not None and fid != hit_tree.root_folder_id:
+                tree_ref = hit_tree
+
+                def _on_graft_stored(snap: SubtreeSnapshot) -> None:
+                    self._persist_tree(did, snap)
+
+                def _on_graft_fallback() -> None:
+                    cur = self.tree_cache.get_tree(did, tree_ref.root_folder_id) or tree_ref
+                    self._log(
+                        f"[hub115-gd] 子文件夹 {fid} 局部重扫超出上限，降级为后台整树重建 root={cur.root_folder_id}（旧树继续服务）"
+                    )
+                    self._start_tree_rebuild(did, cli, cur)
+
+                graft_started = self.tree_cache.trigger_graft(
+                    did,
+                    hit_tree.root_folder_id,
+                    fid,
+                    cli,
+                    shared_drive_id=hit_tree.shared_drive_id,
+                    on_stored=_on_graft_stored,
+                    on_fallback=_on_graft_fallback,
+                )
+                if graft_started:
+                    self._log(f"[hub115-gd] 子文件夹强制刷新：仅后台重扫嫁接 drive={did} folder={fid}（父树 {hit_tree.root_folder_id} 不删盘）")
+                hit_tree = None  # 本次走 API 返回最新直接子项
+            elif hit_tree is not None:
+                self._start_tree_rebuild(did, cli, hit_tree)
+            else:
+                self.tree_cache.clear_oversized(did, fid)
+
+        # 2) 命中树：0-API / 0ms 返回（自带全量文件夹递归大小）；后台重建 / 嫁接进行中时 tree_warming 保持 True
+        if hit_tree is not None:
+            mem_off = 0
+            if ptok.startswith("mem:") and ptok[4:].isdigit():
+                mem_off = int(ptok[4:])
+            pg = hit_tree.list_folder(fid, offset=mem_off, limit=lim, order=ord_key, asc=bool(asc))
+            pol = self._resolve_cache_policy(did, fid, pg["path"])
+            self._remember_path(did, fid, pg["path"])
+            rem_tree = hit_tree.remaining_ttl()
+            exp_ts = int(time.time() + rem_tree) if rem_tree > 0.0 else 0
+            t_root = hit_tree.root_folder_id
+            grafting = self.tree_cache.is_grafting(did, t_root)
+            return {
+                "drive_id": did,
+                "drive_name": rt.name,
+                "corpus_kind": "shared_drive" if hit_tree.shared_drive_id else ck,
+                "shared_drive_id": hit_tree.shared_drive_id or sdid,
+                "folder_id": fid,
+                "path": pg["path"],
+                "items": pg["items"],
+                "total": pg["total"],
+                "next_page_token": pg["next_page_token"],
+                "limit": lim,
+                "cached": True,
+                "tree_cached": True,
+                "tree_warming": self.tree_cache.is_refreshing(did, t_root),
+                "tree_reconciling": grafting,
+                "tree_dirty": False,
+                "tree_root": t_root,
+                "tree_oversized": False,
+                "cache_rev": f"t:{t_root}:{hit_tree.rev}",
+                "cache_policy": pol,
+                "cache_expires_at": exp_ts,
+            }
 
         cache_cid = f"gd:{did}:{ck}:{sdid}:{fid}"
         key = ("gd_list", did, ck, sdid, fid, ptok, lim, order_by)
@@ -619,6 +853,7 @@ class GDriveBrowseService:
         )
         path_out_resolved = res.get("path") or []
         pol = self._resolve_cache_policy(did, fid, path_out_resolved)
+        self._remember_path(did, fid, path_out_resolved)
         # 若该目录已有按需统计缓存，或某子文件夹已在子树缓存中，直接回填精确大小（支持用更新/精确结果覆盖旧 partial）
         now_m = time.monotonic()
         with self._lock:
@@ -658,9 +893,10 @@ class GDriveBrowseService:
                     while len(self._folder_stat_cache) > 500:
                         self._folder_stat_cache.popitem(last=False)
 
+            pol_store = pol
+
             def _on_gd_tree_stored(snap: SubtreeSnapshot) -> None:
-                if self.policies is not None and DirCachePolicyStore.should_persist_disk(pol["effective_ttl"], pol["source"]):
-                    self.policies.save_disk_snapshot(prov, snap.root_folder_id, snap.to_disk_dict())
+                self._persist_tree(did, snap, pol_store)
 
             warming = self.tree_cache.trigger_warmup(
                 did,
@@ -677,10 +913,15 @@ class GDriveBrowseService:
                 on_stored=_on_gd_tree_stored,
             )
 
+        warming = bool(warming or graft_started)
         rem_pg = self.cache.get_remaining_ttl(key)
         res["cached"] = cached
         res["tree_cached"] = False
         res["tree_warming"] = warming
+        res["tree_reconciling"] = bool(graft_started)
+        res["tree_dirty"] = False
+        res["tree_root"] = ""
+        res["cache_rev"] = f"p:{int(getattr(self.cache, '_gen', 0) or 0)}"
         res["tree_oversized"] = (not warming) and self.tree_cache.is_oversized(did, fid, eff_sdid_out)
         res["cache_policy"] = pol
         res["cache_expires_at"] = int(time.time() + rem_pg) if (rem_pg is not None and rem_pg > 0.0 and not pol["is_permanent"]) else 0

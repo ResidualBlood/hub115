@@ -361,8 +361,34 @@
         if (MG.pollTimer) { clearTimeout(MG.pollTimer); MG.pollTimer = null; }
     }
 
+    function resolvePreviewIdForExecJob(j) {
+        if (!j) return 0;
+        if (j.kind === "apply" && j.parent_id) return Number(j.parent_id);
+        if (j.kind === "preview" && j.state === "done") return Number(j.id);
+        return 0;
+    }
+
+    function syncPreviewFromExecJob(j, det) {
+        if (!j) return;
+        const linkedId = resolvePreviewIdForExecJob(j);
+        if (linkedId > 0) {
+            if (Number(MG.previewJobId) !== linkedId) {
+                MG.previewJobId = linkedId;
+                MG.previewDetail = (j.kind === "preview" && det) ? det : null;
+            } else if (j.kind === "preview" && det) {
+                MG.previewDetail = det;
+            }
+        } else {
+            MG.previewJobId = 0;
+            MG.previewDetail = null;
+        }
+        updateStepBarState();
+    }
+
     function updateStepBarState() {
-        const hasPrev = !!(MG.previewJobId || (MG.execDetail && MG.execDetail.job && MG.execDetail.job.parent_id));
+        const ej = MG.execDetail && MG.execDetail.job;
+        const runningPrev = !!(ej && ej.kind === "preview" && ACTIVE_STATES.has(ej.state));
+        const hasPrev = !runningPrev && !!(MG.previewJobId || resolvePreviewIdForExecJob(ej));
         const pBtn = $('#mgStepBar .bk-step[data-mgstep="preview"]');
         if (pBtn) pBtn.classList.toggle("disabled", !hasPrev);
     }
@@ -527,6 +553,9 @@
     async function open({ cid, path } = {}) {
         MG.scanCid = String(cid || "").trim();
         MG.scanPath = String(path || "").trim();
+        MG.previewJobId = 0;
+        MG.previewDetail = null;
+        MG.inspectInfo = null;
         $("#mgSrcPath").textContent = MG.scanPath || (MG.scanCid ? `cid:${MG.scanCid}` : "—");
         $("#mgSrcCid").textContent = MG.scanCid ? `CID ${MG.scanCid}` : "";
         $("#mergeModal").classList.add("show");
@@ -589,6 +618,8 @@
                 single_cat: ($("#mgSingleOverride") && $("#mgSingleOverride").style.display !== "none" && $("#mgSingleCat")) ? $("#mgSingleCat").value : "",
             };
             const r = await api("/api/tidy/merge/preview", { body: { scan_cid: MG.scanCid, options: opts } });
+            MG.previewJobId = 0;
+            MG.previewDetail = null;
             toast(`已发起只读合并预览作业 #${r.job_id}`, "info");
             watchJob(r.job_id, "preview");
         } catch (e) {
@@ -657,10 +688,10 @@
             }
             // 作业与联动均进入终态
             loadHistory();
-            if (j.kind === "preview" && j.state === "done") {
+            if (expectedKind === "preview" && j.kind === "preview" && j.state === "done") {
                 toast("合并预览生成完成，请核对洗版与入库明细", "ok");
                 openPreviewResult(j.id, det);
-            } else if (j.kind === "apply" || j.kind === "undo_cloud") {
+            } else if (expectedKind && (j.kind === "apply" || j.kind === "undo_cloud")) {
                 if (j.state === "done") toast(`作业 #${j.id} 执行完成`, "ok");
                 else if (j.state === "partial") toast(`作业 #${j.id} 部分完成，请查看日志`, "warn");
                 else if (j.state === "failed") toast(`作业 #${j.id} 失败：${j.error || ""}`, "err");
@@ -679,10 +710,7 @@
 
     function renderExecCard(det) {
         const j = det.job || {};
-        if (j.kind === "apply" && j.parent_id) {
-            MG.previewJobId = Number(j.parent_id);
-            updateStepBarState();
-        }
+        syncPreviewFromExecJob(j, det);
         const card = $("#mgExecCard");
         if (!card) return;
         card.style.display = "";
@@ -768,21 +796,36 @@
         const isEmby = s.mode === "emby";
 
         $("#mgPreviewMeta").innerHTML = `
-            <div><b>预览 #${j.id}</b> · <span class="mono">${esc(s.scan_path || j.scan_path || "")}</span>
-            <span class="badge ${isEmby ? "b-green" : "b-blue"}" style="margin-left:6px">${isEmby ? "Emby 媒体库模式" : "自定义 115 文件夹"}</span>
-            ${(s.detected_wrappers && s.detected_wrappers.length) ? `<span class="badge b-blue" style="margin-left:4px" title="${esc(s.detected_wrappers.join(", "))}">穿透批次目录 ${s.detected_wrappers.length}</span>` : ""}
+            <div class="td-prev-title">
+                <span class="td-prev-id">预览 #${j.id}</span>
+                <span class="td-prev-path mono">${esc(s.scan_path || j.scan_path || "")}</span>
+                <span class="badge ${isEmby ? "b-green" : "b-blue"}">${isEmby ? "Emby 媒体库模式" : "自定义 115 文件夹"}</span>
+                ${(s.detected_wrappers && s.detected_wrappers.length) ? `<span class="badge b-blue" title="${esc(s.detected_wrappers.join(", "))}">穿透批次目录 ${s.detected_wrappers.length}</span>` : ""}
             </div>
-            <div class="hint" style="margin-top:3px">共识别已整理作品 <b>${fmtNum(s.works_total || 0)}</b> 部（电影 ${s.media?.movie || 0} / 演唱会 ${s.media?.concert || 0} / 剧集 ${s.media?.tv || 0}）· 耗时 ${s.elapsed_sec || 0}s</div>
+            <div class="hint" style="margin-top:4px">共识别已整理作品 <b>${fmtNum(s.works_total || 0)}</b> 部（电影 ${s.media?.movie || 0} / 演唱会 ${s.media?.concert || 0} / 剧集 ${s.media?.tv || 0}）· 耗时 ${s.elapsed_sec || 0}s</div>
         `;
 
-        $("#mgPreviewKpis").innerHTML = `
-            <div class="td-kpi"><div class="td-kpi-v" style="color:#34d399">${fmtNum(g.new || 0)}</div><div class="td-kpi-l">全新入库</div></div>
-            <div class="td-kpi"><div class="td-kpi-v" style="color:#fbbf24">${fmtNum(g.upgrade || 0)}</div><div class="td-kpi-l">跨库洗版升级 · 释 ${esc(fmtBytes(s.old_freed_bytes || 0))}</div></div>
-            <div class="td-kpi"><div class="td-kpi-v" style="color:#60a5fa">${fmtNum(g.coexist || 0)}</div><div class="td-kpi-l">双版共存/补集</div></div>
-            <div class="td-kpi"><div class="td-kpi-v">${fmtNum(g.src_loser || 0)}</div><div class="td-kpi-l">源侧重复/淘汰 · ${esc(fmtBytes(s.src_freed_bytes || 0))}</div></div>
-            <div class="td-kpi"><div class="td-kpi-v">${fmtNum(g.skipped || 0)}</div><div class="td-kpi-l">跳过非标准/未映射</div></div>
-            <div class="td-kpi"><div class="td-kpi-v">${isEmby ? `+${s.est_strm_add || 0} / -${s.est_strm_del || 0}` : fmtNum(s.move_ops || 0)}</div><div class="td-kpi-l">${isEmby ? `预计 STRM (${(s.involved_mappings || []).length} 映射)` : "预计搬运文件"}</div></div>
-        `;
+        const kpiCard = (grp, val, lbl, sub, colorCls) => {
+            const isZero = typeof val === "number" && val === 0;
+            const valTxt = typeof val === "number" ? fmtNum(val) : String(val);
+            const active = grp && MG.itemGroup === grp ? " on" : "";
+            const cls = `td-kpi${colorCls && !isZero ? " " + colorCls : ""}${grp ? "" : " static"}${active}`;
+            const tag = grp ? "button" : "div";
+            const attrs = grp ? ` type="button" data-mggrp="${grp}"` : "";
+            return `<${tag} class="${cls}"${attrs}>
+                <div class="td-kpi-v${isZero ? " zero" : ""}">${esc(valTxt)}</div>
+                <div class="td-kpi-l">${esc(lbl)}</div>
+                ${sub ? `<div class="td-kpi-sub">${esc(sub)}</div>` : ""}
+            </${tag}>`;
+        };
+        $("#mgPreviewKpis").innerHTML = [
+            kpiCard("new", Number(g.new || 0), "全新入库", "", "c-green"),
+            kpiCard("upgrade", Number(g.upgrade || 0), "跨库洗版升级", Number(s.old_freed_bytes || 0) > 0 ? `释放 ${fmtBytes(s.old_freed_bytes)}` : "", "c-amber"),
+            kpiCard("coexist", Number(g.coexist || 0), "双版共存 / 补集", "", "c-blue"),
+            kpiCard("src_loser", Number(g.src_loser || 0), "源侧重复 / 淘汰", Number(s.src_freed_bytes || 0) > 0 ? `释放 ${fmtBytes(s.src_freed_bytes)}` : "", ""),
+            kpiCard("skipped", Number(g.skipped || 0), "跳过非标准", "", ""),
+            kpiCard("", isEmby ? `+${s.est_strm_add || 0} / -${s.est_strm_del || 0}` : Number(s.move_ops || 0), isEmby ? "预计 STRM" : "预计搬运文件", isEmby ? `涉及 ${(s.involved_mappings || []).length} 个映射` : "", ""),
+        ].join("");
 
         const pills = [
             ["all", `全部 (${s.works_total || 0})`],
@@ -1098,9 +1141,14 @@
         $$("#mgStepBar .bk-step").forEach((b) => b.addEventListener("click", async () => {
             const st = b.dataset.mgstep;
             if (st === "preview") {
-                const targetPrevId = MG.previewJobId || Number((MG.execDetail && MG.execDetail.job && MG.execDetail.job.parent_id) || 0);
+                const ej = MG.execDetail && MG.execDetail.job;
+                if (ej && ej.kind === "preview" && ACTIVE_STATES.has(ej.state)) {
+                    toast("合并预览计划仍在生成中，请等待完成后再查看", "info");
+                    return;
+                }
+                const targetPrevId = Number(MG.previewJobId || resolvePreviewIdForExecJob(ej) || 0);
                 if (!targetPrevId) {
-                    toast("当前暂无可查看的预览记录，请先生成预览或从历史列表点选", "info");
+                    toast("当前任务暂无可查看的预览记录，请先生成预览或从历史列表点选", "info");
                     return;
                 }
                 if (!MG.previewDetail || Number((MG.previewDetail.job || {}).id || 0) !== targetPrevId) {
@@ -1177,14 +1225,21 @@
         });
         $("#mgStartPreviewBtn")?.addEventListener("click", startPreview);
 
-        // Step 2
+        // Step 2：筛选胶囊与顶部 KPI 卡片双向联动
+        const switchGroup = (grp) => {
+            MG.itemGroup = grp;
+            MG.itemPage = 1;
+            $$("#mgGroupPills .td-cat-chip").forEach((x) => x.classList.toggle("on", x.dataset.mggrp === grp));
+            $$("#mgPreviewKpis .td-kpi[data-mggrp]").forEach((x) => x.classList.toggle("on", x.dataset.mggrp === grp));
+            loadPreviewItems();
+        };
         $("#mgGroupPills")?.addEventListener("click", (ev) => {
             const b = ev.target.closest("button[data-mggrp]");
-            if (!b) return;
-            MG.itemGroup = b.dataset.mggrp;
-            MG.itemPage = 1;
-            $$("#mgGroupPills .td-cat-chip").forEach((x) => x.classList.toggle("on", x === b));
-            loadPreviewItems();
+            if (b) switchGroup(b.dataset.mggrp);
+        });
+        $("#mgPreviewKpis")?.addEventListener("click", (ev) => {
+            const b = ev.target.closest("button[data-mggrp]");
+            if (b) switchGroup(MG.itemGroup === b.dataset.mggrp ? "all" : b.dataset.mggrp);
         });
         $("#mgSearchInp")?.addEventListener("input", () => {
             clearTimeout(MG.searchTimer);
@@ -1230,6 +1285,10 @@
             if (act === "preview") {
                 openPreviewResult(id);
             } else if (act === "log") {
+                MG.execDetail = null;
+                MG.previewJobId = 0;
+                MG.previewDetail = null;
+                updateStepBarState();
                 watchJob(id, "");
             } else if (act === "resume") {
                 try {

@@ -38,8 +38,11 @@
         fromCache: false,
         treeCached: false,
         treeWarming: false,
+        treeDirty: false,
+        treeReconciling: false,
         treeOversized: false,
         sqliteIndex: false,
+        cacheRev: "",
         cachePolicy: null,
         cacheExpiresAt: 0,
         expTimer: null,
@@ -50,6 +53,14 @@
         selected: new Set(),
         focusFid: "",
         lastAnchorFid: "",
+        // 文件夹内联展开（类 Directory Opus 树形展开 / 平面显示）
+        expanded: new Set(),      // 已展开的文件夹 id
+        expKids: new Map(),       // 父 id -> { items, count, loading, error, ts }
+        expKey: "",               // 展开状态所属目录键（切换目录自动清空）
+        expSeq: 0,
+        flatMode: false,
+        flatBusy: false,
+        flatTimer: null,
         fetchedAt: 0,
         shortcuts: null,
         pins: [],
@@ -171,7 +182,13 @@
 
     function fullPathOf(it) {
         const p = curPathPrefix();
-        return (p === "/" ? "" : p) + "/" + it.name;
+        const rel = (it && Array.isArray(it._relNodes)) ? it._relNodes.map((n) => "/" + n.name).join("") : "";
+        return (p === "/" ? "" : p) + rel + "/" + it.name;
+    }
+
+    // 条目完整路径节点（兼容展开出来的子孙行）
+    function pathNodesOf(it) {
+        return [...(D.path || []), ...((it && Array.isArray(it._relNodes)) ? it._relNodes : []), { cid: it.id, name: it.name }];
     }
 
     function updateHash() {
@@ -486,6 +503,7 @@
         if (D.insTimer) { clearTimeout(D.insTimer); D.insTimer = null; }
         if (D.insAbort) { try { D.insAbort.abort(); } catch (_) {} D.insAbort = null; }
         $("#drvInspector").classList.remove("show");
+        $("#drvShell")?.classList.remove("ins-open");
         $("#drvInfoToggleBtn").classList.remove("on");
     }
 
@@ -521,11 +539,12 @@
 
     async function fetchAndRenderInfo(fid, opts) {
         opts = opts || {};
-        const item = D.items.find((o) => o.id === fid) || null;
+        const item = findItem(fid) || null;
         D.insFid = fid;
         if (opts.open !== false) {
             D.insOpen = true;
             $("#drvInspector").classList.add("show");
+            $("#drvShell")?.classList.add("ins-open");
             $("#drvInfoToggleBtn").classList.add("on");
         }
         if (item) {
@@ -635,8 +654,8 @@
         const cached = D.insCache.get(cacheKey);
         if (cached && cached.data) {
             cached.data.cache_policy = pol;
-            if (isGD()) renderGdInspector(cached.data, D.items.find((o) => o.id === folderId) || null);
-            else renderInspectorData(cached.data, D.items.find((o) => o.id === folderId) || null);
+            if (isGD()) renderGdInspector(cached.data, findItem(folderId) || null);
+            else renderInspectorData(cached.data, findItem(folderId) || null);
         } else {
             D.insCache.delete(cacheKey);
             scheduleInspect(folderId, { immediate: true, open: true });
@@ -740,16 +759,24 @@
         const tidyBtnHtml = isDir && !info.locked && String(info.id) !== "0"
             ? `<div style="margin-top:10px;display:flex;flex-direction:column;gap:6px">
                 <button class="btn btn-primary btn-sm btn-block" type="button" id="drvIns115TidyBtn">${ic("wand")}媒体智能整理此目录…</button>
+                <button class="btn btn-ghost btn-sm btn-block" type="button" id="drvIns115ReidBtn">${ic("edit")}修正识别 / 重新整理…</button>
                 <button class="btn btn-ghost btn-sm btn-block" type="button" id="drvIns115MergeBtn">${ic("merge")}合并入库 &amp; 自动洗版…</button>
                </div>`
             : "";
         const miBtnHtml = !isDir && isMediaProbeable({ is_dir: false, name, ext: fakeIt.ext })
-            ? `<div style="margin-top:10px"><button class="btn btn-ghost btn-sm btn-block" type="button" id="drvIns115MiBtn">${ic("film")}查看官方 MediaInfo 媒体信息</button></div>`
+            ? `<div style="margin-top:10px;display:flex;flex-direction:column;gap:6px">
+                <button class="btn btn-ghost btn-sm btn-block" type="button" id="drvIns115MiBtn">${ic("film")}查看官方 MediaInfo 媒体信息</button>
+                ${VID_EXTS.has(fakeIt.ext) ? `<button class="btn btn-ghost btn-sm btn-block" type="button" id="drvIns115ReidBtn">${ic("edit")}修正识别 / 重新整理…</button>` : ""}
+               </div>`
             : "";
         $("#drvInsBody").innerHTML = `<div class="drv-ins-card">${rows.join("")}</div>${embyHtml}${tidyBtnHtml}${miBtnHtml}${cacheCardHtml}`;
         const tb115 = $("#drvIns115TidyBtn");
         if (tb115) tb115.onclick = () => {
             if (window.HubTidy) window.HubTidy.open({ cid: info.id, path: fullCopyPath });
+        };
+        const reid115 = $("#drvIns115ReidBtn");
+        if (reid115) reid115.onclick = () => {
+            if (window.HubReidentify) window.HubReidentify.open({ fid: info.id });
         };
         const mg115 = $("#drvIns115MergeBtn");
         if (mg115) mg115.onclick = () => {
@@ -760,8 +787,12 @@
     }
 
     function renderMultiInspector() {
-        const selItems = D.items.filter((it) => D.selected.has(it.id));
-        if (selItems.length < 2) return;
+        const selItems = selectedEffectiveItems();
+        if (selItems.length < 2) {
+            if (selItems.length === 1) scheduleInspect(selItems[0].id, { immediate: true, open: true });
+            else if (D.insOpen) closeInspector();
+            return;
+        }
         const dirs = selItems.filter((it) => it.is_dir);
         const files = selItems.filter((it) => !it.is_dir);
         let knownBytes = 0;
@@ -792,7 +823,7 @@
     function renderHeadStat() {
         const el = $("#drvHeadStat");
         if (!el) return;
-        const selList = D.items.filter((it) => D.selected.has(it.id));
+        const selList = selectedEffectiveItems();
         if (selList.length === 1) {
             const it = selList[0];
             if (it.is_dir) {
@@ -818,7 +849,9 @@
         const rows = visibleItems();
         if (!rows.length) { el.textContent = ""; return; }
         const dn = rows.filter((x) => x.is_dir).length;
-        el.textContent = `本页 ${dn} 个文件夹，${rows.length - dn} 个文件`;
+        el.textContent = hasExpandedRows()
+            ? `展开显示 ${dn} 个文件夹，${rows.length - dn} 个文件`
+            : `本页 ${dn} 个文件夹，${rows.length - dn} 个文件`;
     }
 
     // ============================================================ 目录 / 搜索统一拉取（115 & GD）
@@ -934,6 +967,8 @@
 
         let hydratedFromSnap = false;
         let skipNetwork = false;
+        const prevRev = D.cacheRev || "";
+        const prevCid = curKeyId;
         if (!force && memK && PAGE_MEM.has(memK)) {
             const m = PAGE_MEM.get(memK);
             const nowSec = Math.floor(Date.now() / 1000);
@@ -946,8 +981,11 @@
                 D.fromCache = true;
                 D.treeCached = !!m.treeCached;
                 D.treeWarming = false;
+                D.treeDirty = false;
+                D.treeReconciling = false;
                 D.treeOversized = !!m.treeOversized;
                 D.sqliteIndex = !!m.sqliteIndex;
+                D.cacheRev = m.cacheRev || "";
                 D.cachePolicy = m.cachePolicy || null;
                 D.cacheExpiresAt = Number(m.cacheExpiresAt || 0);
                 D.selected.clear();
@@ -961,7 +999,7 @@
                 updateHash();
                 syncActiveTabMeta();
                 renderAll();
-                if (skipNetwork) return;
+                if (skipNetwork) { syncExpandAfterFetch(false); return; }
             }
         }
         if (!hydratedFromSnap && canUsePermSnap) {
@@ -975,7 +1013,10 @@
                 D.fromCache = true;
                 D.treeCached = !!snap.treeCached;
                 D.treeWarming = false;
+                D.treeDirty = false;
+                D.treeReconciling = false;
                 D.sqliteIndex = !!snap.sqliteIndex;
+                D.cacheRev = snap.cacheRev || "";
                 D.cachePolicy = snap.cachePolicy || null;
                 D.cacheExpiresAt = snap.expiresAt ? Math.floor(snap.expiresAt / 1000) : 0;
                 D.selected.clear();
@@ -1041,6 +1082,8 @@
                 throw Object.assign(new Error(data.error || ("HTTP " + r.status)), { data, status: r.status });
             }
             if (skelTimer) clearTimeout(skelTimer);
+            const nextRev = String(data.cache_rev || "");
+            const sameSilentRev = !!(opts.silent && !force && prevRev && nextRev && prevRev === nextRev && prevCid === curKeyId && D.items.length > 0);
             if (isGD()) {
                 D.src.corpus = data.corpus_kind || D.src.corpus;
                 D.src.sharedDriveId = data.shared_drive_id || D.src.sharedDriveId;
@@ -1053,8 +1096,11 @@
                 D.fromCache = !!data.cached;
                 D.treeCached = !!data.tree_cached;
                 D.treeWarming = !!data.tree_warming;
+                D.treeDirty = !!data.tree_dirty;
+                D.treeReconciling = !!data.tree_reconciling;
                 D.treeOversized = !!data.tree_oversized;
                 D.sqliteIndex = false;
+                D.cacheRev = nextRev;
                 D.cachePolicy = data.cache_policy || null;
                 D.cacheExpiresAt = Number(data.cache_expires_at || 0);
                 highlightGdSpaces();
@@ -1067,7 +1113,10 @@
                 D.fromCache = !!data.from_cache;
                 D.treeCached = !!data.tree_cached;
                 D.treeWarming = !!data.tree_warming;
+                D.treeDirty = !!data.tree_dirty;
+                D.treeReconciling = !!data.tree_reconciling;
                 D.sqliteIndex = !!data.sqlite_index;
+                D.cacheRev = nextRev;
                 D.cachePolicy = data.cache_policy || null;
                 D.cacheExpiresAt = Number(data.cache_expires_at || 0);
                 if (data.cooldown > 0) setCooldown(data.cooldown);
@@ -1087,23 +1136,36 @@
                     treeCached: D.treeCached,
                     treeOversized: D.treeOversized,
                     sqliteIndex: D.sqliteIndex,
+                    cacheRev: D.cacheRev,
                     cachePolicy: D.cachePolicy,
                     cacheExpiresAt: D.cacheExpiresAt,
                 });
             }
             // 永久缓存 / Emby 本地索引 / 长效缓存 (>=1h) 目录首屏写入浏览器轻量快照（若正在后台建树则等建树完成回填时再写入，避免把无大小半成品冻进本地）
             const longTtl = !!(D.cachePolicy && D.cachePolicy.source !== "default" && Number(D.cachePolicy.effective_ttl || 0) >= 3600);
-            const readyToPersistSnap = !D.treeWarming || D.treeCached || D.sqliteIndex;
+            const readyToPersistSnap = (!D.treeWarming && !D.treeReconciling) || D.treeCached || D.sqliteIndex;
             if (readyToPersistSnap && (isPermOrSq || longTtl) && !D.searchMode && (isGD() ? (!D.src.pageToken && D.order === "file_name" && D.asc) : (D.page === 1 && D.order === "file_name" && D.asc))) {
                 savePermSnap(curProvKey(), isGD() ? (D.src.folderId || "root") : D.cid, {
                     path: D.path, total: D.total, items: D.items, scope: D.scope,
-                    treeCached: D.treeCached, sqliteIndex: D.sqliteIndex, cachePolicy: D.cachePolicy,
+                    treeCached: D.treeCached, sqliteIndex: D.sqliteIndex, cacheRev: D.cacheRev, cachePolicy: D.cachePolicy,
                     expiresAt: (!isPermOrSq && D.cacheExpiresAt > 0) ? (D.cacheExpiresAt * 1000) : 0,
                 });
             }
             updateHash();
             syncActiveTabMeta();
-            renderAll();
+            pruneHiddenSelection();
+            const expComplete = !D.expanded.size || Array.from(D.expanded).every((id) => D.expKids.has(id));
+            if (sameSilentRev && expComplete && !D.treeWarming && !D.treeReconciling && !D.treeDirty) {
+                renderPager();
+                renderActionState();
+            } else {
+                renderAll();
+                syncExpandAfterFetch(force);
+            }
+            if (D.insOpen) {
+                if (D.selected.size > 1) renderMultiInspector();
+                else if (D.insFid && D.insFid !== D.cid && D.insFid !== D.src.folderId && !findItem(D.insFid)) closeInspector();
+            }
         } catch (err) {
             if (skelTimer) clearTimeout(skelTimer);
             if (err && err.name === "AbortError") return;
@@ -1114,7 +1176,9 @@
 
     function scheduleWarmBackfill() {
         if (D.warmTimer) { clearTimeout(D.warmTimer); D.warmTimer = null; }
-        if (!D.treeWarming) return;
+        const needPoll = !!(D.treeWarming || D.treeReconciling || D.treeDirty);
+        if (!needPoll) return;
+        const startRev = D.cacheRev || "";
         if (isGD()) {
             const snapDrive = D.src.driveId;
             const snapFolder = D.src.folderId;
@@ -1137,61 +1201,72 @@
                     if (!r.ok) return;
                     const data = await r.json().catch(() => ({}));
                     if (!isGD() || D.src.driveId !== snapDrive || D.src.folderId !== snapFolder || D.src.pageToken !== snapTok) return;
-                    if (data.tree_cached) {
+                    const stillBusy = !!(data.tree_warming || data.tree_reconciling || data.tree_dirty);
+                    const revChanged = !!(data.cache_rev && data.cache_rev !== startRev);
+                    if (data.tree_cached && (!stillBusy || revChanged)) {
                         D.items = data.items || D.items;
                         D.total = Number(data.total || D.items.length);
                         D.treeCached = true;
-                        D.treeWarming = false;
+                        D.treeWarming = !!data.tree_warming;
+                        D.treeReconciling = !!data.tree_reconciling;
+                        D.treeDirty = !!data.tree_dirty;
                         D.treeOversized = false;
                         D.fromCache = true;
+                        D.cacheRev = String(data.cache_rev || D.cacheRev || "");
                         D.cacheExpiresAt = Number(data.cache_expires_at || 0);
                         D.fetchedAt = Date.now();
                         const isPermNow = !!(D.cachePolicy && D.cachePolicy.is_permanent);
-                        const mk = pageMemKey();
+                        const mk = pageMemKey(curProvKey(), snapFolder || "root");
                         if (mk) {
                             putPageMem(mk, {
                                 ts: D.fetchedAt, isPerm: isPermNow, path: D.path, total: D.total,
                                 items: D.items.slice(), scope: D.scope, treeCached: true, treeOversized: false,
-                                sqliteIndex: false, cachePolicy: D.cachePolicy, cacheExpiresAt: D.cacheExpiresAt,
+                                sqliteIndex: false, cacheRev: D.cacheRev, cachePolicy: D.cachePolicy, cacheExpiresAt: D.cacheExpiresAt,
                             });
                         }
                         const longTtlNow = !!(D.cachePolicy && D.cachePolicy.source !== "default" && Number(D.cachePolicy.effective_ttl || 0) >= 3600);
                         if ((isPermNow || longTtlNow) && !D.src.pageToken && D.order === "file_name" && D.asc) {
-                            savePermSnap(curProvKey(), D.src.folderId || "root", {
+                            savePermSnap(curProvKey(), snapFolder || "root", {
                                 path: D.path, total: D.total, items: D.items, scope: D.scope,
-                                treeCached: true, sqliteIndex: false, cachePolicy: D.cachePolicy,
+                                treeCached: true, sqliteIndex: false, cacheRev: D.cacheRev, cachePolicy: D.cachePolicy,
                                 expiresAt: (!isPermNow && D.cacheExpiresAt > 0) ? (D.cacheExpiresAt * 1000) : 0,
                             });
                         }
                         renderTable();
                         renderHeadStat();
                         renderPager();
-                        return;
+                        if (!stillBusy) {
+                            if (D.expanded.size > 0) syncExpandAfterFetch(false);
+                            return;
+                        }
                     }
-                    const maxTries = (D.cachePolicy && D.cachePolicy.is_permanent) ? 90 : 40;
-                    if (data.tree_warming && tries < maxTries) {
-                        D.warmTimer = setTimeout(pollOnce, 1800);
+                    const maxTries = (D.cachePolicy && D.cachePolicy.is_permanent) ? 96 : 40;
+                    if (stillBusy && tries < maxTries) {
+                        D.warmTimer = setTimeout(pollOnce, 2000);
                     } else {
-                        // 即使大盘超限熔断，也把服务端已回填的部分子目录大小（带 + 号）刷新到表格里
                         D.items = data.items || D.items;
                         D.treeWarming = false;
+                        D.treeReconciling = false;
+                        D.treeDirty = false;
                         D.treeOversized = !!data.tree_oversized;
+                        D.cacheRev = String(data.cache_rev || D.cacheRev || "");
                         renderTable();
                         renderHeadStat();
                         renderPager();
                     }
                 } catch (_) {}
             };
-            D.warmTimer = setTimeout(pollOnce, 1400);
+            D.warmTimer = setTimeout(pollOnce, 1600);
             return;
         }
-        // 115 非根目录子文件夹后台子树预热静默回填（不丢当前选中与滚动位置）
+        // 115 非根目录子文件夹后台子树预热 / 局部对账静默回填（不丢当前选中与滚动位置）
         if (D.searchMode || D.cid === "0") return;
         const snapCid = D.cid;
         const snapPage = D.page;
         const isPerm = !!(D.cachePolicy && D.cachePolicy.is_permanent);
-        const maxTries = isPerm ? 45 : 8;
-        const stepMs = isPerm ? 2500 : 1800;
+        const onlyReconciling = !D.treeWarming && (D.treeReconciling || D.treeDirty);
+        const maxTries = onlyReconciling ? 25 : (isPerm ? 96 : 16);
+        const stepMs = onlyReconciling ? 2000 : (isPerm ? 2500 : 1800);
         let tries = 0;
         const poll115 = async () => {
             tries++;
@@ -1203,46 +1278,57 @@
                 if (!r.ok) return;
                 const data = await r.json().catch(() => ({}));
                 if (isGD() || D.searchMode || D.cid !== snapCid || D.page !== snapPage) return;
-                if (data.tree_cached) {
+                const stillBusy = !!(data.tree_warming || data.tree_reconciling || data.tree_dirty);
+                const revChanged = !!(data.cache_rev && data.cache_rev !== startRev);
+                if (data.tree_cached && (!stillBusy || revChanged)) {
                     D.items = data.items || D.items;
                     D.total = Number(data.count || D.items.length);
                     D.treeCached = true;
-                    D.treeWarming = false;
+                    D.treeWarming = !!data.tree_warming;
+                    D.treeReconciling = !!data.tree_reconciling;
+                    D.treeDirty = !!data.tree_dirty;
                     D.fromCache = true;
+                    D.cacheRev = String(data.cache_rev || D.cacheRev || "");
                     D.cacheExpiresAt = Number(data.cache_expires_at || 0);
                     D.fetchedAt = Date.now();
-                    // 后台建树完成后立即覆写 PAGE_MEM 与 localStorage 永久快照，确保后续再次进入带完整文件夹大小 0ms 秒开
+                    // 后台建树 / 对账完成后立即覆写正确的 PAGE_MEM 与 localStorage 永久快照
                     const isPermNow = !!(D.cachePolicy && D.cachePolicy.is_permanent);
-                    const mk = pageMemKey();
+                    const mk = pageMemKey(curProvKey(), snapCid);
                     if (mk) {
                         putPageMem(mk, {
                             ts: D.fetchedAt, isPerm: isPermNow, path: D.path, total: D.total,
                             items: D.items.slice(), scope: D.scope, treeCached: true, treeOversized: false,
-                            sqliteIndex: false, cachePolicy: D.cachePolicy, cacheExpiresAt: D.cacheExpiresAt,
+                            sqliteIndex: false, cacheRev: D.cacheRev, cachePolicy: D.cachePolicy, cacheExpiresAt: D.cacheExpiresAt,
                         });
                     }
                     const longTtlNow = !!(D.cachePolicy && D.cachePolicy.source !== "default" && Number(D.cachePolicy.effective_ttl || 0) >= 3600);
                     if ((isPermNow || longTtlNow) && D.page === 1 && D.order === "file_name" && D.asc) {
-                        savePermSnap(curProvKey(), D.cid, {
+                        savePermSnap(curProvKey(), snapCid, {
                             path: D.path, total: D.total, items: D.items, scope: D.scope,
-                            treeCached: true, sqliteIndex: false, cachePolicy: D.cachePolicy,
+                            treeCached: true, sqliteIndex: false, cacheRev: D.cacheRev, cachePolicy: D.cachePolicy,
                             expiresAt: (!isPermNow && D.cacheExpiresAt > 0) ? (D.cacheExpiresAt * 1000) : 0,
                         });
                     }
                     renderTable();
                     renderHeadStat();
                     renderPager();
-                    return;
+                    if (!stillBusy) {
+                        if (D.expanded.size > 0) syncExpandAfterFetch(false);
+                        return;
+                    }
                 }
-                if (data.tree_warming && tries < maxTries) {
+                if (stillBusy && tries < maxTries) {
                     D.warmTimer = setTimeout(poll115, stepMs);
                 } else {
                     D.treeWarming = false;
+                    D.treeReconciling = false;
+                    D.treeDirty = false;
+                    D.cacheRev = String(data.cache_rev || D.cacheRev || "");
                     renderPager();
                 }
             } catch (_) {}
         };
-        D.warmTimer = setTimeout(poll115, 1600);
+        D.warmTimer = setTimeout(poll115, onlyReconciling ? 2200 : 1800);
     }
 
     function renderSkeleton() {
@@ -1378,15 +1464,473 @@
         });
     }
 
-    function visibleItems() {
+    // ============================================================ 文件夹内联展开 / 平面显示
+    const EXP_MAX_DEPTH = 10;
+    const EXP_INDENT = 18;
+
+    function curExpKey() {
+        return curProvKey() + ":" + (isGD() ? (D.src.folderId || "root") + ":" + (D.src.pageToken || "") : D.cid + ":" + D.page)
+            + (D.searchMode ? ":s:" + D.searchQ : "");
+    }
+
+    function resetExpand() {
+        D.expanded = new Set();
+        D.expKids = new Map();
+        D.expSeq++;
+        D.flatMode = false;
+        D.flatBusy = false;
+        if (D.flatTimer) { clearTimeout(D.flatTimer); D.flatTimer = null; }
+    }
+
+    function ensureExpKey() {
+        const k = curExpKey();
+        if (D.expKey !== k) {
+            if (D.expKey) resetExpand();
+            D.expKey = k;
+        }
+    }
+
+    // 当前已知的全部条目（本页 + 已加载的展开子项，按 id 去重）
+    function allKnownItems() {
+        if (!D.expKids.size) return D.items;
+        const out = [];
+        const seen = new Set();
+        const pushList = (arr) => {
+            for (const x of arr) {
+                if (!x || !x.id || seen.has(x.id)) continue;
+                seen.add(x.id);
+                out.push(x);
+            }
+        };
+        pushList(D.items);
+        D.expKids.forEach((v) => { if (v && Array.isArray(v.items) && v.items.length) pushList(v.items); });
+        return out;
+    }
+
+    function findItem(id) {
+        const s = String(id || "");
+        if (!s) return null;
+        const top = D.items.find((o) => o.id === s);
+        if (top) return top;
+        for (const v of D.expKids.values()) {
+            if (!v || !Array.isArray(v.items)) continue;
+            const hit = v.items.find((o) => o.id === s);
+            if (hit) return hit;
+        }
+        return null;
+    }
+
+    // 当前勾选集合按祖先去重（父目录已选时剔除其展开子孙，避免重复统计与重复任务）
+    function selectedEffectiveItems() {
+        if (!D.selected.size) return [];
+        return allKnownItems().filter((it) => D.selected.has(it.id)
+            && !(Array.isArray(it._relNodes) && it._relNodes.some((n) => D.selected.has(n.cid))));
+    }
+
+    // 原地同步行选中/焦点样式与勾选框，避免几千行展开时单击/方向键触发整表 innerHTML 重建
+    function syncRowSelectionUI() {
+        const trs = $$("#drvTbody tr[data-fid]");
+        let allChecked = trs.length > 0;
+        for (const tr of trs) {
+            const fid = tr.dataset.fid;
+            const sel = D.selected.has(fid);
+            const foc = D.focusFid === fid;
+            tr.classList.toggle("sel", sel);
+            tr.classList.toggle("focus", foc);
+            const chk = tr.querySelector("input[data-drvchk]");
+            if (chk && chk.checked !== sel) chk.checked = sel;
+            if (!sel) allChecked = false;
+        }
+        const chkAll = $("#drvChkAll");
+        if (chkAll) chkAll.checked = allChecked;
+    }
+
+    // 按展开状态把树拍平成表格行：{ it, depth, open } 或占位行 { stub, depth, pid }
+    function treeRows() {
+        ensureExpKey();
         const kw = (!D.searchMode && D.localFilter) ? D.localFilter.trim().toLowerCase() : "";
-        if (!kw) return D.items;
-        return D.items.filter((it) => String(it.name || "").toLowerCase().includes(kw));
+        const rows = [];
+        const onPath = new Set();
+        const walk = (list, depth, out) => {
+            let any = false;
+            for (const it of list) {
+                const open = !!(it.is_dir && D.expanded.has(it.id) && depth < EXP_MAX_DEPTH && !onPath.has(it.id));
+                const sub = [];
+                let subHit = false;
+                if (open) {
+                    onPath.add(it.id);
+                    const ch = D.expKids.get(it.id);
+                    if (!ch || (ch.loading && !(ch.items || []).length)) {
+                        if (!kw) sub.push({ stub: "loading", depth: depth + 1, pid: it.id });
+                    } else if (ch.error && !(ch.items || []).length) {
+                        if (!kw) sub.push({ stub: "error", depth: depth + 1, pid: it.id, msg: ch.error });
+                    } else {
+                        const kids = ch.items || [];
+                        subHit = walk(kids, depth + 1, sub);
+                        if (!kw) {
+                            if (!kids.length) sub.push({ stub: "empty", depth: depth + 1, pid: it.id });
+                            else if (ch.hasMore) sub.push({ stub: "more", depth: depth + 1, pid: it.id, hasMore: true });
+                            else if (Number(ch.count || 0) > kids.length) sub.push({ stub: "more", depth: depth + 1, pid: it.id, n: Number(ch.count) - kids.length });
+                        }
+                    }
+                    onPath.delete(it.id);
+                }
+                const selfHit = !kw || String(it.name || "").toLowerCase().includes(kw);
+                if (selfHit || subHit) {
+                    out.push({ it, depth, open });
+                    for (const s of sub) out.push(s);
+                    any = true;
+                }
+            }
+            return any;
+        };
+        walk(D.items, 0, rows);
+        return rows;
+    }
+
+    function visibleItems() {
+        return treeRows().filter((r) => r.it).map((r) => r.it);
+    }
+
+    function hasExpandedRows() {
+        return D.expanded.size > 0;
+    }
+
+    function annotateKids(parent, items) {
+        const relNodes = [...((parent && Array.isArray(parent._relNodes)) ? parent._relNodes : []), { cid: parent.id, name: parent.name }];
+        return (items || []).map((x) => Object.assign({}, x, {
+            parent_id: x.parent_id || parent.id,
+            _relNodes: relNodes,
+        }));
+    }
+
+    async function fetchKidsRaw(pid, force) {
+        if (isGD()) {
+            const p = new URLSearchParams({
+                folder: pid,
+                corpus: D.src.corpus || "my_drive",
+                drive_id: D.src.sharedDriveId || "",
+                page_token: "",
+                limit: "200",
+                order: gdOrderKey(),
+                asc: D.asc ? "1" : "0",
+            });
+            if (force) p.set("refresh", "1");
+            const d = await api(`/api/gd/${D.src.driveId}/list?${p.toString()}`);
+            const items = d.items || [];
+            return { items, count: Number(d.total || items.length), hasMore: !!d.next_page_token };
+        }
+        const d = await api(`/api/drive/list?cid=${encodeURIComponent(pid)}&offset=0&limit=200&o=${encodeURIComponent(D.order)}&asc=${D.asc ? 1 : 0}${force ? "&force=1" : ""}`);
+        const items = d.items || [];
+        return { items, count: Number(d.count || items.length), hasMore: false };
+    }
+
+    async function loadKids(pid, opts) {
+        opts = opts || {};
+        const parent = findItem(pid);
+        if (!parent || !parent.is_dir) return true;
+        const seq = D.expSeq;
+        const prev = D.expKids.get(pid);
+        D.expKids.set(pid, Object.assign({}, prev || { items: [], count: 0, hasMore: false }, { loading: true, error: "" }));
+        if (!prev && !opts.noRender) renderTable();
+        let ok = true;
+        try {
+            const r = await fetchKidsRaw(pid, !!opts.force);
+            if (seq !== D.expSeq) return true;
+            const p2 = findItem(pid) || parent;
+            D.expKids.set(pid, { items: annotateKids(p2, r.items), count: r.count, hasMore: !!r.hasMore, loading: false, error: "", ts: Date.now() });
+        } catch (e) {
+            ok = false;
+            if (seq !== D.expSeq) return false;
+            const old = D.expKids.get(pid) || {};
+            D.expKids.set(pid, { items: old.items || [], count: old.count || 0, hasMore: !!old.hasMore, loading: false, error: (e && e.message) || "加载失败", ts: 0 });
+            if (e && e.data && e.data.cooldown) setCooldown(e.data.cooldown);
+        }
+        if (opts.noRender) return ok;
+        pruneHiddenSelection();
+        renderTable();
+        renderHeadStat();
+        renderActionState();
+        return ok;
+    }
+
+    function pruneHiddenSelection() {
+        const vis = new Set(visibleItems().map((x) => x.id));
+        Array.from(D.selected).forEach((id) => { if (!vis.has(id)) D.selected.delete(id); });
+        if (D.focusFid && !vis.has(D.focusFid)) D.focusFid = "";
+        if (D.lastAnchorFid && !vis.has(D.lastAnchorFid)) D.lastAnchorFid = "";
+    }
+
+    function clearSelectionForFids(fids) {
+        const rm = new Set((fids || []).map((x) => String(x || "")).filter(Boolean));
+        if (!rm.size) return;
+        rm.forEach((id) => D.selected.delete(id));
+        if (D.focusFid && rm.has(D.focusFid)) D.focusFid = "";
+        if (D.lastAnchorFid && rm.has(D.lastAnchorFid)) D.lastAnchorFid = "";
+        if (D.insOpen && (D.selected.size < 2 || (D.insFid && rm.has(D.insFid)))) {
+            if (D.selected.size > 1) renderMultiInspector();
+            else closeInspector();
+        }
+        renderActionState();
+    }
+
+    function toggleExpand(fid, forceOpen) {
+        const it = findItem(fid);
+        if (!it || !it.is_dir) return;
+        ensureExpKey();
+        const willOpen = forceOpen === undefined ? !D.expanded.has(fid) : !!forceOpen;
+        if (willOpen === D.expanded.has(fid)) return;
+        if (willOpen) {
+            D.expanded.add(fid);
+            const ch = D.expKids.get(fid);
+            // 已有缓存则先秒显，30s 内不重复回源（115 已建树目录回源也是 0 API）
+            if (!ch || ch.error || !ch.ts || Date.now() - ch.ts > 30000) loadKids(fid);
+        } else {
+            D.expanded.delete(fid);
+            pruneHiddenSelection();
+        }
+        renderTable();
+        renderHeadStat();
+        renderActionState();
+    }
+
+    // 写操作后同步清理相关源/祖先目录的本地快照、文件夹大小及已缓存的展开子项
+    function dropSnapForFids(fids) {
+        const cids = new Set([String(D.cid || "0")]);
+        (fids || []).forEach((f) => {
+            const it = findItem(f);
+            if (!it) return;
+            if (it.is_dir) cids.add(String(it.id));
+            if (it.parent_id) cids.add(String(it.parent_id));
+            if (Array.isArray(it._relNodes)) it._relNodes.forEach((n) => { if (n && n.cid) cids.add(String(n.cid)); });
+        });
+        cids.forEach((c) => {
+            dropPermSnap("115", c);
+            D.dirSizes.delete(dirSizeKey(c));
+            D.expKids.delete(c);
+        });
+    }
+
+    // 主列表重新拉取后（写操作后刷新 / 强制刷新 / 排序切换）按由浅入深同步刷新已展开的子项
+    async function syncExpandAfterFetch(force) {
+        const k = curExpKey();
+        if (D.expKey !== k) { if (D.expKey) resetExpand(); D.expKey = k; syncFlatBtn(); return; }
+        if (!D.expanded.size) return;
+        if (D.flatMode) { loadFlat({ force: !!force, expandAll: false }); return; }
+        const seq = D.expSeq;
+        const origExp = new Set(D.expanded);
+        // 当前已命中子树缓存时绝不把 force 透传给展开子目录（避免反复打穿父树或重复触发子目录嫁接）
+        const forceKids = !!force && !D.treeCached && D.expanded.size <= 8;
+        // 逐层广度优先刷新，确保浅层父目录先回填再刷深层子目录
+        const visited = new Set();
+        let errCount = 0;
+        let frontier = D.items.filter((it) => it.is_dir && D.expanded.has(it.id)).map((it) => it.id);
+        while (frontier.length && seq === D.expSeq) {
+            const batch = frontier.filter((id) => !visited.has(id));
+            batch.forEach((id) => visited.add(id));
+            if (!batch.length) break;
+            const oks = await Promise.all(batch.map((id) => loadKids(id, { force: forceKids, noRender: true })));
+            oks.forEach((ok) => { if (ok === false) errCount++; });
+            if (seq !== D.expSeq) return;
+            const next = [];
+            batch.forEach((id) => {
+                const ch = D.expKids.get(id);
+                if (ch && Array.isArray(ch.items)) {
+                    ch.items.forEach((x) => { if (x.is_dir && D.expanded.has(x.id) && !visited.has(x.id)) next.push(x.id); });
+                }
+            });
+            frontier = next;
+        }
+        if (seq !== D.expSeq) return;
+        // 只清除刷新前原本展开且已不存在于树中的孤立项，避免误删刷新期间用户刚展开的目录
+        origExp.forEach((id) => { if (!visited.has(id)) D.expanded.delete(id); });
+        pruneHiddenSelection();
+        renderTable();
+        renderHeadStat();
+        renderActionState();
+        if (errCount > 0) toast(`有 ${errCount} 个已展开的子文件夹刷新失败，可点行内“重试”`, "info");
+    }
+
+    function syncFlatBtn() {
+        const b = $("#drvFlatBtn");
+        if (!b) return;
+        const unsupported = D.searchMode || (!isGD() && D.cid === "0");
+        b.classList.toggle("on", !!D.flatMode);
+        b.classList.toggle("busy", !!D.flatBusy);
+        b.disabled = unsupported && !D.flatMode;
+        b.title = unsupported
+            ? "平面显示：根目录与云端搜索结果不支持（可点文件夹前 ▸ 逐级展开）"
+            : (D.flatMode ? "退出平面显示（收起全部子文件夹，Alt+F）" : "平面显示：一次展开当前目录下所有子文件夹的内容 (Alt+F)");
+        const cb = $("#drvCollapseAllBtn");
+        if (cb) cb.style.display = (!D.flatMode && D.expanded.size > 0) ? "" : "none";
+    }
+
+    function collapseAll() {
+        ensureExpKey();
+        D.expSeq++;
+        D.expanded = new Set();
+        D.flatMode = false;
+        D.flatBusy = false;
+        if (D.flatTimer) { clearTimeout(D.flatTimer); D.flatTimer = null; }
+        pruneHiddenSelection();
+        renderTable();
+        renderHeadStat();
+        renderActionState();
+    }
+
+    function toggleFlat() {
+        ensureExpKey();
+        if (D.flatMode) { collapseAll(); return; }
+        if (D.searchMode || (!isGD() && D.cid === "0")) {
+            toast("根目录与云端搜索结果不支持平面显示，可点文件夹前的 ▸ 逐级展开", "info");
+            return;
+        }
+        if (!D.items.some((x) => x.is_dir)) {
+            toast("当前目录没有可展开的子文件夹", "info");
+            return;
+        }
+        D.flatMode = true;
+        syncFlatBtn();
+        loadFlat({ expandAll: true });
+    }
+
+    async function loadFlat(opts) {
+        opts = opts || {};
+        if (D.flatTimer) { clearTimeout(D.flatTimer); D.flatTimer = null; }
+        if (opts.force) D.expKids.clear();
+        if (isGD()) { await loadFlatGd(opts); return; }
+        const seq = D.expSeq;
+        const cid = D.cid;
+        const pageRoots = D.items.filter((x) => x.is_dir).map((x) => x.id).slice(0, 200);
+        if (!pageRoots.length) {
+            D.flatBusy = false;
+            D.flatMode = false;
+            syncFlatBtn();
+            renderTable();
+            return;
+        }
+        D.flatBusy = true;
+        syncFlatBtn();
+        const stop = (msg, kind) => {
+            D.flatBusy = false;
+            if (msg) { D.flatMode = false; toast(msg, kind || "info"); }
+            syncFlatBtn();
+            renderTable();
+        };
+        try {
+            const p = new URLSearchParams({ cid, o: D.order, asc: D.asc ? "1" : "0", roots: pageRoots.join(",") });
+            const d = await api(`/api/drive/flat?${p.toString()}`);
+            if (seq !== D.expSeq || cid !== D.cid || !D.flatMode) return;
+            if (!d.ready) {
+                if (d.cooldown > 0) setCooldown(d.cooldown);
+                const tries = Number(opts.tries || 0);
+                if (d.tree_warming && tries < 60) {
+                    if (!tries) toast("正在后台建立目录树，完成后自动平铺展开…", "info");
+                    D.flatTimer = setTimeout(() => {
+                        if (seq === D.expSeq && cid === D.cid && D.flatMode) loadFlat({ tries: tries + 1, expandAll: opts.expandAll });
+                    }, 2000);
+                    return;
+                }
+                const reasonMap = {
+                    cooldown: "115 风控冷却中，请冷却结束后再试平面显示",
+                    emby_container: "此目录为 Emby 映射汇总容器，请进入具体媒体库后再开启平面显示（或点 ▸ 逐个展开）",
+                    oversized: "该目录文件数超过平面显示安全上限，请点文件夹前 ▸ 逐级展开",
+                    busy: "后台目录树通道繁忙，请稍后再试平面显示（或点 ▸ 逐级展开）",
+                };
+                stop(d.tree_warming ? "目录树建立较慢，请稍后再试平面显示" : (reasonMap[d.reason] || "当前暂无法平面显示，请点 ▸ 逐级展开"));
+                return;
+            }
+            applyFlat(d, opts);
+            D.flatBusy = false;
+            syncFlatBtn();
+        } catch (e) {
+            if (seq !== D.expSeq) return;
+            stop((e && e.message) || "平面显示加载失败", "err");
+        }
+    }
+
+    function applyFlat(d, opts) {
+        opts = opts || {};
+        const expandAll = opts.expandAll !== false || D.expanded.size === 0;
+        const prevExp = new Set(D.expanded);
+        const kids = d.children || {};
+        const counts = d.counts || {};
+        const newKids = new Map();
+        const exp = new Set();
+        const q = D.items.filter((x) => x.is_dir).map((x) => x);
+        const now = Date.now();
+        while (q.length) {
+            const it = q.shift();
+            const arr = kids[it.id];
+            if (!Array.isArray(arr) || newKids.has(it.id)) continue;
+            const ann = annotateKids(it, arr);
+            newKids.set(it.id, { items: ann, count: Number(counts[it.id] != null ? counts[it.id] : ann.length), hasMore: false, loading: false, error: "", ts: now });
+            if (expandAll || prevExp.has(it.id)) exp.add(it.id);
+            ann.forEach((x) => { if (x.is_dir) q.push(x); });
+        }
+        D.expKids = newKids;
+        D.expanded = exp;
+        if (d.truncated) toast(`内容较多，平面显示仅展开前 ${fmtNum(d.total || 0)} 项，其余文件夹可点 ▸ 手动展开`, "info");
+        pruneHiddenSelection();
+        renderTable();
+        renderHeadStat();
+        renderActionState();
+    }
+
+    // GD 平面显示：客户端广度优先逐层展开（上限 80 个文件夹 / 3000 项，4 并发）
+    async function loadFlatGd(opts) {
+        opts = opts || {};
+        const expandAll = opts.expandAll !== false || D.expanded.size === 0;
+        const seq = D.expSeq;
+        D.flatBusy = true;
+        syncFlatBtn();
+        const q = D.items.filter((x) => x.is_dir && (expandAll || D.expanded.has(x.id))).map((x) => x.id);
+        let folders = 0;
+        let total = 0;
+        try {
+            while (q.length && folders < 80 && total < 3000) {
+                const batch = q.splice(0, 4);
+                batch.forEach((id) => D.expanded.add(id));
+                await Promise.all(batch.map((id) => loadKids(id, { force: !!opts.force, noRender: true })));
+                if (seq !== D.expSeq || !D.flatMode) return;
+                batch.forEach((id) => {
+                    const ch = D.expKids.get(id);
+                    if (ch && Array.isArray(ch.items)) {
+                        folders++;
+                        total += ch.items.length;
+                        ch.items.forEach((x) => { if (x.is_dir && (expandAll || D.expanded.has(x.id))) q.push(x.id); });
+                    }
+                });
+                renderTable();
+            }
+            if (q.length) toast("文件夹较多，平面显示仅展开部分层级，其余可点 ▸ 手动展开", "info");
+        } finally {
+            if (seq === D.expSeq) {
+                D.flatBusy = false;
+                syncFlatBtn();
+                renderTable();
+                renderHeadStat();
+                renderActionState();
+            }
+        }
+    }
+
+    function stubRowHtml(r) {
+        const d = r.depth || 1;
+        const st = `--d:${d};padding-left:${d * EXP_INDENT + 22}px`;
+        let inner;
+        if (r.stub === "loading") inner = `<span class="hint">加载中…</span>`;
+        else if (r.stub === "error") inner = `<span style="color:var(--danger)">${esc(r.msg || "加载失败")}</span><button class="btn btn-ghost btn-xs" type="button" data-drvexpretry="${esc(r.pid)}">重试</button>`;
+        else if (r.stub === "empty") inner = `<span class="hint">（空文件夹）</span>`;
+        else inner = `<span class="hint">${r.hasMore ? "… 还有更多项未显示" : `… 还有 ${fmtNum(r.n || 0)} 项未显示`}</span><button class="btn btn-ghost btn-xs" type="button" data-drvexpenter="${esc(r.pid)}">进入文件夹查看全部</button>`;
+        return `<tr class="drv-stub"><td class="drv-col-chk"></td><td colspan="6"><div class="drv-stub-cell" style="${st}">${inner}</div></td></tr>`;
     }
 
     function renderTable() {
-        const rows = visibleItems();
+        const tRows = treeRows();
+        const rows = tRows.filter((r) => r.it).map((r) => r.it);
         const tbody = $("#drvTbody");
+        syncFlatBtn();
         $("#drvChkAll").checked = rows.length > 0 && rows.every((it) => D.selected.has(it.id));
         if (!rows.length) {
             const emptyTxt = isGD()
@@ -1395,7 +1939,10 @@
             tbody.innerHTML = `<tr><td colspan="7" class="empty" style="padding:44px 16px">${esc(emptyTxt)}</td></tr>`;
             return;
         }
-        tbody.innerHTML = rows.map((it) => {
+        tbody.innerHTML = tRows.map((r) => {
+            if (r.stub) return stubRowHtml(r);
+            const it = r.it;
+            const depth = r.depth || 0;
             const sel = D.selected.has(it.id);
             const foc = D.focusFid === it.id;
             const embyTag = !isGD() && it.ctrl === "root" ? '<span class="drv-tag emby">EMBY 根</span>' : "";
@@ -1419,11 +1966,14 @@
                     sizeHtml = `<span class="drv-dir-sz" title="文件夹 ${fmtNum(ds.folder_count)}${pfx} · 文件 ${fmtNum(ds.file_count)}${pfx}">${esc(fmtBytes(ds.size))}${pfx}</span>`;
                 }
             }
-            return `<tr class="${sel ? "sel" : ""} ${foc ? "focus" : ""}" data-fid="${esc(it.id)}">
+            const expHtml = it.is_dir
+                ? `<button type="button" class="drv-exp ${r.open ? "open" : ""}" data-drvexp tabindex="-1" title="${r.open ? "收起" : "展开"}子项（→ / ←）">${ic("chevron")}</button>`
+                : `<span class="drv-exp sp"></span>`;
+            return `<tr class="${sel ? "sel" : ""} ${foc ? "focus" : ""} ${depth ? "drv-sub" : ""}" data-fid="${esc(it.id)}" data-depth="${depth}">
                 <td class="drv-col-chk"><input type="checkbox" data-drvchk ${sel ? "checked" : ""}></td>
                 <td class="drv-col-name">
-                    <div class="drv-name-cell">
-                        ${itemIcon(it)}
+                    <div class="drv-name-cell"${depth ? ` style="--d:${depth};padding-left:${depth * EXP_INDENT}px"` : ""}>
+                        ${expHtml}${itemIcon(it)}
                         <span class="drv-name-txt ${it.is_dir ? "is-dir" : ""}" data-drvopen title="${esc(it.name)}">${esc(it.name)}</span>
                         ${embyTag}${lockTag}
                     </div>
@@ -1480,12 +2030,20 @@
             tag.textContent = "Emby 本地索引 · 0ms";
             tag.title = "直接读取 hub115.db 本地实时索引（0 次 115 API），点击右上角刷新可临时回源云端查看非媒体文件";
         } else if (D.treeCached) {
-            tag.textContent = isPerm
-                ? "永久缓存 · 0ms"
-                : `子树内存缓存 · 0ms${remSuffix}`;
-            tag.title = isPerm
-                ? "永久缓存并已落盘，仅点击刷新或面板写操作时更新"
-                : (expClock ? `过期时间：${expClock}（点击右上角刷新可立即回源）` : "");
+            if (D.treeWarming) {
+                tag.textContent = isPerm ? "永久缓存 · 后台刷新中…" : "子树缓存 · 后台刷新中…";
+                tag.title = "后台正在无中断重建目录树，期间继续使用已缓存数据，完成后自动无缝替换";
+            } else if (D.treeReconciling || D.treeDirty) {
+                tag.textContent = isPerm ? "永久缓存 · 增量同步中…" : `子树缓存 · 同步中…${remSuffix}`;
+                tag.title = "正在后台对局部变动目录执行定点增量对账，不重扫整棵目录树";
+            } else {
+                tag.textContent = isPerm
+                    ? "永久缓存 · 0ms"
+                    : `子树内存缓存 · 0ms${remSuffix}`;
+                tag.title = isPerm
+                    ? "永久缓存并已落盘，写操作自动增量修补/局部对账，绝不隐式重扫整树"
+                    : (expClock ? `过期时间：${expClock}（点击右上角刷新可立即回源）` : "");
+            }
         } else if (D.treeWarming) {
             tag.textContent = isPerm ? "后台限速建树（永久缓存）…" : "后台缓存当前子目录…";
             tag.title = "";
@@ -1617,8 +2175,11 @@
             fromCache: D.fromCache,
             treeCached: D.treeCached,
             treeWarming: false,
+            treeDirty: D.treeDirty,
+            treeReconciling: false,
             treeOversized: D.treeOversized,
             sqliteIndex: D.sqliteIndex,
+            cacheRev: D.cacheRev,
             cachePolicy: D.cachePolicy,
             cacheExpiresAt: D.cacheExpiresAt,
             searchMode: D.searchMode,
@@ -1629,6 +2190,10 @@
             lastAnchorFid: D.lastAnchorFid,
             scrollTop: wrap ? wrap.scrollTop : 0,
             fetchedAt: D.fetchedAt,
+            expanded: new Set(D.expanded),
+            expKids: new Map(D.expKids),
+            expKey: D.expKey,
+            flatMode: D.flatMode,
         };
     }
 
@@ -1645,8 +2210,11 @@
         D.fromCache = !!v.fromCache;
         D.treeCached = !!v.treeCached;
         D.treeWarming = false;
+        D.treeDirty = !!v.treeDirty;
+        D.treeReconciling = false;
         D.treeOversized = !!v.treeOversized;
         D.sqliteIndex = !!v.sqliteIndex;
+        D.cacheRev = v.cacheRev || "";
         D.cachePolicy = v.cachePolicy || null;
         D.cacheExpiresAt = Number(v.cacheExpiresAt || 0);
         D.searchMode = !!v.searchMode;
@@ -1656,6 +2224,13 @@
         D.focusFid = v.focusFid || "";
         D.lastAnchorFid = v.lastAnchorFid || "";
         D.fetchedAt = Number(v.fetchedAt || 0);
+        D.expSeq++;
+        if (D.flatTimer) { clearTimeout(D.flatTimer); D.flatTimer = null; }
+        D.flatBusy = false;
+        D.expanded = v.expanded instanceof Set ? new Set(v.expanded) : new Set();
+        D.expKids = v.expKids instanceof Map ? new Map(Array.from(v.expKids.entries()).filter(([, x]) => x && !x.loading)) : new Map();
+        D.expKey = v.expKey || "";
+        D.flatMode = !!v.flatMode && D.expanded.size > 0;
         const sInp = $("#drvSearchInp");
         const sClr = $("#drvSearchClr");
         if (sInp) sInp.value = D.searchMode ? D.searchQ : D.localFilter;
@@ -1760,6 +2335,8 @@
         // 超过 30 秒或尚未拉取数据时，静默校验最新目录（优先命中服务端缓存，几乎 0 API）
         if (!D.items.length || !D.fetchedAt || (Date.now() - D.fetchedAt) > 30000) {
             fetchPage();
+        } else if (D.expanded.size > 0 && Array.from(D.expanded).some((id) => !D.expKids.has(id))) {
+            syncExpandAfterFetch(false);
         }
     }
 
@@ -1783,6 +2360,10 @@
         base.searchMode = false;
         base.searchQ = "";
         base.localFilter = "";
+        base.expanded = new Set();
+        base.expKids = new Map();
+        base.expKey = "";
+        base.flatMode = false;
 
         if (targetSpec) {
             if (targetSpec.kind === "gd") {
@@ -1955,7 +2536,7 @@
                 D.pins = r.pins || [];
                 toast(`已移除快捷入口「${it.name}」`, "info");
             } else {
-                const pathNodes = [...(D.path || []), { cid: it.id, name: it.name }];
+                const pathNodes = pathNodesOf(it);
                 const r = await api("/api/drive/pins", {
                     body: {
                         action: "add",
@@ -2001,9 +2582,9 @@
 
     // ============================================================ 统一动作注册表（顶栏 / 右键菜单 / 更多 / 快捷键单一真相源）
     function effectiveItems() {
-        if (D.selected.size > 0) return D.items.filter((it) => D.selected.has(it.id));
+        if (D.selected.size > 0) return selectedEffectiveItems();
         if (D.focusFid) {
-            const one = D.items.find((it) => it.id === D.focusFid);
+            const one = findItem(D.focusFid);
             return one ? [one] : [];
         }
         return [];
@@ -2132,6 +2713,7 @@
             op,
             prov: "115",
             fids: list.map((it) => it.id),
+            pids: list.map((it) => String(it.parent_id || D.cid)),
             from_cid: D.cid,
             names: list.map((it) => it.name),
         };
@@ -2144,7 +2726,8 @@
         const cl = D.clip;
         if (!cl.fids.length) return;
         if (cl.op === "cut") {
-            if (cl.from_cid === D.cid) { toast("目标目录与原目录相同", "info"); return; }
+            const allSame = Array.isArray(cl.pids) && cl.pids.length ? cl.pids.every((p) => p === String(D.cid)) : cl.from_cid === D.cid;
+            if (allSame) { toast("目标目录与原目录相同", "info"); return; }
             try {
                 if (!(D.scope && D.scope.controlled)) {
                     const pv = await api("/api/drive/preview", { body: { op: "move", fids: cl.fids, from_cid: cl.from_cid, dst_cid: D.cid } });
@@ -2155,6 +2738,12 @@
                     }
                 }
                 const r = await api("/api/drive/move", { body: { fids: cl.fids, from_cid: cl.from_cid, dst_cid: D.cid } });
+                dropPermSnap("115", D.cid);
+                dropPermSnap("115", cl.from_cid);
+                if (Array.isArray(cl.pids)) cl.pids.forEach((p) => { dropPermSnap("115", p); D.dirSizes.delete(dirSizeKey(p)); D.expKids.delete(String(p)); });
+                D.expKids.delete(String(D.cid));
+                D.expKids.delete(String(cl.from_cid));
+                D.dirSizes.delete(dirSizeKey(D.cid));
                 D.clip = null;
                 D.insCache.clear();
                 if (r.local && r.local.state === "queued" && r.op_id) pollLocalOp(r.op_id);
@@ -2169,8 +2758,10 @@
             const doneN = (r.cloud && r.cloud.done && r.cloud.done.length) || 0;
             if (skipN > 0) toast(`已跳过 ${skipN} 个同名冲突项`, "info");
             if (r.local && r.local.state === "queued" && r.op_id) pollLocalOp(r.op_id);
-            else if (doneN > 0) toast(r.async_hint ? `云端复制已受理（${doneN} 项），稍后刷新查看` : `已复制 ${doneN} 项到当前目录`, "ok");
-            fetchPage({ force: true });
+            else if (doneN > 0) toast(r.async_hint ? `云端复制已受理（${doneN} 项），稍后自动同步` : `已复制 ${doneN} 项到当前目录`, "ok");
+            dropPermSnap("115", D.cid);
+            D.expKids.delete(String(D.cid));
+            fetchPage({ silent: true });
         } catch (e) { toast(e.message, "err"); }
     }
 
@@ -2181,11 +2772,16 @@
             run: (c) => enterDir(c.dirs[0].id),
         },
         {
+            id: "toggle_expand", label: (c) => (c.dirs.length === 1 && D.expanded.has(c.dirs[0].id) ? "收起子内容" : "展开查看内容"), icon: "chevron", key: "→ / ←", group: "open", bar: false, provs: ["115", "gd"],
+            enabled: (c) => c.n === 1 && c.dirs.length === 1,
+            run: (c) => toggleExpand(c.dirs[0].id),
+        },
+        {
             id: "open_tab", label: "新标签页打开", icon: "external", key: "Ctrl+单击", group: "open", bar: false, provs: ["115", "gd"],
             enabled: (c) => c.n === 1 && c.dirs.length === 1,
             run: (c) => {
                 const it = c.dirs[0];
-                const pathNodes = [...(D.path || []), { cid: it.id, name: it.name }];
+                const pathNodes = pathNodesOf(it);
                 if (isGD()) {
                     openNewTab({ kind: "gd", driveId: D.src.driveId, corpus: D.src.corpus === "shared_drive" ? "shared_drive" : "folder", sharedDriveId: D.src.sharedDriveId, folderId: it.id, name: it.name, path: pathNodes });
                 } else {
@@ -2245,6 +2841,14 @@
             tip: (c) => (c.anyLocked ? "Emby 映射根目录受保护不可直接整理，请进入子目录" : "原地识别电影/剧集并目录内洗版（先预览再执行，支持回滚）"),
             run: (c) => {
                 if (window.HubTidy) window.HubTidy.open({ cid: c.items[0].id, path: fullPathOf(c.items[0]) });
+            },
+        },
+        {
+            id: "reidentify", label: "修正识别 / 重新整理…", icon: "edit", key: "", group: "org", bar: false, more: true, provs: ["115"],
+            enabled: (c) => !c.cooldown && c.n === 1 && !c.anyLocked && (c.dirs.length === 1 || (c.files.length === 1 && VID_EXTS.has(String(c.files[0].ext || "").toLowerCase()))),
+            tip: (c) => (c.anyLocked ? "受保护的 Emby 映射根目录不可修正" : "针对错刮文件夹或单个视频：支持粘贴 TMDB/IMDb 链接或搜索点选，一键修正命名与分类归位"),
+            run: (c) => {
+                if (window.HubReidentify) window.HubReidentify.open({ fid: c.items[0].id });
             },
         },
         {
@@ -2438,7 +3042,7 @@
     function closeCtxMenu() { $("#drvCtxMenu").classList.remove("show"); }
 
     function openCtxMenu(fid, x, y) {
-        const it = D.items.find((o) => o.id === fid);
+        const it = findItem(fid);
         if (!it) return;
         closeMoreMenu();
         closeTabCtxMenu();
@@ -2447,7 +3051,7 @@
             D.selected.clear();
             D.focusFid = fid;
             D.lastAnchorFid = fid;
-            renderTable();
+            syncRowSelectionUI();
             renderActionState();
         }
         const ctx = buildActionCtx();
@@ -2462,7 +3066,7 @@
 
         const groups = [];
         if (ctx.n === 1 && ctx.dirs.length === 1) {
-            groups.push([btnHtml("open"), btnHtml("open_tab")].filter(Boolean));
+            groups.push([btnHtml("toggle_expand"), btnHtml("open"), btnHtml("open_tab")].filter(Boolean));
         }
         if (isGD()) {
             groups.push([btnHtml("sync"), btnHtml("rapid"), btnHtml("download")].filter(Boolean));
@@ -2470,7 +3074,9 @@
             groups.push([btnHtml("download")].filter(Boolean));
             groups.push([btnHtml("move"), btnHtml("move_mkdir"), btnHtml("copy"), btnHtml("rename"), btnHtml("delete")].filter(Boolean));
             if (ctx.n === 1 && ctx.dirs.length === 1) {
-                groups.push([btnHtml("tidy"), btnHtml("merge")].filter(Boolean));
+                groups.push([btnHtml("tidy"), btnHtml("reidentify"), btnHtml("merge")].filter(Boolean));
+            } else if (ctx.n === 1 && ctx.files.length === 1 && VID_EXTS.has(String(ctx.files[0].ext || "").toLowerCase())) {
+                groups.push([btnHtml("reidentify")].filter(Boolean));
             }
         }
         groups.push([btnHtml("info"), btnHtml("mediainfo"), btnHtml("compare")].filter(Boolean));
@@ -2520,6 +3126,12 @@
             items.push(`<button type="button" data-eact="paste">${ic("copy")}<span class="ctx-lbl">粘贴 (${D.clip.fids.length} 项)</span><kbd>Ctrl+V</kbd></button>`);
         }
         items.push(`<button type="button" data-eact="sel_all">${ic("check")}<span class="ctx-lbl">全选当前页</span><kbd>Ctrl+A</kbd></button>`);
+        if (!D.searchMode && (isGD() || D.cid !== "0")) {
+            items.push(`<button type="button" data-eact="toggle_flat">${ic("list")}<span class="ctx-lbl">${D.flatMode ? "退出平面显示" : "平面显示（展开全部子文件夹）"}</span><kbd>Alt+F</kbd></button>`);
+        }
+        if (!D.flatMode && D.expanded.size > 0) {
+            items.push(`<button type="button" data-eact="collapse_all">${ic("chevron")}<span class="ctx-lbl">收起全部已展开子文件夹</span></button>`);
+        }
         items.push(`<button type="button" data-eact="new_tab">${ic("external")}<span class="ctx-lbl">在新标签页打开当前目录</span><kbd>Alt+T</kbd></button>`);
         items.push(`<button type="button" data-eact="refresh">${ic("refresh")}<span class="ctx-lbl">刷新当前目录</span></button>`);
         m.innerHTML = items.join("");
@@ -2583,13 +3195,18 @@
         const originCid = D.cid;
         const modeSnap = D.mkdirMode;
         const fidsSnap = D.mkdirFids.slice();
+        const firstMvIt = (modeSnap === "move_mkdir" && fidsSnap.length) ? findItem(fidsSnap[0]) : null;
+        const parentCid = (firstMvIt && firstMvIt.parent_id) ? String(firstMvIt.parent_id) : originCid;
         try {
-            const r = await api("/api/drive/mkdir", { body: { parent_cid: originCid, name: nm } });
+            const r = await api("/api/drive/mkdir", { body: { parent_cid: parentCid, name: nm } });
             dropPermSnap("115", originCid);
+            if (parentCid !== originCid) dropPermSnap("115", parentCid);
             const newCid = r.cid;
             if (modeSnap === "move_mkdir" && fidsSnap.length && newCid) {
                 try {
-                    const mr = await api("/api/drive/move", { body: { fids: fidsSnap, from_cid: originCid, dst_cid: newCid } });
+                    const mr = await api("/api/drive/move", { body: { fids: fidsSnap, from_cid: parentCid, dst_cid: newCid } });
+                    dropSnapForFids(fidsSnap);
+                    clearSelectionForFids(fidsSnap);
                     $("#drvMkdirModal").classList.remove("show");
                     D.insCache.clear();
                     if (mr.local && mr.local.state === "queued" && mr.op_id) pollLocalOp(mr.op_id);
@@ -2613,7 +3230,7 @@
     }
 
     function openRenameModal(fid) {
-        const it = D.items.find((o) => o.id === fid);
+        const it = findItem(fid);
         if (!it || it.locked) return;
         D.renItem = it;
         const inp = $("#drvRenInput");
@@ -2622,8 +3239,11 @@
         $("#drvRenExtWarn").style.display = "none";
         $("#drvRenExtConfirm").checked = false;
         $("#drvRenOldExt").textContent = it.ext || "";
-        $("#drvRenScopeHint").textContent = (D.scope && D.scope.controlled)
-            ? `属于 Emby 映射「${D.scope.label || D.scope.mapping}」，改名后将同步重命名本地 STRM 与 -mediainfo.json`
+        const inEmby = (it.ctrl === "in" || it.ctrl === "root") || !!(D.scope && D.scope.controlled);
+        $("#drvRenScopeHint").textContent = inEmby
+            ? (D.scope && D.scope.controlled
+                ? `属于 Emby 映射「${D.scope.label || D.scope.mapping}」，改名后将同步重命名本地 STRM 与 -mediainfo.json`
+                : "位于 Emby 受控目录内，改名后将同步重命名本地 STRM 与 -mediainfo.json")
             : "非 Emby 映射目录，仅修改 115 云端名称";
         $("#drvRenameModal").classList.add("show");
         setTimeout(() => {
@@ -2659,8 +3279,8 @@
         D.renBusy = true;
         btn.disabled = true;
         try {
-            const r = await api("/api/drive/rename", { body: { fid: it.id, from_cid: D.cid, name: nv, allow_ext_change: extChanged } });
-            dropPermSnap("115", D.cid);
+            const r = await api("/api/drive/rename", { body: { fid: it.id, from_cid: String(it.parent_id || D.cid), name: nv, allow_ext_change: extChanged } });
+            dropSnapForFids([it.id]);
             $("#drvRenameModal").classList.remove("show");
             D.insCache.clear();
             if (r.local && r.local.state === "queued" && r.op_id) pollLocalOp(r.op_id);
@@ -2671,7 +3291,7 @@
     }
 
     function openMoveModal(fids, mode) {
-        const items = D.items.filter((it) => fids.includes(it.id));
+        const items = allKnownItems().filter((it) => fids.includes(it.id));
         if (!items.length) return;
         D.mvMode = mode === "copy" ? "copy" : "move";
         if (D.mvMode === "move") {
@@ -2734,8 +3354,9 @@
                     </div>`;
             } else { pg.style.display = "none"; }
 
-            const sameDir = !D.searchMode && D.mvCid === D.cid;
-            const srcCtrl = !!(D.scope && D.scope.controlled);
+            const sameDir = mvAllInDst();
+            const srcCtrl = !!(D.scope && D.scope.controlled)
+                || D.mvFids.some((f) => { const x = findItem(f); return !!(x && (x.ctrl === "in" || x.ctrl === "root")); });
             const dstCtrl = !!(D.mvScope && D.mvScope.controlled);
             let hint = "";
             if (D.mvMode === "copy") {
@@ -2756,16 +3377,27 @@
         }
     }
 
+    // 所选条目是否全部已位于目标目录（兼容展开子行与搜索结果）
+    function mvAllInDst() {
+        if (D.searchMode) return false;
+        const dst = String(D.mvCid);
+        return D.mvFids.every((f) => {
+            const it = findItem(f);
+            return String((it && it.parent_id) || D.cid) === dst;
+        });
+    }
+
     async function executeMove(fids, dstCid, confirmLocal, confirmText) {
         const r = await api("/api/drive/move", {
             body: { fids, from_cid: D.cid, dst_cid: dstCid, confirm_local: Number(confirmLocal || 0), confirm_text: String(confirmText || "") },
         });
-        dropPermSnap("115", D.cid);
+        dropSnapForFids(fids);
         dropPermSnap("115", dstCid);
+        D.expKids.delete(String(dstCid));
+        clearSelectionForFids(fids);
         $("#drvMoveModal").classList.remove("show");
         $("#drvDeleteModal").classList.remove("show");
         D.insCache.clear();
-        D.dirSizes.delete(dirSizeKey(D.cid));
         D.dirSizes.delete(dirSizeKey(dstCid));
         const cl = r.cloud || {};
         const doneN = (cl.done && cl.done.length) || 0;
@@ -2781,12 +3413,12 @@
             if (mergeN > 0) parts.push(`合并 ${mergeN} 个同名文件夹` + (mergeItemsN > 0 ? `（移入 ${mergeItemsN} 项）` : ""));
             toast(`已完成：${parts.join("，")}`, "ok");
         }
-        if (mergeN > 0) invalidate("*");
-        else fetchPage(failN > 0 ? { force: true } : undefined);
+        if (mergeN > 0) invalidate([D.cid, dstCid]);
+        else fetchPage({ silent: true });
     }
 
     async function submitMove() {
-        if (D.mvBusy || !D.mvFids.length || (!D.searchMode && D.mvCid === D.cid)) return;
+        if (D.mvBusy || !D.mvFids.length || mvAllInDst()) return;
         const btn = $("#drvMoveSubmit");
         D.mvBusy = true;
         btn.disabled = true;
@@ -2796,6 +3428,8 @@
                 $("#drvMoveModal").classList.remove("show");
                 D.insCache.clear();
                 D.dirSizes.delete(dirSizeKey(D.mvCid));
+                D.expKids.delete(String(D.mvCid));
+                dropPermSnap("115", D.mvCid);
                 const skipN = (r.cloud && r.cloud.skipped_conflicts && r.cloud.skipped_conflicts.length) || 0;
                 const doneN = (r.cloud && r.cloud.done && r.cloud.done.length) || 0;
                 if (skipN > 0) toast(`目标目录已有 ${skipN} 个同名项，已自动跳过`, "info");
@@ -2819,7 +3453,7 @@
     }
 
     function openMoveOutConfirm(fids, dstCid, pv) {
-        const items = D.items.filter((it) => fids.includes(it.id));
+        const items = allKnownItems().filter((it) => fids.includes(it.id));
         D.delMode = "move_out"; D.delDstCid = dstCid; D.delFids = fids; D.delPreview = pv; D.delExpectText = "";
         $("#drvDelTypedBox").style.display = "none"; $("#drvDelTypedInput").value = "";
         $("#drvDelTitle").textContent = "确认移出 Emby 受控目录";
@@ -2841,7 +3475,7 @@
     }
 
     async function openDeleteModal(fids) {
-        const items = D.items.filter((it) => fids.includes(it.id));
+        const items = allKnownItems().filter((it) => fids.includes(it.id));
         if (!items.length) return;
         D.delMode = "delete"; D.delDstCid = ""; D.delFids = items.map((it) => it.id); D.delPreview = null; D.delExpectText = "";
         $("#drvDelSummary").innerHTML = "正在计算本地 STRM 影响范围…";
@@ -2888,15 +3522,15 @@
             const confirmLocal = Number((D.delPreview && D.delPreview.local && D.delPreview.local.strm) || 0);
             if (D.delMode === "move_out") { await executeMove(D.delFids, D.delDstCid, confirmLocal, typed); return; }
             const r = await api("/api/drive/delete", { body: { fids: D.delFids, from_cid: D.cid, confirm_local: confirmLocal, confirm_text: typed } });
-            dropPermSnap("115", D.cid);
+            dropSnapForFids(D.delFids);
+            clearSelectionForFids(D.delFids);
             $("#drvDeleteModal").classList.remove("show");
             D.insCache.clear();
             D.delFids.forEach((f) => { D.dirSizes.delete(dirSizeKey(f)); });
-            D.dirSizes.delete(dirSizeKey(D.cid));
             if (r.local && r.local.state === "queued" && r.op_id) pollLocalOp(r.op_id);
             else toast(`已移入 115 回收站（${(r.cloud && r.cloud.done && r.cloud.done.length) || 0} 项）`, "ok");
             const failN = (r.cloud && r.cloud.failed && r.cloud.failed.length) || 0;
-            fetchPage(failN > 0 ? { force: true } : undefined);
+            fetchPage({ silent: true });
         } catch (e) { toast(e.message, "err"); }
         finally { btn.disabled = false; }
     }
@@ -2929,7 +3563,7 @@
         D.selected.clear();
         D.focusFid = it.id;
         D.lastAnchorFid = it.id;
-        renderTable();
+        syncRowSelectionUI();
         renderActionState();
         const tr = $(`#drvTbody tr[data-fid="${CSS.escape(it.id)}"]`);
         if (tr) tr.scrollIntoView({ block: "nearest" });
@@ -2948,6 +3582,7 @@
         if (ev.altKey && !mod) {
             if (k === "t" || k === "T") { ev.preventDefault(); openNewTab(); return; }
             if (k === "w" || k === "W") { ev.preventDefault(); closeTab(D.activeTabId); return; }
+            if (k === "f" || k === "F") { ev.preventDefault(); toggleFlat(); return; }
             if (k === "ArrowUp") { ev.preventDefault(); goParentDir(); return; }
             if (/^[1-9]$/.test(k)) {
                 const idx = Number(k) - 1;
@@ -2959,7 +3594,7 @@
             if (k === "a" || k === "A") {
                 ev.preventDefault();
                 visibleItems().forEach((it) => D.selected.add(it.id));
-                renderTable();
+                syncRowSelectionUI();
                 renderActionState();
                 return;
             }
@@ -2985,12 +3620,34 @@
         if (k === "Escape") {
             closeCtxMenu(); closeMoreMenu(); closeTabCtxMenu();
             if (D.selected.size > 0 || D.focusFid) {
-                D.selected.clear(); D.focusFid = ""; closeInspector(); renderTable(); renderActionState();
+                D.selected.clear(); D.focusFid = ""; closeInspector(); syncRowSelectionUI(); renderActionState();
             }
             return;
         }
         if (k === "ArrowDown") { ev.preventDefault(); moveFocusBy(1); return; }
         if (k === "ArrowUp") { ev.preventDefault(); moveFocusBy(-1); return; }
+        if ((k === "ArrowRight" || k === "ArrowLeft") && D.focusFid) {
+            const fit = findItem(D.focusFid);
+            if (fit) {
+                ev.preventDefault();
+                if (k === "ArrowRight") {
+                    if (fit.is_dir) toggleExpand(fit.id, true);
+                } else if (fit.is_dir && D.expanded.has(fit.id)) {
+                    toggleExpand(fit.id, false);
+                } else if (Array.isArray(fit._relNodes) && fit._relNodes.length) {
+                    // 在子行上按 ← 跳回其父文件夹行
+                    const pid = fit._relNodes[fit._relNodes.length - 1].cid;
+                    D.selected.clear();
+                    D.focusFid = pid;
+                    D.lastAnchorFid = pid;
+                    syncRowSelectionUI();
+                    renderActionState();
+                    const ptr = $(`#drvTbody tr[data-fid="${CSS.escape(pid)}"]`);
+                    if (ptr) ptr.scrollIntoView({ block: "nearest" });
+                }
+            }
+            return;
+        }
         if (k === "Backspace") { ev.preventDefault(); goParentDir(); return; }
 
         const ctx = buildActionCtx();
@@ -3208,14 +3865,17 @@
         // 详情面板
         $("#drvInfoToggleBtn").onclick = () => {
             if (D.insOpen) { closeInspector(); return; }
-            if (D.selected.size > 1) {
-                D.insOpen = true; $("#drvInspector").classList.add("show"); $("#drvInfoToggleBtn").classList.add("on");
+            pruneHiddenSelection();
+            renderActionState();
+            const effSel = selectedEffectiveItems();
+            if (effSel.length > 1) {
+                D.insOpen = true; $("#drvInspector").classList.add("show"); $("#drvShell")?.classList.add("ins-open"); $("#drvInfoToggleBtn").classList.add("on");
                 renderMultiInspector();
             } else {
                 const curFallback = isGD()
                     ? (!["__shared_with_me__", "__starred__"].includes(D.src.folderId || "") ? (D.src.folderId || "root") : "")
                     : (D.cid !== "0" ? D.cid : "");
-                const target = D.focusFid || (D.selected.size === 1 ? Array.from(D.selected)[0] : curFallback);
+                const target = D.focusFid || (effSel.length === 1 ? effSel[0].id : curFallback);
                 if (target) scheduleInspect(target, { immediate: true, open: true });
                 else toast("单击或进入任意文件夹即可查看属性与缓存管理", "info");
             }
@@ -3256,6 +3916,10 @@
         });
 
         $("#drvRefreshBtn").onclick = () => refresh();
+        const flatBtn = $("#drvFlatBtn");
+        if (flatBtn) flatBtn.onclick = () => toggleFlat();
+        const collapseBtn = $("#drvCollapseAllBtn");
+        if (collapseBtn) collapseBtn.onclick = () => collapseAll();
 
         // 搜索与过滤
         const sInp = $("#drvSearchInp");
@@ -3301,7 +3965,7 @@
         $("#drvChkAll").addEventListener("change", (ev) => {
             const on = ev.target.checked;
             visibleItems().forEach((it) => { if (on) D.selected.add(it.id); else D.selected.delete(it.id); });
-            renderTable();
+            syncRowSelectionUI();
             renderActionState();
             if (D.selected.size > 1 && D.insOpen) renderMultiInspector();
             else if (D.selected.size === 1) scheduleInspect(Array.from(D.selected)[0], { open: true });
@@ -3311,6 +3975,17 @@
         // 表格委托（支持单击聚焦即亮操作栏、Ctrl/Shift 多选、Ctrl/中键新标签打开目录）
         const tbody = $("#drvTbody");
         tbody.addEventListener("click", (ev) => {
+            const expRetry = ev.target.closest("[data-drvexpretry]");
+            if (expRetry) { ev.stopPropagation(); loadKids(expRetry.dataset.drvexpretry); return; }
+            const expEnter = ev.target.closest("[data-drvexpenter]");
+            if (expEnter) { ev.stopPropagation(); enterDir(expEnter.dataset.drvexpenter); return; }
+            const expBtn = ev.target.closest("[data-drvexp]");
+            if (expBtn) {
+                ev.stopPropagation();
+                const etr = expBtn.closest("tr[data-fid]");
+                if (etr) toggleExpand(etr.dataset.fid);
+                return;
+            }
             const tr = ev.target.closest("tr[data-fid]");
             if (!tr) return;
             const fid = tr.dataset.fid;
@@ -3339,9 +4014,9 @@
             const openEl = ev.target.closest("[data-drvopen]");
             if (openEl && openEl.classList.contains("is-dir")) {
                 if (ev.ctrlKey || ev.metaKey) {
-                    const it = D.items.find((o) => o.id === fid);
+                    const it = findItem(fid);
                     if (it) {
-                        const pathNodes = [...(D.path || []), { cid: it.id, name: it.name }];
+                        const pathNodes = pathNodesOf(it);
                         if (isGD()) openNewTab({ kind: "gd", driveId: D.src.driveId, corpus: D.src.corpus === "shared_drive" ? "shared_drive" : "folder", sharedDriveId: D.src.sharedDriveId, folderId: it.id, name: it.name, path: pathNodes });
                         else openNewTab({ kind: "115", cid: it.id, name: it.name, path: pathNodes });
                     }
@@ -3359,7 +4034,7 @@
                     const [lo, hi] = aIdx <= bIdx ? [aIdx, bIdx] : [bIdx, aIdx];
                     for (let i = lo; i <= hi; i++) D.selected.add(rows[i].id);
                     D.focusFid = fid;
-                    renderTable();
+                    syncRowSelectionUI();
                     renderActionState();
                     if (D.selected.size > 1 && D.insOpen) renderMultiInspector();
                     return;
@@ -3374,7 +4049,7 @@
                 }
                 D.focusFid = fid;
                 D.lastAnchorFid = fid;
-                renderTable();
+                syncRowSelectionUI();
                 renderActionState();
                 if (D.selected.size > 1 && D.insOpen) renderMultiInspector();
                 return;
@@ -3383,7 +4058,7 @@
             D.selected.clear();
             D.focusFid = fid;
             D.lastAnchorFid = fid;
-            renderTable();
+            syncRowSelectionUI();
             renderActionState();
             scheduleInspect(fid, { open: true });
         });
@@ -3391,18 +4066,19 @@
             if (ev.button !== 1) return;
             const tr = ev.target.closest("tr[data-fid]");
             if (!tr) return;
-            const it = D.items.find((o) => o.id === tr.dataset.fid);
+            const it = findItem(tr.dataset.fid);
             if (it && it.is_dir) {
                 ev.preventDefault();
-                const pathNodes = [...(D.path || []), { cid: it.id, name: it.name }];
+                const pathNodes = pathNodesOf(it);
                 if (isGD()) openNewTab({ kind: "gd", driveId: D.src.driveId, corpus: D.src.corpus === "shared_drive" ? "shared_drive" : "folder", sharedDriveId: D.src.sharedDriveId, folderId: it.id, name: it.name, path: pathNodes });
                 else openNewTab({ kind: "115", cid: it.id, name: it.name, path: pathNodes });
             }
         });
         tbody.addEventListener("dblclick", (ev) => {
+            if (ev.target.closest("[data-drvexp]") || ev.target.closest("tr.drv-stub")) return;
             const tr = ev.target.closest("tr[data-fid]");
             if (!tr) return;
-            const it = D.items.find((o) => o.id === tr.dataset.fid);
+            const it = findItem(tr.dataset.fid);
             if (it && it.is_dir) enterDir(it.id);
         });
         $(".drv-tbl-wrap").addEventListener("contextmenu", (ev) => {
@@ -3428,7 +4104,9 @@
                     if (window.HubMerge && D.cid && D.cid !== "0") window.HubMerge.open({ cid: D.cid, path: curP });
                 }
                 else if (ea === "paste") pasteFromClip();
-                else if (ea === "sel_all") { visibleItems().forEach((it) => D.selected.add(it.id)); renderTable(); renderActionState(); }
+                else if (ea === "sel_all") { visibleItems().forEach((it) => D.selected.add(it.id)); syncRowSelectionUI(); renderActionState(); }
+                else if (ea === "toggle_flat") toggleFlat();
+                else if (ea === "collapse_all") collapseAll();
                 else if (ea === "new_tab") openNewTab();
                 else if (ea === "refresh") refresh();
                 return;
@@ -3436,7 +4114,7 @@
             const b = ev.target.closest("button[data-act]");
             if (!b || b.disabled) return;
             const fid = $("#drvCtxMenu").dataset.fid;
-            const it = D.items.find((o) => o.id === fid);
+            const it = findItem(fid);
             const act = b.dataset.act;
             closeCtxMenu();
             const regAct = actionById(act);
@@ -3645,40 +4323,75 @@
         if (role === "auth") return;
         const newUid = D.shortcuts ? String(D.shortcuts.uid_masked || "") : "";
         if (!isGD()) {
-            if (!D.items.length || (prevUid && newUid && prevUid !== newUid)) {
+            const uidChanged = !!(prevUid && newUid && prevUid !== newUid);
+            if (!D.items.length || uidChanged) {
                 D.cid = "0";
                 D.page = 1;
+                await fetchPage({ force: uidChanged });
+            } else {
+                await fetchPage({ silent: true });
             }
-            await fetchPage({ force: true });
         }
     }
 
     function invalidate(cids) {
         D.insCache.clear();
-        if (cids === "*") {
+        const isAll = cids === "*";
+        const cidSet = Array.isArray(cids) ? new Set(cids.map((c) => String(c || "")).filter(Boolean)) : null;
+        if (isAll) {
             dropPageMem("115", "*");
-        } else if (Array.isArray(cids)) {
-            cids.forEach((c) => dropPageMem("115", String(c || "")));
+        } else if (cidSet) {
+            cidSet.forEach((c) => dropPageMem("115", c));
         }
+        // 清理非活跃 115 标签页缓存中的展开子项，切回时自动重拉（不干扰 GD 标签页）
+        (D.tabs || []).forEach((t) => {
+            if (!t || t.id === D.activeTabId || !t.view || (t.view.src && t.view.src.kind === "gd")) return;
+            if (t.view.expKids instanceof Map) {
+                if (isAll) { t.view.expKids.clear(); t.view.fetchedAt = 0; }
+                else if (cidSet) {
+                    cidSet.forEach((c) => t.view.expKids.delete(c));
+                    if (cidSet.has(String(t.view.cid || "")) || (t.view.path || []).some((n) => cidSet.has(String(n.cid)))) {
+                        t.view.fetchedAt = 0;
+                    }
+                }
+            }
+        });
         try {
             const map = readPermSnapMap();
             let changed = false;
-            if (cids === "*") {
+            if (isAll) {
                 for (const k of Object.keys(map)) {
                     if (k.startsWith("115:")) { delete map[k]; changed = true; }
                 }
-            } else if (Array.isArray(cids)) {
-                for (const c of cids) {
-                    const k = permSnapKeyFor("115", String(c || ""));
+            } else if (cidSet) {
+                for (const c of cidSet) {
+                    const k = permSnapKeyFor("115", c);
                     if (k in map) { delete map[k]; changed = true; }
                 }
             }
             if (changed) localStorage.setItem(PERM_SNAP_KEY, JSON.stringify(map));
         } catch (_) {}
         if (!isGD()) {
-            const hitCur = cids === "*" || (Array.isArray(cids) && (cids.includes(D.cid) || (D.path || []).some((n) => cids.includes(String(n.cid)))));
+            const hitCur = isAll || (!!cidSet && (cidSet.has(String(D.cid)) || (D.path || []).some((n) => cidSet.has(String(n.cid)))));
             if (hitCur && D.tabs.length) {
-                fetchPage({ force: true });
+                D.expKids.clear();
+                D.cacheRev = "";
+                // 绝不隐式发 force=1 触发后端整树重扫：后端已原地修补或排队局部对账，前端静默回源即可
+                fetchPage({ silent: true });
+                return;
+            }
+            // 未命中当前页本身，但命中已展开子文件夹或其后代时：仅清受影响子缓存并无 force 就地重载
+            if (cidSet && D.expanded.size > 0) {
+                let hitExp = false;
+                D.expanded.forEach((eid) => {
+                    if (cidSet.has(eid)) { hitExp = true; D.expKids.delete(eid); return; }
+                    const ch = D.expKids.get(eid);
+                    if (ch && Array.isArray(ch.items) && ch.items.some((x) => cidSet.has(x.id) || (Array.isArray(x._relNodes) && x._relNodes.some((n) => cidSet.has(String(n.cid)))))) {
+                        hitExp = true;
+                        D.expKids.delete(eid);
+                    }
+                });
+                if (hitExp) syncExpandAfterFetch(false);
             }
         }
     }

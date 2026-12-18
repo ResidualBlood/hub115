@@ -651,6 +651,11 @@ class P115Executor:
                             if st.mode == "INPLACE":
                                 done[st.task.act] += 1
                         _fsync_log()
+                        # 缓存根治：前置改名真实修改的是条目所在父目录，精确登记（不依赖祖先整树失效）
+                        _notify_touched({
+                            p1_by_fid[cf].task.src_pid for cf, _ in done_pairs
+                            if cf in p1_by_fid and p1_by_fid[cf].task.src_pid
+                        })
 
                     try:
                         self.api.batch_rename(pairs, old_names=olds, on_chunk_done=_on_p1_chunk)
@@ -818,6 +823,10 @@ class P115Executor:
                             if st.mode == "TMP_INPLACE":
                                 done[st.task.act] += 1
                         _fsync_log()
+                        _notify_touched({
+                            fid_moved_to.get(cf, p3_by_fid[cf].task.src_pid) for cf, _ in done_pairs
+                            if cf in p3_by_fid and fid_moved_to.get(cf, p3_by_fid[cf].task.src_pid)
+                        })
 
                     try:
                         self.api.batch_rename(pairs, old_names=olds, on_chunk_done=_on_p3_chunk)

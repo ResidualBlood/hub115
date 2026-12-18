@@ -11,10 +11,12 @@
 
 from __future__ import annotations
 
+import json
 import re
 import secrets
 import threading
 import time
+from pathlib import Path
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
@@ -50,6 +52,16 @@ LogFn = Callable[[str], None]
 _CID_RE = re.compile(r"^\d{1,20}$", re.ASCII)
 _MAX_BATCH_FIDS = 5000
 _MAX_WAITERS = 6
+
+# 缓存根治（波次 1）：写后对账参数
+_RECON_DEFAULT_DELAY = 4.0        # 写后延迟 3~5 秒再对账，规避 115 列表最终一致性延迟
+_RECON_MAX_DIRTY_DIRS = 300       # 单树待对账目录超过该值降级为「后台全量重建 + 期间继续用旧树服务」
+_RECON_MAX_GRAFT_FILES = 20_000   # 单次对账定点嫁接累计文件超过该值同样降级为后台全量重建
+_RECON_MAX_ROUNDS = 6
+_RECON_CALL_SLEEP = 0.2           # 对账逐目录列举之间的温和节流
+_PERSIST_DEBOUNCE_SEC = 3.0       # 修补落盘防抖合并写入（避免单作品修正连写 10 次 4MB 快照）
+_PERSIST_DEBOUNCE_MAX_SEC = 10.0
+_RECON_GRAFT_MAX_DIRS = 50_000
 
 
 class DriveError(RuntimeError):
@@ -198,12 +210,55 @@ class DriveService:
         self._dl_tokens: dict[str, dict[str, Any]] = {}
         self._dl_hits: deque[float] = deque()
 
+        # ---------- 缓存根治（波次 1）
+        if hasattr(self.policies, "set_logger"):
+            self.policies.set_logger(self._logger)
+        self._cache_uid: Optional[str] = None  # 当前内存缓存所属 115 uid（uid 未变时 reset 只重建客户端）
+        self._busy_fn: Optional[Callable[[], bool]] = None  # 外部云端写入感知（整理/合并执行中）
+        # 磁盘树装载 single-flight：root_cid -> Event
+        self._disk_load_lock = threading.Lock()
+        self._disk_loading: dict[str, threading.Event] = {}
+        # 修补落盘防抖：root_cid -> [tree, due_mono, first_mono]
+        self._persist_cv = threading.Condition()
+        self._persist_pending: dict[str, list[Any]] = {}
+        self._persist_thread: Optional[threading.Thread] = None
+        # 单线程限速后台对账队列：root_cid -> task
+        self._recon_cv = threading.Condition()
+        self._recon_tasks: dict[str, dict[str, Any]] = {}
+        self._recon_thread: Optional[threading.Thread] = None
+        self._recon_running_root = ""
+        # 整理/合并作业运行中由本服务新增的脏标记：job_key -> {root_cid: {cid,...}}
+        self._job_marks_lock = threading.Lock()
+        self._job_marks: dict[str, dict[str, set[str]]] = {}
+        # 启动后台预热磁盘快照轻量索引（旧版快照一次性补生成 .idx.json，绝不阻塞请求主线程）
+        if hasattr(self.policies, "ensure_index_loaded"):
+            try:
+                threading.Thread(
+                    target=self.policies.ensure_index_loaded, name="hub115-dircache-idx", daemon=True
+                ).start()
+            except Exception:
+                pass
+
     def _log(self, msg: str) -> None:
         if self._logger:
             self._logger(msg)
 
-    def reset(self) -> None:
-        """主账号 Cookie 变更或重新验证时调用：关闭双客户端并清空缓存。"""
+    def set_external_busy_fn(self, fn: Optional[Callable[[], bool]]) -> None:
+        """注入外部云端写入感知（如 tidy_runner.is_cloud_writing）：作业期间暂停新建树与对账，结束后自动继续。"""
+        self._busy_fn = fn
+        self.subtree_cache.set_busy_fn(fn)
+
+    def _is_external_busy(self) -> bool:
+        fn = self._busy_fn
+        if fn is None:
+            return False
+        try:
+            return bool(fn())
+        except Exception:
+            return False
+
+    def reset_clients_only(self) -> None:
+        """仅关闭并重建 115 读/元/写三通道客户端（Cookie/Token 刷新后生效），保留全部内存与磁盘缓存。"""
         with self._client_lock:
             for g in (self._read_gate, self._meta_gate, self._write_gate):
                 if g is not None:
@@ -217,6 +272,25 @@ class DriveService:
             self._meta_gate = None
             self._write_api = None
             self._write_gate = None
+
+    def reset(self, *, uid: Optional[str] = None, keep_cache_if_same_uid: bool = True) -> None:
+        """
+        主账号 Cookie 变更或重新验证时调用：
+          - 传入 uid 且与当前缓存所属 uid 相同（或此前尚未记录）：仅重建客户端，内存树 / 注册表 / 目录大小全部保留；
+          - uid 变化或未提供 uid：关闭客户端并清空全部内存缓存（磁盘快照不删）。
+        """
+        uid_s = str(uid or "").strip()
+        if uid_s and keep_cache_if_same_uid and (self._cache_uid is None or self._cache_uid == uid_s):
+            self._cache_uid = uid_s
+            self.reset_clients_only()
+            return
+        if uid_s and self._cache_uid and self._cache_uid != uid_s:
+            self._log(f"[hub115-cache] 主账号 uid 已变化，清空全部内存缓存（磁盘快照保留）")
+        self.flush_pending_persists()
+        self.reset_clients_only()
+        self._cache_uid = uid_s or None
+        with self._recon_cv:
+            self._recon_tasks.clear()
         self.cache.clear()
         self.registry.clear()
         self.subtree_cache.clear()
@@ -353,67 +427,965 @@ class DriveService:
         self.cache.invalidate_volatile()
         self.subtree_cache.clear_volatile()
 
-    def _invalidate_cids_deep(
+    # ------------------------------------------------------------ 缓存根治（波次 1）：便宜缓存失效 / 写后通知 / 对账 / 防抖落盘
+
+    def _expand_with_ancestors(
         self,
         cids: Iterable[str],
-        *,
         path_nodes_list: Sequence[Sequence[Mapping[str, Any]]] = (),
-    ) -> None:
-        """
-        对目标目录及其完整祖先链（含所在内存子树根与继承策略祖先）同时失效内存分页、内存子树与磁盘持久化快照。
-        确保在 hub115 面板内对永久缓存（ttl=0）目录或其任意深层子目录执行写操作/秒传/强制刷新后立即可见最新结果，
-        且绝不影响其他无关的永久缓存目录。
-        """
-        all_cids: set[str] = set()
+    ) -> set[str]:
+        """目标 cid 及其祖先链（来自内存树 / 注册表 / 调用方路径）；仅用于便宜缓存失效，绝不用于删树。"""
+        out: set[str] = set()
         for raw in cids:
             s = str(raw or "").strip()
             if s:
-                all_cids.add(s)
+                out.add(s)
         for pnodes in path_nodes_list:
             for nd in (pnodes or ()):
                 nc = str(nd.get("cid") or "").strip()
                 if nc:
-                    all_cids.add(nc)
-
-        # 必须在内存子树淘汰之前先反查所在子树根、子树祖先链、注册表路径与继承策略根！
+                    out.add(nc)
         extra: set[str] = set()
-        for c in list(all_cids):
+        for c in list(out):
             if c == "0":
                 continue
             tree = self.subtree_cache.find_tree(c)
             if tree is not None:
-                extra.add(tree.root_cid)
-                extra.update(tree.ancestor_cids)
-            rpath = self.registry.get_dir_path(c) or []
-            for nd in rpath:
+                for nd in tree.get_ancestors(c):
+                    nc = str(nd.get("cid") or "").strip()
+                    if nc:
+                        extra.add(nc)
+            for nd in (self.registry.get_dir_path(c) or []):
                 nc = str(nd.get("cid") or "").strip()
                 if nc:
                     extra.add(nc)
-            pol = self._resolve_cache_policy(c, rpath)
-            if pol.get("inherited_from"):
-                extra.add(str(pol["inherited_from"]))
-        all_cids.update(extra)
+        out.update(extra)
+        return out
 
-        self.policies.delete_disk_snapshots("115", all_cids)
-        self.policies.delete_disk_snapshots("115_page", all_cids)
+    def _invalidate_cheap(
+        self,
+        cids: Iterable[str],
+        path_nodes_list: Sequence[Sequence[Mapping[str, Any]]] = (),
+    ) -> set[str]:
+        """只失效便宜缓存（PageCache / 115_page 首页快照 / _dir_stats，按 cid + 祖先）；永不删 115 子树快照、永不淘汰内存树。"""
+        all_cids = self._expand_with_ancestors(cids, path_nodes_list)
+        if not all_cids:
+            return all_cids
         self.cache.invalidate_cids(all_cids)
-        self.subtree_cache.invalidate_cids(all_cids)
-        self._forget_dir_stats(all_cids)
+        self.policies.delete_disk_snapshots("115_page", all_cids, reason="cheap-invalidate")
+        # 位于已加载树内的目录大小由树实时提供（且修补/对账后会重新登记树根大小），不必遗忘，避免界面闪「—」
+        self._forget_dir_stats(
+            c for c in all_cids if c != "0" and self.subtree_cache.find_tree(c) is None
+        )
+        return all_cids
+
+    def _cache_rev_token(self, tree: Optional[P115SubtreeSnapshot] = None) -> str:
+        if tree is not None:
+            return f"t:{tree.root_cid}:{tree.rev}"
+        return f"p:{int(getattr(self.cache, '_gen', 0) or 0)}"
+
+    # ---------- 磁盘树装载（内存 -> 轻量索引 find_disk_root -> 单飞读盘），用快照自带 root_path 解析策略
+
+    def _load_disk_tree(self, root_cid: str, idx_rec: Optional[Mapping[str, Any]] = None) -> Optional[P115SubtreeSnapshot]:
+        r = str(root_cid or "").strip()
+        if not r or r == "0":
+            return None
+        hit = self.subtree_cache.get_tree_by_root(r)
+        if hit is not None:
+            return hit
+        owner = False
+        with self._disk_load_lock:
+            ev = self._disk_loading.get(r)
+            if ev is None:
+                ev = threading.Event()
+                self._disk_loading[r] = ev
+                owner = True
+        if not owner:
+            ev.wait(timeout=60.0)
+            return self.subtree_cache.get_tree_by_root(r) or (
+                self.subtree_cache.find_tree(r)
+            )
+        try:
+            rpath = [dict(n) for n in ((idx_rec or {}).get("root_path") or [])]
+            pol = self._resolve_cache_policy(r, rpath)
+            if not DirCachePolicyStore.should_persist_disk(pol["effective_ttl"], pol["source"]):
+                return None
+            disk_hit = self.policies.load_disk_snapshot("115", r, effective_ttl=pol["effective_ttl"])
+            if disk_hit is None:
+                return None
+            snap_disk = P115SubtreeSnapshot.from_disk_dict(
+                disk_hit[0], ttl=float(pol["effective_ttl"]), age_sec=disk_hit[1]
+            )
+            if snap_disk.root_cid != r:
+                return None
+            eff = self.subtree_cache.put_loaded_snapshot(r, snap_disk)
+            if eff.root_path:
+                self.registry.remember_dir_path(eff.root_cid, eff.root_path)
+            if eff is snap_disk:
+                sb, sf, sd = snap_disk.folder_stats.get(r, (0, 0, 0))
+                self._remember_dir_stat(
+                    r, size=sb, file_count=sf, folder_count=sd,
+                    ttl=0.0 if pol["is_permanent"] else float(pol["effective_ttl"]),
+                )
+            if eff is snap_disk and (snap_disk.dirty_cids or snap_disk.needs_full_rebuild):
+                self._enqueue_reconcile(r, delay=2.0, source="disk-load-dirty")
+            return eff
+        except Exception as exc:
+            self._log(f"[hub115-cache] 读取磁盘子树快照失败 (root={r}): {exc}")
+            return None
+        finally:
+            with self._disk_load_lock:
+                self._disk_loading.pop(r, None)
+            ev.set()
+
+    def _find_tree_or_disk(
+        self, cid_s: str, pol: Optional[Mapping[str, Any]] = None
+    ) -> Optional[P115SubtreeSnapshot]:
+        """
+        依次命中：内存子树 -> 持久化轻量索引 find_disk_root（冷启动不依赖内存注册表）-> 单飞读盘回灌内存，均 0 次 115 API。
+        命中后用快照自身 root_path 解析策略，并把该目录完整路径回填注册表；父树存在时绝不再为子目录另建小树。
+        """
+        hit_tree = self.subtree_cache.find_tree(cid_s)
+        if hit_tree is not None:
+            return hit_tree
+        if not cid_s or cid_s == "0":
+            return None
+        try:
+            rec = self.policies.find_disk_root("115", cid_s)
+        except Exception:
+            rec = None
+        if rec is None or not rec.get("root_cid"):
+            return None
+        tree = self._load_disk_tree(str(rec["root_cid"]), rec)
+        if tree is None or cid_s not in tree.folder_ids:
+            return None
+        try:
+            self.registry.remember_dir_path(cid_s, tree.get_ancestors(cid_s))
+        except Exception:
+            pass
+        return tree
+
+    def _ensure_trees_loaded_for(self, cids: Iterable[str]) -> None:
+        """写操作修补前：把包含这些目录的持久树从磁盘装载进内存（之后原地修补再防抖写回，绝不删祖先快照）。"""
+        seen: set[str] = set()
+        for raw in cids:
+            c = str(raw or "").strip()
+            if not c or c == "0" or c in seen:
+                continue
+            seen.add(c)
+            if self.subtree_cache.find_tree(c) is not None:
+                continue
+            try:
+                self._find_tree_or_disk(c)
+            except Exception:
+                pass
+
+    # ---------- 防抖落盘
+
+    def _ensure_persist_thread(self) -> None:
+        if self._persist_thread is not None and self._persist_thread.is_alive():
+            return
+        t = threading.Thread(target=self._persist_loop, name="hub115-tree-persist", daemon=True)
+        self._persist_thread = t
+        t.start()
+
+    def _schedule_persist(self, trees: Iterable[P115SubtreeSnapshot], *, delay: float = _PERSIST_DEBOUNCE_SEC) -> None:
+        now = time.monotonic()
+        with self._persist_cv:
+            for t in trees:
+                if t is None:
+                    continue
+                ent = self._persist_pending.get(t.root_cid)
+                if ent is None:
+                    self._persist_pending[t.root_cid] = [t, now + delay, now]
+                else:
+                    ent[0] = t
+                    ent[1] = min(now + delay, ent[2] + _PERSIST_DEBOUNCE_MAX_SEC)
+            self._ensure_persist_thread()
+            self._persist_cv.notify_all()
+
+    def _persist_loop(self) -> None:
+        while True:
+            due: list[P115SubtreeSnapshot] = []
+            with self._persist_cv:
+                while not self._persist_pending:
+                    self._persist_cv.wait(timeout=60.0)
+                now = time.monotonic()
+                nxt = min(ent[1] for ent in self._persist_pending.values())
+                if nxt > now:
+                    self._persist_cv.wait(timeout=max(0.05, nxt - now))
+                    continue
+                for r in [r for r, ent in self._persist_pending.items() if ent[1] <= now]:
+                    due.append(self._persist_pending.pop(r)[0])
+            for tree in due:
+                self._persist_tree_now(tree)
+
+    def _persist_tree_now(self, tree: P115SubtreeSnapshot, *, reason: str = "patch") -> bool:
+        try:
+            pol = self._resolve_cache_policy(tree.root_cid, tree.root_path)
+            if not DirCachePolicyStore.should_persist_disk(pol["effective_ttl"], pol["source"]):
+                return False
+            now_wall = time.time()
+            orig_saved_at = now_wall - max(0.0, time.monotonic() - float(tree.built_at))
+            self.policies.save_disk_snapshot("115", tree.root_cid, tree.to_disk_dict(), saved_at=orig_saved_at)
+            if hasattr(self.policies, "cleanup_covered_snapshots"):
+                self.policies.cleanup_covered_snapshots("115", tree.root_cid, set(tree.folder_ids))
+            return True
+        except Exception as exc:
+            self._log(f"[hub115-cache] 子树快照落盘失败 (root={tree.root_cid}, {reason}): {exc}")
+            return False
+
+    def flush_pending_persists(self) -> int:
+        """立即落盘全部防抖中的修补快照（服务关闭 / 账号切换前调用）。"""
+        with self._persist_cv:
+            items = [ent[0] for ent in self._persist_pending.values()]
+            self._persist_pending.clear()
+        n = 0
+        for t in items:
+            if self._persist_tree_now(t, reason="flush"):
+                n += 1
+        return n
+
+    def _sync_patched_trees_to_disk(
+        self,
+        modified_trees: Sequence[P115SubtreeSnapshot],
+        evicted_roots: Sequence[str],
+        *,
+        unloaded_check_cids: Iterable[str] = (),
+        unloaded_path_nodes: Sequence[Sequence[Mapping[str, Any]]] = (),
+    ) -> None:
+        """
+        将原地修补后的内存子树防抖覆写回持久化磁盘快照（0 次 115 读 API）：
+          - evicted_roots 仅包含「树根本身在云端已被删除」的根：删其快照（目录确已不存在）；
+          - 已修补的永久/长效树：约 3 秒防抖合并后原子覆写 .json.gz（连续修补只写一次）；
+          - 受影响目录只清 115_page 首页快照；**绝不再删除任何祖先 115 子树快照**（树不在内存时调用方已先读盘装载再修补）；
+          - 修补中产生的脏目录（如外部未缓存目录移入）排队后台对账 / 定点嫁接。
+        """
+        _ = unloaded_path_nodes
+        for r in evicted_roots:
+            self.policies.delete_disk_snapshot("115", r, reason="root-deleted-in-cloud")
+            self.policies.delete_disk_snapshot("115_page", r, reason="root-deleted-in-cloud")
+        page_cids = [str(c).strip() for c in unloaded_check_cids if str(c or "").strip()]
+        if page_cids:
+            self.policies.delete_disk_snapshots("115_page", page_cids, reason="patched")
+        persist_list: list[P115SubtreeSnapshot] = []
+        for tree in modified_trees:
+            pol = self._resolve_cache_policy(tree.root_cid, tree.root_path)
+            sb, sf, sd = tree.folder_stats.get(tree.root_cid, (0, 0, 0))
+            self._remember_dir_stat(
+                tree.root_cid,
+                size=sb,
+                file_count=sf,
+                folder_count=sd,
+                ttl=0.0 if pol["is_permanent"] else float(pol["effective_ttl"]),
+            )
+            persist_list.append(tree)
+            if tree.dirty_cids or tree.needs_full_rebuild:
+                self._enqueue_reconcile(tree.root_cid, source="patch-dirty")
+        if persist_list:
+            self._schedule_persist(persist_list)
+
+    # ---------- 写后通知
+
+    def notify_cloud_changed(
+        self,
+        cids: Iterable[str],
+        *,
+        source: str = "",
+        ops_log: Any = None,
+        path_nodes_list: Sequence[Sequence[Mapping[str, Any]]] = (),
+        delay: float = _RECON_DEFAULT_DELAY,
+        extra_delays: Sequence[float] = (),
+        regraft_names: Optional[Mapping[str, Iterable[str]]] = None,
+        reconcile: bool = True,
+        job_key: str = "",
+        final: bool = True,
+    ) -> dict[str, Any]:
+        """
+        统一的「云端已变更」通知入口（替代旧 invalidate_target_dir(s) 与全部隐式 _invalidate_cids_deep）：
+          1) 便宜缓存（PageCache / 115_page / _dir_stats）按 cid + 祖先失效；
+          2) 若提供 ops_log（整理 / 合并执行器的 ops_115_*.jsonl 路径、路径列表或已解析记录），先 0 API 原地回放修补内存/磁盘树；
+          3) 其余无法原地修补的 cid：定位所属树（内存 -> find_disk_root 读盘装载）-> 标脏 -> 入单线程限速后台对账队列
+             （延迟 3~5 秒防 115 列表延迟；超阈值降级为后台全量重建且期间继续用旧树服务，建完原子替换）；
+          4) **绝不隐式删除 115 子树磁盘快照，绝不淘汰整棵永久树。**
+        job_key/final：整理作业运行中（final=False）的标脏会登记在 job_key 名下；作业结束（final=True）且 ops 回放成功时，
+        这些中途标记由回放结果接管（回放无法解析的部分仍保持脏并对账）。
+        返回 {cids, trees, replayed_ops, dirty_marked, scheduled}。
+        """
+        clean: list[str] = []
+        seen: set[str] = set()
+        for raw in cids or ():
+            s = str(raw or "").strip()
+            if s and s not in seen:
+                seen.add(s)
+                clean.append(s)
+        out: dict[str, Any] = {"cids": len(clean), "trees": 0, "replayed_ops": 0, "dirty_marked": 0, "scheduled": 0}
+        if not clean and not ops_log:
+            return out
+        src = str(source or "notify")
+        try:
+            self._notify_cloud_changed_impl(
+                clean, out, src=src, ops_log=ops_log, path_nodes_list=path_nodes_list, delay=delay,
+                extra_delays=extra_delays, regraft_names=regraft_names, reconcile=reconcile,
+                job_key=job_key, final=final,
+            )
+        except Exception as exc:
+            # 通知常在写操作异常分支中调用：自身绝不抛出掩盖原始异常；至少保证便宜缓存已失效
+            self._log(f"[hub115-cache] notify_cloud_changed 处理异常 ({src}): {exc}")
+            try:
+                self.cache.invalidate_cids(clean)
+            except Exception:
+                pass
+        return out
+
+    def _notify_cloud_changed_impl(
+        self,
+        clean: list[str],
+        out: dict[str, Any],
+        *,
+        src: str,
+        ops_log: Any,
+        path_nodes_list: Sequence[Sequence[Mapping[str, Any]]],
+        delay: float,
+        extra_delays: Sequence[float],
+        regraft_names: Optional[Mapping[str, Iterable[str]]],
+        reconcile: bool,
+        job_key: str,
+        final: bool,
+    ) -> None:
+        self._invalidate_cheap(clean, path_nodes_list)
+        self.emby_index.invalidate()
+        tree_cids = [c for c in clean if c != "0"]
+        self.subtree_cache.record_external_write(tree_cids)
+        self._ensure_trees_loaded_for(tree_cids)
+
+        touched_trees: dict[str, P115SubtreeSnapshot] = {}
+        replay_ok = False
+        replay_keep: dict[str, set[str]] = {}
+        if ops_log:
+            ops, unresolved = self._parse_ops_log(ops_log)
+            if ops or unresolved:
+                # 回放前确保回放目标与 unresolved 所在的持久树已装载
+                self._ensure_trees_loaded_for(
+                    {str(o.get("pid") or "") for o in ops if o.get("pid")} | set(unresolved)
+                )
+            if ops:
+                pre_dirty = {t.root_cid: set(t.dirty_cids) for t in self.subtree_cache.all_trees()}
+                explicit_dirty: dict[str, set[str]] = {}
+                try:
+                    mod, ev = self.subtree_cache.replay_ops(ops, out_dirty=explicit_dirty)
+                    replay_ok = True
+                except Exception as exc:
+                    mod, ev = [], []
+                    self._log(f"[hub115-cache] ops 日志 0-API 回放异常，回退标脏对账 ({src}): {exc}")
+                for r in ev:
+                    self.policies.delete_disk_snapshot("115", r, reason=f"root-deleted-by-{src}")
+                for t in mod:
+                    touched_trees[t.root_cid] = t
+                    ks = replay_keep.setdefault(t.root_cid, set())
+                    ks.update(set(t.dirty_cids) - pre_dirty.get(t.root_cid, set()))
+                    ks.update(explicit_dirty.get(t.root_cid, set()))
+                out["replayed_ops"] = len(ops)
+            if unresolved:
+                for t in self.subtree_cache.mark_dirty(unresolved):
+                    touched_trees[t.root_cid] = t
+                    ks = replay_keep.setdefault(t.root_cid, set())
+                    ks.update(unresolved & t.folder_ids)
+                    for uc in unresolved:
+                        it = t.items_by_id.get(uc)
+                        if it and it.get("parent_id") in t.folder_ids:
+                            ks.add(str(it["parent_id"]))
+
+        # 作业结束且回放成功：清理该作业运行中登记的中途脏标记（保留回放显式标脏与 unresolved 目录！）
+        if job_key and final:
+            with self._job_marks_lock:
+                marks = self._job_marks.pop(job_key, {})
+            if replay_ok and marks:
+                for r, cset in marks.items():
+                    t = self.subtree_cache.get_tree_by_root(r)
+                    if t is None:
+                        continue
+                    keep = replay_keep.get(r, set())
+                    if t.clear_dirty(cset - keep):
+                        touched_trees[r] = t
+
+        need_mark = reconcile and tree_cids and not (replay_ok and final)
+        if need_mark:
+            pre_marks = {t.root_cid: set(t.dirty_cids) for t in self.subtree_cache.all_trees()}
+            for t in self.subtree_cache.mark_dirty(tree_cids):
+                touched_trees[t.root_cid] = t
+                added = set(t.dirty_cids) - pre_marks.get(t.root_cid, set())
+                out["dirty_marked"] += len(added)
+                if job_key and not final and added:
+                    with self._job_marks_lock:
+                        self._job_marks.setdefault(job_key, {}).setdefault(t.root_cid, set()).update(added)
+
+        names_map: dict[str, set[str]] = {}
+        for k, v in (regraft_names or {}).items():
+            names_map[str(k)] = {str(x).casefold() for x in v if str(x or "").strip()}
+
+        out["trees"] = len(touched_trees)
+        if touched_trees:
+            for t in touched_trees.values():
+                sb, sf, sd = t.folder_stats.get(t.root_cid, (0, 0, 0))
+                pol = self._resolve_cache_policy(t.root_cid, t.root_path)
+                self._remember_dir_stat(
+                    t.root_cid, size=sb, file_count=sf, folder_count=sd,
+                    ttl=0.0 if pol["is_permanent"] else float(pol["effective_ttl"]),
+                )
+            self._schedule_persist(touched_trees.values())
+            for r, t in touched_trees.items():
+                if not (t.dirty_cids or t.needs_full_rebuild or names_map):
+                    continue
+                if not reconcile and not t.needs_full_rebuild:
+                    continue
+                self._enqueue_reconcile(r, delay=delay, source=src, regraft_names=names_map)
+                out["scheduled"] += 1
+                for ed in extra_delays:
+                    self._enqueue_reconcile_later(r, float(ed), source=f"{src}+{int(ed)}s", regraft_names=names_map)
 
     def invalidate_target_dir(self, dst_cid: str) -> None:
-        """供跨云秒传 / 备份计划写入 115 目标目录后定向刷新该目录及其祖先（即使设为 ttl=0 永久缓存也实时同步）。"""
+        """跨云秒传 / 备份计划写入 115 目标目录后：便宜缓存失效 + 目标目录标脏对账（不删盘、不淘汰树）。"""
         cid_s = str(dst_cid or "").strip()
         if not cid_s:
             return
-        self._invalidate_cids_deep([cid_s])
+        self.notify_cloud_changed([cid_s], source="rapid-or-backup")
 
     def invalidate_target_dirs(self, cids: Iterable[str]) -> None:
-        """批量定向失效 115 目录及其祖先缓存（供媒体整理执行/回滚完成后一次刷新全部变动目录）。"""
+        """兼容旧调用：批量通知目录已变更（等价 notify_cloud_changed，绝不删盘）。"""
         clean = [str(c).strip() for c in cids if str(c or "").strip()]
-        if not clean:
+        if clean:
+            self.notify_cloud_changed(clean, source="batch")
+
+    # ---------- ops 日志解析（整理 / 合并执行器 ops_115_*.jsonl）
+
+    def _parse_ops_log(self, ops_log: Any) -> tuple[list[dict[str, Any]], set[str]]:
+        """解析为规范化 op 列表 + 无法解析父目录的目录集合（这些目录随后标脏走对账）。"""
+        records: list[dict[str, Any]] = []
+        if isinstance(ops_log, (str, Path)):
+            paths: list[Any] = [ops_log]
+        elif isinstance(ops_log, (list, tuple)) and ops_log and all(isinstance(x, (str, Path)) for x in ops_log):
+            paths = list(ops_log)
+        elif isinstance(ops_log, (list, tuple)):
+            records = [dict(x) for x in ops_log if isinstance(x, Mapping)]
+            paths = []
+        else:
+            paths = []
+        for p in paths:
+            try:
+                with open(str(p), "r", encoding="utf-8") as fp:
+                    for line in fp:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            rec = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(rec, dict):
+                            records.append(rec)
+            except OSError as exc:
+                self._log(f"[hub115-cache] 读取 ops 日志失败 ({p}): {exc}")
+        if not records:
+            return [], set()
+
+        out_cid = ""
+        rel_map: dict[str, str] = {}
+        for rec in records:
+            ph = rec.get("phase")
+            if ph == "meta":
+                out_cid = str(rec.get("out_cid") or out_cid or "").strip()
+            elif ph == "mkdir" and rec.get("cid"):
+                rp = str(rec.get("rel_path") or "").strip("/")
+                if rp:
+                    rel_map[rp] = str(rec["cid"])
+            elif ph in ("move", "rename_post") and rec.get("new_pid"):
+                nrd = str(rec.get("new_rel_dir") or "").strip("/")
+                if nrd:
+                    rel_map.setdefault(nrd, str(rec["new_pid"]))
+        ops: list[dict[str, Any]] = []
+        unresolved: set[str] = set()
+        for rec in records:
+            ph = rec.get("phase")
+            if ph == "mkdir":
+                cid = str(rec.get("cid") or "").strip()
+                if not cid or rec.get("preexisting"):
+                    continue
+                parent = str(rec.get("parent_cid") or "").strip()
+                rp = str(rec.get("rel_path") or "").strip("/")
+                name = str(rec.get("name") or "").strip() or (rp.rsplit("/", 1)[-1] if rp else "")
+                if not parent and rp:
+                    parent_rel = rp.rsplit("/", 1)[0] if "/" in rp else ""
+                    parent = rel_map.get(parent_rel, "") if parent_rel else out_cid
+                if parent and name:
+                    ops.append({"op": "mkdir", "fid": cid, "pid": parent, "name": name})
+                elif out_cid:
+                    unresolved.add(out_cid)
+            elif ph in ("rename_pre", "rename_post", "compensate"):
+                fid = str(rec.get("fid") or "").strip()
+                if not fid:
+                    continue
+                old_pid = str(rec.get("old_pid") or "").strip()
+                new_pid = str(rec.get("new_pid") or "").strip()
+                nm = str(rec.get("new_name") or "").strip()
+                if new_pid and old_pid and new_pid != old_pid:
+                    ops.append({"op": "move", "fid": fid, "pid": new_pid, "name": nm})
+                elif nm:
+                    ops.append({"op": "rename", "fid": fid, "name": nm})
+            elif ph == "move":
+                fid = str(rec.get("fid") or "").strip()
+                new_pid = str(rec.get("new_pid") or "").strip()
+                if fid and new_pid:
+                    ops.append({"op": "move", "fid": fid, "pid": new_pid, "name": str(rec.get("new_name") or "").strip()})
+            elif ph == "delete":
+                fid = str(rec.get("fid") or "").strip()
+                if fid:
+                    ops.append({"op": "delete", "fid": fid})
+            elif ph == "rmdir":
+                cid = str(rec.get("cid") or "").strip()
+                if cid:
+                    # rmdir 为「先记意图后删除」：回放删除的同时把父目录标脏，由对账 1 次 API 复核
+                    ops.append({"op": "delete", "fid": cid, "verify": True})
+        return ops, unresolved
+
+    # ---------- 单线程限速后台对账器
+
+    def _ensure_recon_thread(self) -> None:
+        if self._recon_thread is not None and self._recon_thread.is_alive():
             return
-        self._invalidate_cids_deep(clean)
-        self.emby_index.invalidate()
+        t = threading.Thread(target=self._recon_loop, name="hub115-tree-reconcile", daemon=True)
+        self._recon_thread = t
+        t.start()
+
+    def _enqueue_reconcile(
+        self,
+        root_cid: str,
+        *,
+        delay: float = _RECON_DEFAULT_DELAY,
+        full: bool = False,
+        grafts: Iterable[str] = (),
+        regraft_names: Optional[Mapping[str, set[str]]] = None,
+        graft_fallback_full: bool = True,
+        source: str = "",
+    ) -> None:
+        r = str(root_cid or "").strip()
+        if not r or r == "0":
+            return
+        now = time.monotonic()
+        with self._recon_cv:
+            t = self._recon_tasks.get(r)
+            if t is None:
+                t = {
+                    "due": now + max(0.0, float(delay)),
+                    "first": now,
+                    "full": False,
+                    "grafts": set(),
+                    "names": {},
+                    "fallback_full": True,
+                    "sources": set(),
+                    "attempts": 0,
+                }
+                self._recon_tasks[r] = t
+            else:
+                # 防抖：同一棵树的连续通知合并，但最长不超过首次入队后 30 秒
+                t["due"] = min(max(t["due"], now + max(0.0, float(delay))), t["first"] + 30.0)
+            t["full"] = bool(t["full"] or full)
+            t["grafts"].update(str(g) for g in grafts if str(g or "").strip())
+            for k, v in (regraft_names or {}).items():
+                t["names"].setdefault(str(k), set()).update(v)
+            if not graft_fallback_full:
+                t["fallback_full"] = False
+            if source:
+                t["sources"].add(source)
+            self._ensure_recon_thread()
+            self._recon_cv.notify_all()
+
+    def _enqueue_reconcile_later(self, root_cid: str, after: float, **kw: Any) -> None:
+        try:
+            tm = threading.Timer(max(0.5, float(after)), lambda: self._enqueue_reconcile(root_cid, delay=0.0, **kw))
+            tm.daemon = True
+            tm.start()
+        except Exception:
+            pass
+
+    def is_reconcile_pending(self, root_cid: str) -> bool:
+        r = str(root_cid or "").strip()
+        with self._recon_cv:
+            return r in self._recon_tasks or self._recon_running_root == r
+
+    def _recon_loop(self) -> None:
+        while True:
+            with self._recon_cv:
+                while not self._recon_tasks:
+                    self._recon_cv.wait(timeout=60.0)
+                now = time.monotonic()
+                root, task = min(self._recon_tasks.items(), key=lambda kv: kv[1]["due"])
+                if task["due"] > now:
+                    self._recon_cv.wait(timeout=max(0.05, task["due"] - now))
+                    continue
+                # 风控冷却 / 外部整理写入进行中：顺延，不与写入抢通道也不读到挪动中的数据
+                if self._cooldown_seconds() > 0 or self._is_external_busy():
+                    task["due"] = now + 10.0
+                    task["first"] = now
+                    continue
+                self._recon_tasks.pop(root, None)
+                self._recon_running_root = root
+            try:
+                self._run_reconcile(root, task)
+            except DriveBusyError as exc:
+                self._requeue_failed_task(root, task, f"busy: {exc}")
+            except Exception as exc:
+                self._requeue_failed_task(root, task, str(exc))
+            finally:
+                with self._recon_cv:
+                    self._recon_running_root = ""
+
+    def _requeue_failed_task(self, root: str, task: dict[str, Any], err: str) -> None:
+        task["attempts"] = int(task.get("attempts") or 0) + 1
+        if task["attempts"] > 5:
+            self._log(f"[hub115-cache] 后台对账多次失败已放弃（脏标记保留，下次写入/读盘时重试） root={root}: {err}")
+            return
+        self._log(f"[hub115-cache] 后台对账失败将在 {30 * task['attempts']}s 后重试 root={root}: {err}")
+        with self._recon_cv:
+            cur = self._recon_tasks.get(root)
+            if cur is None:
+                task["due"] = time.monotonic() + 30.0 * task["attempts"]
+                task["first"] = time.monotonic()
+                self._recon_tasks[root] = task
+            else:
+                cur["full"] = bool(cur["full"] or task["full"])
+                cur["grafts"].update(task["grafts"])
+            self._recon_cv.notify_all()
+
+    def _live_children(self, api: P115ApiClient, cid: str, *, lane: Optional[_LaneGate] = None) -> Optional[list[dict[str, Any]]]:
+        """实时拉取单个目录的直接子项（1150/页，绝大多数目录 1 次 API）；目录已不存在返回 None。"""
+        gate = lane or self._meta_lane
+        with gate.acquire():
+            self._raise_if_cooldown()
+            try:
+                return list(api.list_dir_children(cid))
+            except FileNotFoundError:
+                return None
+            except Exception as exc:
+                raise self._wrap_api_exc(exc) from exc
+
+    def _start_tree_rebuild(self, tree: P115SubtreeSnapshot, *, reason: str) -> bool:
+        """后台全量重建（期间继续用旧树服务，建完原子替换并落盘；绝不先删盘）。"""
+        ok = self._start_tree_build(tree.root_cid, tree.root_path, force_rebuild=True)
+        self._log(
+            f"[hub115-cache] 后台全量重建 root={tree.root_cid}（{tree.root_name}）原因={reason}，"
+            f"期间继续用旧树服务{'' if ok else '（已在进行中或被跳过）'}"
+        )
+        return ok
+
+    def _run_reconcile(self, root: str, task: Mapping[str, Any]) -> None:
+        tree = self.subtree_cache.get_tree_by_root(root) or self._load_disk_tree(root)
+        if tree is None:
+            return
+        if self.subtree_cache.is_warming(root):
+            # 全量重建进行中：写入已记入建树写日志，入库时自动标脏；稍后再看
+            self._enqueue_reconcile(root, delay=60.0, source="wait-rebuild")
+            return
+        srcs = ",".join(sorted(task.get("sources") or ())) or "-"
+        if task.get("full") or tree.needs_full_rebuild:
+            self._start_tree_rebuild(tree, reason=f"explicit({srcs})")
+            return
+        if len(tree.dirty_cids) > _RECON_MAX_DIRTY_DIRS:
+            self._start_tree_rebuild(tree, reason=f"dirty>{_RECON_MAX_DIRTY_DIRS}({len(tree.dirty_cids)} 目录, {srcs})")
+            return
+
+        api, _ = self._ensure_client("meta")
+        names_map: Mapping[str, set[str]] = task.get("names") or {}
+        grafts: set[str] = {g for g in (task.get("grafts") or set()) if g in tree.folder_ids}
+        fallback_full = bool(task.get("fallback_full", True))
+        listed: set[str] = set()
+        calls = 0
+        graft_files = 0
+        t0 = time.monotonic()
+        stats = {"added": 0, "removed": 0, "moved": 0, "updated": 0, "grafted": 0}
+        rounds = 0
+        pending = [c for c in sorted(tree.dirty_cids) if c not in grafts]
+        while (pending or grafts) and rounds < _RECON_MAX_ROUNDS:
+            rounds += 1
+            listings: dict[str, Optional[list[dict[str, Any]]]] = {}
+            for cid in pending:
+                if cid not in tree.folder_ids or cid in listed:
+                    continue
+                # 内容完全未知的新目录（无任何已知子项且标脏）直接走平铺嫁接，比逐层列举更省 API
+                if cid != tree.root_cid and not tree.children_by_parent.get(cid) and cid not in names_map:
+                    grafts.add(cid)
+                    continue
+                listings[cid] = self._live_children(api, cid)
+                listed.add(cid)
+                calls += 1
+                time.sleep(_RECON_CALL_SLEEP)
+            for pc in list(names_map.keys()):
+                if pc in tree.folder_ids and pc not in listed and pc not in listings:
+                    listings[pc] = self._live_children(api, pc)
+                    listed.add(pc)
+                    calls += 1
+            if listings:
+                res = self.subtree_cache.reconcile(root, listings) or {}
+                for k in ("added", "removed", "moved", "updated"):
+                    stats[k] += int(res.get(k) or 0)
+                grafts.update(res.get("new_dirs") or [])
+                for pc, names in names_map.items():
+                    for it in (listings.get(pc) or []):
+                        if it.get("is_dir") and str(it.get("name") or "").casefold() in names:
+                            grafts.add(str(it.get("id") or ""))
+                if res.get("gone_root"):
+                    self.subtree_cache.invalidate_cids([root], reason="root-gone-in-cloud")
+                    self.policies.delete_disk_snapshot("115", root, reason="root-gone-in-cloud")
+                    return
+            for g in sorted(grafts):
+                if not g or g not in tree.folder_ids:
+                    continue
+                remain = _RECON_MAX_GRAFT_FILES - graft_files
+                with self._meta_lane.acquire():
+                    self._raise_if_cooldown()
+                    try:
+                        g_dirs = api.list_dirs_flat(g, max_items=_RECON_GRAFT_MAX_DIRS)
+                        g_files, _anc, rep_cnt = api.list_files_flat(g, max_items=max(1, remain))
+                    except FileNotFoundError:
+                        self.subtree_cache.reconcile(root, {g: None})
+                        continue
+                    except Exception as exc:
+                        raise self._wrap_api_exc(exc) from exc
+                calls += 2
+                if len(g_files) >= remain or rep_cnt > remain:
+                    if fallback_full:
+                        self._start_tree_rebuild(tree, reason=f"graft>{_RECON_MAX_GRAFT_FILES} 文件 (cid={g}, {srcs})")
+                        return
+                    self._log(f"[hub115-cache] 定点嫁接超出 {_RECON_MAX_GRAFT_FILES} 文件上限，保留单层对账结果 (cid={g})")
+                    tree.clear_dirty([g])
+                    continue
+                if rep_cnt > 0 and len(g_files) < rep_cnt:
+                    # 平铺结果不完整（115 最终一致性），保留脏标记稍后重试
+                    self._enqueue_reconcile(root, delay=30.0, grafts=[g], source="graft-incomplete")
+                    continue
+                gres = self.subtree_cache.graft(root, g, g_dirs, g_files)
+                if gres is not None:
+                    stats["grafted"] += 1
+                    graft_files += int(gres.get("files") or 0)
+                time.sleep(_RECON_CALL_SLEEP)
+            grafts = set()
+            names_map = {}
+            pending = [c for c in sorted(tree.dirty_cids) if c not in listed]
+
+        changed = any(stats.values())
+        self.cache.invalidate_cids(listed | {root})
+        sb, sf, sd = tree.folder_stats.get(root, (0, 0, 0))
+        pol = self._resolve_cache_policy(root, tree.root_path)
+        self._remember_dir_stat(
+            root, size=sb, file_count=sf, folder_count=sd,
+            ttl=0.0 if pol["is_permanent"] else float(pol["effective_ttl"]),
+        )
+        self._schedule_persist([tree], delay=0.5)
+        self._log(
+            f"[hub115-cache] 后台对账完成 root={root}（{tree.root_name}）来源={srcs} | 列目录 {len(listed)} / API {calls} 次 / "
+            f"{time.monotonic() - t0:.1f}s | 新增 {stats['added']} 删除 {stats['removed']} 移动 {stats['moved']} "
+            f"更新 {stats['updated']} 嫁接 {stats['grafted']} | 剩余脏目录 {len(tree.dirty_cids)}"
+            + ("" if changed else "（云端无变化）")
+        )
+        if tree.dirty_cids and rounds >= _RECON_MAX_ROUNDS:
+            self._enqueue_reconcile(root, delay=30.0, source="recon-continue")
+
+    # ---------- 树构建（首次进入 / 后台全量重建共用）
+
+    def _make_build_callbacks(
+        self, pol: Mapping[str, Any]
+    ) -> tuple[Callable[[str, int, int], Optional[dict[str, Any]]], Callable[[P115SubtreeSnapshot], None]]:
+        is_perm_dir = bool(pol["is_permanent"])
+        start_gen = self.subtree_cache.current_gen()
+
+        def _fetch_subtree_bundle(rcid: str, max_files: int, max_dirs: int) -> Optional[dict[str, Any]]:
+            if self._cooldown_seconds() > 0:
+                return {"aborted": True}
+            # 0-API 快速超大预判：若持久化 _dir_stats 已记录该目录远超平铺上限（如 394 万文件的 PB 级容器），
+            # 立刻返回 None 熔断，绝不再白等 16 秒调用 get_item_info！
+            known_st = self._get_dir_stat(rcid)
+            if known_st is not None:
+                kf = int(known_st.get("file_count") or 0)
+                kd = int(known_st.get("folder_count") or 0)
+                if kf > max_files or kd > max_dirs:
+                    return None
+            # 后台预热强制走独立 meta 通道，绝不阻塞前台交互式 list_dir_page！
+            api, _ = self._ensure_client("meta")
+            try:
+                info = api.get_item_info(rcid)
+            except Exception as exc_info:
+                # 百万级超大目录偶发 22s 仍超时：直接按超大熔断处理，避免每次进入重复打慢接口
+                if "timed out" in str(exc_info).lower() or "timeout" in str(exc_info).lower():
+                    return None
+                raise
+            f_cnt = int(info.get("file_count") or 0)
+            d_cnt = int(info.get("folder_count") or 0)
+            # 无论后续是否因超阈值跳过平铺或仍在后台慢速建树，立刻记住精确云端大小，返回父目录瞬间回显！
+            self._remember_dir_stat(
+                rcid,
+                size=int(info.get("size") or 0),
+                file_count=f_cnt,
+                folder_count=d_cnt,
+                ttl=0.0 if is_perm_dir else max(3600.0, float(pol["effective_ttl"])),
+            )
+            if f_cnt > max_files or d_cnt > max_dirs:
+                return None
+
+            def _abort_chk() -> bool:
+                # 只在风控冷却或账号切换（clear）时中止；普通写操作绝不再误杀进行中的建树
+                return self._cooldown_seconds() > 0 or self.subtree_cache.current_gen() != start_gen
+
+            is_large = f_cnt > 25_000 or d_cnt > 15_000
+            held_large = False
+            if is_large:
+                waited = 0.0
+                while not self.subtree_cache._large_warm_lock.acquire(timeout=5.0):
+                    waited += 5.0
+                    if _abort_chk() or waited >= 1800.0:
+                        return {"aborted": True}
+                held_large = True
+                self._log(
+                    f"[hub115-drive] 永久缓存大目录开始限速建树 (cid={rcid}, 预计 {f_cnt} 文件 / {d_cnt} 目录, 页间节流 0.35s)..."
+                )
+            try:
+                p_sleep = 0.35 if is_large else 0.0
+                if _abort_chk():
+                    return {"aborted": True}
+                dirs = (
+                    api.list_dirs_flat(rcid, page_sleep=p_sleep, should_abort=_abort_chk, max_items=max_dirs)
+                    if d_cnt > 0
+                    else []
+                )
+                if _abort_chk():
+                    return {"aborted": True}
+                if len(dirs) > max_dirs:
+                    return None
+                if f_cnt > 0:
+                    files, _, rep_cnt = api.list_files_flat(
+                        rcid, page_sleep=p_sleep, should_abort=_abort_chk, max_items=max_files
+                    )
+                    if _abort_chk():
+                        return {"aborted": True}
+                    if len(files) > max_files or (rep_cnt > max_files):
+                        return None
+                    if rep_cnt > 0 and len(files) < rep_cnt:
+                        return {"aborted": True}
+                else:
+                    files = []
+                if is_large:
+                    self._log(
+                        f"[hub115-drive] 永久缓存大目录建树完成 (cid={rcid}, {len(files)} 文件 / {len(dirs)} 目录)，即将落盘持久化"
+                    )
+                return {"dirs": dirs, "files": files, "root_info": info}
+            finally:
+                if held_large:
+                    self.subtree_cache._large_warm_lock.release()
+
+        def _on_tree_stored(snap: P115SubtreeSnapshot) -> None:
+            pol_s = self._resolve_cache_policy(snap.root_cid, snap.root_path)
+            sb, sf, sd = snap.folder_stats.get(snap.root_cid, (0, 0, 0))
+            self._remember_dir_stat(
+                snap.root_cid,
+                size=sb,
+                file_count=sf,
+                folder_count=sd,
+                ttl=0.0 if pol_s["is_permanent"] else float(pol_s["effective_ttl"]),
+            )
+            if snap.root_path:
+                self.registry.remember_dir_path(snap.root_cid, snap.root_path)
+            # 新树入库即原子覆写落盘（无条件，不再因无关写入的全局版本号变化而放弃落盘）
+            if DirCachePolicyStore.should_persist_disk(pol_s["effective_ttl"], pol_s["source"]):
+                with self._persist_cv:
+                    self._persist_pending.pop(snap.root_cid, None)
+                self._persist_tree_now(snap, reason="build")
+            if snap.dirty_cids or snap.needs_full_rebuild:
+                self._enqueue_reconcile(snap.root_cid, delay=2.0, source="build-write-log")
+
+        return _fetch_subtree_bundle, _on_tree_stored
+
+    def _start_tree_build(
+        self,
+        rcid: str,
+        path_nodes: Sequence[Mapping[str, Any]],
+        *,
+        initial_items: Optional[Sequence[Mapping[str, Any]]] = None,
+        total_count: int = 0,
+        force_rebuild: bool = False,
+    ) -> bool:
+        pol = self._resolve_cache_policy(rcid, path_nodes)
+        fetch_fn, on_stored = self._make_build_callbacks(pol)
+        return self.subtree_cache.trigger_warmup(
+            rcid,
+            path_nodes,
+            initial_items=initial_items,
+            total_count=total_count,
+            fetch_bundle_fn=fetch_fn,
+            ttl=float(pol["effective_ttl"]),
+            is_permanent=bool(pol["is_permanent"]),
+            on_stored=on_stored,
+            force_rebuild=force_rebuild,
+        )
+
+    # ---------- 无损单目录实时拉取（供单作品修正 reidentify 等调用：拉一层并对账，绝不删祖先树）
+
+    def list_children_live(self, cid: str, *, cap: int = 5000) -> list[dict[str, Any]]:
+        """
+        实时拉取单个目录的全部直接子项（读通道，绝大多数目录 1 次 API），并：
+          - 若该目录位于某棵内存/磁盘树内：两阶段对账进树（新出现的未知子目录排队定点嫁接）并防抖落盘；
+          - 失效该目录的便宜分页缓存、登记注册表条目；
+          - 绝不删除任何子树快照、绝不淘汰整树。
+        返回与 list_dir items 兼容的条目列表（id / parent_id / name / is_dir / size / sha1 / pickcode / mtime）。
+        """
+        cid_s = _validate_cid(cid, field="cid", allow_root=True)
+        self._raise_if_cooldown()
+        api, _ = self._ensure_client("read")
+        items = self._live_children(api, cid_s, lane=self._read_lane)
+        if items is None:
+            raise DriveNotFoundError()
+        items = items[: max(1, int(cap or 5000))]
+        tree = self._find_tree_or_disk(cid_s) if cid_s != "0" else None
+        if tree is not None:
+            res = self.subtree_cache.reconcile(tree.root_cid, {cid_s: items}) or {}
+            if res.get("changed") or res.get("new_dirs"):
+                self._schedule_persist([tree])
+            if res.get("new_dirs"):
+                self._enqueue_reconcile(tree.root_cid, delay=1.0, grafts=res.get("new_dirs") or [], source="live-list")
+        self.cache.invalidate_cids([cid_s])
+        self.policies.delete_disk_snapshot("115_page", cid_s, reason="live-list")
+        path_nodes = (tree.get_ancestors(cid_s) if tree is not None else None) or self.registry.get_dir_path(cid_s)
+        self.registry.remember_items(items, fallback_pid=cid_s, parent_path_nodes=path_nodes)
+        return items
+
+    def _force_refresh_in_tree(self, tree: P115SubtreeSnapshot, cid_s: str) -> bool:
+        """
+        用户对树内目录显式强制刷新：
+          - 立即单层实时对账当前目录（1 次 API，马上看到最新直接子项）；
+          - 非树根：后台只重扫该 cid 子树（平铺限定 cid）并嫁接回父树，绝不删父树盘、不淘汰父树；
+          - 树根：继续用旧树服务，后台全量重建完成后原子替换落盘（绝不先删盘）。
+        返回是否已启动后台全量重建。
+        """
+        self._invalidate_cheap([cid_s])
+        api, _ = self._ensure_client("read")
+        live = self._live_children(api, cid_s, lane=self._read_lane)
+        res = self.subtree_cache.reconcile(tree.root_cid, {cid_s: live}) or {}
+        if res.get("gone_root"):
+            self.subtree_cache.invalidate_cids([tree.root_cid], reason="root-gone-in-cloud")
+            self.policies.delete_disk_snapshot("115", tree.root_cid, reason="root-gone-in-cloud")
+            raise DriveNotFoundError()
+        if res.get("changed") or live is None:
+            self._schedule_persist([tree])
+        if live is None:
+            raise DriveNotFoundError()
+        if cid_s == tree.root_cid:
+            return self._start_tree_rebuild(tree, reason="user-force-refresh-root")
+        self._enqueue_reconcile(
+            tree.root_cid,
+            delay=0.5,
+            grafts=[cid_s, *(res.get("new_dirs") or [])],
+            graft_fallback_full=False,
+            source="user-force-refresh-subdir",
+        )
+        return False
 
     def get_ancestors_pairs(self, cid: str) -> list[tuple[str, str]]:
         """只读获取 115 目录的完整祖先链 [(cid, name), ...]（优先命中内存路径缓存，否则走只读通道拉取）。"""
@@ -433,66 +1405,6 @@ class DriveService:
         if nodes:
             self.registry.remember_dir_path(cid_s, nodes)
         return [(str(c), str(nm)) for c, nm in anc]
-
-    def _sync_patched_trees_to_disk(
-        self,
-        modified_trees: Sequence[P115SubtreeSnapshot],
-        evicted_roots: Sequence[str],
-        *,
-        unloaded_check_cids: Iterable[str] = (),
-        unloaded_path_nodes: Sequence[Sequence[Mapping[str, Any]]] = (),
-    ) -> None:
-        """
-        将原地修补后的内存子树同步覆写回持久化磁盘快照（0 次 115 读 API）：
-          - 已被整体淘汰的根：删盘；
-          - 已被原地修补的永久/长效树：立即原子覆写 .json.gz；
-          - 若某受影响目录（或其持久化祖先）当前未加载到内存树，安全删其磁盘快照防下次读出旧盘。
-        """
-        if evicted_roots:
-            self.policies.delete_disk_snapshots("115", evicted_roots)
-            self.policies.delete_disk_snapshots("115_page", evicted_roots)
-        if unloaded_check_cids:
-            self.policies.delete_disk_snapshots("115_page", unloaded_check_cids)
-        patched_roots: set[str] = set()
-        policy_fids = self.policies.list_policy_folder_ids("115")
-        stale_desc_disks: set[str] = set()
-        now_wall = time.time()
-        now_mono = time.monotonic()
-        for tree in modified_trees:
-            patched_roots.add(tree.root_cid)
-            pol = self._resolve_cache_policy(tree.root_cid, tree.root_path)
-            sb, sf, sd = tree.folder_stats.get(tree.root_cid, (0, 0, 0))
-            self._remember_dir_stat(
-                tree.root_cid,
-                size=sb,
-                file_count=sf,
-                folder_count=sd,
-                ttl=0.0 if pol["is_permanent"] else float(pol["effective_ttl"]),
-            )
-            if DirCachePolicyStore.should_persist_disk(pol["effective_ttl"], pol["source"]):
-                orig_saved_at = now_wall - max(0.0, now_mono - float(tree.built_at))
-                self.policies.save_disk_snapshot(
-                    "115", tree.root_cid, tree.to_disk_dict(), saved_at=orig_saved_at
-                )
-            # P1-8：若该被修补父树内部存在曾独立落盘的子目录快照，一律清盘防父树淘汰/重启后命中旧子盘
-            for pfid in policy_fids:
-                if pfid != tree.root_cid and pfid in tree.folder_ids:
-                    stale_desc_disks.add(pfid)
-
-        # P1-8：对所有受影响但并非本次覆写根的目录与祖先，无论是否被上层内存树覆盖，一律清理其可能存在的旧磁盘快照
-        stale_disk: set[str] = set(stale_desc_disks)
-        for raw in unloaded_check_cids:
-            c = str(raw or "").strip()
-            if c and c != "0" and c not in patched_roots:
-                stale_disk.add(c)
-        for pnodes in unloaded_path_nodes:
-            for nd in (pnodes or ()):
-                nc = str(nd.get("cid") or "").strip()
-                if nc and nc != "0" and nc not in patched_roots:
-                    stale_disk.add(nc)
-        stale_disk -= patched_roots
-        if stale_disk:
-            self.policies.delete_disk_snapshots("115", stale_disk)
 
     def _resolve_cache_policy(self, cid_s: str, path_nodes: Optional[Sequence[Mapping[str, Any]]] = None) -> dict[str, Any]:
         return self.policies.resolve(
@@ -515,16 +1427,18 @@ class DriveService:
         tree = self.subtree_cache.update_ttl_for_cid(cid_s, new_ttl)
         if tree is not None:
             if DirCachePolicyStore.should_persist_disk(pol["effective_ttl"], pol["source"]):
-                self.policies.save_disk_snapshot("115", tree.root_cid, tree.to_disk_dict())
+                self._persist_tree_now(tree, reason="policy-change")
             elif eff_own is None:
-                self.policies.delete_disk_snapshot("115", tree.root_cid)
+                self.policies.delete_disk_snapshot("115", tree.root_cid, reason="user-policy-reset")
         # 若缩短或恢复默认 TTL，同时清理该目录旧分页缓存以防旧永久页残留
         if eff_own is None or (eff_own > 0):
             self.cache.invalidate_cids([cid_s])
         return pol
 
     def close(self) -> None:
-        self.reset()
+        """服务关闭：先把防抖中的修补快照立即落盘，再关闭客户端（不清缓存、不删盘）。"""
+        self.flush_pending_persists()
+        self.reset_clients_only()
 
     def _ensure_client(self, kind: str) -> tuple[P115ApiClient, P115Gate]:
         cfg = self._cfg_getter()
@@ -535,6 +1449,13 @@ class DriveService:
                 return self._meta_api, self._meta_gate
             if kind == "write" and self._write_api is not None and self._write_gate is not None:
                 return self._write_api, self._write_gate
+            if self._cache_uid is None:
+                try:
+                    peek = _peek_cookie_uid(cfg.account.cookie_path)
+                    if peek and peek != "default":
+                        self._cache_uid = str(peek)
+                except Exception:
+                    pass
             # 交互翻页(read)短超时快速返回；统计/子树预热(meta)独立通道保留 1 次重试防偶发 fs_info_open 瞬时抖动中止建树
             is_meta = kind == "meta"
             is_read = kind == "read"
@@ -650,6 +1571,198 @@ class DriveService:
             "cooldown": self._cooldown_seconds(),
         }
 
+    def list_flat(
+        self,
+        cid: str,
+        *,
+        order: str = "file_name",
+        asc: bool = True,
+        max_items: int = 5000,
+        roots: Optional[Sequence[str]] = None,
+        _retry: bool = True,
+    ) -> dict[str, Any]:
+        """平面显示：0 API 返回 cid 下子文件夹的全部后代（按父目录分组，广度优先，超出上限截断）。
+
+        - 根层 cid 仅作为种子目录来源（或直接使用前端传入的当前页一级子目录 roots），不消耗 max_items 预算；
+        - 数据源优先级：内存/磁盘子树快照（一次排序零分页开销） -> Emby 本地 SQLite 索引；
+        - 两者都未命中时触发一次常规 list_dir 拉起后台建树，并返回明确状态 reason 供前端轮询或提示。
+        """
+        cid_s = _validate_cid(cid, field="cid", allow_root=True)
+        if cid_s == "0":
+            raise DriveError("根目录不支持平面显示，请先进入具体文件夹")
+        eff_order = str(order or "file_name").strip()
+        if eff_order not in ("file_name", "file_size", "user_utime", "file_type"):
+            eff_order = "file_name"
+        cap = max(100, min(int(max_items or 5000), 20000))
+        clean_roots: list[str] = []
+        if roots:
+            seen_r: set[str] = set()
+            for r in roots:
+                rs = str(r or "").strip()
+                if rs and rs != "0" and _CID_RE.match(rs) and rs not in seen_r:
+                    seen_r.add(rs)
+                    clean_roots.append(rs)
+                    if len(clean_roots) >= 200:
+                        break
+        known_path = self.registry.get_dir_path(cid_s) or []
+        pol = self._resolve_cache_policy(cid_s, known_path)
+        tree = self._find_tree_or_disk(cid_s, pol)
+        cfg = self._cfg_getter()
+        with self._ro_conn() as conn:
+            scopes = load_mapping_scopes(conn, cfg)
+            fetch_all: Optional[Callable[[str, bool, int], Optional[tuple[list[dict[str, Any]], int, list[dict[str, str]], bool]]]] = None
+            source = ""
+            root_path: list[dict[str, str]] = []
+            if tree is not None:
+                snap = tree
+                root_path = snap.get_ancestors(cid_s)
+
+                def fetch_all(c: str, dirs_only: bool, remain: int) -> Optional[tuple[list[dict[str, Any]], int, list[dict[str, str]], bool]]:
+                    pg = snap.list_folder_all(c, order=eff_order, asc=asc, dirs_only=dirs_only)
+                    if pg is None:
+                        return None
+                    items_all = pg["items"]
+                    cnt = int(pg["count"])
+                    pnodes = list(pg.get("path") or [])
+                    if remain >= 0 and len(items_all) > remain:
+                        return items_all[:remain], cnt, pnodes, True
+                    return items_all, cnt, pnodes, False
+
+                source = "tree"
+            elif not self._is_live_bypassed(cid_s):
+                probe = self.emby_index.list_dir(
+                    conn, scopes, cid_s, offset=0, limit=1, order=eff_order, asc=asc,
+                    root_ancestors_fn=self.registry.get_dir_path,
+                )
+                if probe is not None:
+                    root_path = list(probe.get("path") or [])
+
+                    def fetch_all(c: str, dirs_only: bool, remain: int) -> Optional[tuple[list[dict[str, Any]], int, list[dict[str, str]], bool]]:
+                        off = 0
+                        cnt = 0
+                        group: list[dict[str, Any]] = []
+                        pnodes: list[dict[str, str]] = []
+                        hit_any = False
+                        trunc = False
+                        while True:
+                            pg = self.emby_index.list_dir(
+                                conn, scopes, c, offset=off, limit=200, order=eff_order, asc=asc,
+                                dirs_only=dirs_only, root_ancestors_fn=self.registry.get_dir_path,
+                            )
+                            if pg is None:
+                                return None if not hit_any else (group, cnt, pnodes, trunc)
+                            hit_any = True
+                            page_items = list(pg.get("items") or [])
+                            cnt = int(pg.get("count") or 0)
+                            pnodes = list(pg.get("path") or pnodes)
+                            off += len(page_items)
+                            if remain >= 0:
+                                left = remain - len(group)
+                                if len(page_items) > left:
+                                    page_items = page_items[: max(0, left)]
+                                    trunc = True
+                            group.extend(page_items)
+                            if trunc or not page_items or off >= cnt:
+                                break
+                        return group, cnt, pnodes, trunc
+
+                    source = "sqlite"
+
+            if fetch_all is not None:
+                if root_path:
+                    self.registry.remember_dir_path(cid_s, root_path)
+                # 根层只取待展开的子文件夹种子，绝不消耗 cap 预算
+                seed_dirs: list[str] = []
+                if clean_roots:
+                    seed_dirs = list(clean_roots)
+                else:
+                    root_dirs_res = fetch_all(cid_s, True, -1)
+                    if root_dirs_res is not None:
+                        seed_dirs = [str(it.get("id") or "") for it in root_dirs_res[0] if it.get("id")]
+
+                children: dict[str, list[dict[str, Any]]] = {}
+                counts: dict[str, int] = {}
+                total = 0
+                truncated = False
+                queue: deque[str] = deque(seed_dirs)
+                seen: set[str] = {cid_s, *seed_dirs}
+                while queue and not truncated:
+                    if total >= cap:
+                        truncated = True
+                        break
+                    pcid = queue.popleft()
+                    remain = cap - total
+                    res_dir = fetch_all(pcid, False, remain)
+                    if res_dir is None:
+                        continue
+                    group, cnt, path_nodes, dir_trunc = res_dir
+                    if dir_trunc:
+                        truncated = True
+                    if path_nodes:
+                        self.registry.remember_dir_path(pcid, path_nodes)
+                    self.registry.remember_items(group, fallback_pid=pcid, parent_path_nodes=path_nodes)
+                    _, decorated = decorate_page_items(scopes, cfg, pcid, path_nodes, group)
+                    children[pcid] = decorated
+                    counts[pcid] = cnt
+                    total += len(decorated)
+                    for it in decorated:
+                        did = str(it.get("id") or "")
+                        if it.get("is_dir") and did and did not in seen:
+                            seen.add(did)
+                            queue.append(did)
+                return {
+                    "cid": cid_s,
+                    "ready": True,
+                    "source": source,
+                    "path": root_path,
+                    "children": children,
+                    "counts": counts,
+                    "total": total,
+                    "folders": len(children),
+                    "truncated": truncated or bool(queue),
+                    "max_items": cap,
+                    "cooldown": self._cooldown_seconds(),
+                }
+
+        # 未命中任何 0-API 数据源：先检风控冷却，再走一次常规列表拉起后台单飞建树
+        cd_now = self._cooldown_seconds()
+        if cd_now > 0:
+            return {
+                "cid": cid_s,
+                "ready": False,
+                "tree_warming": False,
+                "tree_oversized": False,
+                "reason": "cooldown",
+                "cooldown": cd_now,
+            }
+        res = self.list_dir(cid_s, offset=0, limit=100, order=eff_order, asc=asc)
+        if _retry and (res.get("tree_cached") or res.get("sqlite_index")):
+            return self.list_flat(cid_s, order=eff_order, asc=asc, max_items=cap, roots=clean_roots, _retry=False)
+        warming = bool(res.get("tree_warming")) or self.subtree_cache.is_warming(cid_s)
+        oversized = self.subtree_cache.is_oversized(cid_s)
+        cd_after = self._cooldown_seconds()
+        # 识别仅含 Emby 映射根的容器目录（list_dir 会主动跳过云端全量平铺）
+        res_items = res.get("items") or []
+        is_emby_container = bool(res_items) and all(it.get("is_dir") and it.get("ctrl") == "root" for it in res_items)
+        if warming:
+            reason = "warming"
+        elif cd_after > 0:
+            reason = "cooldown"
+        elif is_emby_container:
+            reason = "emby_container"
+        elif oversized:
+            reason = "oversized"
+        else:
+            reason = "busy"
+        return {
+            "cid": cid_s,
+            "ready": False,
+            "tree_warming": warming,
+            "tree_oversized": oversized,
+            "reason": reason,
+            "cooldown": cd_after,
+        }
+
     def list_dir(
         self,
         cid: str,
@@ -672,27 +1785,24 @@ class DriveService:
         known_path = self.registry.get_dir_path(cid_s) or []
         pol = self._resolve_cache_policy(cid_s, known_path)
 
-        # 1) 强制刷新先按完整祖先链精准失效内存与磁盘持久化快照并短暂绕过 SQLite 直连云端；
-        #    否则依次优先命中：内存子树 -> 永久/长效磁盘快照 -> Emby 本地 SQLite 实时索引（均 0 次 115 API！）
-        if force:
-            self._invalidate_cids_deep([cid_s], path_nodes_list=[known_path])
-            if cid_s != "0":
-                self._mark_live_bypass([cid_s], ttl=300.0)
-        elif cid_s != "0":
-            hit_tree = self.subtree_cache.find_tree(cid_s)
-            if hit_tree is None and DirCachePolicyStore.should_persist_disk(pol["effective_ttl"], pol["source"]):
-                for cand_id in (cid_s, pol.get("inherited_from") or ""):
-                    if not cand_id:
-                        continue
-                    disk_hit = self.policies.load_disk_snapshot("115", cand_id, effective_ttl=pol["effective_ttl"])
-                    if disk_hit is not None:
-                        snap_disk = P115SubtreeSnapshot.from_disk_dict(
-                            disk_hit[0], ttl=float(pol["effective_ttl"]), age_sec=disk_hit[1]
-                        )
-                        if cid_s in snap_disk.folder_ids:
-                            self.subtree_cache.put_loaded_snapshot(snap_disk.root_cid, snap_disk)
-                            hit_tree = snap_disk
-                            break
+        # 1) 依次优先命中：内存子树 -> 轻量索引定位的永久/长效磁盘树 -> Emby 本地 SQLite 实时索引（均 0 次 115 API！）
+        #    强制刷新（force）语义（缓存根治）：
+        #      - cid 在某棵树内且不是树根：立即单层实时对账 + 后台只重扫该 cid 子树嫁接回父树（不删父树盘、不淘汰父树）；
+        #      - cid 是树根：继续用旧树服务，后台全量重建完成后原子替换落盘（绝不先删盘）；
+        #      - 不在任何树内：只失效便宜缓存并短暂绕过 SQLite 直连云端。
+        force_rebuilding = False
+        if cid_s == "0":
+            if force:
+                self.cache.invalidate_cids(["0"])
+        else:
+            hit_tree = self._find_tree_or_disk(cid_s, pol)
+            if force:
+                if hit_tree is not None:
+                    force_rebuilding = self._force_refresh_in_tree(hit_tree, cid_s)
+                    hit_tree = self.subtree_cache.find_tree(cid_s) or hit_tree
+                else:
+                    self._invalidate_cheap([cid_s], [known_path])
+                    self._mark_live_bypass([cid_s], ttl=300.0)
             if hit_tree is not None:
                 raw_page = hit_tree.list_folder(
                     cid_s,
@@ -713,6 +1823,12 @@ class DriveService:
                     dir_scope, decorated = decorate_page_items(scopes, cfg, cid_s, path_nodes, raw_page.get("items") or [])
                 rem_tree = hit_tree.remaining_ttl()
                 exp_ts = int(time.time() + rem_tree) if rem_tree > 0.0 else 0
+                t_root = hit_tree.root_cid
+                rebuilding = force_rebuilding or self.subtree_cache.is_warming(t_root)
+                with hit_tree._op_lock:
+                    dir_dirty = cid_s in hit_tree.dirty_cids or hit_tree.needs_full_rebuild
+                if dir_dirty and not self.is_reconcile_pending(t_root) and not rebuilding:
+                    self._enqueue_reconcile(t_root, delay=1.0, source="read-dirty")
                 return {
                     "cid": cid_s,
                     "path": path_nodes,
@@ -721,9 +1837,14 @@ class DriveService:
                     "limit": lim,
                     "items": decorated,
                     "scope": dir_scope,
-                    "from_cache": True,
+                    "from_cache": not force,
                     "tree_cached": True,
-                    "tree_warming": False,
+                    # 后台全量重建 / 对账进行中时保持 warming=True，前端据此继续轮询并对比 cache_rev
+                    "tree_warming": bool(rebuilding),
+                    "tree_dirty": bool(dir_dirty),
+                    "tree_reconciling": self.is_reconcile_pending(t_root),
+                    "tree_root": t_root,
+                    "cache_rev": self._cache_rev_token(hit_tree),
                     "sqlite_index": False,
                     "cache_policy": pol,
                     "cache_expires_at": exp_ts,
@@ -765,6 +1886,7 @@ class DriveService:
                             "tree_cached": False,
                             "tree_warming": False,
                             "sqlite_index": True,
+                            "cache_rev": f"s:{int(getattr(self.emby_index, '_gen', 0) or 0)}",
                             "cache_policy": pol,
                             "cooldown": self._cooldown_seconds(),
                         }
@@ -880,115 +2002,13 @@ class DriveService:
         tree_cached = False
         tree_warming = False
         if cid_s != "0" and off == 0 and not dirs_only and not all_children_are_emby_roots and self._cooldown_seconds() == 0:
-            is_perm_dir = bool(pol["is_permanent"])
-            start_gen = self.subtree_cache.current_gen()
-
-            def _fetch_subtree_bundle(rcid: str, max_files: int, max_dirs: int) -> Optional[dict[str, Any]]:
-                if self._cooldown_seconds() > 0:
-                    return {"aborted": True}
-                # 0-API 快速超大预判：若持久化 _dir_stats 已记录该目录远超平铺上限（如 394 万文件的 PB 级容器），
-                # 立刻返回 None 熔断，绝不再白等 16 秒调用 get_item_info！
-                known_st = self._get_dir_stat(rcid)
-                if known_st is not None:
-                    kf = int(known_st.get("file_count") or 0)
-                    kd = int(known_st.get("folder_count") or 0)
-                    if kf > max_files or kd > max_dirs:
-                        return None
-                # 后台预热强制走独立 meta 通道，绝不阻塞前台交互式 list_dir_page！
-                api, _ = self._ensure_client("meta")
-                try:
-                    info = api.get_item_info(rcid)
-                except Exception as exc_info:
-                    # 百万级超大目录偶发 22s 仍超时：直接按超大熔断处理，避免每次进入重复打慢接口
-                    if "timed out" in str(exc_info).lower() or "timeout" in str(exc_info).lower():
-                        return None
-                    raise
-                f_cnt = int(info.get("file_count") or 0)
-                d_cnt = int(info.get("folder_count") or 0)
-                # 无论后续是否因超阈值跳过平铺或仍在后台慢速建树，立刻记住精确云端大小，返回父目录瞬间回显！
-                self._remember_dir_stat(
-                    rcid,
-                    size=int(info.get("size") or 0),
-                    file_count=f_cnt,
-                    folder_count=d_cnt,
-                    ttl=0.0 if is_perm_dir else max(3600.0, float(pol["effective_ttl"])),
-                )
-                if f_cnt > max_files or d_cnt > max_dirs:
-                    return None
-
-                is_large = f_cnt > 25_000 or d_cnt > 15_000
-                held_large = False
-                if is_large:
-                    if not self.subtree_cache._large_warm_lock.acquire(blocking=False):
-                        return {"aborted": True}
-                    held_large = True
-                    self._log(
-                        f"[hub115-drive] 永久缓存大目录开始限速建树 (cid={rcid}, 预计 {f_cnt} 文件 / {d_cnt} 目录, 页间节流 0.35s)..."
-                    )
-                try:
-                    p_sleep = 0.35 if is_large else 0.0
-
-                    def _abort_chk() -> bool:
-                        return self._cooldown_seconds() > 0 or self.subtree_cache.current_gen() != start_gen
-
-                    if _abort_chk():
-                        return {"aborted": True}
-                    dirs = (
-                        api.list_dirs_flat(rcid, page_sleep=p_sleep, should_abort=_abort_chk, max_items=max_dirs)
-                        if d_cnt > 0
-                        else []
-                    )
-                    if _abort_chk():
-                        return {"aborted": True}
-                    if len(dirs) > max_dirs:
-                        return None
-                    if f_cnt > 0:
-                        files, _, rep_cnt = api.list_files_flat(
-                            rcid, page_sleep=p_sleep, should_abort=_abort_chk, max_items=max_files
-                        )
-                        if _abort_chk():
-                            return {"aborted": True}
-                        if len(files) > max_files or (rep_cnt > max_files):
-                            return None
-                        if rep_cnt > 0 and len(files) < rep_cnt:
-                            return {"aborted": True}
-                    else:
-                        files = []
-                    if is_large:
-                        self._log(
-                            f"[hub115-drive] 永久缓存大目录建树完成 (cid={rcid}, {len(files)} 文件 / {len(dirs)} 目录)，即将落盘持久化"
-                        )
-                    return {"dirs": dirs, "files": files, "root_info": info}
-                finally:
-                    if held_large:
-                        self.subtree_cache._large_warm_lock.release()
-
-            def _on_tree_stored(snap: P115SubtreeSnapshot) -> None:
-                sb, sf, sd = snap.folder_stats.get(snap.root_cid, (0, 0, 0))
-                self._remember_dir_stat(
-                    snap.root_cid,
-                    size=sb,
-                    file_count=sf,
-                    folder_count=sd,
-                    ttl=0.0 if pol["is_permanent"] else float(pol["effective_ttl"]),
-                )
-                if DirCachePolicyStore.should_persist_disk(pol["effective_ttl"], pol["source"]):
-                    if self.subtree_cache.current_gen() != start_gen:
-                        return
-                    self.policies.save_disk_snapshot("115", snap.root_cid, snap.to_disk_dict())
-                    # 落盘期间若发生了写失效（gen 递增），立刻删盘防旧预热覆盖最新状态
-                    if self.subtree_cache.current_gen() != start_gen:
-                        self.policies.delete_disk_snapshot("115", snap.root_cid)
-
-            tree_warming = self.subtree_cache.trigger_warmup(
+            # 首次进入（或该目录尚无任何覆盖它的内存/磁盘父树）：后台单飞建树；
+            # 父树存在时 trigger_warmup 直接返回，绝不再为子目录另建独立小树
+            tree_warming = self._start_tree_build(
                 cid_s,
                 path_nodes,
                 initial_items=raw_items,
                 total_count=tot_cnt,
-                fetch_bundle_fn=_fetch_subtree_bundle,
-                ttl=float(pol["effective_ttl"]),
-                is_permanent=is_perm_dir,
-                on_stored=_on_tree_stored,
             )
             if not tree_warming and self.subtree_cache.find_tree(cid_s) is not None:
                 tree_cached = True
@@ -1005,6 +2025,7 @@ class DriveService:
             "tree_cached": tree_cached,
             "tree_warming": tree_warming,
             "sqlite_index": False,
+            "cache_rev": self._cache_rev_token(self.subtree_cache.find_tree(cid_s) if tree_cached else None),
             "cache_policy": pol,
             "cache_expires_at": (
                 int(time.time() + (self.subtree_cache.find_tree(cid_s).remaining_ttl() if tree_cached and self.subtree_cache.find_tree(cid_s) is not None else (self.cache.get_remaining_ttl(key) or 0.0)))
@@ -1081,7 +2102,7 @@ class DriveService:
         key = ("info", fid_s)
 
         if force:
-            self.subtree_cache.invalidate_cids([fid_s])
+            # 缓存根治：详情强制刷新只回源该条目详情，绝不淘汰其所在的整棵内存树（偏差较大时再标脏对账）
             sub_hit = None
         else:
             sub_hit = self.subtree_cache.find_item(fid_s)
@@ -1126,6 +2147,8 @@ class DriveService:
                     folder_count=int(info.get("folder_count") or 0),
                     ttl=3600.0,
                 )
+                if force and not from_cache:
+                    self._check_tree_drift(fid_s, info)
 
         # paths 是父级祖先链；计算目录自身或文件所在父目录的 Emby 受控状态与本地 STRM 数（0 API）
         parent_paths = info.get("paths") or []
@@ -1190,6 +2213,31 @@ class DriveService:
             "from_cache": from_cache,
             "cooldown": self._cooldown_seconds(),
         }
+
+    def _check_tree_drift(self, fid_s: str, info: Mapping[str, Any]) -> None:
+        """详情实时统计与树内统计偏差明显时：非树根目录排队定点嫁接，树根只标脏单层对账（绝不整树淘汰）。"""
+        try:
+            live_f = int(info.get("file_count") or 0)
+            live_b = int(info.get("size") or 0)
+            for tree in self.subtree_cache.find_trees_containing(fid_s):
+                if fid_s not in tree.folder_ids:
+                    continue
+                tb, tf, _td = tree.folder_stats.get(fid_s, (0, 0, 0))
+                if tf == live_f and (tb == live_b or live_b == 0):
+                    continue
+                self._log(
+                    f"[hub115-cache] 详情统计与缓存树偏差 (cid={fid_s}, 树 {tf} 文件/{tb}B vs 实时 {live_f} 文件/{live_b}B)，排队对账"
+                )
+                if fid_s == tree.root_cid:
+                    tree.mark_dirty([fid_s])
+                    self._enqueue_reconcile(tree.root_cid, delay=1.0, source="info-drift-root")
+                else:
+                    self._enqueue_reconcile(
+                        tree.root_cid, delay=1.0, grafts=[fid_s], graft_fallback_full=False, source="info-drift"
+                    )
+                self._schedule_persist([tree])
+        except Exception:
+            pass
 
     def _ensure_dir_path(self, cid: str) -> list[dict[str, str]]:
         """获取目录完整祖先链（优先命中 ItemRegistry 0 API；未命中再发 1 次 get_dir_ancestors）。"""
@@ -1373,6 +2421,8 @@ class DriveService:
         if item["is_dir"]:
             inv_cids.append(fid_s)
         self._raise_if_cooldown()
+        # 修补前先把包含受影响目录的持久树从磁盘装载进内存（之后原地修补 + 防抖写回，绝不删祖先快照）
+        self._ensure_trees_loaded_for([eff_pid, from_s, fid_s])
         try:
             with self._write_lane.acquire():
                 with self._account_lock_if_needed(controlled):
@@ -1387,8 +2437,8 @@ class DriveService:
                     except Exception as exc:
                         raise self._wrap_api_exc(exc) from exc
         except Exception:
-            # 异常结果不确定，降级按祖先链深度失效防陈旧
-            self._invalidate_cids_deep([*inv_cids, fid_s], path_nodes_list=[from_path])
+            # 异常结果不确定：便宜缓存失效 + 受影响目录标脏延迟对账（不删盘、不淘汰树）
+            self.notify_cloud_changed([*inv_cids, fid_s], source="rename-uncertain", path_nodes_list=[from_path])
             raise
 
         # 写成功：原地增量修补已加载的内存子树并同步覆写磁盘快照（0 次 115 读 API，无需重拉大目录！）
@@ -1397,12 +2447,7 @@ class DriveService:
         if controlled:
             self._mark_live_bypass(inv_cids, ttl=15.0)
         mod_trees = self.subtree_cache.patch_rename(fid_s, clean_name)
-        self._sync_patched_trees_to_disk(
-            mod_trees,
-            [],
-            unloaded_check_cids=[*inv_cids, fid_s],
-            unloaded_path_nodes=[from_path],
-        )
+        self._sync_patched_trees_to_disk(mod_trees, [], unloaded_check_cids=[*inv_cids, fid_s])
         self.registry.update_renamed(fid_s, clean_name)
 
         payload = {
@@ -1536,6 +2581,7 @@ class DriveService:
         item_by_id = {it["id"]: it for it in movable_items}
 
         self._raise_if_cooldown()
+        self._ensure_trees_loaded_for(all_move_inv)
         try:
             with self._write_lane.acquire():
                 with self._account_lock_if_needed(controlled):
@@ -1681,35 +2727,33 @@ class DriveService:
                         except Exception as exc_mg:
                             partial_err = (partial_err + "; " if partial_err else "") + f"同名文件夹合并异常: {exc_mg}"
         except Exception:
-            self._invalidate_cids_deep(
+            self.notify_cloud_changed(
                 [*all_move_inv, *movable_fids],
+                source="move-uncertain",
                 path_nodes_list=[dst_path, *path_by_pid.values()],
             )
             raise
 
         moved_items = [item_by_id[f] for f in moved_fids if f in item_by_id]
         did_merge = bool(merged_top_dirs or merged_moved_items or emptied_src_parents)
+        if moved_items:
+            # 确定成功移动的条目：原地增量修补源/目标内存子树（外部未缓存目录移入 -> 插入节点 + 标脏嫁接），防抖覆写磁盘（0 API）
+            mod_trees, _mem_ev = self.subtree_cache.patch_move(moved_items, dst_s, dst_path_nodes=dst_path)
+            self._sync_patched_trees_to_disk(mod_trees, [], unloaded_check_cids=[*all_move_inv, dst_s])
         if partial_err or failed_fids or did_merge:
-            self._invalidate_cids_deep(
+            # 部分失败 / 同名目录递归合并：结果不完全确定 -> 受影响目录标脏延迟对账（不删盘、不淘汰树）
+            self.notify_cloud_changed(
                 [*all_move_inv, *movable_fids],
+                source="move-merge" if did_merge else "move-partial",
                 path_nodes_list=[dst_path, *path_by_pid.values()],
             )
-            self.emby_index.invalidate()
             if controlled or did_merge:
                 self._mark_live_bypass(all_move_inv, ttl=30.0)
         elif moved_items:
-            # 移动全部成功且无目录合并：原地增量修补源/目标内存子树并覆写持久化磁盘快照（0 API）
             self.cache.invalidate_cids(all_move_inv)
             self.emby_index.invalidate()
             if controlled:
                 self._mark_live_bypass(all_move_inv, ttl=15.0)
-            mod_trees, ev_roots = self.subtree_cache.patch_move(moved_items, dst_s)
-            self._sync_patched_trees_to_disk(
-                mod_trees,
-                ev_roots,
-                unloaded_check_cids=[*all_move_inv, dst_s],
-                unloaded_path_nodes=[dst_path, *path_by_pid.values()],
-            )
         if moved_fids:
             self.registry.update_moved(moved_fids, dst_s)
 
@@ -1841,6 +2885,7 @@ class DriveService:
                 all_del_inv.add(it["id"])
 
         self._raise_if_cooldown()
+        self._ensure_trees_loaded_for(all_del_inv)
         try:
             with self._write_lane.acquire():
                 with self._account_lock_if_needed(controlled):
@@ -1857,32 +2902,30 @@ class DriveService:
                     except Exception as exc:
                         raise self._wrap_api_exc(exc) from exc
         except Exception:
-            self._invalidate_cids_deep(
+            self.notify_cloud_changed(
                 [*all_del_inv, *fid_list],
+                source="delete-uncertain",
                 path_nodes_list=list(path_by_pid.values()),
             )
             raise
 
         item_by_id = {it["id"]: it for it in items}
         del_items = [item_by_id[f] for f in deleted_fids if f in item_by_id]
+        if deleted_fids:
+            # 删除成功的条目：原地从内存子树摘除节点、重算所有父目录递归大小并防抖覆写磁盘快照（0 API）
+            mod_trees, ev_roots = self.subtree_cache.patch_delete(deleted_fids)
+            self._sync_patched_trees_to_disk(mod_trees, ev_roots, unloaded_check_cids=[*all_del_inv, *deleted_fids])
         if partial_err or failed_fids:
-            self._invalidate_cids_deep(
+            self.notify_cloud_changed(
                 [*all_del_inv, *fid_list],
+                source="delete-partial",
                 path_nodes_list=list(path_by_pid.values()),
             )
         elif deleted_fids:
-            # 删除成功：原地从内存子树摘除节点、重算所有父目录递归大小并覆写持久化磁盘快照（0 API）
             self.cache.invalidate_cids(all_del_inv)
             self.emby_index.invalidate()
             if controlled:
                 self._mark_live_bypass(all_del_inv, ttl=15.0)
-            mod_trees, ev_roots = self.subtree_cache.patch_delete(deleted_fids)
-            self._sync_patched_trees_to_disk(
-                mod_trees,
-                ev_roots,
-                unloaded_check_cids=[*all_del_inv, *deleted_fids],
-                unloaded_path_nodes=list(path_by_pid.values()),
-            )
         if deleted_fids:
             self.registry.remove(deleted_fids)
 
@@ -1945,6 +2988,7 @@ class DriveService:
         target_maps = sorted({*([dir_scope["mapping"]] if dir_scope.get("mapping") else []), *extra_maps})
 
         self._raise_if_cooldown()
+        self._ensure_trees_loaded_for([parent_s])
         try:
             with self._write_lane.acquire():
                 with self._account_lock_if_needed(controlled):
@@ -1958,7 +3002,7 @@ class DriveService:
         except DriveError:
             raise
         except Exception:
-            self._invalidate_cids_deep([parent_s], path_nodes_list=[parent_path])
+            self.notify_cloud_changed([parent_s], source="mkdir-uncertain", path_nodes_list=[parent_path])
             raise
 
         now_ts = int(time.time())
@@ -1982,13 +3026,8 @@ class DriveService:
         if controlled:
             self._mark_live_bypass([parent_s], ttl=15.0)
         mod_trees = self.subtree_cache.patch_insert([new_node], parent_s)
-        self._sync_patched_trees_to_disk(
-            mod_trees,
-            [],
-            unloaded_check_cids=[parent_s],
-            unloaded_path_nodes=[parent_path],
-        )
-        self.registry.remember_items([new_node], default_parent_id=parent_s)
+        self._sync_patched_trees_to_disk(mod_trees, [], unloaded_check_cids=[parent_s])
+        self.registry.remember_items([new_node], fallback_pid=parent_s, parent_path_nodes=parent_path)
         self.registry.remember_dir_path(
             str(new_cid),
             [*parent_path, {"cid": str(new_cid), "name": clean_name}],
@@ -2134,12 +3173,19 @@ class DriveService:
         except DriveError:
             raise
         except Exception:
-            self._invalidate_cids_deep([dst_s], path_nodes_list=[dst_path])
+            self.notify_cloud_changed([dst_s], source="copy-uncertain", path_nodes_list=[dst_path])
             raise
 
-        # 115 batch_copy 不返回新 ID，失效目标目录与相关子树缓存以便下次刷新直连最新结果
-        self._invalidate_cids_deep([dst_s], path_nodes_list=[dst_path])
-        self.emby_index.invalidate()
+        # 115 batch_copy 不返回新 ID 且目录复制为异步：目标目录标脏，延迟约 5s / 30s 各对账一次
+        # （复制出的同名子目录强制定点嫁接，适应 115 异步复制）；不删盘、不淘汰树
+        self.notify_cloud_changed(
+            [dst_s],
+            source="copy",
+            path_nodes_list=[dst_path],
+            delay=5.0,
+            extra_delays=(30.0,),
+            regraft_names={dst_s: [it["name"] for it in to_copy_items if it["is_dir"]]},
+        )
         self._mark_live_bypass([dst_s], ttl=60.0)
 
         has_dirs = any(bool(it["is_dir"]) for it in to_copy_items)

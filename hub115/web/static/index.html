@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>hub115</title>
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-    <link rel="stylesheet" href="/static/app.css?v=20261217m7">
+    <link rel="stylesheet" href="/static/app.css?v=20261218r3">
     <script>
         (function () {
             var t = localStorage.getItem("hub115_theme") || "dark";
@@ -339,6 +339,8 @@
                         <button class="btn btn-ghost btn-sm" id="drvCloudSearchBtn" type="button" title="在当前目录子树中调用 115 云端搜索">云端搜索</button>
                         <button class="btn btn-primary btn-sm" id="drvGdRapidCurBtn" type="button" style="display:none" title="将当前整个 Google Drive 目录（含全部翻页）一键镜像同步到 115 目标目录"><i data-ic="refresh"></i>镜像同步当前目录</button>
                         <button class="btn btn-ghost btn-sm" id="drvRapidDrawerBtn" type="button" title="打开 GD → 115 秒传任务抽屉"><i data-ic="zap"></i>秒传任务</button>
+                        <button class="btn btn-ghost btn-sm drv-collapse-btn" id="drvCollapseAllBtn" type="button" style="display:none" title="收起全部已展开的子文件夹">全部收起</button>
+                        <button class="btn btn-ghost btn-sm drv-flat-btn" id="drvFlatBtn" type="button" title="平面显示：一次展开当前目录下所有子文件夹的内容 (Alt+F)"><i data-ic="list"></i>平面显示</button>
                         <button class="icon-btn" id="drvInfoToggleBtn" type="button" title="展开/收起右侧文件与文件夹详情 (I)"><i data-ic="info"></i></button>
                         <button class="icon-btn" id="drvRefreshBtn" type="button" title="强制刷新当前页（绕过缓存）"><i data-ic="refresh"></i></button>
                     </div>
@@ -384,22 +386,22 @@
                     </div>
                 </div>
             </div>
+
+            <!-- 右侧停靠详情与文件夹统计栏（宽屏三栏并排不遮挡工具栏，窄屏自动回落抽屉） -->
+            <aside class="drv-inspector card" id="drvInspector" aria-label="文件详情">
+                <div class="drv-ins-h">
+                    <span class="drv-ins-ic" id="drvInsIcon"></span>
+                    <b class="drv-ins-title" id="drvInsTitle">详情</b>
+                    <button class="icon-btn" id="drvInsRefresh" type="button" title="刷新统计" style="width:28px;height:28px"><i data-ic="refresh"></i></button>
+                    <button class="icon-btn" id="drvInsClose" type="button" title="关闭详情" style="width:28px;height:28px"><i data-ic="x"></i></button>
+                </div>
+                <div class="drv-ins-body" id="drvInsBody"></div>
+            </aside>
         </div>
 
         <!-- 操作栏「更多」下拉菜单 & 标签页右键菜单 -->
         <div class="drv-ctx" id="drvMoreMenu" role="menu"></div>
         <div class="drv-ctx" id="drvTabCtxMenu" role="menu"></div>
-
-        <!-- 右侧悬浮详情与文件夹统计卡片（选中单项自动弹出，不挤占主表格空间） -->
-        <aside class="drv-inspector" id="drvInspector" aria-label="文件详情">
-            <div class="drv-ins-h">
-                <span class="drv-ins-ic" id="drvInsIcon"></span>
-                <b class="drv-ins-title" id="drvInsTitle">详情</b>
-                <button class="icon-btn" id="drvInsRefresh" type="button" title="刷新统计" style="width:28px;height:28px"><i data-ic="refresh"></i></button>
-                <button class="icon-btn" id="drvInsClose" type="button" title="关闭详情" style="width:28px;height:28px"><i data-ic="x"></i></button>
-            </div>
-            <div class="drv-ins-body" id="drvInsBody"></div>
-        </aside>
 
         <!-- 右键 / 行尾统一上下文菜单 -->
         <div class="drv-menu" id="drvCtxMenu"></div>
@@ -1473,6 +1475,8 @@
                 <div><span>打开选中文件夹</span><kbd>Enter</kbd></div>
                 <div><span>返回上级目录</span><kbd>Backspace</kbd></div>
                 <div><span>上下移动焦点行</span><kbd>↑ / ↓</kbd></div>
+                <div><span>展开 / 收起文件夹</span><kbd>→ / ←</kbd></div>
+                <div><span>切换平面显示</span><kbd>Alt+F</kbd></div>
                 <div><span>全选当前页</span><kbd>Ctrl+A</kbd></div>
                 <div><span>多选 / 范围选</span><kbd>Ctrl/Shift+单击</kbd></div>
                 <div><span>新标签页打开文件夹</span><kbd>中键 / Ctrl+单击</kbd></div>
@@ -2398,6 +2402,75 @@
     </div>
 </div>
 
+<!-- ================= 115 单作品错刮修正与重新整理弹窗 ================= -->
+<div class="modal" id="reidModal">
+    <div class="modal-box" style="max-width:780px;width:95vw">
+        <div class="modal-h">
+            <h3 style="display:flex;align-items:center;gap:8px"><i data-ic="wand"></i>修正识别 / 重新整理</h3>
+            <button class="icon-btn x" data-close type="button"><i data-ic="x"></i></button>
+        </div>
+        <div class="modal-b" style="max-height:78vh;overflow-y:auto">
+            <div class="reid-src-card" id="reidSrcBox"></div>
+
+            <div class="reid-search-bar">
+                <input class="input" id="reidQueryInp" placeholder="输入片名，或直接粘贴 TMDB / IMDb 链接或 ID（如 tt13234058 / tmdb-750253）" autocomplete="off">
+                <input class="input reid-year-inp mono" id="reidYearInp" placeholder="年份" maxlength="4" autocomplete="off">
+                <div class="seg" id="reidTypeSeg">
+                    <button type="button" class="on" data-rt="auto">自动</button>
+                    <button type="button" data-rt="movie">电影</button>
+                    <button type="button" data-rt="tv">剧集</button>
+                </div>
+                <button class="btn btn-primary btn-sm" id="reidSearchBtn" type="button"><i data-ic="search"></i>搜索</button>
+            </div>
+
+            <div class="reid-cand-list" id="reidCandList"></div>
+
+            <div class="reid-confirm-box" id="reidConfirmBox" style="display:none">
+                <div class="reid-opt-row">
+                    <span class="reid-opt-k">归类类型</span>
+                    <div class="seg" id="reidKindSeg">
+                        <button type="button" data-rk="movie">电影</button>
+                        <button type="button" data-rk="concert">演唱会</button>
+                        <button type="button" data-rk="tv">剧集</button>
+                    </div>
+                    <label id="reidTvCatWrap" style="display:none;align-items:center;gap:6px;font-size:12.5px;color:var(--text-2)">
+                        <span>分类</span>
+                        <select class="input" id="reidTvCatSel" style="height:30px;padding:2px 8px;width:90px;font-size:12.5px"></select>
+                    </label>
+                </div>
+
+                <div class="reid-opt-row" id="reidRelocateWrap" style="display:none">
+                    <span class="reid-opt-k">目标位置</span>
+                    <div class="reid-radios">
+                        <label class="check"><input type="radio" name="reidReloc" value="batch" checked><span id="reidBatchOptLbl">归位到批次对应分类目录</span></label>
+                        <label class="check"><input type="radio" name="reidReloc" value="inplace"><span>仅原地改名与整理内部结构</span></label>
+                    </div>
+                </div>
+
+                <div class="reid-opt-row reid-checks-row">
+                    <label class="check" id="reidStripEpWrap" style="display:none">
+                        <input type="checkbox" id="reidStripEpChk" checked>
+                        <span>自动剥离误加的 <code>S01E00 -</code> 等剧集前缀</span>
+                    </label>
+                    <label class="check" id="reidSinkWrap" style="display:none">
+                        <input type="checkbox" id="reidSinkChk" checked>
+                        <span>同步沉淀作品与视频 SHA-1 回离线库</span>
+                    </label>
+                </div>
+
+                <div class="reid-dst-box">
+                    <div class="reid-dst-lbl">修正后目标路径</div>
+                    <div id="reidDstPreview"></div>
+                </div>
+            </div>
+        </div>
+        <div class="modal-f">
+            <button class="btn btn-ghost" data-close type="button">取消</button>
+            <button class="btn btn-primary" id="reidApplyBtn" type="button" disabled><i data-ic="check"></i>确认修正并整理</button>
+        </div>
+    </div>
+</div>
+
 <!-- ================= 通用确认弹窗 ================= -->
 <div class="modal" id="confirmModal">
     <div class="modal-box" style="max-width:440px">
@@ -2412,9 +2485,10 @@
 <script src="/static/clouds.js?v=20261215gd11"></script>
 <script src="/static/rapid.js?v=20261216tk4"></script>
 <script src="/static/media.js?v=20261216m1"></script>
-<script src="/static/tidy.js?v=20261217m5"></script>
-<script src="/static/merge.js?v=20261217m7"></script>
-<script src="/static/drive.js?v=20261217m7"></script>
+<script src="/static/tidy.js?v=20261218m2"></script>
+<script src="/static/merge.js?v=20261218m3"></script>
+<script src="/static/reidentify.js?v=20261218r1"></script>
+<script src="/static/drive.js?v=20261218c2"></script>
 <script src="/static/backup.js?v=20261217p1"></script>
 <script src="/static/tasks.js?v=20261217geo1"></script>
 </body>

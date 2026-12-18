@@ -966,6 +966,20 @@ def _analyze_unit(
             _estimate_local_season_counts(cl_vids, dir_season) if cl_type == "tv" else (None, set())
         )
         has_multi_ep_evidence = bool(cl_type == "tv" and cl_tv_sigs >= 3 and sum((local_sc or {}).values()) >= 3)
+        _hint_texts = [s for s in ([label] + vnames[:3]) if s]
+        has_sp_hint = any(
+            re.search(r"(?i)(?:^|[\s._\-\[\(])(?:sp\d*|ova\d*|oad\d*|special)(?:$|[\s._\-\]\)])|特别篇|特別篇|番外篇", s)
+            for s in _hint_texts
+        )
+        has_tv_hint = bool(
+            len(cl_vids) >= 2
+            or cl_tv_sigs > 0
+            or has_sp_hint
+            or any(
+                re.search(r"(?i)(?:^|[\s._\-\[\(])(?:s\d{1,2}e\d{1,3}|ep?\d{1,3}|season[\s._-]?\d+|mini[\s._-]?series|limited[\s._-]?series)(?:$|[\s._\-\]\)])|第\s*\d+\s*[集话話季]|全\s*\d+\s*[集话話]", s)
+                for s in _hint_texts
+            )
+        )
 
         resolved: Optional[ResolvedMedia] = resolver.resolve(
             initial_type=cl_type,
@@ -982,6 +996,8 @@ def _analyze_unit(
             ignore_neg_cache=ignore_neg_cache,
             imdb_from_nfo=imdb_from_nfo,
             has_multi_ep_evidence=has_multi_ep_evidence,
+            has_tv_hint=has_tv_hint,
+            has_sp_hint=has_sp_hint,
         )
 
         item_res = dict(base_res)
@@ -1008,7 +1024,7 @@ def _analyze_unit(
                     if mrec_c:
                         raw_gs = list(mrec_c.get("genres") or [])
                 if detect_is_concert(
-                    resolved.all_titles or [resolved.title_best],
+                    list(resolved.title_hints or ()) or [resolved.title_best],
                     genres=raw_gs,
                     genre_ids=raw_gids,
                     extra_texts=[cl_label] + vnames,

@@ -146,14 +146,36 @@ def classify_series_category_from_tmdb(d: dict) -> str:
 VALID_SERIES_CATS = {"ANI", "DOC", "SHOW", "CHN", "HKG", "TWN", "JPN", "KOR", "ENG", "OTS"}
 
 _CONCERT_STRONG_RE = re.compile(
-    r"(?i)(?:演唱会|演唱會|音乐会|音樂會|巡回演出|巡迴演出|巡演|音乐现场|音樂現場|拉阔音乐|不插电|歌友会|告别演出|音乐节|音樂節|"
+    r"(?i)(?:演唱会|演唱會|音乐会|音樂會|演奏会|演奏會|独奏会|獨奏會|交响乐团|交響樂團|交响音乐|交響音樂|"
+    r"巡回演出|巡迴演出|巡回演唱|巡迴演唱|音乐现场|音樂現場|现场演唱|現場演唱|现场实况|現場實況|"
+    r"现场录音|現場錄音|拉阔音乐|拉闊音樂|不插电|不插電|歌友会|歌友會|告别演出|告別演出|专场演出|專場演出|"
+    r"音乐节|音樂節|音乐盛宴|音樂盛宴|歌剧|歌劇|芭蕾舞剧|芭蕾舞劇|武道馆|武道館|东京巨蛋|東京巨蛋|京瓷巨蛋|"
+    r"巨蛋公演|跨年公演|最终公演|最終公演|"
     r"\bin[ ._-]+concert\b|\blive[ ._-]+(?:at|in|from|on|tour|concert|show)\b|"
-    r"\b(?:world|stadium|arena|farewell|eras|reputation)[ ._-]+tour\b|"
-    r"\bconcert[ ._-]+(?:film|tour|live)\b|\bunplugged\b|"
-    r"(?:^|[.\s_\-\[\(])live[._\s-]+(?:19|20)\d{2}\b)"
+    r"\blive\s*[:：\-–—]|"
+    r"\b(?:world|stadium|arena|farewell|eras|reputation|final|reunion|anniversary)[ ._-]+tour\b|"
+    r"\b(?:solo|joint|anniversary|memorial|tribute|symphony|orchestra)[ ._-]+concert\b|"
+    r"\bconcert[ ._-]+(?:film|tour|live|for|at|in)\b|\bunplugged\b|\ben[ ._-]+vivo\b|\bon[ ._-]+stage\b|"
+    r"\b(?:philharmonic|symphony[ ._-]+orchestra|royal[ ._-]+ballet|opera[ ._-]+house|metropolitan[ ._-]+opera)\b|"
+    r"(?:^|[.\s_\-\[\(])live[._\s-]+(?:19|20)\d{2}\b|"
+    r"(?:[:：\-–—\s]|(?<=[\u4e00-\u9fff])|\b)live(?:\s*[!！]|\s*$))"
 )
-_CONCERT_WEAK_RE = re.compile(
-    r"(?i)(?:\b(?:live|concert|tour|symphony|recital|opera|mtv)\b|现场|現場|专场|專場|音乐|音樂)"
+# 带纪录片标签时允许的明确现场演出/歌剧/芭蕾特征（不含 音乐/音樂、mtv、孤立 live、泛 sympony 等易误判词）
+_CONCERT_DOC_STAGE_RE = re.compile(
+    r"(?i)(?:\b(?:concert|concerts|recital|opera|ballet|budokan|wembley|gig)\b|"
+    r"\btour\b(?![ ._-]+(?:years|of[ ._-]+duty))|"
+    r"(?:^|[.\s_\-：:])(?:巡演)(?![时時]代|[传傳]奇|之路|[岁歲]月|幕[后後]|[纪紀][录錄])|"
+    r"现场|現場|专场|專場|公演|演奏厅|演奏廳|独奏|獨奏)"
+)
+# 音乐人物传记/文化纪录片负向信号（有纪录片标签时拦截误判）
+_CONCERT_DOC_BIO_NEG_RE = re.compile(
+    r"(?i)(?:\b(?:story|biography|portrait|touring[ ._-]+years|life[ ._-]+of|about[ ._-]+a)\b|"
+    r"的人生|的一生|[传傳]奇|[时時]代|[岁歲]月|纪录片|紀錄片|缔造神秘|幕后故事)"
+)
+# 即便标题含"纪录片"字样仍应归入演唱会的明确实况演出特征（如 "Pink Floyd: Live at Pompeii / 庞贝古城现场录音纪录片"）
+_CONCERT_EXPLICIT_LIVE_RE = re.compile(
+    r"(?i)(?:演唱会|演唱會|音乐会|音樂會|演奏会|演奏會|歌剧|歌劇|现场演唱|現場演唱|现场录音|現場錄音|现场实况|現場實況|"
+    r"\blive[ ._-]+(?:at|in|from)\b|\bin[ ._-]+concert\b)"
 )
 _MUSIC_GENRE_NAMES = {"music", "音乐", "音樂"}
 _DOC_GENRE_NAMES = {"documentary", "纪录", "纪录片", "紀錄", "紀錄片"}
@@ -163,6 +185,7 @@ _NARRATIVE_GENRE_NAMES = {
     "science fiction", "科幻", "fantasy", "奇幻", "adventure", "冒险", "冒險",
     "animation", "动画", "動畫", "mystery", "悬疑", "懸疑", "war", "战争", "戰爭",
     "western", "西部", "family", "家庭", "history", "历史", "歷史",
+    "musical", "歌舞", "biography", "传记", "傳記", "short", "短片",
 }
 _NARRATIVE_GENRE_IDS = {18, 35, 28, 53, 80, 27, 10749, 878, 14, 12, 16, 9648, 10752, 37, 10751, 36}
 
@@ -174,8 +197,11 @@ def detect_is_concert(
     extra_texts: Any = (),
 ) -> bool:
     """
-    精准识别音乐现场 / 演唱会 / 音乐会 / LIVE 演出（单独归入 演唱会/ 目录），
-    严格保护《波西米亚狂想曲》《爱乐之城》《爆裂鼓手》等带叙事剧情类型的普通音乐电影不被误判。
+    精准识别纯音乐现场 / 演唱会 / 音乐会 / 歌剧 / 芭蕾舞台演出（单独归入 演唱会/ 目录）：
+      1. 纯 Music 类型（无叙事剧情/歌舞/传记/短片、且无纪录片标签）直接归演唱会（覆盖纯音乐会与古典歌剧）；
+      2. 命中强现场演出/演唱会/歌剧词，且带音乐类型或无叙事类型（若含纪录片+传记负向词，仅放行明确现场实况）；
+      3. 音乐+纪录片（如人物音乐纪录片《禁止吸烟》《阿姆斯特朗》）默认保留在电影库，
+         仅当主标题/文件名带明确现场/演出/歌剧/巡演特征且非人物传记片时才归入演唱会。
     """
     gnames = {str(g or "").strip().lower() for g in (genres or ()) if g}
     gids = {int(x) for x in (genre_ids or ()) if str(x).isdigit()}
@@ -183,19 +209,25 @@ def detect_is_concert(
     has_doc = (99 in gids) or bool(gnames & _DOC_GENRE_NAMES)
     has_narrative = bool(gids & _NARRATIVE_GENRE_IDS) or bool(gnames & _NARRATIVE_GENRE_NAMES)
 
+    # 1. 纯 Music（无叙事、无纪录片）：演唱会、音乐会、古典歌剧/芭蕾舞台演出
+    if has_music and not has_narrative and not has_doc:
+        return True
+
     texts = [str(t) for t in list(titles or ()) + list(extra_texts or ()) if t]
     joined = " ".join(texts)
+    if not joined:
+        return False
 
-    # 1. 强演唱会特征：无叙事类型或带音乐类型即判演唱会
-    if joined and _CONCERT_STRONG_RE.search(joined):
+    # 2. 强演唱会/音乐会/现场/歌剧特征
+    if _CONCERT_STRONG_RE.search(joined):
+        if has_doc and _CONCERT_DOC_BIO_NEG_RE.search(joined):
+            return bool(_CONCERT_EXPLICIT_LIVE_RE.search(joined))
         if has_music or not has_narrative:
             return True
 
-    # 2. 纯 Music 类型（不含任何 Drama/Comedy/Action 等叙事剧情类型）
-    if has_music and not has_narrative:
-        if not has_doc:
-            return True
-        if joined and _CONCERT_WEAK_RE.search(joined):
+    # 3. 音乐 + 纪录片：必须有明确舞台/现场/歌剧/巡演词且非传记故事片
+    if has_music and has_doc and not has_narrative:
+        if _CONCERT_DOC_STAGE_RE.search(joined) and not _CONCERT_DOC_BIO_NEG_RE.search(joined):
             return True
     return False
 
@@ -717,7 +749,9 @@ class MediaResolver:
 
         title_best = rec.get("title_best_zh") or rec.get("title_tmdb_zh") or rec.get("title_douban_zh") or rec.get("title_en") or rec.get("title_original") or f"TMDB-{tid}"
         folder = build_folder_name(title_best, yr, int(tid), is_tv)
-        is_conc = (not is_tv) and detect_is_concert(all_titles, genres=genres)
+        # 仅依据核心主标题（不混入全部第三方港台/外语别名）判定演唱会，避免音乐纪录片被译名副词带偏
+        core_titles = [t for t in (rec.get("title_best_zh"), rec.get("title_tmdb_zh"), rec.get("title_douban_zh"), rec.get("title_en"), rec.get("title_original")) if t]
+        is_conc = (not is_tv) and detect_is_concert(core_titles, genres=genres)
         self.meta.inc_stat("l1_hits")
         return ResolvedMedia(
             media_type="tv" if is_tv else "movie",
@@ -868,7 +902,8 @@ class MediaResolver:
             all_titles.append(db_zh)
 
         cat = classify_series_category_from_tmdb(d) if is_tv else ""
-        is_conc = (not is_tv) and detect_is_concert(all_titles, genres=genre_names, genre_ids=genre_ids)
+        core_titles = [t for t in (title_best, t_zh, db_zh, t_en, t_orig) if t]
+        is_conc = (not is_tv) and detect_is_concert(core_titles, genres=genre_names, genre_ids=genre_ids)
 
         risks, fatal = self._detect_risks(
             is_tv, all_titles, yr, ol, countries, genre_ids, queries, plat_hint, local_season_counts,
@@ -1158,6 +1193,7 @@ class MediaResolver:
         scored = []
         for sc, sim, tid, it, best_q, src_y, _ in prelim[:24]:
             note = ""
+            d_extra = None
             if tid in detail_tids and (
                 sim < 0.90
                 or has_multi_lang
@@ -1184,7 +1220,8 @@ class MediaResolver:
             min_sim_req = NO_YEAR_MIN_SIM if not file_year else 0.60
             if sim >= min_sim_req:
                 ry_it = tmdb_item_year(it, False)
-                scored.append((sc, sim, tid, note or best_q, ry_it))
+                votes_it = int(((d_extra or it).get("vote_count")) or 0)
+                scored.append((sc, sim, tid, note or best_q, ry_it, votes_it))
 
         if not scored:
             return 0.0, 0.0, None, "", False
@@ -1193,10 +1230,18 @@ class MediaResolver:
         is_ambig = False
         if len(scored) >= 2:
             sec = scored[1]
+            top_votes, sec_votes = top[5], sec[5]
+            # 主流大片 vs 同年同名极冷门小片/短片（热度呈压倒性优势 >=150 票且 >=8 倍）直接消歧，不再误报歧义
+            votes_dominant = (
+                not is_asian_vod
+                and top_votes >= 150
+                and top_votes >= max(sec_votes, 1) * 8
+            )
             if not file_year and top[1] >= 0.90 and sec[1] >= 0.90 and (top[0] - sec[0]) < 0.06:
                 is_ambig = True
             elif file_year and top[1] >= 0.95 and sec[1] >= 0.95 and top[4] and sec[4] and top[4] == sec[4] and (top[0] - sec[0]) < 0.06:
-                is_ambig = True
+                if not votes_dominant:
+                    is_ambig = True
         return top[0], top[1], top[2], top[3], is_ambig
 
     # ---------- 剧集播出日期 / 绝对集号 / 季名映射 ----------
@@ -1336,6 +1381,8 @@ class MediaResolver:
         ignore_neg_cache: bool = False,
         imdb_from_nfo: bool = False,
         has_multi_ep_evidence: bool = False,
+        has_tv_hint: bool = False,
+        has_sp_hint: bool = False,
     ) -> Optional[ResolvedMedia]:
         """
         主解析入口：
@@ -1427,14 +1474,34 @@ class MediaResolver:
         # ===== 3. 对称混排兜底（movie <-> tv） =====
         if allow_type_switch and not old_tmdb_id:
             if initial_type == "movie":
-                alt = self._resolve_for_type(
-                    "tv", queries, None, file_year, plat_hint, local_season_counts,
-                    is_rerelease=is_rerelease, explicit_seasons=explicit_seasons,
-                    ignore_neg_cache=ignore_neg_cache, allow_type_switch=False,
+                # 守卫 A：电影分支已命中有效电影候选（例如仅因同年同名歧义待复核），绝不允许转剧集劫持覆盖！
+                movie_has_valid_cand = bool(
+                    res is not None
+                    and res.media_type == "movie"
+                    and (not file_year or not res.year or abs(file_year - res.year) <= 1)
                 )
-                if alt and not alt.risks and not alt.fatal_risks:
-                    alt.note = f"[自动纠偏为剧集] {alt.note}"
-                    return alt
+                if not movie_has_valid_cand:
+                    alt = self._resolve_for_type(
+                        "tv", queries, None, file_year, plat_hint, local_season_counts,
+                        is_rerelease=is_rerelease, explicit_seasons=explicit_seasons,
+                        ignore_neg_cache=ignore_neg_cache, allow_type_switch=False,
+                    )
+                    if alt and not alt.risks and not alt.fatal_risks:
+                        # 守卫 B：无 SP/OVA 特别篇标记且带文件年份时，禁止跨多年错配老剧（如 2021/2022 单片配给 1979/2009/2010/2014 老剧）
+                        tv_yr_ok = (
+                            has_sp_hint
+                            or not file_year
+                            or (alt.year is not None and abs(file_year - alt.year) <= 1)
+                        )
+                        if tv_yr_ok:
+                            alt.note = f"[自动纠偏为剧集] {alt.note}"
+                            # 守卫 C：裸单视频无任何季集/SP 线索时，绝不静默作为 fixed 塞进 剧集/S01/，统一标为待复核
+                            if not has_tv_hint and not has_sp_hint:
+                                msg = "单视频无剧集标记疑似剧集(待复核)"
+                                alt.risks.append(msg)
+                                alt.fatal_risks.append(msg)
+                                alt.status = "review"
+                            return alt
             elif initial_type == "tv" and not has_multi_ep_evidence:
                 alt = self._resolve_for_type(
                     "movie", queries, None, file_year, plat_hint, None,
@@ -1718,10 +1785,12 @@ class MediaResolver:
                             # 严禁在 L1 离线直接定案，交由在线 TMDB 多语种联合搜索裁决！
                             cand_shortcut = can_shortcut and not (cl_bonus < 0 and self.tmdb.enabled)
                             reg_bonus = 0.10 if (plat_hint and plat_hint.get("is_asian_vod") and rec_is_asian) else 0.0
-                            rank_sc = sim * 0.75 + y_bonus + cl_bonus + reg_bonus
+                            rec_votes = int(rec.get("tmdb_votes") or 0)
+                            v_bonus = min(math.log10(rec_votes + 1) / 4.0, 1.0) * 0.05 if not is_tv else 0.0
+                            rank_sc = sim * 0.75 + y_bonus + cl_bonus + reg_bonus + v_bonus
                             cand.score = rank_sc
                             if rtid not in l1_candidates or rank_sc > l1_candidates[rtid][0]:
-                                l1_candidates[rtid] = (rank_sc, sim, cand, cand_shortcut)
+                                l1_candidates[rtid] = (rank_sc, sim, cand, cand_shortcut, rec_votes)
                             if via_ra and not cand_shortcut and (rtid not in ra_cands or rank_sc > ra_cands[rtid][0]):
                                 ra_cands[rtid] = (rank_sc, cand)
                     elif rec.get("imdb_id") and can_shortcut:
@@ -1745,12 +1814,19 @@ class MediaResolver:
 
         if l1_candidates:
             ranked_l1 = sorted(l1_candidates.values(), key=lambda x: x[0], reverse=True)
-            top_sc, top_sim, top_cand, top_can_shortcut = ranked_l1[0]
+            top_sc, top_sim, top_cand, top_can_shortcut, top_votes = ranked_l1[0]
             if top_can_shortcut:
                 if len(ranked_l1) == 1:
                     return top_cand
-                sec_sc, _, _, _ = ranked_l1[1]
-                if (file_year and (top_sc - sec_sc) >= 0.06) or (top_sc - sec_sc) >= 0.12:
+                sec_sc, _, _, _, sec_votes = ranked_l1[1]
+                l1_votes_dom = (
+                    not is_tv
+                    and bool(file_year)
+                    and not (plat_hint and plat_hint.get("is_asian_vod"))
+                    and top_votes >= 150
+                    and top_votes >= max(sec_votes, 1) * 8
+                )
+                if (file_year and (top_sc - sec_sc) >= 0.06) or (top_sc - sec_sc) >= 0.12 or l1_votes_dom:
                     return top_cand
                 if not self.tmdb.enabled:
                     top_cand.risks.append("无年份同名歧义(离线多候选并列)")

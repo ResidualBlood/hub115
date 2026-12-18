@@ -52,10 +52,11 @@ def _is_year_like_ep(val: int) -> bool:
     return 1900 <= val <= 2099
 
 
-# 无条件技术/编码/平台截断词（移除易误伤真实片名的 complete/extended/unrated/uncut/remastered/friday/vision/stan/mango/hybrid/bbc/itv/internal，交由上下文版 EDITION_TAIL_RE 处理）
+# 无条件技术/编码/平台截断词（移除易误伤真实片名的 complete/extended/unrated/uncut/remastered/friday/vision/stan/mango/hybrid/bbc/itv/internal/pal/dvd，交由上下文版 EDITION_TAIL_RE 处理）
 STOP_RE = re.compile(
     r"(?i)(?<![a-z0-9])("
-    r"2160[pi]|1080[pi]|720p|576p|480p|4k|uhd|web-?dl|webdl|webrip|blu-?ray|bdrip|brrip|bdmv|remux|hdtv|hdrip|dvdrip|"
+    r"2160[pi]|1080[pi]|720p|576[pi]|480[pi]|4k|uhd|web-?dl|webdl|webrip|blu-?ray|bdrip|brrip|bdmv|remux|hdtv|hdrip|"
+    r"dvd-?rip|dvd-?remux|dvd-?scr|dvd[59]|dvdr|ntsc|sdtv|pdtv|tvrip|vhsrip|ldrip|"
     r"x26[45]|h[ .]?26[45]|hevc|avc|av1|hi10p?|hdr\d*\+?|hlg|sdr|dv|dovi|dolby|edr|10-?bit|8-?bit|"
     r"ddp?[ .]?\d|dd\+\d|e-?ac-?3|ac3|dts|hdma|aac|atmos|truehd|flac|lpcm|"
     r"proper|repack\d*|hfr|\d+fps|open[ ._-]?matte|criterion|"
@@ -67,13 +68,14 @@ STOP_RE = re.compile(
     r")(?![a-z0-9])"
 )
 
-# 易与片名冲突的版本/平台词，仅在末尾或紧跟年份/季号/技术参数时截断（保护 A Complete Unknown / Uncut Gems / Freaky Friday / Tunnel Vision 等）
+# 易与片名冲突的版本/制式/平台词，仅在末尾或紧跟年份/季号/技术参数时截断（保护 A Complete Unknown / Uncut Gems / Freaky Friday / Pal Joey 等）
 EDITION_TAIL_RE = re.compile(
     r"(?i)(?<![a-z0-9])(?:"
     r"complete[ ._-]+(?:series|seasons?|collection|pack|boxset)|"
     r"(?:complete|extended|unrated|uncut|remastered|director'?s?[ ._-]?cut|theatrical|special[ ._-]?edition|imax|"
-    r"friday|vision|stan|mango|hybrid|internal|bbc|itv)"
-    r"(?=\s*(?:$|(?:19|20)\d{2}\b|s\d{1,2}\b|2160|1080|720|4k|uhd|web|blu|bd|remux|hdtv|dvd|x26|h26|hevc|avc|av1|hdr|dv\b|dovi))"
+    r"friday|vision|stan|mango|hybrid|internal|bbc|itv|pal|secam|dvd)"
+    r"(?=\s*(?:$|(?:19|20)\d{2}\b|s\d{1,2}\b|2160|1080|720|576|480|4k|uhd|ntsc|pal|secam|web|blu|bd|remux|hdtv|sdtv|pdtv|dvd|"
+    r"x26|h26|hevc|avc|av1|hdr|dv\b|dovi|ddp?[ .]?\d|dd\+|ac3|dts|aac|flac|lpcm|mp3))"
     r")(?![a-z0-9])"
 )
 

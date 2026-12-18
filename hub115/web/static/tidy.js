@@ -174,12 +174,67 @@
     }
 
     // ============================================================ Tab 切换与打开入口
+    function resolvePreviewIdForExecJob(job) {
+        if (!job) return 0;
+        if (job.kind === "apply" && job.parent_id) return Number(job.parent_id);
+        if (job.kind === "preview" && job.state === "done") return Number(job.id);
+        return 0;
+    }
+
+    function syncPreviewFromExecJob(job, det) {
+        if (!job) return;
+        const linkedId = resolvePreviewIdForExecJob(job);
+        if (linkedId > 0) {
+            if (Number(TD.previewJobId) !== linkedId) {
+                TD.previewJobId = linkedId;
+                TD.previewDetail = (job.kind === "preview" && det) ? det : null;
+            } else if (job.kind === "preview" && det) {
+                TD.previewDetail = det;
+            }
+        } else if (job.kind === "preview" && ACTIVE_STATES.has(job.state)) {
+            TD.previewJobId = Number(job.id);
+            TD.previewDetail = det || null;
+        } else {
+            TD.previewJobId = 0;
+            TD.previewDetail = null;
+        }
+        updateStepBarState();
+    }
+
+    function isPreviewRunning() {
+        const j = TD.previewDetail && TD.previewDetail.job;
+        if (TD.previewJobId && j && Number(j.id) === Number(TD.previewJobId)) {
+            return ACTIVE_STATES.has(j.state);
+        }
+        const ej = TD.execDetail && TD.execDetail.job;
+        if (ej && ej.kind === "preview" && ACTIVE_STATES.has(ej.state)) return true;
+        // 步骤 1 刚发起预览、尚未拉回 previewDetail 时
+        return !!(TD.previewJobId && !j && TD.tab === "start" && $("#tdPreviewProgress") && $("#tdPreviewProgress").style.display !== "none");
+    }
+
+    function isPreviewReady() {
+        if (!TD.previewJobId || isPreviewRunning()) return false;
+        const j = TD.previewDetail && TD.previewDetail.job;
+        if (j && Number(j.id) === Number(TD.previewJobId)) {
+            return j.state === "done";
+        }
+        // 来自当前查看的 apply/done-preview 历史作业懒绑定：点击步骤 2 时自动按需拉取
+        const ej = TD.execDetail && TD.execDetail.job;
+        return !!(ej && resolvePreviewIdForExecJob(ej) === Number(TD.previewJobId));
+    }
+
+    function updateStepBarState() {
+        const pBtn = $('#tdSteps .bk-step[data-tdtab="preview"]');
+        if (pBtn) pBtn.classList.toggle("disabled", !isPreviewReady());
+    }
+
     function setTab(tab) {
         TD.tab = tab;
         $$("#tdSteps .bk-step").forEach((el) => el.classList.toggle("on", el.dataset.tdtab === tab));
         $("#tdPaneStart").style.display = tab === "start" ? "" : "none";
         $("#tdPanePreview").style.display = tab === "preview" ? "" : "none";
         $("#tdPaneExec").style.display = tab === "exec" ? "" : "none";
+        updateStepBarState();
         if (tab === "exec") {
             loadHistory();
         }
@@ -205,6 +260,8 @@
         TD.scanCid = String(target.cid || "").trim();
         TD.scanPath = String(target.path || "").trim();
         TD.scopeInfo = null;
+        TD.previewJobId = 0;
+        TD.previewDetail = null;
         stopModalPoll();
 
         $("#tdSrcPath").textContent = TD.scanPath || (TD.scanCid ? `CID: ${TD.scanCid}` : "—");
@@ -279,6 +336,7 @@
                     TD.execDetail = det;
                     TD.logOffset = 0;
                     TD.logLines = [];
+                    syncPreviewFromExecJob(j, det);
                     renderExecDetail();
                     pollJob(j.id, "exec");
                 }
@@ -290,13 +348,16 @@
         if (!job) return;
         if (job.kind === "preview") {
             TD.previewJobId = job.id;
+            TD.previewDetail = null;
             setTab("start");
             $("#tdPreviewProgress").style.display = "";
             pollJob(job.id, "preview");
         } else {
             TD.execJobId = job.id;
+            TD.execDetail = null;
             TD.logOffset = 0;
             TD.logLines = [];
+            syncPreviewFromExecJob(job, null);
             setTab("exec");
             pollJob(job.id, "exec");
         }
@@ -330,8 +391,10 @@
                 body: { scan_cid: TD.scanCid, options: collectOptions() },
             });
             TD.previewJobId = res.job_id;
+            TD.previewDetail = null;
             TD.logOffset = 0;
             TD.logLines = [];
+            updateStepBarState();
             $("#tdPreviewProgress").style.display = "";
             $("#tdPrevProgTxt").textContent = "已入队，正在启动预览规划…";
             $("#tdPrevBarFill").style.width = "8%";
@@ -409,6 +472,7 @@
 
             // mode === "exec"
             TD.execDetail = det;
+            syncPreviewFromExecJob(job, det);
             renderExecDetail();
             if (ACTIVE_STATES.has(job.state)) {
                 if (seq === TD.pollSeq) {
@@ -504,7 +568,7 @@
         if (src.douban_api) parts.push(`豆瓣 <b>${fmtNum(src.douban_api)}</b>`);
         if (s.skip_disc) parts.push(`原盘跳过 <b>${fmtNum(s.skip_disc)}</b>`);
         if (s.elapsed_sec) parts.push(`耗时 <b>${s.elapsed_sec}s</b>`);
-        $("#tdSrcStats").innerHTML = parts.join(`<span class="sep">·</span>`) +
+        $("#tdSrcStats").innerHTML = `<b>预览 #${job.id}</b> <span class="sep">|</span> ` + parts.join(`<span class="sep">·</span>`) +
             ` <span class="sep">|</span> 目标：<code>${esc(s.scan_path || job.scan_path || "")}</code>（原地整理，移动 ${fmtNum(ops.move || 0)} / 删除 ${fmtNum(ops.delete || 0)}）`;
 
         // 删除确认强勾选（覆盖目录内洗版淘汰与杂项清理删除）
@@ -806,8 +870,17 @@
         }
         if (act === "log") {
             TD.execJobId = jid;
+            TD.execDetail = null;
             TD.logOffset = 0;
             TD.logLines = [];
+            const cachedJob = (TD.histJobs || []).find((x) => Number(x.id) === Number(jid));
+            if (cachedJob) {
+                syncPreviewFromExecJob(cachedJob, null);
+            } else {
+                TD.previewJobId = 0;
+                TD.previewDetail = null;
+                updateStepBarState();
+            }
             await pollJob(jid, "exec");
             return;
         }
@@ -1026,11 +1099,19 @@
     function bindTidy() {
         // 弹窗 Tab 点击
         $$("#tdSteps .bk-step").forEach((el) => {
-            el.addEventListener("click", () => {
+            el.addEventListener("click", async () => {
                 const t = el.dataset.tdtab;
-                if (t === "preview" && !TD.previewJobId) {
-                    toast("请先生成预览计划", "info");
-                    return;
+                if (t === "preview") {
+                    if (!isPreviewReady()) {
+                        toast(isPreviewRunning() ? "预览计划仍在生成中，请等待步骤 1 完成后再查看" : "当前任务暂无可审阅的预览计划，请先生成预览或从历史列表点选", "info");
+                        return;
+                    }
+                    const targetId = Number(TD.previewJobId);
+                    const loadedId = Number((TD.previewDetail && TD.previewDetail.job && TD.previewDetail.job.id) || 0);
+                    if (loadedId !== targetId) {
+                        await openPreviewResult(targetId);
+                        return;
+                    }
                 }
                 setTab(t);
             });

@@ -104,6 +104,7 @@ from ..sync.life import LifeEngine, get_life_status_snapshot
 from ..sync.remote import tree_cache_mtime
 from ..tidy import TidyError, TidyRunner, tidy_jobs_overview
 from ..tidy import endpoints as tidy_ep
+from ..tidy import reidentify as tidy_reid
 from ..tidy.metadb import invalidate_metadb_status_cache
 from ..tidy.net import proxy_safe_info
 from ..vault import Vault
@@ -297,10 +298,12 @@ class WebApp:
             lambda: self.cfg,
             REPO_ROOT,
             logger=self.log.info,
-            on_cloud_changed=self.drive.invalidate_target_dirs,
+            on_cloud_changed=self._on_tidy_cloud_changed,
             on_config_reloaded=self.reload_cfg,
             on_fs_ops=self.drive_applier.kick,
         )
+        # 缓存根治：整理/合并正在写云盘时，DriveService 暂停新建树与后台对账（保持 warming 状态，结束后自动继续）
+        self.drive.set_external_busy_fn(self.tidy_runner.is_cloud_writing)
         def _is_life_busy() -> bool:
             if self.tidy_runner.is_cloud_writing():
                 return True
@@ -1009,6 +1012,27 @@ class WebApp:
         finally:
             conn.close()
 
+    def _on_tidy_cloud_changed(
+        self,
+        cids: list[str],
+        *,
+        final: bool = True,
+        ops_log: Optional[list[str]] = None,
+        job_key: str = "",
+        kind: str = "",
+    ) -> None:
+        """整理/合并作业云端变更联动：运行中只标脏，结束时携带 ops 日志 0-API 回放修补 + 定点对账（绝不删盘）。"""
+        drive = getattr(self, "drive", None)
+        if drive is None:
+            return
+        drive.notify_cloud_changed(
+            list(cids or []),
+            source=f"tidy-{kind or 'job'}{'' if final else '-running'}",
+            ops_log=list(ops_log or []) or None,
+            job_key=job_key,
+            final=final,
+        )
+
     def _invalidate_summary(self) -> None:
         with self._summary_lock:
             self._summary_cache = (0.0, None)
@@ -1335,6 +1359,7 @@ class WebApp:
             return out
 
         shared_k = f"uid_{w['uid']}" if w.get("uid") else ""
+        live_uid = ""
         gate = P115Gate(
             rate=float(self.cfg.account.rate or 3.0),
             shared_rate_key=shared_k,
@@ -1344,6 +1369,7 @@ class WebApp:
             cc = NativeCookieClient(ck_str, timeout=15.0)
             uid_int, _uk = cc.verify_cookie_live()
             uid_s = str(uid_int)
+            live_uid = uid_s
             out["uid_masked"] = mask_uid(uid_s)
             out["live_checked"] = True
             out["live_ok"] = True
@@ -1439,7 +1465,8 @@ class WebApp:
         finally:
             gate.close()
         if out.get("live_ok") and hasattr(self, "drive"):
-            self.drive.reset()
+            # 缓存根治：同一 uid 重新验证只重建客户端，绝不清空内存树 / 注册表 / 目录大小；uid 变化才全量清空
+            self.drive.reset(uid=live_uid or None)
         return out
 
     def save_master_cookie(
@@ -1517,7 +1544,8 @@ class WebApp:
             self.accounts.qr.discard(session_id)
         self.log.info("[hub115-web] 已通过网页保存主账号 Cookie: uid=%s app=%s -> %s", mask_uid(eff_uid), eff_app, work_p)
         if hasattr(self, "drive"):
-            self.drive.reset()
+            # uid 未变（如同账号换设备端重新扫码）只重建客户端；切换到不同账号才清空全部内存缓存
+            self.drive.reset(uid=eff_uid or None)
         st = self.master_status(live=True)
         self.notify_proxy_reload(reset_master=True)
         return st
@@ -2891,7 +2919,7 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                     if cid_s.isdigit():
                         did = int(cid_s)
                         ok = app.clouds.delete_drive(did)
-                        app.gdrive.invalidate_drive(did)
+                        app.gdrive.purge_drive(did)
                         app.dir_policies.clear_provider(f"gd:{did}")
                         self._json(200, {"ok": ok})
                         return
@@ -3188,6 +3216,8 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 self._json(200, tidy_ep.handle_status(app))
             elif path == "/api/tidy/scope":
                 self._json(200, tidy_ep.handle_scope(app, (qs.get("scan_cid") or [""])[0]))
+            elif path == "/api/tidy/reidentify/inspect":
+                self._json(200, tidy_reid.inspect_target(app, (qs.get("fid") or [""])[0]))
             elif path == "/api/tidy/jobs":
                 self._json(
                     200,
@@ -3284,6 +3314,18 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                     200,
                     {"ok": True, **app.drive.list_dir(cid, offset=off, limit=lim, order=order, asc=asc, dirs_only=False, force=force)},
                 )
+            elif path == "/api/drive/flat":
+                cid = (qs.get("cid") or ["0"])[0]
+                order = (qs.get("o") or ["file_name"])[0]
+                asc_raw = (qs.get("asc") or ["1"])[0].lower()
+                asc = asc_raw not in ("0", "false", "no")
+                try:
+                    mx = int((qs.get("max") or ["5000"])[0] or 5000)
+                except ValueError:
+                    mx = 5000
+                roots_raw = (qs.get("roots") or [""])[0].strip()
+                roots = [r.strip() for r in roots_raw.split(",") if r.strip()] if roots_raw else None
+                self._json(200, {"ok": True, **app.drive.list_flat(cid, order=order, asc=asc, max_items=mx, roots=roots)})
             elif path == "/api/drive/dirs":
                 cid = (qs.get("cid") or ["0"])[0]
                 off = int((qs.get("offset") or ["0"])[0] or 0)
@@ -3794,6 +3836,10 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 self._json(200, tidy_ep.handle_overrides_save(app, body))
             elif path == "/api/tidy/test-tmdb":
                 self._json(200, tidy_ep.handle_test_tmdb(app))
+            elif path == "/api/tidy/reidentify/search":
+                self._json(200, tidy_reid.search_candidates(app, body))
+            elif path == "/api/tidy/reidentify/apply":
+                self._json(200, tidy_reid.apply_reidentify(app, body))
             elif path.startswith("/api/tidy/jobs/"):
                 parts = [p for p in path[len("/api/tidy/jobs/") :].split("/") if p]
                 if len(parts) == 2 and parts[0].isdigit():

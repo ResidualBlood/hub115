@@ -200,11 +200,9 @@ def apply_saved_merge_plan(
             "scan_path": str(plan.get("scan_path") or ""),
         })
 
-    touched_cids: set[str] = {scan_cid} if scan_cid and scan_cid != "0" else set()
-    for rinfo in target_roots.values():
-        rc = str(rinfo.get("cloud_cid") or "").strip()
-        if rc and rc != "0":
-            touched_cids.add(rc)
+    # 缓存根治：只记录真实写入过的目录（由 _notify_cloud 在每次云端写入后登记），
+    # 不再预先塞入扫描根与目标媒体库根，避免整理结束后把整棵永久树标脏 / 重建
+    touched_cids: set[str] = set()
 
     done_counts: Counter = Counter()
     errors: list[str] = []
@@ -646,6 +644,8 @@ def apply_saved_merge_plan(
                     "new_pid": opid,
                     "new_name": tmp_nm,
                 })
+                # 腾位改名真实修改了 opid 目录：登记为受影响目录（替代旧的「整库根」粗粒度失效）
+                _notify_cloud({opid})
 
         def _on_vacate_chunk(chunk_pairs: list[tuple[str, str]]) -> None:
             _record_vacated_fids([str(p[0]) for p in chunk_pairs if p])
@@ -957,6 +957,7 @@ def apply_saved_merge_plan(
                         "new_pid": opid,
                         "new_name": orig_nm,
                     })
+                    _notify_cloud({opid})
                 _log(f"  [无损恢复] 已将 {len(restore_pairs)} 个未洗删的腾位旧文件恢复原名")
             except Exception as exc:
                 _log(f"  [警告] 恢复腾位旧文件原名失败: {exc}")

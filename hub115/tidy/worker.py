@@ -537,10 +537,8 @@ def _do_apply(
 
     try:
         ancestors = api.get_dir_ancestors(scan_cid)
-        # P1-9：将实盘祖先链全部并入 touched_accum，确保服务重启/LRU 淘汰后仍能精准失效所有祖先永久磁盘快照
-        for ac, _ in ancestors:
-            if ac and str(ac) != "0":
-                touched_accum.add(str(ac))
+        # 缓存根治：touched_accum 只保留执行器真实修改过的目录（不再并入祖先链）；
+        # 祖先的便宜分页缓存由 DriveService.notify_cloud_changed 自行按祖先失效，永久子树改为原地回放 + 定点对账
         scope_info = inspect_tidy_scope(cfg, scan_cid, ancestors=ancestors)
         if scope_info["blockers"]:
             raise TidyError("; ".join(scope_info["blockers"]), status=403)
@@ -681,14 +679,8 @@ def _do_undo_cloud(
 
         touched_accum.update(stats.get("touched_cids") or [])
         if job.get("scan_cid"):
-            sc_u = str(job["scan_cid"])
-            touched_accum.add(sc_u)
-            try:
-                for ac, _ in api.get_dir_ancestors(sc_u):
-                    if ac and str(ac) != "0":
-                        touched_accum.add(str(ac))
-            except Exception:
-                pass
+            # 回滚会把条目移回扫描目录本身：仅登记该目录（不再并入其祖先链）
+            touched_accum.add(str(job["scan_cid"]))
         _write_touched_cids(job_dir, touched_accum)
         _hb("done", 1, 1, "云端回滚完成", force=True, bump_cloud_seq=True)
 
@@ -1071,16 +1063,10 @@ def _do_merge_apply(
 
     try:
         ancestors = api.get_dir_ancestors(scan_cid)
-        # P1-9：将源与自定义目标的全部实盘祖先 CID 并入 touched_accum，确保祖先永久缓存必然失效
-        for ac, _ in ancestors:
-            if ac and str(ac) != "0":
-                touched_accum.add(str(ac))
+        # 缓存根治：不再把源与自定义目标的祖先链并入 touched_accum，只保留执行器真实写入过的目录
         custom_anc = None
         if eff_cfg["mode"] == "folder" and eff_cfg.get("custom_folder_cid"):
             custom_anc = api.get_dir_ancestors(str(eff_cfg["custom_folder_cid"]))
-            for ac, _ in custom_anc:
-                if ac and str(ac) != "0":
-                    touched_accum.add(str(ac))
         scope_info = inspect_merge_scope(
             cfg,
             scan_cid,

@@ -3,7 +3,8 @@
 115 媒体整理单槽子进程调度器（TidyRunner，仿 RapidRunner）：
   - 同一时刻仅执行 1 个 `python -m hub115 -c CFG tidy run --job N` 子进程（后续提交自动排队）；
   - 子进程 stdout/stderr 直接落盘 runs/<id>/job.log，Web 进程零内存泄漏、零 SQLite 句柄残留；
-  - 1 秒 watcher 监听取消指令（60s 优雅宽限期后强杀）、监听 cloud_seq 增长触发 DriveService 精准缓存失效、
+  - 1 秒 watcher 监听取消指令（60s 优雅宽限期后强杀）、监听 cloud_seq 增长：作业运行中只把新增受影响目录标脏
+    （DriveService 期间暂停新建树与对账），作业结束时携带 ops_115_*.jsonl 调用一次 notify_cloud_changed 0-API 回放修补、
     并在 metadb_import / metadb_adopt 切换指针后触发 WebApp 配置热重载；
   - 服务启动自动恢复异常中断作业。
 """
@@ -18,7 +19,7 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from ..core.config import HubConfig
 from ..core.db import connect, fs_ops_has_pending, transaction
@@ -39,7 +40,8 @@ class TidyRunner:
         repo_root: Path,
         *,
         logger: Optional[Callable[[str], None]] = None,
-        on_cloud_changed: Optional[Callable[[list[str]], None]] = None,
+        # on_cloud_changed(cids, *, final: bool, ops_log: list[str], job_key: str, kind: str)
+        on_cloud_changed: Optional[Callable[..., Any]] = None,
         on_config_reloaded: Optional[Callable[[], None]] = None,
         on_fs_ops: Optional[Callable[[], None]] = None,
     ):
@@ -136,19 +138,55 @@ class TidyRunner:
         except Exception:
             return None
 
-    def _flush_touched_cids(self, job_dir: Path) -> None:
-        if self._on_cloud_changed is None:
-            return
+    def _read_touched_cids(self, job_dir: Path) -> list[str]:
         p = job_dir / "touched_cids.json"
         if not p.is_file():
-            return
+            return []
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
-            cids = [str(c) for c in (data.get("cids") or []) if c]
-            if cids:
-                self._on_cloud_changed(cids)
+            return [str(c) for c in (data.get("cids") or []) if c]
         except Exception:
-            pass
+            return []
+
+    def _flush_touched_cids(
+        self,
+        job_dir: Path,
+        *,
+        jid: int,
+        kind: str,
+        final: bool,
+        flushed: Optional[set[str]] = None,
+    ) -> None:
+        """
+        缓存根治：
+          - 作业运行中（final=False）：只把「新增」的真实受影响目录通知 DriveService 标脏（作业期间预热/对账自动暂停）；
+          - 作业结束（final=True）：携带本作业 ops_115_*.jsonl 调用一次，0-API 原地回放修补内存/磁盘树，回放不了的再定点对账。
+        """
+        if self._on_cloud_changed is None:
+            return
+        cids = self._read_touched_cids(job_dir)
+        if not final and flushed is not None:
+            new_cids = [c for c in cids if c not in flushed]
+            flushed.update(new_cids)
+            cids = new_cids
+        ops_logs: list[str] = []
+        if final and kind == "apply":
+            try:
+                ops_logs = [str(x) for x in sorted(job_dir.glob("ops_115_*.jsonl"), key=lambda q: q.stat().st_mtime)]
+            except OSError:
+                ops_logs = []
+        if not cids and not ops_logs:
+            return
+        try:
+            self._on_cloud_changed(
+                cids,
+                final=final,
+                ops_log=ops_logs,
+                job_key=f"tidy-job-{jid}",
+                kind=kind,
+            )
+        except Exception as exc:
+            self._log(f"[hub115-tidy] 作业 #{jid} 云盘缓存联动通知失败（忽略）: {exc}")
 
     def _run_one(self, cfg: HubConfig, job: dict) -> None:
         jid = int(job["id"])
@@ -168,6 +206,7 @@ class TidyRunner:
 
         last_cloud_seq = int(job.get("cloud_seq") or 0)
         cancel_seen_at: Optional[float] = None
+        flushed_cids: set[str] = set()
 
         with open(log_path, "ab") as log_fp:
             proc = subprocess.Popen(
@@ -197,7 +236,9 @@ class TidyRunner:
                             cseq = int(cur.get("cloud_seq") or 0)
                             if cseq > last_cloud_seq:
                                 last_cloud_seq = cseq
-                                self._flush_touched_cids(job_dir)
+                                self._flush_touched_cids(
+                                    job_dir, jid=jid, kind=kind, final=False, flushed=flushed_cids
+                                )
                             if cur.get("control") == "cancel":
                                 if cancel_seen_at is None:
                                     cancel_seen_at = time.monotonic()
@@ -222,8 +263,9 @@ class TidyRunner:
                 else:
                     rc = int(proc.returncode or 0)
             finally:
-                # 先失效云盘缓存，再清除活动作业状态，消除子进程刚结束时新预览读到旧树的 1 秒竞态窗
-                self._flush_touched_cids(job_dir)
+                # 先通知云盘缓存（作业结束：ops 回放 + 定点对账，仅此一次），再清除活动作业状态，
+                # 消除子进程刚结束时新预览读到旧树的 1 秒竞态窗
+                self._flush_touched_cids(job_dir, jid=jid, kind=kind, final=True)
                 with self._lock:
                     self._proc = None
                     self._active_job_id = None
@@ -258,8 +300,7 @@ class TidyRunner:
         except Exception:
             final_job = None
 
-        # 结束后的缓存失效、fs_ops 联动唤醒与配置热重载
-        self._flush_touched_cids(job_dir)
+        # 结束后的 fs_ops 联动唤醒与配置热重载（云盘缓存已在上方 finally 中统一通知一次，不再重复）
         if kind in ("apply", "undo_cloud") and self._on_fs_ops is not None:
             try:
                 conn_chk = connect(cfg.db_path, readonly=True)
