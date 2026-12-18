@@ -201,6 +201,7 @@ class P115ApiClient:
         self.open_client: Any = None
         self.open_auth_status = "disabled_cookie_only"
         self._open_init_attempted = False
+        self._open_token_updated_at: float = 0.0
         if not self.cookie_only:
             self._open_init_attempted = True
             self.open_client, self.open_auth_status = load_or_mint_open_client(
@@ -210,8 +211,10 @@ class P115ApiClient:
                 gate=self.gate,
                 logger=self._log,
             )
-            if self.open_client is not None and self.timeout is not None:
-                self.open_client.timeout = self.timeout
+            if self.open_client is not None:
+                if self.timeout is not None:
+                    self.open_client.timeout = self.timeout
+                self._sync_open_token_ts()
 
         # 目录路径缓存: (parent_cid, norm_rel_path) -> cid
         self.dir_cache: dict[tuple[str, str], str] = {}
@@ -242,9 +245,17 @@ class P115ApiClient:
             )
         except BudgetExceededError:
             return False
-        if self.open_client is not None and self.timeout is not None:
-            self.open_client.timeout = self.timeout
+        if self.open_client is not None:
+            if self.timeout is not None:
+                self.open_client.timeout = self.timeout
+            self._sync_open_token_ts()
         return self.open_client is not None
+
+    def _sync_open_token_ts(self) -> None:
+        from .auth import read_open_token_file
+        saved = read_open_token_file(self.open_token_path)
+        ts = int((saved or {}).get("updated_at") or 0)
+        self._open_token_updated_at = float(ts) if ts > 0 else time.time()
 
     def _log(self, msg: str) -> None:
         if self.logger:
@@ -267,6 +278,9 @@ class P115ApiClient:
                 disk_fresh = bool(disk_ts > 0 and (time.time() - disk_ts) < OPEN_TOKEN_SAFE_TTL)
                 if disk_at and disk_at != cur_at and disk_fresh:
                     self.open_client = self._P115OpenClient(disk_at, disk_rt or cur_rt, app_id=self.open_app_id)
+                    if self.timeout is not None:
+                        self.open_client.timeout = self.timeout
+                    self._open_token_updated_at = float(disk_ts)
                     self._log("[p115-open] 检测到磁盘 token 已由其他实例更新，直接复用")
                     return True
                 if disk_rt and disk_rt != cur_rt:
@@ -294,6 +308,9 @@ class P115ApiClient:
                 # 网络刷新已成功时，写盘独立捕获异常：绝不因落盘失败而丢弃已轮换的新 refresh_token
                 if fresh_oc is not None:
                     self.open_client = fresh_oc
+                    if self.timeout is not None:
+                        self.open_client.timeout = self.timeout
+                    self._open_token_updated_at = time.time()
                     try:
                         save_open_token(self.open_token_path, self.open_app_id, new_at, new_rt)
                         self._log("[p115-open] access_token 已自动续期")
@@ -323,6 +340,9 @@ class P115ApiClient:
 
             if minted_oc is not None:
                 self.open_client = minted_oc
+                if self.timeout is not None:
+                    self.open_client.timeout = self.timeout
+                self._open_token_updated_at = time.time()
                 try:
                     save_open_token(self.open_token_path, self.open_app_id, new_at, new_rt)
                     self._log("[p115-open] 已通过 Cookie 重新签发 OpenAPI token")
@@ -336,10 +356,23 @@ class P115ApiClient:
         return False
 
     def _call_open(self, api_name: str, fn_getter, *args, idempotent: bool = True, **kwargs) -> dict[str, Any]:
-        """受限速、风控暂停/重试与自动 token 续期保护的 OpenAPI 调用。"""
+        """受限速、风控暂停/重试与自动 token 续期保护的 OpenAPI 调用（续期不消耗业务重试次数，支持临期主动预刷新）。"""
+        from .auth import OPEN_TOKEN_SAFE_TTL
+
         last_err: Optional[Exception] = None
         refreshed_once = False
-        for attempt in range(self.retries):
+        # 隔夜或长驻实例临期主动静默续期，避免次日首次打开网盘必先撞一次 token 过期
+        if (
+            self.open_client is not None
+            and self._open_token_updated_at > 0.0
+            and (time.time() - self._open_token_updated_at) >= OPEN_TOKEN_SAFE_TTL
+        ):
+            refreshed_once = True
+            self._refresh_open_client_locked()
+
+        max_attempts = max(1, int(self.retries or 1))
+        attempt = 0
+        while attempt < max_attempts:
             if self.open_client is None:
                 raise BatchError(f"OpenAPI 已降级不可用: {api_name}")
             try:
@@ -351,10 +384,12 @@ class P115ApiClient:
                 if OPEN_TOKEN_EXPIRED_PAT.search(err_txt) and not refreshed_once:
                     refreshed_once = True
                     if self._refresh_open_client_locked():
+                        # 续期成功不消耗 attempt，立即用新 token 重放当前请求（retries=1 也能一次成功）
                         continue
                 if RISK_PAT.search(err_txt):
                     self.gate.pause.hit(self.gate.risk_pause_seconds)
                     last_err = RuntimeError(f"OpenAPI {api_name} 触发频控: {err_txt}")
+                    attempt += 1
                     continue
                 raise BatchError(f"OpenAPI {api_name} 失败: {err_txt}")
             except BatchError as exc:
@@ -366,6 +401,7 @@ class P115ApiClient:
                 if RISK_PAT.search(err_s):
                     self.gate.pause.hit(self.gate.risk_pause_seconds)
                     last_err = exc
+                    attempt += 1
                     continue
                 raise
             except (BudgetExceededError, BatchFatalError, FileNotFoundError, IsADirectoryError, TypeError, AttributeError, ValueError):
@@ -375,15 +411,17 @@ class P115ApiClient:
                 msg = str(exc)
                 if exc.is_rate_limited or RISK_PAT.search(msg) or (exc.status_code == 403 and exc.non_json):
                     self.gate.pause.hit(self.gate.risk_pause_seconds)
-                    if attempt + 1 < self.retries:
+                    attempt += 1
+                    if attempt < max_attempts:
                         continue
                     raise BatchError(f"OpenAPI {api_name} 触发风控/限流: {exc}") from exc
                 if (exc.status_code == 401 or OPEN_TOKEN_EXPIRED_PAT.search(msg)) and not refreshed_once:
                     refreshed_once = True
                     if self._refresh_open_client_locked():
                         continue
-                if (exc.is_server_error or exc.non_json) and idempotent and attempt + 1 < self.retries:
+                if (exc.is_server_error or exc.non_json) and idempotent and attempt + 1 < max_attempts:
                     time.sleep(min(2.0 * (attempt + 1), 6.0))
+                    attempt += 1
                     continue
                 raise BatchError(f"OpenAPI {api_name} HTTP 异常: {exc}") from exc
             except Exception as exc:
@@ -395,22 +433,26 @@ class P115ApiClient:
                 if RISK_PAT.search(msg):
                     self.gate.pause.hit(self.gate.risk_pause_seconds)
                     last_err = exc
-                    if attempt + 1 < self.retries:
+                    attempt += 1
+                    if attempt < max_attempts:
                         continue
                     raise BatchError(f"OpenAPI {api_name} 触发风控: {exc}") from exc
                 # 非幂等写操作：仅发送前明确未送达（ConnectionRefused/BrokenPipe）允许重试，其余一律停止盲目重发
                 if not idempotent and not isinstance(exc, (ConnectionRefusedError, BrokenPipeError)):
                     raise BatchError(f"OpenAPI {api_name} 写操作异常，已停止盲目重试: {type(exc).__name__}: {exc}") from exc
                 last_err = exc
-                if attempt + 1 < self.retries:
-                    time.sleep(min(2.0 * (attempt + 1), 6.0))
+                attempt += 1
+                if attempt < max_attempts:
+                    time.sleep(min(2.0 * attempt, 6.0))
         raise BatchError(f"OpenAPI {api_name} 重试耗尽: {last_err}")
 
     def _call_cookie(self, api_name: str, fn_getter, *args, idempotent: bool = True, **kwargs) -> dict[str, Any]:
-        """受限速、风控暂停与双 Cookie 自动续登保护的 Cookie 接口调用；无续登器遇失效时明确抛出 BatchFatalError。"""
+        """受限速、风控暂停与双 Cookie 自动续登保护的 Cookie 接口调用（续登不消耗业务重试次数）。"""
         last_err: Optional[Exception] = None
         relogged_once = False
-        for attempt in range(self.retries):
+        max_attempts = max(1, int(self.retries or 1))
+        attempt = 0
+        while attempt < max_attempts:
             seen_gen = self.relogin_mgr.generation if self.relogin_mgr is not None else 0
             try:
                 fn = fn_getter(self.cookie_client)
@@ -431,6 +473,7 @@ class P115ApiClient:
                 if RISK_PAT.search(err_txt):
                     self.gate.pause.hit(self.gate.risk_pause_seconds)
                     last_err = RuntimeError(f"Cookie {api_name} 触发风控: {err_txt}")
+                    attempt += 1
                     continue
                 raise BatchError(f"Cookie {api_name} 失败: {err_txt}")
             except (BudgetExceededError, BatchFatalError, FileNotFoundError, IsADirectoryError, TypeError, AttributeError, ValueError):
@@ -453,7 +496,8 @@ class P115ApiClient:
                 msg = str(exc)
                 if exc.is_rate_limited or RISK_PAT.search(msg) or (exc.status_code == 403 and exc.non_json):
                     self.gate.pause.hit(self.gate.risk_pause_seconds)
-                    if attempt + 1 < self.retries:
+                    attempt += 1
+                    if attempt < max_attempts:
                         continue
                     raise BatchError(f"Cookie {api_name} 触发风控/限流: {exc}") from exc
                 if COOKIE_EXPIRED_PAT.search(msg) or exc.status_code == 401:
@@ -467,8 +511,9 @@ class P115ApiClient:
                         continue
                     if COOKIE_EXPIRED_PAT.search(msg):
                         raise BatchFatalError(f"Cookie {api_name} 登录已失效: {exc}") from exc
-                if (exc.is_server_error or exc.non_json) and idempotent and attempt + 1 < self.retries:
+                if (exc.is_server_error or exc.non_json) and idempotent and attempt + 1 < max_attempts:
                     time.sleep(min(2.0 * (attempt + 1), 6.0))
+                    attempt += 1
                     continue
                 raise BatchError(f"Cookie {api_name} HTTP 异常: {exc}") from exc
             except Exception as exc:
@@ -486,14 +531,16 @@ class P115ApiClient:
                 if RISK_PAT.search(msg):
                     self.gate.pause.hit(self.gate.risk_pause_seconds)
                     last_err = exc
-                    if attempt + 1 < self.retries:
+                    attempt += 1
+                    if attempt < max_attempts:
                         continue
                     raise BatchError(f"Cookie {api_name} 触发风控: {exc}") from exc
                 if not idempotent and not isinstance(exc, (ConnectionRefusedError, BrokenPipeError)):
                     raise BatchError(f"Cookie {api_name} 写操作异常，已停止盲目重试: {type(exc).__name__}: {exc}") from exc
                 last_err = exc
-                if attempt + 1 < self.retries:
-                    time.sleep(min(2.0 * (attempt + 1), 6.0))
+                attempt += 1
+                if attempt < max_attempts:
+                    time.sleep(min(2.0 * attempt, 6.0))
         raise BatchError(f"Cookie {api_name} 重试耗尽: {last_err}")
 
     def seed_dir_cache(self, base_pid: str, rel_to_cid: Mapping[str, str]) -> None:

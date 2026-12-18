@@ -4,6 +4,19 @@
 
 ---
 
+## [v0.5.1] - 2026-12-18
+
+### 核心亮点：根治隔夜首次打开云盘报 `OpenAPI 重试耗尽: None` 需手动重试的问题
+
+### 重要修复 (Fixed)
+
+- **OpenAPI / Cookie 续期不消耗重试次数 + 临期主动预刷新 (`api115/client.py`)**
+  - 修复 `_call_open` 与 `_call_cookie` 使用固定 `for attempt in range(self.retries)` 导致的逻辑缺陷：云盘交互通道 `read` / `meta` 传入 `retries=1`，隔夜 `access_token` 过期后虽然已在第 1 次请求内成功完成刷新，但紧接的 `continue` 直接耗尽循环次数并抛出 `OpenAPI fs_files_open_page 重试耗尽: None`（导致次日首开必报错、点一次「重试」即正常）。现改为 `while attempt < max_attempts`，OpenAPI 自动续期与 Cookie 自动续登不再消耗业务重试次数，当场用新凭据原地重放一次成功。
+  - 新增 `_open_token_updated_at` 追踪与临期主动静默预刷新：长驻进程发起请求前若检测到距上次续期已达安全有效期（`OPEN_TOKEN_SAFE_TTL`），自动先静默续期再发请求，彻底省去次日首开撞过期报错的往返。
+  - 补齐刷新/重签生成的新 `open_client` 继承调用方 `timeout` 超时配置。
+
+---
+
 ## [v0.5.0] - 2026-12-17
 
 ### 核心亮点：115 云端媒体智能整理、已整理目录跨库合并自动洗版（含 Emby 精准联动）与 0 请求缓存树复用
