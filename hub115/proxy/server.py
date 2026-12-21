@@ -48,6 +48,15 @@ from ..playback import (
 from ..vault import Vault
 from .emby import EmbyBridge, extract_auth_user_hint, extract_emby_token, guess_video_mime, is_valid_emby_guid
 from .portal import PortalService
+from .security import (
+    STRIPPED_PROXY_HEADERS,
+    check_login_username,
+    inspect_emby_request,
+    is_trusted_proxy_peer,
+    resolve_client_ip,
+    sanitize_log_value,
+    split_request_target,
+)
 
 _HOP_BY_HOP = frozenset({
     "connection",
@@ -292,20 +301,11 @@ def _make_handler(rt: ProxyRuntime) -> type[http.server.BaseHTTPRequestHandler]:
 
         def _is_trusted_proxy_peer(self) -> bool:
             ip = str(self.client_address[0] if self.client_address else "")
-            if ip.startswith("::ffff:"):
-                ip = ip[7:]
-            return (
-                ip in ("127.0.0.1", "::1")
-                or ip.startswith(("10.", "192.168.", "172.16.", "172.17.", "172.18.", "172.19.", "172.2", "172.30.", "172.31."))
-            )
+            return is_trusted_proxy_peer(ip)
 
         def _client_ip(self) -> str:
             peer = str(self.client_address[0] if self.client_address else "")
-            if self._is_trusted_proxy_peer():
-                xf = self.headers.get("CF-Connecting-IP") or self.headers.get("X-Forwarded-For") or ""
-                if xf:
-                    return xf.split(",", 1)[0].strip()
-            return peer
+            return resolve_client_ip(peer, self.headers, trusted=self._is_trusted_proxy_peer())
 
         def _is_loopback(self) -> bool:
             ip = str(self.client_address[0] if self.client_address else "")
@@ -366,19 +366,33 @@ def _make_handler(rt: ProxyRuntime) -> type[http.server.BaseHTTPRequestHandler]:
             raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
             self._send_bytes(code, raw, "application/json; charset=utf-8", extra={"Cache-Control": "no-store"}, head_only=head_only)
 
+        def _reject_security(self, rule: str, reason: str, *, status: int = 400) -> None:
+            peer = str(self.client_address[0] if self.client_address else "")
+            rt.log.warning(
+                "[hub115-security] 拦截非法请求 rule=%s method=%s peer=%s path=%s reason=%s",
+                sanitize_log_value(rule, 48),
+                sanitize_log_value(self.command, 16),
+                sanitize_log_value(peer, 64),
+                sanitize_log_value(self.path or "/", 160),
+                sanitize_log_value(reason, 120),
+            )
+            self.close_connection = True
+            self._send_bytes(
+                status,
+                b"Bad Request\n",
+                "text/plain; charset=utf-8",
+                extra={"Cache-Control": "no-store", "Connection": "close"},
+                head_only=(self.command == "HEAD"),
+            )
+
         # ------------------------------------------------------------ 入口分发
         def _dispatch(self) -> None:
             try:
-                # 1. WebSocket Upgrade 原始 TCP 透传（/embywebsocket）
-                if (self.headers.get("Upgrade") or "").lower() == "websocket":
-                    self._tunnel_websocket()
-                    return
+                raw_target = self.path or "/"
+                path, raw_query = split_request_target(raw_target)
+                query = urllib.parse.parse_qs(raw_query, keep_blank_values=True)
 
-                u = urllib.parse.urlsplit(self.path or "/")
-                path = u.path
-                query = urllib.parse.parse_qs(u.query, keep_blank_values=True)
-
-                # 2. 健康检查
+                # 1. 健康检查
                 if path in ("/hub115/health", "/_hub115_health"):
                     self._send_json(
                         200,
@@ -393,12 +407,12 @@ def _make_handler(rt: ProxyRuntime) -> type[http.server.BaseHTTPRequestHandler]:
                     )
                     return
 
-                # 3. 仅限回环的内部控制接口（供管理面板 8115 实时查看/清理缓存、会话、重载配置）
+                # 2. 仅限回环的内部控制接口（供管理面板 8115 实时查看/清理缓存、会话、重载配置）
                 if path.startswith("/_internal/"):
                     self._handle_internal(path, query)
                     return
 
-                # 4. 用户自助中心（/hub/ 与 /hub/invite/{token}）
+                # 3. 用户自助中心（/hub/ 与 /hub/invite/{token}）
                 if path == "/hub" or path.startswith("/hub/"):
                     body = self._read_body(2 * 1024 * 1024) if self.command in ("POST", "PUT") else b""
                     hdrs = {k: v for k, v in self.headers.items()}
@@ -413,12 +427,39 @@ def _make_handler(rt: ProxyRuntime) -> type[http.server.BaseHTTPRequestHandler]:
                     self._send_bytes(code, data, ctype, extra=extra, head_only=(self.command == "HEAD"))
                     return
 
+                # 4. 上游 Emby 请求安全防护（覆盖全部 HTTP 方法，转发前执行）
+                sec = inspect_emby_request(self.command, raw_target, self.headers)
+                if sec.blocked:
+                    self._reject_security(sec.rule, sec.reason, status=sec.status)
+                    return
+
+                auth_body: Optional[bytes] = None
+                if sec.check_login_body:
+                    cl_raw = (self.headers.get("Content-Length") or "").strip()
+                    te_raw = (self.headers.get("Transfer-Encoding") or "").lower()
+                    has_body = (
+                        self.command in ("POST", "PUT", "PATCH")
+                        or (cl_raw.isdigit() and int(cl_raw) > 0)
+                        or ("chunked" in te_raw)
+                    )
+                    auth_body = self._read_body(1024 * 1024) if has_body else b""
+                    query_pairs = urllib.parse.parse_qsl(raw_query, keep_blank_values=True) if raw_query else []
+                    login_sec = check_login_username(auth_body, query_pairs)
+                    if login_sec.blocked:
+                        self._reject_security(login_sec.rule, login_sec.reason, status=login_sec.status)
+                        return
+
+                # 4.2 WebSocket Upgrade 原始 TCP 透传（/embywebsocket）
+                if (self.headers.get("Upgrade") or "").lower() == "websocket":
+                    self._tunnel_websocket()
+                    return
+
                 # 4.5 被动采集正常 Emby 请求中的 token -> 合法 UserId（零网络开销）
                 rt.emby.observe_request(path, self.headers, query)
 
                 # 5. 拦截 Emby 登录：自动为用户密封账号签发新设备令牌封装
                 if self.command == "POST" and _RE_AUTH_BY_NAME.match(path):
-                    self._handle_emby_login()
+                    self._handle_emby_login(pre_read_body=auth_body)
                     return
 
                 # 6. 拦截 Emby 停止/进度心跳通知：即时释放或续期会话并发槽
@@ -443,7 +484,11 @@ def _make_handler(rt: ProxyRuntime) -> type[http.server.BaseHTTPRequestHandler]:
                             return
 
                 # 9. 其他一切请求全流式透传给 Emby :8096
-                self._passthrough()
+                self._passthrough(
+                    pre_read_body=auth_body,
+                    target_path=sec.rewritten_target,
+                    strip_blank_device_id=sec.strip_blank_device_id_header,
+                )
             except (BrokenPipeError, ConnectionResetError):
                 pass
             except Exception as exc:
@@ -550,34 +595,49 @@ def _make_handler(rt: ProxyRuntime) -> type[http.server.BaseHTTPRequestHandler]:
                 rt.emby_pool.release(key, conn, reusable=False)
                 raise
 
-        def _forward_headers(self, *, force_identity: bool = False) -> dict[str, str]:
+        def _forward_headers(
+            self,
+            *,
+            force_identity: bool = False,
+            strip_blank_device_id: bool = False,
+        ) -> dict[str, str]:
             u = urllib.parse.urlsplit(rt.emby.emby_url)
             out: dict[str, str] = {}
             orig_host = ""
             for k, v in self.headers.items():
                 kl = k.lower()
-                if kl in _HOP_BY_HOP:
+                if kl in _HOP_BY_HOP or kl in STRIPPED_PROXY_HEADERS:
                     continue
                 if kl == "host":
                     orig_host = str(v)
                     continue
                 if force_identity and kl == "accept-encoding":
                     continue
+                if strip_blank_device_id and kl == "x-emby-device-id" and not str(v or "").strip():
+                    continue
                 out[k] = v
             out["Host"] = orig_host or u.netloc
             if force_identity:
                 out["Accept-Encoding"] = "identity"
             ip = self._client_ip()
-            if ip and "X-Real-IP" not in out:
+            if ip:
                 out["X-Real-IP"] = ip
+                out["X-Forwarded-For"] = ip
             return out
 
-        def _passthrough(self, *, pre_read_body: Optional[bytes] = None) -> None:
+        def _passthrough(
+            self,
+            *,
+            pre_read_body: Optional[bytes] = None,
+            target_path: Optional[str] = None,
+            strip_blank_device_id: bool = False,
+        ) -> None:
             body = self._read_body() if (pre_read_body is None and self.command in ("POST", "PUT", "PATCH")) else (pre_read_body or b"")
-            hdrs = self._forward_headers()
+            hdrs = self._forward_headers(strip_blank_device_id=strip_blank_device_id)
             if body:
                 hdrs["Content-Length"] = str(len(body))
-            conn, key, resp = self._request_emby(self.command, self.path, body=body if body else None, headers=hdrs, timeout=120.0)
+            req_target = target_path if target_path is not None else self.path
+            conn, key, resp = self._request_emby(self.command, req_target, body=body if body else None, headers=hdrs, timeout=120.0)
             reusable = False
             try:
                 status = int(resp.status)
@@ -628,10 +688,17 @@ def _make_handler(rt: ProxyRuntime) -> type[http.server.BaseHTTPRequestHandler]:
             try:
                 lines = [f"{self.command} {self.path} HTTP/1.1"]
                 for k, v in self.headers.items():
-                    if k.lower() == "host":
+                    kl = k.lower()
+                    if kl == "host":
                         lines.append(f"Host: {u.netloc}")
+                    elif kl in STRIPPED_PROXY_HEADERS:
+                        continue
                     else:
                         lines.append(f"{k}: {v}")
+                ip = self._client_ip()
+                if ip:
+                    lines.append(f"X-Real-IP: {ip}")
+                    lines.append(f"X-Forwarded-For: {ip}")
                 lines.append("")
                 lines.append("")
                 upstream.sendall("\r\n".join(lines).encode("latin-1"))
@@ -679,8 +746,8 @@ def _make_handler(rt: ProxyRuntime) -> type[http.server.BaseHTTPRequestHandler]:
                     pass
 
         # ------------------------------------------------------------ 登录拦截（自动签发用户密封设备令牌）
-        def _handle_emby_login(self) -> None:
-            body = self._read_body(1024 * 1024)
+        def _handle_emby_login(self, *, pre_read_body: Optional[bytes] = None) -> None:
+            body = self._read_body(1024 * 1024) if pre_read_body is None else pre_read_body
             pw = ""
             try:
                 req_obj = json.loads(body.decode("utf-8"))
