@@ -36,7 +36,7 @@ def _make_cfg(tmp: Path, *, naming_mode: str = "portable") -> HubConfig:
     return HubConfig(
         config_path=tmp / "config.json", base_url="http://127.0.0.1:8098",
         db_path=tmp / "data" / "hub115.db", log_dir=tmp / "logs",
-        account=AccountCfg(), filters=FilterCfg(video_exts=frozenset(DEFAULT_VIDEO_EXTS)),
+        account=AccountCfg(cookie_path=tmp / "cookies-115.txt"), filters=FilterCfg(video_exts=frozenset(DEFAULT_VIDEO_EXTS)),
         subtitles=SubtitleCfg(enabled=True), safety=SafetyCfg(naming_mode=naming_mode),  # type: ignore[arg-type]
         mappings=(MappingCfg(name="movies", cloud="1000", local_root=local_root, enabled=True),),
         emby=EmbyCfg(enabled=False), life=LifeCfg(enabled=True),
