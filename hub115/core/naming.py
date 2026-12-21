@@ -228,6 +228,11 @@ def _leaf_name(rel_path: str) -> str:
     return s.rsplit("/", 1)[-1] if s else ""
 
 
+def _parent_rel(rel_path: str) -> str:
+    s = str(rel_path or "").replace("\\", "/").strip("/")
+    return s.rsplit("/", 1)[0] if "/" in s else ""
+
+
 def allocate_dir_paths(
     remote_dirs: Mapping[str, tuple[str, str, tuple[str, ...]]],
     scan_cid: str,
@@ -371,26 +376,30 @@ def allocate_file_paths(
             c2 = safe_segment(stem, max_bytes=max(32, max_stem - 24)) + f".{fid_s}{ext}"
             return c0, [c0, c1, c2]
 
-        incumbents: list[tuple[Any, str, list[str]]] = []
+        incumbents: list[tuple[Any, str, list[str], int]] = []
         pending: list[tuple[Any, list[str]]] = []
 
         for rf in files:
-            _, cands = _candidates(rf)
+            c0, cands = _candidates(rf)
             old_row = db_files.get(rf.fid)
-            if (
-                old_row is not None
-                and old_row.local_rel
-                and str(old_row.parent_cid) == str(rf.pid)
-                and str(old_row.name) == str(rf.name)
-            ):
+            if old_row is not None and old_row.local_rel:
+                same_dir = (
+                    str(old_row.parent_cid) == str(rf.pid)
+                    or local_key(_parent_rel(old_row.local_rel)) == local_key(parent_local)
+                )
                 old_leaf = _leaf_name(old_row.local_rel)
-                if old_leaf in cands:
-                    incumbents.append((rf, old_leaf, cands))
-                    continue
+                if same_dir:
+                    if str(old_row.name) == str(rf.name) and old_leaf in cands:
+                        prio = 0 if local_key(old_leaf) == local_key(c0) else 1
+                        incumbents.append((rf, old_leaf, cands, prio))
+                        continue
+                    if rf.kind == "video" and local_key(old_leaf) == local_key(c0):
+                        incumbents.append((rf, c0, cands, 0))
+                        continue
             pending.append((rf, cands))
 
-        # 第一轮：粘性老文件优先保原叶名
-        for rf, old_leaf, cands in sorted(incumbents, key=lambda x: _id_sort_key(x[0].fid)):
+        # 第一轮：粘性老文件优先保原叶名（主槽位胜者优先于消歧败者）
+        for rf, old_leaf, cands, _prio in sorted(incumbents, key=lambda x: (x[3], _id_sort_key(x[0].fid))):
             rel = _join_rel(parent_local, old_leaf)
             k = local_key(rel)
             if k not in used and k not in reserved_keys:

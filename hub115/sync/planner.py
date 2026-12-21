@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import os
 import stat as stat_mod
+import urllib.parse
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -29,6 +30,7 @@ from pathlib import Path
 from typing import Any, Optional, Protocol
 
 from ..core.config import HubConfig, MappingCfg
+from ..core.contracts import ParsedStrmPath
 from ..core.db import DirRow, FileRow
 from ..core.fsutil import read_bytes_safe, stat_safe
 from ..core.naming import (
@@ -38,6 +40,7 @@ from ..core.naming import (
     encode_strm_bytes,
     is_valid_file_pickcode,
     local_key,
+    parse_strm_request_path,
 )
 from .remote import RemoteFile, RemoteTree
 
@@ -230,6 +233,33 @@ class SyncPlan:
     emby_preview_rel_dirs: list[tuple[str, str]] = field(default_factory=list)
     # 扫描时顺带发现的本地遗留纯空叶目录相对路径，由 executor 合并剪枝
     empty_dir_candidates: list[str] = field(default_factory=list)
+
+
+def _parse_hub115_strm_bytes(raw: Optional[bytes]) -> Optional[ParsedStrmPath]:
+    """解析单行 Hub115 STRM 中的 /d/{pickcode}/{sha1}/...；非 Hub115 格式返回 None。"""
+    if not raw:
+        return None
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    lines = text.splitlines()
+    if len(lines) != 1:
+        return None
+    line = lines[0].strip()
+    if not line.startswith(("http://", "https://")):
+        return None
+    try:
+        path = urllib.parse.urlsplit(line).path
+    except ValueError:
+        return None
+    idx = path.find("/d/")
+    while idx >= 0:
+        parsed = parse_strm_request_path(path[idx:])
+        if parsed is not None:
+            return parsed
+        idx = path.find("/d/", idx + 1)
+    return None
 
 
 def _parent_rel_dir(rel_path: str) -> str:
@@ -771,6 +801,36 @@ def plan_mapping(
             "prev_attempts": prev.attempts if prev is not None else 0,
         }
 
+    def _record_other_strm_conflict(rf: RemoteFile, prev: Optional[FileRow], dst_rel: str, parsed: ParsedStrmPath) -> None:
+        plan.ops.append(
+            Op(
+                kind=OpKind.CONFLICT,
+                fid=rf.fid,
+                file_type="video",
+                dst_rel=dst_rel,
+                reason="strm_belongs_to_other_file",
+                remote_file=rf,
+                prev_row=prev,
+            )
+        )
+        plan.stats["conflict"] += 1
+        plan.warnings.append(
+            f"[{mapping_cfg.name}] 目标 STRM 属于其他 115 文件 (pickcode={parsed.pickcode})，拒绝按文件名认领: {dst_rel}"
+        )
+        meta = _base_meta(rf, prev)
+        meta.update(
+            {
+                "local_rel": None,
+                "local_key": None,
+                "local_size": None,
+                "local_mtime_ns": None,
+                "state": "conflict",
+                "state_detail": "strm_belongs_to_other_file",
+                "attempts": prev.attempts if prev else 0,
+            }
+        )
+        plan.metadata_sync_rows.append(meta)
+
     for fid in sorted(scoped_remote_fids):
         rf = remote_files[fid]
         prev = db_files.get(fid) or sha1_pairs.get(fid)
@@ -851,7 +911,6 @@ def plan_mapping(
                 if prev.state == "legacy":
                     if not eff_adopt:
                         if cur_rel == desired_rel:
-                            plan.stats["legacy"] += 1
                             same_legacy_db = (
                                 not is_sha1_paired
                                 and prev.parent_cid == rf.pid
@@ -866,8 +925,15 @@ def plan_mapping(
                                 and prev.local_mtime_ns == cur_st.st_mtime_ns
                             )
                             if same_legacy_db:
+                                plan.stats["legacy"] += 1
                                 plan.noop_touch_fids.append(rf.fid)
                             else:
+                                cur_raw = post_probe.read_bytes(cur_rel, max_bytes=8192) if cur_st.st_size <= 8192 else None
+                                parsed_hub = _parse_hub115_strm_bytes(cur_raw)
+                                if parsed_hub is not None and (parsed_hub.pickcode != rf.pickcode or parsed_hub.sha1 != rf.sha1):
+                                    _record_other_strm_conflict(rf, prev, desired_rel, parsed_hub)
+                                    continue
+                                plan.stats["legacy"] += 1
                                 meta = _base_meta(rf, prev)
                                 meta.update(
                                     {
@@ -1192,11 +1258,12 @@ def plan_mapping(
                 plan.metadata_sync_rows.append(meta)
             elif dst_occupied:
                 ext_st = post_probe.stat(desired_rel)
-                # 仅在字节长度恰好匹配时才读盘确认是否已为相同新格式 STRM（极大加速几十万历史旧 STRM 建库）
+                ext_bytes: Optional[bytes] = None
                 same_already = False
-                if ext_st is not None and stat_mod.S_ISREG(ext_st.st_mode) and ext_st.st_size == len(desired_bytes):
-                    ext_bytes = post_probe.read_bytes(desired_rel, max_bytes=8192)
-                    same_already = ext_bytes == desired_bytes
+                if ext_st is not None and stat_mod.S_ISREG(ext_st.st_mode):
+                    if (not eff_adopt and ext_st.st_size <= 8192) or ext_st.st_size == len(desired_bytes):
+                        ext_bytes = post_probe.read_bytes(desired_rel, max_bytes=8192)
+                        same_already = ext_bytes == desired_bytes
                 if same_already and ext_st is not None:
                     plan.stats["noop"] += 1
                     meta = _base_meta(rf, prev)
@@ -1230,21 +1297,25 @@ def plan_mapping(
                     if not cfg.safety.preserve_mtime_on_rewrite:
                         plan.emby_preview_rel_dirs.append((_parent_rel_dir(desired_rel), "Modified"))
                 elif ext_st is not None and stat_mod.S_ISREG(ext_st.st_mode):
-                    # adopt_existing_strm=False（补缺建库模式）：保留既有旧格式 STRM 不覆盖、不刷冲突告警，记为 state='legacy' 入库
-                    plan.stats["legacy"] += 1
-                    meta = _base_meta(rf, prev)
-                    meta.update(
-                        {
-                            "local_rel": desired_rel,
-                            "local_key": local_key(desired_rel),
-                            "local_size": ext_st.st_size,
-                            "local_mtime_ns": ext_st.st_mtime_ns,
-                            "state": "legacy",
-                            "state_detail": "kept_existing_strm",
-                            "attempts": 0,
-                        }
-                    )
-                    plan.metadata_sync_rows.append(meta)
+                    parsed_hub = _parse_hub115_strm_bytes(ext_bytes)
+                    if parsed_hub is not None and (parsed_hub.pickcode != rf.pickcode or parsed_hub.sha1 != rf.sha1):
+                        _record_other_strm_conflict(rf, prev, desired_rel, parsed_hub)
+                    else:
+                        # adopt_existing_strm=False（补缺建库模式）：保留匹配的旧 base_url Hub115 STRM 或第三方旧格式 STRM，记为 state='legacy' 入库
+                        plan.stats["legacy"] += 1
+                        meta = _base_meta(rf, prev)
+                        meta.update(
+                            {
+                                "local_rel": desired_rel,
+                                "local_key": local_key(desired_rel),
+                                "local_size": ext_st.st_size,
+                                "local_mtime_ns": ext_st.st_mtime_ns,
+                                "state": "legacy",
+                                "state_detail": "kept_existing_strm",
+                                "attempts": 0,
+                            }
+                        )
+                        plan.metadata_sync_rows.append(meta)
                 else:
                     plan.ops.append(
                         Op(
