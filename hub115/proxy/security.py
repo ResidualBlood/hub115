@@ -62,7 +62,7 @@ _RE_AUTH_BY_NAME = re.compile(r"^(?:/emby)*/Users/AuthenticateByName/?$", re.IGN
 _RE_USERS_PUBLIC = re.compile(r"^(?:/emby)*/Users/Public/?$", re.IGNORECASE)
 _RE_CONNECT_EXCHANGE = re.compile(r"^(?:/emby)*/Connect/Exchange/?$", re.IGNORECASE)
 _RE_CONNECT_USER_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$", re.ASCII)
-_RE_SORT_BY = re.compile(r"^[A-Za-z0-9_, \t]{1,256}$", re.ASCII)
+_RE_SORT_BY = re.compile(r"^[A-Za-z0-9_,\s]{1,256}$")
 _RE_AUTH_DEVICE_ID = re.compile(
     r'(?:^|[,\s;])DeviceId\s*=\s*(?:"([^"]*)"|([^,\s;"]+))',
     re.IGNORECASE,
@@ -232,11 +232,11 @@ def _check_subtitle_stream(raw_path: str) -> Optional[SecurityDecision]:
         pairs.pop(0)
 
     sub_idx = -1
-    for i, (_, dec) in enumerate(pairs):
-        if dec.lower() == "subtitles":
+    for i in range(len(pairs) - 2, -1, -1):
+        if pairs[i][1].lower() == "subtitles":
             sub_idx = i
             break
-    if sub_idx < 0 or sub_idx >= len(pairs) - 1:
+    if sub_idx < 0:
         return SecurityDecision(
             blocked=True,
             rule="subtitle_rce",

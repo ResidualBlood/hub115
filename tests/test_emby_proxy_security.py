@@ -243,6 +243,8 @@ class TestEmbyProxySecurity(unittest.TestCase):
             ("GET", "/emby/Items/12345/ms_abc123/Subtitles/2/0/Stream.vtt?StartPositionTicks=0"),
             ("HEAD", "/emby/Items/12345/ms_abc123/Subtitles/2/10000000/Stream.ass"),
             ("GET", "/emby/emby//Videos/12345/ms_abc123/Subtitles/0/Stream.webvtt"),
+            ("GET", "/Videos/12345/subtitles/Subtitles/2/Stream.srt"),
+            ("GET", "/emby/Items/12345/Subtitles/Subtitles/2/10000000/Stream.vtt"),
         ]
         for method, path in valid_cases:
             with self.subTest(method=method, path=path):
@@ -516,6 +518,7 @@ class TestEmbyProxySecurity(unittest.TestCase):
         for path in (
             "/Items?SortBy=SortName,ProductionYear",
             "/emby/Users/u1/Items?sortby=DateCreated,%20SortName",
+            "/Items?SortBy=SortName%2C%C2%A0ProductionYear",
             "/Items?SortBy=",
         ):
             with self.subTest(valid_path=path):
