@@ -85,9 +85,9 @@ class P115SubtreeSnapshot:
     ):
         self.root_cid = str(root_cid)
         self.root_path: list[dict[str, str]] = [
-            {"cid": str(n.get("cid") or ""), "name": str(n.get("name") or "")}
+            {"cid": str(n.get("cid") or n.get("id") or ""), "name": str(n.get("name") or "")}
             for n in (root_path or [])
-            if str(n.get("cid") or "").strip()
+            if str(n.get("cid") or n.get("id") or "").strip()
         ]
         self.root_name = (
             self.root_path[-1]["name"]

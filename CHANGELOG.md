@@ -4,6 +4,20 @@
 
 ---
 
+## [v0.7.2] - 2026-12-21
+
+### 核心亮点：修复跨 115 快照祖先链字段名失配（恢复父级永久缓存继承）+ 详情「位置」完整绝对路径展示
+
+### 修复 (Fixed)
+
+- **修复快照回写 `root_path` 字段名不一致 (`hub115/backup/transfer_engine.py`、`hub115/drive/subtree.py`)**：
+  - `_save_115_disk_snapshot` 写入 `root_path` 时改为与 `P115SubtreeSnapshot` 一致的 `"cid"` 键（此前写入 `"id"` 导致加载快照时祖先链被丢空，「位置」退化成 `根目录` 且无法继承父级永久缓存策略）；
+  - `P115SubtreeSnapshot.__init__` 增加 `"cid" or "id"` 兼容读取，无缝兼容既有快照。
+- **详情栏「位置」改为完整绝对路径 (`hub115/web/static/drive.js`、`index.html`)**：
+  - 详情栏「位置」统一展示含自身的完整绝对路径（如 `/#Best_Media/01.Emby_Movies_Done`），点击仍跳转父目录、点击复制直接复制完整路径；更新前端缓存版本号 `drive.js?v=20261221p115r6`。
+
+---
+
 ## [v0.7.1] - 2026-12-21
 
 ### 核心亮点：合并社区 9 项安全与稳定性 PR（Emby 字幕 RCE 防护、反代鉴权加固、Life/删除护栏升级、`posix` 命名模式）+ 修复「更多 / 标签页」菜单常驻 bug
@@ -40,7 +54,7 @@
   - 为每个已添加的 115 账号挂载完全独立的 `DriveService`：与主账号共享同等浏览体验、VIP/UID/空间展示、独立 `data/dir_cache/` TTL/永久缓存与磁盘快照、云端搜索、平面显示（`0ms`）、文件夹内联展开、新建/改名/移动/复制/移入新建目录/删除、下载、MediaInfo 探测与跨账号快捷入口（同步隔离剪贴板与 `EmbyLocalIndex`/`fs_ops`）。
 
 - **本机文件夹 / SMB / SFTP 存储挂载 (`hub115/storages/`、`backup/endpoints.py`、`Dockerfile`、`requirements.txt`、`clouds.js`)**
-  - 统一抽象 `StorageDriver` 驱动层，支持参考 CloudDrive2 风格添加并管理 **本机目录**、**SMB**、**SFTP**（独立凭据加密存储与连接测试），左侧边栏明确区分「云存储」与「本地存储」。
+  - 统一抽象 `StorageDriver` 驱动层，支持分组卡片式添加并管理 **本机目录**、**SMB**、**SFTP**（独立凭据加密存储与连接测试），左侧边栏明确区分「云存储」与「本地存储」。
   - `Dockerfile` 新增可选构建参数 `WITH_REMOTE_FS=1`（默认开启，安装 `paramiko` 与 `smbprotocol`；传 `--build-arg WITH_REMOTE_FS=0` 可构建零第三方依赖精简版）。
   - 全面打通挂载存储的文件浏览、CRUD、流式上传/下载及作为备份/镜像同步的源或目标端；同步收紧备份任务历史记录与每次运行时间展示。
 

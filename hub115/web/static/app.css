@@ -1095,16 +1095,16 @@ input.input.drv-jump-inp { width: 58px; height: 30px; padding: 0 8px; font-size:
     background: var(--panel-2); color: var(--muted); font-size: 11.5px;
 }
 
-/* 添加云存储卡片选择弹窗（仿 CloudDrive2 分组方形卡片） */
+/* 添加云存储卡片选择弹窗（分组方形卡片） */
 .cl-sec-title { font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 10px; }
 .cl-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
-.cl-grid-cd2 { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.cl-grid-cards { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .cl-card {
     display: flex; flex-direction: column; align-items: center; gap: 7px; padding: 18px 14px;
     border-radius: 12px; border: 1px solid var(--border-strong); background: var(--panel-2);
     color: var(--text); cursor: pointer; font: inherit; text-align: center; transition: all .16s;
 }
-.cl-card-cd2 { padding: 16px 10px; gap: 9px; border-radius: 11px; }
+.cl-card-compact { padding: 16px 10px; gap: 9px; border-radius: 11px; }
 .cl-card:hover:not(.disabled) { border-color: var(--primary); background: var(--primary-soft); transform: translateY(-1px); }
 .cl-card.disabled { opacity: .42; cursor: not-allowed; }
 .cl-card-ic { width: 42px; height: 42px; border-radius: 11px; display: grid; place-items: center; background: var(--panel); border: 1px solid var(--border); font-weight: 800; font-size: 11.5px; letter-spacing: .3px; }
@@ -1165,7 +1165,7 @@ input.input.drv-jump-inp { width: 58px; height: 30px; padding: 0 8px; font-size:
 .drv-up-bar i { display: block; height: 100%; background: var(--primary); transition: width .12s linear; }
 .drv-up-bar i.ok { background: var(--success); }
 .drv-up-bar i.err { background: var(--danger); }
-@media (max-width: 520px) { .cl-grid-cd2 { grid-template-columns: repeat(2, 1fr); } }
+@media (max-width: 520px) { .cl-grid-cards { grid-template-columns: repeat(2, 1fr); } }
 
 /* Google Drive 配置弹窗 */
 .gd-edit-hint {

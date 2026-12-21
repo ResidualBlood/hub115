@@ -485,9 +485,9 @@ class UniversalTransferEngine:
                 else:
                     continue
                 if ac and ac != "0":
-                    root_path.append({"id": ac, "name": an})
-            if not root_path or root_path[-1].get("id") != rcid:
-                root_path.append({"id": rcid, "name": str(root_name or rcid).strip() or rcid})
+                    root_path.append({"cid": ac, "name": an})
+            if not root_path or root_path[-1].get("cid") != rcid:
+                root_path.append({"cid": rcid, "name": str(root_name or rcid).strip() or rcid})
 
             dirs_out = [
                 {

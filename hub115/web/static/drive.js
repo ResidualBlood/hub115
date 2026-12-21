@@ -1054,9 +1054,9 @@
         const sizeMain = sizeBytes > 0 ? fmtBytes(sizeBytes) : (info.size_text || "0 B");
         const sizeSub = sizeBytes > 0 ? `(${fmtNum(sizeBytes)} 字节)` : "";
         const paths = info.paths || [];
-        const locStr = paths.length ? ("根目录 / " + paths.map((n) => n.name).join(" / ")) : "根目录";
-        const parentCid = info.parent_cid || (paths.length ? paths[paths.length - 1].cid : "0");
-        const fullCopyPath = (paths.length ? "/" + paths.map((n) => n.name).join("/") : "") + "/" + name;
+        const parentCid = info.parent_cid || (paths.length ? (paths[paths.length - 1].cid || paths[paths.length - 1].id || "0") : "0");
+        const fullCopyPath = (paths.length ? "/" + paths.map((n) => n.name).join("/") : "") + (name ? "/" + name : "") || "/";
+        const locStr = fullCopyPath;
         const playLong = !isDir && info.play_long ? fmtPlayLong(info.play_long) : "";
 
         const rows = [];
