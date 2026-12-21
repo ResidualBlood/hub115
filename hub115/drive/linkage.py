@@ -36,6 +36,7 @@ from ..core.db import (
     life_set_state,
     lookup_master_owners,
     mapping_set_life_cursor,
+    mapping_set_life_flag,
     pull_enqueue,
     transaction,
 )
@@ -486,6 +487,11 @@ def apply_pending_fs_ops(cfg: HubConfig, *, logger: Optional[LogFn] = None) -> d
                         any_held = False
                         any_err = False
                         failed_maps: set[str] = set()
+                        held_maps: set[str] = {
+                            nm
+                            for nm, (db_m, _, _) in db_snapshots.items()
+                            if db_m is not None and db_m.life_flag in ("held", "cache_stale")
+                        }
 
                         if touched_names:
                             touched_mcfgs = [enabled_by_name[nm] for nm in touched_names if nm in enabled_by_name]
@@ -544,6 +550,11 @@ def apply_pending_fs_ops(cfg: HubConfig, *, logger: Optional[LogFn] = None) -> d
                                     lr_s = str(enabled_by_name[r.name].local_root)
                                     for dp_s in r.result.deferred_prune_dirs:
                                         deferred_prune_pairs.append((lr_s, dp_s))
+                                if r.plan is not None and r.plan.delete_held:
+                                    any_held = True
+                                    if not eff_force_delete:
+                                        held_maps.add(r.name)
+                                        mapping_set_life_flag(conn, r.name, "held")
                                 if r.aborted or r.result is None or r.result.errors:
                                     failed_maps.add(r.name)
                                     any_err = True
@@ -555,8 +566,6 @@ def apply_pending_fs_ops(cfg: HubConfig, *, logger: Optional[LogFn] = None) -> d
                                 detail_counts["move"] += int(st_c.get("move", 0)) + int(st_c.get("move_dir", 0))
                                 detail_counts["delete"] += int(st_c.get("delete", 0))
                                 stats_summary[r.name] = dict(st_c)
-                                if r.plan is not None and r.plan.delete_held:
-                                    any_held = True
                             if deferred_prune_pairs:
                                 enqueue_pending_prune_dirs(cfg, deferred_prune_pairs)
                                 detail_counts["deferred_prune"] = len(deferred_prune_pairs)
@@ -618,7 +627,7 @@ def apply_pending_fs_ops(cfg: HubConfig, *, logger: Optional[LogFn] = None) -> d
                         # 写穿 tree_cache v2（仅当确认无并发外部事件且无截断时推进 tree.life_cursor）
                         can_advance_applied = bool(advance_life_id > 0 and not ext_life_events and not mark_life_needs_full)
                         for nm, tree in loaded_trees.items():
-                            if nm in failed_maps:
+                            if nm in failed_maps or nm in held_maps:
                                 continue
                             if can_advance_applied:
                                 tree.life_cursor = max(tree.life_cursor, advance_life_id)
@@ -661,15 +670,19 @@ def apply_pending_fs_ops(cfg: HubConfig, *, logger: Optional[LogFn] = None) -> d
                                 last_event_time=max(int(cur_st.get("last_event_time") or 0), advance_life_ts),
                             )
                             for nm, tree in loaded_trees.items():
-                                if nm not in failed_maps:
+                                if nm not in failed_maps and nm not in held_maps:
                                     mapping_set_life_cursor(conn, nm, tree.life_cursor)
                             for nm_u in enabled_by_name:
                                 if nm_u in loaded_trees:
                                     continue
                                 row_u = conn.execute(
-                                    "SELECT tree_life_id FROM mappings WHERE name = ?", (nm_u,)
+                                    "SELECT tree_life_id, life_flag FROM mappings WHERE name = ?", (nm_u,)
                                 ).fetchone()
-                                if row_u is not None and (int(row_u[0] or 0) >= prev_aid or prev_aid == 0):
+                                if (
+                                    row_u is not None
+                                    and str(row_u[1] or "") not in ("held", "cache_stale")
+                                    and (int(row_u[0] or 0) >= prev_aid or prev_aid == 0)
+                                ):
                                     mapping_set_life_cursor(conn, nm_u, new_aid)
                             cur_applied_id = new_aid
                             detail_counts["life_advanced_id"] = advance_life_id

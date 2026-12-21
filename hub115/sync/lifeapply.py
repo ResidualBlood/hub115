@@ -714,6 +714,12 @@ class TreeIndex:
                 t.excluded_cids.add(cid)
                 t.all_descendant_cids.add(cid)
                 self.dir_owner[cid] = (mname, "excluded")
+                last_item = ancestors[-1]
+                last_cid = str(last_item[0] or "").strip() if isinstance(last_item, (list, tuple)) and len(last_item) >= 2 else ""
+                if last_cid and last_cid != t.scan_cid:
+                    t.excluded_cids.add(last_cid)
+                    t.all_descendant_cids.add(last_cid)
+                    self.dir_owner[last_cid] = (mname, "excluded")
                 return None
             if cid not in t.dirs:
                 t.dirs[cid] = (cur_pid, name, next_parts)
