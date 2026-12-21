@@ -142,16 +142,18 @@ class P115BatchOps:
             except HttpApiError as e:
                 last_err = e
                 call_detail = f"HTTP {e.status_code}: {e}"
+                if BATCH_LOGIN_PAT.search(str(e)) or e.status_code == 401:
+                    if not relogged and self._try_relogin(seen_gen, f"{op_name}: {e}"):
+                        relogged = True
+                        continue
+                    if BATCH_LOGIN_PAT.search(str(e)):
+                        raise self.fatal_cls(f"115 登录失效 ({op_name}): {e}") from e
+                    raise BatchError(f"115 HTTP 异常 ({op_name}): {e}") from e
                 if e.is_rate_limited or BATCH_RISK_PAT.search(str(e)):
                     self.pause.hit(self.risk_pause_seconds)
                     if attempt + 1 < self.retries:
                         continue
                     raise BatchError(f"115 触发风控/限流 ({op_name}): {e}") from e
-                if BATCH_LOGIN_PAT.search(str(e)):
-                    if not relogged and self._try_relogin(seen_gen, f"{op_name}: {e}"):
-                        relogged = True
-                        continue
-                    raise self.fatal_cls(f"115 登录失效 ({op_name}): {e}") from e
                 if (e.is_server_error or e.non_json) and idempotent and attempt + 1 < self.retries:
                     self.sleep(min(2.0 * (attempt + 1), 6.0))
                     continue
@@ -196,13 +198,16 @@ class P115BatchOps:
             is_false_state = (state is False) or (state == 0) or (state == "0")
             has_err_code = errno not in (None, "", 0, "0")
 
-            if (is_false_state or has_err_code) and (BATCH_LOGIN_PAT.search(err_txt) or str(errno) in ("99", "990001", "990002")):
+            is_login = bool(BATCH_LOGIN_PAT.search(err_txt) or str(errno) in ("99", "990001", "990002"))
+            if resp.get("_http_status") == 401 or ((is_false_state or has_err_code) and (is_login or str(errno) == "401")):
                 if not relogged and self._try_relogin(seen_gen, f"{op_name}: errno={errno} {err_txt}"):
                     relogged = True
                     continue
-                raise self.fatal_cls(f"115 登录失效 ({op_name}): errno={errno} {err_txt}".strip())
+                if is_login:
+                    raise self.fatal_cls(f"115 登录失效 ({op_name}): errno={errno} {err_txt}".strip())
+                raise BatchError(f"115 接口返回失败 ({op_name}): errno={errno} {err_txt}".strip())
 
-            is_risk = bool(BATCH_RISK_PAT.search(err_txt) or str(errno) in ("405", "429"))
+            is_risk = bool(BATCH_RISK_PAT.search(err_txt) or str(errno) in ("405", "429", "911"))
             if is_risk:
                 self.pause.hit(self.risk_pause_seconds)
                 if attempt + 1 < self.retries:

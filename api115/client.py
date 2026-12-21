@@ -381,11 +381,15 @@ class P115ApiClient:
                 err_txt = resp_error_text(resp)
                 if not err_txt:
                     return resp if isinstance(resp, dict) else {"state": True, "data": resp}
-                if OPEN_TOKEN_EXPIRED_PAT.search(err_txt) and not refreshed_once:
-                    refreshed_once = True
-                    if self._refresh_open_client_locked():
-                        # 续期成功不消耗 attempt，立即用新 token 重放当前请求（retries=1 也能一次成功）
-                        continue
+                is_401_resp = isinstance(resp, Mapping) and (resp.get("_http_status") == 401 or str(resp.get("code") or "") == "401")
+                if OPEN_TOKEN_EXPIRED_PAT.search(err_txt) or is_401_resp:
+                    if not refreshed_once:
+                        refreshed_once = True
+                        if self._refresh_open_client_locked():
+                            # 续期成功不消耗 attempt，立即用新 token 重放当前请求（retries=1 也能一次成功）
+                            continue
+                    tag = " (HTTP 401)" if is_401_resp else ""
+                    raise BatchError(f"OpenAPI {api_name} 失败{tag}: {err_txt}")
                 if RISK_PAT.search(err_txt):
                     self.gate.pause.hit(self.gate.risk_pause_seconds)
                     last_err = RuntimeError(f"OpenAPI {api_name} 触发频控: {err_txt}")
@@ -394,10 +398,12 @@ class P115ApiClient:
                 raise BatchError(f"OpenAPI {api_name} 失败: {err_txt}")
             except BatchError as exc:
                 err_s = str(exc)
-                if OPEN_TOKEN_EXPIRED_PAT.search(err_s) and not refreshed_once:
-                    refreshed_once = True
-                    if self._refresh_open_client_locked():
-                        continue
+                if OPEN_TOKEN_EXPIRED_PAT.search(err_s) or "HTTP 401" in err_s or "code=401" in err_s:
+                    if not refreshed_once:
+                        refreshed_once = True
+                        if self._refresh_open_client_locked():
+                            continue
+                    raise
                 if RISK_PAT.search(err_s):
                     self.gate.pause.hit(self.gate.risk_pause_seconds)
                     last_err = exc
@@ -409,16 +415,18 @@ class P115ApiClient:
             except HttpApiError as exc:
                 last_err = exc
                 msg = str(exc)
+                if exc.status_code == 401 or OPEN_TOKEN_EXPIRED_PAT.search(msg):
+                    if not refreshed_once:
+                        refreshed_once = True
+                        if self._refresh_open_client_locked():
+                            continue
+                    raise BatchError(f"OpenAPI {api_name} HTTP 异常: {exc}") from exc
                 if exc.is_rate_limited or RISK_PAT.search(msg) or (exc.status_code == 403 and exc.non_json):
                     self.gate.pause.hit(self.gate.risk_pause_seconds)
                     attempt += 1
                     if attempt < max_attempts:
                         continue
                     raise BatchError(f"OpenAPI {api_name} 触发风控/限流: {exc}") from exc
-                if (exc.status_code == 401 or OPEN_TOKEN_EXPIRED_PAT.search(msg)) and not refreshed_once:
-                    refreshed_once = True
-                    if self._refresh_open_client_locked():
-                        continue
                 if (exc.is_server_error or exc.non_json) and idempotent and attempt + 1 < max_attempts:
                     time.sleep(min(2.0 * (attempt + 1), 6.0))
                     attempt += 1
@@ -460,7 +468,10 @@ class P115ApiClient:
                 err_txt = resp_error_text(resp)
                 if not err_txt:
                     return resp if isinstance(resp, dict) else {"state": True, "data": resp}
-                if COOKIE_EXPIRED_PAT.search(err_txt):
+                is_401_resp = isinstance(resp, Mapping) and (
+                    resp.get("_http_status") == 401 or str(resp.get("code") or "") == "401"
+                )
+                if COOKIE_EXPIRED_PAT.search(err_txt) or is_401_resp:
                     if self.relogin_mgr is not None and not relogged_once:
                         relogged_once = True
                         new_cli, _ = self.relogin_mgr.relogin(
@@ -469,7 +480,9 @@ class P115ApiClient:
                         self.cookie_client = new_cli
                         self.batch_ops.client = new_cli
                         continue
-                    raise BatchFatalError(f"Cookie {api_name} 登录已失效: {err_txt}")
+                    if COOKIE_EXPIRED_PAT.search(err_txt):
+                        raise BatchFatalError(f"Cookie {api_name} 登录已失效: {err_txt}")
+                    raise BatchError(f"Cookie {api_name} 失败 (HTTP 401): {err_txt}")
                 if RISK_PAT.search(err_txt):
                     self.gate.pause.hit(self.gate.risk_pause_seconds)
                     last_err = RuntimeError(f"Cookie {api_name} 触发风控: {err_txt}")
@@ -480,7 +493,8 @@ class P115ApiClient:
                 raise
             except BatchError as exc:
                 msg = str(exc)
-                if COOKIE_EXPIRED_PAT.search(msg):
+                is_401_msg = "code=401" in msg or "HTTP 401" in msg
+                if COOKIE_EXPIRED_PAT.search(msg) or is_401_msg:
                     if self.relogin_mgr is not None and not relogged_once:
                         relogged_once = True
                         new_cli, _ = self.relogin_mgr.relogin(
@@ -489,17 +503,20 @@ class P115ApiClient:
                         self.cookie_client = new_cli
                         self.batch_ops.client = new_cli
                         continue
-                    raise BatchFatalError(f"Cookie {api_name} 登录已失效: {msg}") from exc
-                raise
-            except HttpApiError as exc:
-                last_err = exc
-                msg = str(exc)
-                if exc.is_rate_limited or RISK_PAT.search(msg) or (exc.status_code == 403 and exc.non_json):
+                    if COOKIE_EXPIRED_PAT.search(msg):
+                        raise BatchFatalError(f"Cookie {api_name} 登录已失效: {msg}") from exc
+                    raise
+                if RISK_PAT.search(msg):
                     self.gate.pause.hit(self.gate.risk_pause_seconds)
+                    last_err = exc
                     attempt += 1
                     if attempt < max_attempts:
                         continue
                     raise BatchError(f"Cookie {api_name} 触发风控/限流: {exc}") from exc
+                raise
+            except HttpApiError as exc:
+                last_err = exc
+                msg = str(exc)
                 if COOKIE_EXPIRED_PAT.search(msg) or exc.status_code == 401:
                     if self.relogin_mgr is not None and not relogged_once:
                         relogged_once = True
@@ -511,6 +528,13 @@ class P115ApiClient:
                         continue
                     if COOKIE_EXPIRED_PAT.search(msg):
                         raise BatchFatalError(f"Cookie {api_name} 登录已失效: {exc}") from exc
+                    raise BatchError(f"Cookie {api_name} HTTP 异常: {exc}") from exc
+                if exc.is_rate_limited or RISK_PAT.search(msg) or (exc.status_code == 403 and exc.non_json):
+                    self.gate.pause.hit(self.gate.risk_pause_seconds)
+                    attempt += 1
+                    if attempt < max_attempts:
+                        continue
+                    raise BatchError(f"Cookie {api_name} 触发风控/限流: {exc}") from exc
                 if (exc.is_server_error or exc.non_json) and idempotent and attempt + 1 < max_attempts:
                     time.sleep(min(2.0 * (attempt + 1), 6.0))
                     attempt += 1

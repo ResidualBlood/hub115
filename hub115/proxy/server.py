@@ -220,6 +220,25 @@ class ProxyRuntime:
             pass
 
 
+_WS_IDLE_TIMEOUT = 600.0
+_WS_WRITE_TIMEOUT = 30.0
+_WS_SELECT_POLL = 30.0
+
+
+def _enable_tcp_keepalive(sock: Any) -> None:
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except OSError:
+        return
+    for opt_name, val in (("TCP_KEEPIDLE", 60), ("TCP_KEEPINTVL", 15), ("TCP_KEEPCNT", 4)):
+        opt = getattr(socket, opt_name, None)
+        if opt is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, opt, val)
+            except OSError:
+                pass
+
+
 class _ProxyServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -597,8 +616,10 @@ def _make_handler(rt: ProxyRuntime) -> type[http.server.BaseHTTPRequestHandler]:
             upstream = socket.create_connection((host, port), timeout=15.0)
             if u.scheme == "https":
                 upstream = ssl.create_default_context().wrap_socket(upstream, server_hostname=host)
-            upstream.settimeout(None)
-            self.connection.settimeout(None)
+            _enable_tcp_keepalive(upstream)
+            _enable_tcp_keepalive(self.connection)
+            upstream.settimeout(_WS_WRITE_TIMEOUT)
+            self.connection.settimeout(_WS_WRITE_TIMEOUT)
             self.close_connection = True
             try:
                 lines = [f"{self.command} {self.path} HTTP/1.1"]
@@ -614,10 +635,16 @@ def _make_handler(rt: ProxyRuntime) -> type[http.server.BaseHTTPRequestHandler]:
                 sel = selectors.DefaultSelector()
                 sel.register(self.connection, selectors.EVENT_READ, upstream)
                 sel.register(upstream, selectors.EVENT_READ, self.connection)
+                last_active = time.monotonic()
                 try:
                     while True:
-                        events = sel.select(timeout=60.0)
+                        remaining = _WS_IDLE_TIMEOUT - (time.monotonic() - last_active)
+                        if remaining <= 0:
+                            return
+                        events = sel.select(timeout=min(_WS_SELECT_POLL, remaining))
                         if not events:
+                            if (time.monotonic() - last_active) >= _WS_IDLE_TIMEOUT:
+                                return
                             continue
                         for key, _mask in events:
                             src = key.fileobj
@@ -625,9 +652,22 @@ def _make_handler(rt: ProxyRuntime) -> type[http.server.BaseHTTPRequestHandler]:
                             data = src.recv(65536)  # type: ignore[union-attr]
                             if not data:
                                 return
+                            last_active = time.monotonic()
                             dst.sendall(data)
+                            pending_fn = getattr(src, "pending", None)
+                            while callable(pending_fn):
+                                pend = pending_fn()
+                                if not pend or pend <= 0:
+                                    break
+                                extra = src.recv(min(65536, int(pend)))  # type: ignore[union-attr]
+                                if not extra:
+                                    return
+                                last_active = time.monotonic()
+                                dst.sendall(extra)
                 finally:
                     sel.close()
+            except (TimeoutError, OSError):
+                return
             finally:
                 try:
                     upstream.close()
