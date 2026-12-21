@@ -51,11 +51,13 @@ from .remote import (
     MappingAbortError,
     RemoteTree,
     SyncSession,
+    _peek_cookie_uid,
     build_tree_from_db,
     load_remote_tree,
     load_tree_cache,
     peek_tree_cache_meta,
     save_tree_cache,
+    tree_cache_uid_mismatched,
     validate_remote_overlaps,
 )
 
@@ -212,7 +214,7 @@ def load_candidate_trees(
             tree = hit[0]
             if db_m is not None and db_m.tree_life_id > 0 and tree.life_cursor == 0:
                 tree.life_cursor = db_m.tree_life_id
-        else:
+        elif not _account_uid_mismatched(conn, cfg, nm):
             tree = build_tree_from_db(mcfg, db_m, db_dirs, db_files, cfg, include_subtitles=eff_s)
             if tree is not None:
                 if db_m is not None:
@@ -498,11 +500,11 @@ def apply_trees_locked(
                 emby_root=mcfg.emby_root,
             )
 
+        if exec_res.errors:
+            has_partial_err = True
         if exec_res.pending_sub_ops and not dry_run:
             pending_sub_tasks.append((mcfg, mapping_id, plan, exec_res, len(exec_res.emby_items)))
         else:
-            if exec_res.errors:
-                has_partial_err = True
             if not dry_run and run_id is not None:
                 mark_mapping_synced(
                     conn,
@@ -516,8 +518,18 @@ def apply_trees_locked(
     return run_id, reports, pending_sub_tasks, all_emby_updates, has_tripped, has_partial_err
 
 
+def _account_uid_mismatched(conn: sqlite3.Connection, cfg: HubConfig, mapping_name: str) -> bool:
+    if tree_cache_uid_mismatched(cfg, mapping_name):
+        return True
+    st_uid = str(life_get_state(conn).get("uid") or "").strip()
+    cur_uid = _peek_cookie_uid(cfg.account.cookie_path)
+    return bool(st_uid and cur_uid and st_uid != cur_uid)
+
+
 def _mapping_has_local_baseline(conn: sqlite3.Connection, cfg: HubConfig, mcfg: MappingCfg) -> bool:
-    """只读快速判断某 mapping 是否已有本地缓存或 SQLite 历史索引（无需持 W 或 A）。"""
+    """只读快速判断某 mapping 是否已有同账号本地缓存或 SQLite 历史索引（无需持 W 或 A）。"""
+    if _account_uid_mismatched(conn, cfg, mcfg.name):
+        return False
     db_m = load_mapping_row(conn, mcfg.name)
     expected_cid = db_m.cloud_cid if db_m is not None else ""
     meta = peek_tree_cache_meta(cfg, mcfg.name)
@@ -583,11 +595,29 @@ def run_sync(
 
         fresh_trees: dict[str, RemoteTree] = {}
         aborted_map: dict[str, str] = {}
+        pre_life_id = 0
+        pre_life_time = 0
 
         if need_cloud_fetch:
             with SyncSession(cfg, enable_call_log=not dry_run, logger=logger) as sess:
                 assert sess.api is not None and sess.gate is not None
                 gate_ref = sess.gate
+                life_st_pre = life_get_state(conn)
+                if (
+                    cfg.life.enabled
+                    or int(life_st_pre.get("poll_id") or 0) > 0
+                    or str(life_st_pre.get("status") or "") == "flood"
+                ):
+                    try:
+                        pre_life_id, pre_life_time = sess.api.latest_life_event(
+                            channel=cfg.life.channel,
+                            app=cfg.life.app,
+                        )
+                    except (BatchFatalError, BudgetExceededError):
+                        raise
+                    except Exception as exc:
+                        if logger:
+                            logger(f"[hub115] 拉树前获取生活事件水位失败（回退 snapshot_at）: {exc}")
                 for mcfg, expected_cid in need_cloud_fetch:
                     try:
                         tree = load_remote_tree(
@@ -597,6 +627,7 @@ def run_sync(
                             expected_cid=expected_cid,
                             include_subtitles=_effective_subs(cfg, mcfg, no_subs),
                             type_filter=mcfg.files_type_filter,
+                            life_cursor=pre_life_id,
                             logger=logger,
                         )
                         fresh_trees[mcfg.name] = tree
@@ -611,6 +642,8 @@ def run_sync(
         # 2B. 持 W 锁（apply 模式）读取缓存、前滚增量、规划、STRM 落盘与安全保存 tree_cache v2
         write_ctx = nullcontext() if dry_run else hub_write_lock(cfg, wait_seconds=300.0, logger=logger)
         pending_sub_tasks: list[tuple[MappingCfg, int, SyncPlan, ExecResult, int]] = []
+        all_caches_saved = False
+        uid_switched = False
 
         with write_ctx:
             loaded_trees: dict[str, RemoteTree] = {}
@@ -619,7 +652,10 @@ def run_sync(
             caught_up_names: set[str] = set()
             catchup_pulls: list[PullRequest] = []
             life_st = life_get_state(conn)
-            target_applied_id = int(life_st.get("applied_id") or 0)
+            cur_uid = _peek_cookie_uid(cfg.account.cookie_path)
+            st_uid = str(life_st.get("uid") or "").strip()
+            uid_switched = bool(st_uid and cur_uid and st_uid != cur_uid)
+            target_applied_id = 0 if uid_switched else int(life_st.get("applied_id") or 0)
 
             t_cache0 = time.monotonic()
             cache_hits = 0
@@ -663,7 +699,11 @@ def run_sync(
                     cache_hits += 1
                     continue
 
-                fb = build_tree_from_db(mcfg, db_m, db_dirs, db_files, cfg, include_subtitles=eff_s)
+                fb = (
+                    None
+                    if _account_uid_mismatched(conn, cfg, mcfg.name)
+                    else build_tree_from_db(mcfg, db_m, db_dirs, db_files, cfg, include_subtitles=eff_s)
+                )
                 if fb is not None:
                     if db_m is not None:
                         fb.life_cursor = db_m.tree_life_id
@@ -715,12 +755,15 @@ def run_sync(
                     pull_enqueue(conn, pr.cid, kind=pr.kind, reason=pr.reason, event_id=pr.event_id, delay_sec=pr.delay_sec)
 
                 report_by_name = {r.name: r for r in reports}
+                all_caches_saved = True
                 for mcfg in selected:
                     rep = report_by_name.get(mcfg.name)
                     if rep is None or rep.aborted or rep.plan is None or rep.result is None:
+                        all_caches_saved = False
                         continue
                     tree = loaded_trees.get(mcfg.name)
                     if tree is None:
+                        all_caches_saved = False
                         continue
                     need_save = (
                         mcfg.name in fresh_trees
@@ -732,26 +775,21 @@ def run_sync(
                             logger(f"[hub115-cache] {mcfg.name} 触发删除熔断，保留旧 tree_cache 不覆盖")
                         # 仅写 life_flag='held'，绝不篡改旧 tree_cache 对应的 tree_life_id
                         mapping_set_life_flag(conn, mcfg.name, "held")
+                        all_caches_saved = False
                         continue
                     cache_ok = True
-                    if need_save and not rep.result.errors:
+                    if rep.result.errors:
+                        all_caches_saved = False
+                    elif need_save:
                         cache_ok = save_tree_cache(cfg, tree, logger=logger)
+                        if not cache_ok:
+                            has_partial_err = True
+                            all_caches_saved = False
                     if cache_ok and not rep.plan.tripped and not rep.result.errors:
                         mapping_set_life_cursor(conn, mcfg.name, tree.life_cursor, life_flag="")
 
                 if rebuilt_from_db and cfg.life.enabled:
                     life_set_state(conn, needs_full=1)
-
-                # 若本次是对全部启用映射的强刷全量且完全无熔断/错误，清除 needs_full（及洪峰标记）
-                if force_refresh and not has_tripped and not has_partial_err:
-                    enabled_names = {m.name for m in cfg.mappings if m.enabled}
-                    sel_names = {m.name for m in selected}
-                    if enabled_names and enabled_names.issubset(sel_names):
-                        upd: dict[str, Any] = {"needs_full": 0}
-                        if life_st.get("status") == "flood":
-                            upd["status"] = "idle"
-                            upd["last_error"] = ""
-                        life_set_state(conn, **upd)
 
         # 3. 全部 STRM 落盘完毕后，按 A -> W 顺序补齐外挂字幕
         if pending_sub_tasks and not dry_run:
@@ -804,6 +842,28 @@ def run_sync(
 
         if not api_summary:
             api_summary = "api_calls=0 (local cache)"
+
+        # 全部映射（含延迟字幕阶段）均无熔断/错误且缓存落盘成功时，才清除 needs_full / 解除同账号洪峰
+        if not dry_run and force_refresh and not has_tripped and not has_partial_err and all_caches_saved and not uid_switched:
+            enabled_names = {m.name for m in cfg.mappings if m.enabled}
+            sel_names = {m.name for m in selected}
+            if enabled_names and enabled_names.issubset(sel_names):
+                life_st_cur = life_get_state(conn)
+                is_flood_st = life_st_cur.get("status") == "flood"
+                if not (is_flood_st and pre_life_id <= 0):
+                    upd: dict[str, Any] = {"needs_full": 0}
+                    if is_flood_st:
+                        upd["status"] = "idle"
+                        upd["last_error"] = ""
+                        if int(life_st_cur.get("poll_id") or 0) < pre_life_id:
+                            upd["poll_id"] = pre_life_id
+                        if int(life_st_cur.get("applied_id") or 0) < pre_life_id:
+                            upd["applied_id"] = pre_life_id
+                        if pre_life_time > int(life_st_cur.get("poll_time") or 0):
+                            upd["poll_time"] = pre_life_time
+                        if pre_life_time > int(life_st_cur.get("last_event_time") or 0):
+                            upd["last_event_time"] = pre_life_time
+                    life_set_state(conn, **upd)
 
         # 4. 可选 Emby 局部刷新（释放 A 与 W 后经持久化 EmbyQueue 立即提交）
         if no_emby or not cfg.emby.enabled:

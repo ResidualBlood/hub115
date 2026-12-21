@@ -24,6 +24,7 @@ from typing import Any, Optional
 
 from ..core.config import HubConfig
 from ..core.db import connect, life_get_state
+from ..sync.remote import _peek_cookie_uid
 from .tasks import TaskBusyError, TaskManager, TaskSpec
 
 _RING_MAX = 200
@@ -139,7 +140,12 @@ class LifeRunner:
                     continue
 
                 st = self._read_db_state(cfg)
-                if int(st.get("paused") or 0) == 1 or str(st.get("status") or "") == "tripped":
+                same_uid = not st.get("uid") or str(st.get("uid")) == _peek_cookie_uid(cfg.account.cookie_path)
+                if (
+                    int(st.get("paused") or 0) == 1
+                    or str(st.get("status") or "") == "tripped"
+                    or (not forced and same_uid and str(st.get("status") or "") == "flood" and not cfg.life.auto_full)
+                ):
                     with self._lock:
                         self._force_next = False
                     self._wait(15.0)
@@ -155,7 +161,7 @@ class LifeRunner:
                 interval = max(30, int(cfg.life.interval or 60))
                 if not forced:
                     due_by_interval = (self._last_run_at == 0.0) or ((now - self._last_run_at) >= interval)
-                    due_by_backoff = now >= next_poll_at
+                    due_by_backoff = (not same_uid) or (now >= next_poll_at)
                     if not (due_by_interval and due_by_backoff):
                         wait_s = 5.0
                         if not due_by_interval:
