@@ -268,22 +268,31 @@ class LifeEngine:
         enabled = _enabled_mappings(self.cfg)
         now = int(time.time())
         eff_mode = str(mode or "auto").strip().lower()
+        anchor_id = 0
 
         if eff_mode == "auto":
             metas: list[dict[str, Any]] = []
             all_ok = bool(enabled)
             for m in enabled:
                 meta = peek_tree_cache_meta(self.cfg, m.name)
-                if meta is None or int(meta.get("snapshot_at") or 0) <= 0:
+                if meta is None:
                     all_ok = False
                     break
                 metas.append(meta)
             max_gap = self.cfg.life.backfill_max_hours * 3600
             if all_ok and metas:
-                min_snap = min(int(x["snapshot_at"]) for x in metas)
-                if (now - min_snap) <= max_gap:
+                if all(int(x.get("life_cursor") or 0) > 0 for x in metas):
                     eff_mode = "backfill"
-                    since_ts = max(1, min_snap - SNAPSHOT_SKEW_SECONDS)
+                    anchor_id = min(int(x["life_cursor"]) for x in metas)
+                    snaps = [int(x.get("snapshot_at") or 0) for x in metas if int(x.get("snapshot_at") or 0) > 0]
+                    since_ts = min(snaps) if snaps else now
+                elif all(int(x.get("snapshot_at") or 0) > 0 for x in metas):
+                    min_snap = min(int(x["snapshot_at"]) for x in metas)
+                    if (now - min_snap) <= max_gap:
+                        eff_mode = "backfill"
+                        since_ts = max(1, min_snap - SNAPSHOT_SKEW_SECONDS)
+                    else:
+                        eff_mode = "now"
                 else:
                     eff_mode = "now"
             else:
@@ -315,9 +324,9 @@ class LifeEngine:
                 life_set_state(
                     conn,
                     uid=cur_uid,
-                    poll_id=0,
+                    poll_id=anchor_id,
                     poll_time=ts,
-                    applied_id=0,
+                    applied_id=anchor_id,
                     anchor_mode=eff_mode,
                     anchored_at=now,
                     status="idle",
@@ -327,8 +336,16 @@ class LifeEngine:
                     needs_full=0 if eff_mode == "backfill" else 1,
                     last_error="",
                 )
-            self._log(f"[hub115-life] 游标已锚定 ({eff_mode})：from_time={ts}（监控 {len(enabled)} 个已启用 Emby 目录）")
-            return {"mode": eff_mode, "uid": cur_uid, "poll_id": 0, "poll_time": ts, "needs_full": 0 if eff_mode == "backfill" else 1}
+            self._log(
+                f"[hub115-life] 游标已锚定 ({eff_mode})：poll_id=#{anchor_id}, from_time={ts}（监控 {len(enabled)} 个已启用 Emby 目录）"
+            )
+            return {
+                "mode": eff_mode,
+                "uid": cur_uid,
+                "poll_id": anchor_id,
+                "poll_time": ts,
+                "needs_full": 0 if eff_mode == "backfill" else 1,
+            }
 
         # mode == "now"：先持 A 查最新事件，释放 A 后再持 W 写库
         with SyncSession(
@@ -448,16 +465,26 @@ class LifeEngine:
                 rep.duration_sec = round(time.monotonic() - t0, 3)
                 return rep
 
-            if not force and int(st.get("next_poll_at") or 0) > now:
-                rep.status = "backoff"
-                rep.error = str(st.get("last_error") or "")
-                rep.duration_sec = round(time.monotonic() - t0, 3)
-                return rep
-
             cur_uid = _peek_cookie_uid(self.cfg.account.cookie_path)
+            uid_changed = bool(st.get("uid") and str(st.get("uid")) != cur_uid)
+            if not uid_changed:
+                if str(st.get("status") or "") == "flood" and not force:
+                    rep.status = "flood"
+                    rep.exit_code = 5
+                    rep.needs_full = True
+                    rep.error = str(st.get("last_error") or "生活事件处于洪峰降级状态，需先执行全量对账或手动恢复")
+                    rep.duration_sec = round(time.monotonic() - t0, 3)
+                    return rep
+
+                if not force and int(st.get("next_poll_at") or 0) > now:
+                    rep.status = "backoff"
+                    rep.error = str(st.get("last_error") or "")
+                    rep.duration_sec = round(time.monotonic() - t0, 3)
+                    return rep
+
             need_anchor = (
                 not st.get("uid")
-                or str(st.get("uid")) != cur_uid
+                or uid_changed
                 or (int(st.get("poll_id") or 0) == 0 and int(st.get("poll_time") or 0) == 0)
             )
             if need_anchor:
@@ -471,22 +498,21 @@ class LifeEngine:
                 except (AccountLockBusyError, WriteLockBusyError):
                     rep.status = "yield"
                     rep.exit_code = 75
-                    life_set_state(conn, status="yield")
+                    if not uid_changed:
+                        life_set_state(conn, status="yield")
                     rep.duration_sec = round(time.monotonic() - t0, 3)
                     return rep
                 except BatchFatalError as exc:
                     rep.status = "error"
                     rep.exit_code = 5
                     rep.error = str(exc)
-                    streak = int(st.get("fail_streak") or 0) + 1
-                    backoff = min(1800, 60 * (2 ** min(streak - 1, 5)))
-                    life_set_state(
-                        conn,
-                        status="error",
-                        fail_streak=streak,
-                        next_poll_at=now + backoff,
-                        last_error=str(exc)[:400],
-                    )
+                    if not uid_changed:
+                        streak = int(st.get("fail_streak") or 0) + 1
+                        backoff = min(1800, 60 * (2 ** min(streak - 1, 5)))
+                        life_set_state(
+                            conn, status="error", fail_streak=streak,
+                            next_poll_at=now + backoff, last_error=str(exc)[:400],
+                        )
                     rep.duration_sec = round(time.monotonic() - t0, 3)
                     return rep
                 st = life_get_state(conn)
@@ -559,6 +585,7 @@ class LifeEngine:
                     is_flood = bool(fetch_res.truncated or len(fetch_res.events) > self.cfg.life.flood_events)
                     if is_flood:
                         rep.status = "flood"
+                        rep.exit_code = 5
                         rep.needs_full = True
                         msg = f"事件洪峰降级 ({len(fetch_res.events)} 条, truncated={fetch_res.truncated})，将触发全量对账"
                         rep.error = msg
@@ -566,11 +593,7 @@ class LifeEngine:
                         if not dry_run:
                             life_set_state(
                                 conn,
-                                poll_id=new_poll_id,
-                                poll_time=new_poll_time,
-                                applied_id=max(int(st.get("applied_id") or 0), new_poll_id),
                                 last_poll_at=now,
-                                last_event_time=max(int(st.get("last_event_time") or 0), fetch_res.max_time),
                                 channel_eff=fetch_res.channel,
                                 status="flood",
                                 fail_streak=0,

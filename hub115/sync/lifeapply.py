@@ -447,6 +447,8 @@ class TreeIndex:
 
     def _skip_by_snapshot(self, mname: str, ev: LifeEvent) -> bool:
         t = self.trees[mname]
+        if int(t.life_cursor or 0) > 0:
+            return bool(ev.id > 0 and ev.id <= int(t.life_cursor))
         return bool(t.snapshot_at > 0 and ev.update_time > 0 and ev.update_time < (t.snapshot_at - SNAPSHOT_SKEW_SECONDS))
 
     def apply_event(self, ev: LifeEvent) -> ApplyOutcome:

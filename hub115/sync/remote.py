@@ -84,6 +84,7 @@ class RemoteTree:
     complete: bool = True
     incomplete_reasons: list[str] = field(default_factory=list)
     # Phase 3 (tree_cache v2 & 生活事件前滚基线字段)
+    uid: str = ""
     snapshot_at: int = 0
     life_cursor: int = 0
     subs_complete: bool = True
@@ -297,6 +298,7 @@ def load_remote_tree(
     expected_cid: str = "",
     include_subtitles: Optional[bool] = None,
     type_filter: Optional[int] = None,
+    life_cursor: int = 0,
     logger: Optional[LogFn] = None,
 ) -> RemoteTree:
     """
@@ -507,8 +509,9 @@ def load_remote_tree(
         listed_count=listed_count,
         complete=not bool(incomplete_reasons),
         incomplete_reasons=incomplete_reasons,
+        uid=_peek_cookie_uid(cfg.account.cookie_path),
         snapshot_at=snapshot_at,
-        life_cursor=0,
+        life_cursor=max(0, int(life_cursor or 0)),
         subs_complete=subs_on and (eff_type_filter != 4),
         excluded_cids=excluded_dir_cids,
         aux_subs=aux_subs,
@@ -602,8 +605,21 @@ def tree_cache_mtime(cfg: HubConfig, mapping_name: str) -> Optional[float]:
         return None
 
 
-def peek_tree_cache_meta(cfg: HubConfig, mapping_name: str) -> Optional[dict[str, Any]]:
-    """快速读取 tree_cache 头部元信息（v/snapshot_at/fetched_at/life_cursor/scan_cid），用于首次开启 life 零成本判断锚定模式。"""
+def _uid_matches_cache(cached_uid: str, expected_uid: str) -> bool:
+    c_uid = str(cached_uid or "").strip()
+    e_uid = str(expected_uid or "").strip()
+    if not e_uid or e_uid == "default":
+        return not c_uid or c_uid == "default"
+    return c_uid == e_uid
+
+
+def peek_tree_cache_meta(
+    cfg: HubConfig,
+    mapping_name: str,
+    *,
+    expected_uid: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    """快速读取 tree_cache 头部元信息（v/uid/snapshot_at/fetched_at/life_cursor/scan_cid），用于首次开启 life 零成本判断锚定模式。"""
     p = tree_cache_path(cfg, mapping_name)
     if not p.is_file():
         return None
@@ -611,11 +627,16 @@ def peek_tree_cache_meta(cfg: HubConfig, mapping_name: str) -> Optional[dict[str
         with gzip.open(p, "rt", encoding="utf-8") as gz:
             head = gz.read(2048)
         m_v = re.search(r'"v"\s*:\s*(\d+)', head)
+        m_uid = re.search(r'"uid"\s*:\s*"([^"]*)"', head)
         m_fa = re.search(r'"fetched_at"\s*:\s*(\d+)', head)
         m_sa = re.search(r'"snapshot_at"\s*:\s*(\d+)', head)
         m_lc = re.search(r'"life_cursor"\s*:\s*(\d+)', head)
         m_cid = re.search(r'"scan_cid"\s*:\s*"([^"]+)"', head)
         if not m_v:
+            return None
+        cached_uid = m_uid.group(1) if m_uid else ""
+        eff_uid = _peek_cookie_uid(cfg.account.cookie_path) if expected_uid is None else str(expected_uid or "").strip()
+        if not _uid_matches_cache(cached_uid, eff_uid):
             return None
         v = int(m_v.group(1))
         fa = int(m_fa.group(1)) if m_fa else int(p.stat().st_mtime)
@@ -623,6 +644,7 @@ def peek_tree_cache_meta(cfg: HubConfig, mapping_name: str) -> Optional[dict[str
         lc = int(m_lc.group(1)) if m_lc else 0
         return {
             "v": v,
+            "uid": cached_uid,
             "fetched_at": fa,
             "snapshot_at": sa,
             "life_cursor": lc,
@@ -632,8 +654,31 @@ def peek_tree_cache_meta(cfg: HubConfig, mapping_name: str) -> Optional[dict[str
         return None
 
 
+def tree_cache_uid_mismatched(
+    cfg: HubConfig,
+    mapping_name: str,
+    *,
+    expected_uid: Optional[str] = None,
+) -> bool:
+    """判断本地 tree_cache 是否存在且属于不同账号 UID（换号时禁止回退旧 SQLite 重建）。"""
+    p = tree_cache_path(cfg, mapping_name)
+    if not p.is_file():
+        return False
+    try:
+        with gzip.open(p, "rt", encoding="utf-8") as gz:
+            head = gz.read(2048)
+        if not re.search(r'"v"\s*:\s*(\d+)', head):
+            return False
+        m_uid = re.search(r'"uid"\s*:\s*"([^"]*)"', head)
+        cached_uid = m_uid.group(1) if m_uid else ""
+        eff_uid = _peek_cookie_uid(cfg.account.cookie_path) if expected_uid is None else str(expected_uid or "").strip()
+        return not _uid_matches_cache(cached_uid, eff_uid)
+    except Exception:
+        return False
+
+
 def save_tree_cache(cfg: HubConfig, tree: RemoteTree, *, logger: Optional[LogFn] = None) -> bool:
-    """将远端目录树原子持久化为 v2 格式（含 snapshot_at / life_cursor / aux_subs / excluded_cids / pending_cids）。"""
+    """将远端目录树原子持久化为 v2 格式（含 uid / snapshot_at / life_cursor / aux_subs / excluded_cids / pending_cids）。"""
     if not tree.complete:
         return False
     p = tree_cache_path(cfg, tree.mapping.name)
@@ -641,8 +686,11 @@ def save_tree_cache(cfg: HubConfig, tree: RemoteTree, *, logger: Optional[LogFn]
         p.parent.mkdir(parents=True, exist_ok=True)
         now_ts = int(time.time())
         snap_ts = max(0, int(tree.snapshot_at or 0))
+        cur_uid = str(tree.uid or "").strip() or _peek_cookie_uid(cfg.account.cookie_path)
+        tree.uid = cur_uid
         payload = {
             "v": 2,
+            "uid": cur_uid,
             "mapping": tree.mapping.name,
             "scan_cid": tree.scan_cid,
             "scan_path": tree.scan_path,
@@ -682,10 +730,11 @@ def load_tree_cache(
     mapping_cfg: MappingCfg,
     *,
     expected_cid: str = "",
+    expected_uid: Optional[str] = None,
     include_subtitles: Optional[bool] = None,
     logger: Optional[LogFn] = None,
 ) -> Optional[tuple[RemoteTree, int]]:
-    """读取 data/tree_cache/<mapping>.json.gz（兼容 v1 与 v2）；命中返回 (RemoteTree, fetched_at_ts)。"""
+    """读取 data/tree_cache/<mapping>.json.gz（兼容 v1 与 v2，校验账号 uid）；命中返回 (RemoteTree, fetched_at_ts)。"""
     p = tree_cache_path(cfg, mapping_cfg.name)
     if not p.is_file():
         return None
@@ -695,6 +744,12 @@ def load_tree_cache(
         if not isinstance(raw, dict) or raw.get("v") not in (1, 2):
             return None
         ver = int(raw.get("v"))
+        cached_uid = str(raw.get("uid") or "").strip()
+        eff_uid = _peek_cookie_uid(cfg.account.cookie_path) if expected_uid is None else str(expected_uid or "").strip()
+        if not _uid_matches_cache(cached_uid, eff_uid):
+            if logger:
+                logger(f"[hub115-cache] 缓存 UID 不匹配 ({cached_uid or '<empty>'} != {eff_uid})，忽略旧缓存 ({mapping_cfg.name})")
+            return None
         scan_cid = str(raw.get("scan_cid") or "").strip()
         if not scan_cid:
             return None
@@ -753,6 +808,7 @@ def load_tree_cache(
             listed_count=int(raw.get("listed_count") or len(files)),
             complete=True,
             incomplete_reasons=[],
+            uid=cached_uid,
             snapshot_at=snapshot_at,
             life_cursor=life_cursor,
             subs_complete=subs_complete,
@@ -907,6 +963,7 @@ __all__ = [
     "tree_cache_path",
     "tree_cache_mtime",
     "peek_tree_cache_meta",
+    "tree_cache_uid_mismatched",
     "save_tree_cache",
     "load_tree_cache",
     "build_tree_from_db",
