@@ -220,6 +220,9 @@ def _validate_rule_fields(payload: Mapping[str, Any], *, existing: Optional[dict
             raise BackupRuleError("安全拦截：镜像同步 (sync) 禁止指向 115 根目录，请选择具体的子目录")
         if dst_ep["kind"] == "gdrive" and dst_ep.get("id") == "root" and dst_ep.get("corpus") != "shared_drive":
             raise BackupRuleError("安全拦截：镜像同步 (sync) 禁止直接指向「我的云端硬盘」根目录，请选择具体子目录")
+        dst_is_mount = dst_ep["kind"] in ("smb", "sftp") or (dst_ep["kind"] == "local" and int(dst_ep.get("mount_id") or 0) > 0)
+        if dst_is_mount and not str(dst_ep.get("id") or "").strip("/"):
+            raise BackupRuleError("安全拦截：镜像同步 (sync) 禁止直接指向挂载存储的根目录，请选择或新建一个具体子目录")
 
     conflict = str(
         payload.get("conflict") if "conflict" in payload else (existing["conflict"] if existing else "replace")
@@ -385,11 +388,16 @@ def backup_rule_mark_triggered(conn: sqlite3.Connection, rule_id: int, job_id: i
 def backup_rule_record_result(conn: sqlite3.Connection, rule_id: int, job: Mapping[str, Any]) -> None:
     """任务结束或进入配额等待时回写规则摘要，并清理超出最近 10 次的历史已完成任务。"""
     rid = int(rule_id)
+    st_ts = int(job.get("started_at") or job.get("created_at") or 0)
+    fi_ts = int(job.get("finished_at") or 0)
     summary = {
         "job_id": int(job.get("id") or 0),
         "state": str(job.get("state") or ""),
         "wait_reason": str(job.get("wait_reason") or ""),
         "cooldown_until": int(job.get("cooldown_until") or 0),
+        "started_at": st_ts,
+        "finished_at": fi_ts,
+        "duration_sec": max(0, fi_ts - st_ts) if (st_ts > 0 and fi_ts >= st_ts) else 0,
         "n_total": int(job.get("n_total") or 0),
         "n_ok": int(job.get("n_ok") or 0),
         "n_uploaded": int(job.get("n_uploaded") or 0),

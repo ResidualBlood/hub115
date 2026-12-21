@@ -1019,6 +1019,14 @@ input.input.drv-jump-inp { width: 58px; height: 30px; padding: 0 8px; font-size:
     display: flex; flex-direction: column; gap: 4px; padding-bottom: 10px;
     margin-bottom: 6px; border-bottom: 1px solid var(--border);
 }
+.drv-local-sec {
+    margin-top: 8px; padding-top: 10px; border-top: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+}
+.drv-sec-cnt {
+    font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums;
+    padding: 0 5px; border-radius: 99px; background: var(--panel-2);
+}
 .drv-cloud-item {
     display: flex; align-items: center; gap: 8px; padding: 7px 8px; border-radius: 10px;
     border: 1px solid transparent; background: transparent; color: var(--text-2);
@@ -1087,22 +1095,77 @@ input.input.drv-jump-inp { width: 58px; height: 30px; padding: 0 8px; font-size:
     background: var(--panel-2); color: var(--muted); font-size: 11.5px;
 }
 
-/* 添加云存储卡片选择弹窗 */
+/* 添加云存储卡片选择弹窗（仿 CloudDrive2 分组方形卡片） */
 .cl-sec-title { font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 10px; }
 .cl-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
+.cl-grid-cd2 { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .cl-card {
     display: flex; flex-direction: column; align-items: center; gap: 7px; padding: 18px 14px;
     border-radius: 12px; border: 1px solid var(--border-strong); background: var(--panel-2);
     color: var(--text); cursor: pointer; font: inherit; text-align: center; transition: all .16s;
 }
+.cl-card-cd2 { padding: 16px 10px; gap: 9px; border-radius: 11px; }
 .cl-card:hover:not(.disabled) { border-color: var(--primary); background: var(--primary-soft); transform: translateY(-1px); }
-.cl-card.disabled { opacity: .45; cursor: not-allowed; }
-.cl-card-ic { width: 42px; height: 42px; border-radius: 11px; display: grid; place-items: center; background: var(--panel); border: 1px solid var(--border); }
+.cl-card.disabled { opacity: .42; cursor: not-allowed; }
+.cl-card-ic { width: 42px; height: 42px; border-radius: 11px; display: grid; place-items: center; background: var(--panel); border: 1px solid var(--border); font-weight: 800; font-size: 11.5px; letter-spacing: .3px; }
 .cl-card-ic svg { width: 24px; height: 24px; }
 .cl-card-ic.p115 { color: var(--primary-2); }
+.cl-card-ic.local { background: rgba(245, 158, 11, .16); border-color: rgba(245, 158, 11, .35); color: #f59e0b; }
+.cl-card-ic.smb { background: rgba(234, 88, 12, .18); border-color: rgba(234, 88, 12, .4); color: #fb923c; }
+.cl-card-ic.sftp { background: rgba(22, 163, 74, .18); border-color: rgba(22, 163, 74, .4); color: #4ade80; }
 .cl-card-ic.muted { color: var(--muted); }
-.cl-card-name { font-size: 14px; font-weight: 700; }
+.cl-card-name { font-size: 13px; font-weight: 700; }
 .cl-card-sub { font-size: 11.5px; color: var(--muted); }
+
+/* 侧栏挂载存储徽标 & 弹窗内本地目录浏览器 */
+.drv-cloud-ic.mt-local { background: rgba(245, 158, 11, .16); color: #f59e0b; border-color: rgba(245, 158, 11, .32); }
+.drv-cloud-ic.mt-smb { background: rgba(234, 88, 12, .18); color: #fb923c; border-color: rgba(234, 88, 12, .35); font-size: 9px; font-weight: 800; }
+.drv-cloud-ic.mt-sftp { background: rgba(22, 163, 74, .18); color: #4ade80; border-color: rgba(22, 163, 74, .35); font-size: 8.5px; font-weight: 800; }
+.cl-ptag.mt-ro { background: rgba(245, 158, 11, .16); color: #fbbf24; border-color: rgba(245, 158, 11, .3); }
+.cl-ptag.mt-local { background: rgba(245, 158, 11, .14); color: #fbbf24; }
+.cl-ptag.mt-smb { background: rgba(234, 88, 12, .16); color: #fb923c; }
+.cl-ptag.mt-sftp { background: rgba(22, 163, 74, .16); color: #4ade80; }
+.cl-ptag.p115-ex { background: rgba(56, 189, 248, .15); color: #38bdf8; }
+.drv-cloud-ic.p115-ex-ic { background: rgba(56, 189, 248, .12); border-color: rgba(56, 189, 248, .3); }
+.mt-local-picker {
+    margin-top: 8px; padding: 10px; border-radius: 10px;
+    background: var(--bg); border: 1px solid var(--border-strong);
+}
+
+/* 备份端点 SMB / SFTP 标签样式 */
+.bk-ep-kind-tag.smb { background: rgba(234, 88, 12, .18); color: #fb923c; }
+.bk-ep-kind-tag.sftp { background: rgba(22, 163, 74, .18); color: #4ade80; }
+.bk-ep-kind-tag.p115-ex { background: rgba(56, 189, 248, .16); color: #38bdf8; }
+.bk-ep-kind-tag.local { background: rgba(245, 158, 11, .18); color: #fbbf24; }
+
+/* 文件拖拽上传高亮 & 右下角上传队列浮窗 */
+.drv-tbl-wrap.drag-over {
+    outline: 2px dashed var(--primary);
+    outline-offset: -4px;
+    background: rgba(47, 124, 246, .06);
+}
+.drv-upload-pop {
+    position: fixed; right: 18px; bottom: 18px; z-index: 950; width: 340px; max-width: calc(100vw - 28px);
+    background: var(--panel); border: 1px solid var(--border-strong); border-radius: 12px;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, .42); overflow: hidden;
+}
+.drv-up-h {
+    display: flex; align-items: center; justify-content: space-between; padding: 9px 12px;
+    background: var(--panel-2); border-bottom: 1px solid var(--border); font-size: 12.5px; font-weight: 600;
+}
+.drv-up-list { max-height: 240px; overflow-y: auto; padding: 6px 10px; display: flex; flex-direction: column; gap: 8px; }
+.drv-up-item { font-size: 12px; display: flex; flex-direction: column; gap: 4px; padding: 6px 2px; border-bottom: 1px solid var(--border); }
+.drv-up-item:last-child { border-bottom: none; }
+.drv-up-top { display: flex; align-items: center; gap: 8px; }
+.drv-up-nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+.drv-up-st { font-size: 11px; color: var(--muted); white-space: nowrap; }
+.drv-up-st.ok { color: var(--success); }
+.drv-up-st.err { color: var(--danger); }
+.drv-up-bar { height: 4px; border-radius: 99px; background: var(--panel-2); overflow: hidden; }
+.drv-up-bar i { display: block; height: 100%; background: var(--primary); transition: width .12s linear; }
+.drv-up-bar i.ok { background: var(--success); }
+.drv-up-bar i.err { background: var(--danger); }
+@media (max-width: 520px) { .cl-grid-cd2 { grid-template-columns: repeat(2, 1fr); } }
 
 /* Google Drive 配置弹窗 */
 .gd-edit-hint {
@@ -1321,7 +1384,10 @@ input.input.drv-jump-inp { width: 58px; height: 30px; padding: 0 8px; font-size:
 .bk-r-tag { font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 5px; flex: none; }
 .bk-r-tag.gd { background: rgba(59, 130, 246, .18); color: #60a5fa; }
 .bk-r-tag.p115 { background: rgba(16, 185, 129, .18); color: #34d399; }
+.bk-r-tag.p115-ex { background: rgba(56, 189, 248, .18); color: #38bdf8; }
 .bk-r-tag.local { background: rgba(168, 85, 247, .18); color: #c084fc; }
+.bk-r-tag.smb { background: rgba(234, 88, 12, .18); color: #fb923c; }
+.bk-r-tag.sftp { background: rgba(22, 163, 74, .18); color: #4ade80; }
 .bk-r-tags { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .bk-r-sum { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12px; color: var(--text-2); }
 .bk-r-sum b { font-family: var(--mono); color: var(--text); }
@@ -1608,7 +1674,6 @@ select.input.tk-f-sel {
     background: rgba(59, 130, 246, .16); color: #60a5fa;
 }
 .bk-ep-kind-tag.p115 { background: rgba(16, 185, 129, .16); color: #34d399; }
-.bk-ep-kind-tag.local { background: rgba(168, 85, 247, .16); color: #c084fc; }
 .bk-ep-row { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; }
 select.input.bk-ep-prov { width: 132px; flex: none; padding: 8px 10px; font-size: 12.5px; }
 select.input.bk-ep-gd { width: 155px; flex: none; padding: 8px 10px; font-size: 12.5px; }
@@ -1732,6 +1797,10 @@ select.input.bk-ep-gd { width: 155px; flex: none; padding: 8px 10px; font-size: 
     background: rgba(59, 130, 246, .16); color: var(--primary-2);
 }
 .drv-tab-prov.gd { background: rgba(16, 185, 129, .16); color: #34d399; }
+.drv-tab-prov.p115-ex { background: rgba(56, 189, 248, .16); color: #38bdf8; }
+.drv-tab-prov.mt-local { background: rgba(245, 158, 11, .16); color: #fbbf24; }
+.drv-tab-prov.mt-smb { background: rgba(234, 88, 12, .18); color: #fb923c; }
+.drv-tab-prov.mt-sftp { background: rgba(22, 163, 74, .18); color: #4ade80; }
 .drv-tab-lbl { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
 .drv-tab-x {
     width: 18px; height: 18px; border: 0; border-radius: 5px; background: transparent;

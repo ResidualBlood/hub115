@@ -157,9 +157,19 @@ class RapidRunner:
                                 self._on_fs_ops()
                             except Exception:
                                 pass
-                        if self._on_target_changed is not None and j.get("dst_cid"):
+                        if (
+                            self._on_target_changed is not None
+                            and j.get("dst_cid")
+                            and str(j.get("dst_kind") or "115") == "115"
+                        ):
+                            aid_w = int((j.get("dst_endpoint") or {}).get("account_id") or 0)
                             try:
-                                self._on_target_changed(str(j["dst_cid"]))
+                                self._on_target_changed(str(j["dst_cid"]), aid_w)
+                            except TypeError:
+                                try:
+                                    self._on_target_changed(str(j["dst_cid"]))
+                                except Exception:
+                                    pass
                             except Exception:
                                 pass
                     if str(j.get("control") or "") == "cancel":
@@ -172,7 +182,7 @@ class RapidRunner:
                                 pass
             except Exception:
                 pass
-            done_ev.wait(timeout=1.5)
+            done_ev.wait(timeout=0.5)
 
     def _reconcile_after_exit(self, cfg: HubConfig, job_id: int, rc: int) -> None:
         """子进程退出后兜底收敛任务状态，杜绝 OOM/SIGKILL/启动即崩导致的卡死或热循环重启（P1-5）。"""
@@ -286,7 +296,7 @@ class RapidRunner:
                         jd = rapid_job_get(conn_d, job_id)
                     finally:
                         conn_d.close()
-                    if jd is not None and jd.get("dst_cid"):
+                    if jd is not None and jd.get("dst_cid") and str(jd.get("dst_kind") or "115") == "115":
                         ss = jd.get("sync_stats") or {}
                         changed = (
                             int(jd.get("n_ok") or 0) > 0
@@ -297,7 +307,11 @@ class RapidRunner:
                             or int(ss.get("pruned_dirs") or 0) > 0
                         )
                         if changed:
-                            self._on_target_changed(str(jd["dst_cid"]))
+                            aid_d = int((jd.get("dst_endpoint") or {}).get("account_id") or 0)
+                            try:
+                                self._on_target_changed(str(jd["dst_cid"]), aid_d)
+                            except TypeError:
+                                self._on_target_changed(str(jd["dst_cid"]))
                 except Exception:
                     pass
             return rc

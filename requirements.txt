@@ -1,3 +1,8 @@
 # 100% 纯 Python 标准库实现（Python >= 3.10），零第三方必装依赖，独立直连开箱即用。
 # 可选：终端直接打印扫码登录 ASCII 二维码（未安装时命令行仍会输出二维码图片 URL）
 # qrcode>=7.4
+
+# 可选：挂载远程 SMB / SFTP 存储驱动（Docker 镜像默认通过 WITH_REMOTE_FS=1 预装）
+# SFTP 未安装 paramiko 时会自动回退到系统 OpenSSH sftp/ssh CLI
+# paramiko>=3.0
+# smbprotocol>=1.12

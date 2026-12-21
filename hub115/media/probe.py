@@ -28,7 +28,9 @@ from ..core.config import HubConfig
 from ..drive.service import DriveError, DriveService
 from .binary import detect_mediainfo_binary
 from .loopback import MediaLoopbackServer
-from .sources import GDriveRangeSource, P115RangeSource, RangeSource
+from .sources import GDriveRangeSource, P115ClientRangeSource, P115RangeSource, RangeSource, StorageMountRangeSource
+from ..clouds.p115 import P115ExtraError
+from ..storages.base import MOUNT_KINDS, StorageError
 from .store import MediaProbeStore, PinStore
 from .summary import summarize_mediainfo_json
 
@@ -163,11 +165,15 @@ class MediaProbeService:
         drive_service: DriveService,
         gdrive_service: GDriveBrowseService,
         *,
+        storage_service: Any = None,
+        p115_extra_service: Any = None,
         logger: Optional[LogFn] = None,
     ):
         self._cfg_getter = cfg_getter
         self._drive = drive_service
         self._gd = gdrive_service
+        self._storage = storage_service
+        self._p115_extra = p115_extra_service
         self._logger = logger
         self.store = MediaProbeStore(cfg_getter)
         self.pins = PinStore(cfg_getter)
@@ -233,13 +239,13 @@ class MediaProbeService:
         with self._slot_cond:
             active = self._active_probes
         return {
-            "enabled": bool(cfg.enabled),
-            "available": bool(cfg.enabled and det["available"]),
+            "enabled": True,
+            "available": bool(det["available"]),
             "bin_available": bool(det["available"]),
             "bin": det["bin"],
             "version": det["version"],
             "raw_version": det["raw_version"],
-            "hint": ("系统设置已关闭 MediaInfo 媒体探测" if not cfg.enabled else det["hint"]),
+            "hint": det["hint"],
             "install": det["install"],
             "active_probes": active,
             "max_concurrency": int(cfg.max_concurrency),
@@ -287,12 +293,74 @@ class MediaProbeService:
                 ck = f"gd:{did}:{meta['id']}:{tag}:{meta['size']}"
             return src, meta, ck
 
+        if prov.startswith("p115:"):
+            raw_aid = prov[5:].strip()
+            if not raw_aid.isdigit():
+                raise MediaProbeError(f"非法 115 账号标识: {prov}", status=400)
+            if self._p115_extra is None:
+                raise MediaProbeError("多 115 账号服务未就绪", status=503)
+            aid = int(raw_aid)
+            try:
+                api, _, _rt = self._p115_extra.get_client(aid)
+                info = self._p115_extra.get_item_info(aid, fid)
+            except P115ExtraError as exc:
+                raise MediaProbeError(str(exc), status=exc.status) from exc
+            if info.get("is_dir"):
+                raise MediaProbeError("文件夹无法探测媒体信息", status=400)
+            pc = str(info.get("pickcode") or "").strip()
+            if not pc:
+                raise MediaProbeError("该 115 文件缺少 Pickcode，无法读取媒体信息", status=400)
+            fsize = int(info.get("size") or 0)
+            if fsize <= 0:
+                raise MediaProbeError("空文件无法探测媒体信息", status=400)
+            sha1 = str(info.get("sha1") or "").strip().upper()
+            meta = {
+                "id": fid,
+                "name": str(info.get("name") or fid),
+                "path": str(info.get("name") or fid),
+                "size": fsize,
+                "mtime": int(info.get("mtime") or 0),
+                "sha1": sha1,
+            }
+            src = P115ClientRangeSource(api, pickcode=pc, size=fsize)
+            ck = f"sha1:{sha1}:{fsize}" if len(sha1) == 40 else f"p115:{aid}:{fid}:{meta['mtime']}:{fsize}"
+            return src, meta, ck
+
+        if ":" in prov:
+            mkind, raw_mid = prov.split(":", 1)
+            mkind = mkind.strip().lower()
+            raw_mid = raw_mid.strip()
+            if mkind in MOUNT_KINDS and raw_mid.isdigit():
+                if self._storage is None:
+                    raise MediaProbeError("挂载存储服务未就绪", status=503)
+                mid = int(raw_mid)
+                try:
+                    info = self._storage.stat(mid, fid)
+                    drv = self._storage.get_driver(mid)
+                except StorageError as exc:
+                    raise MediaProbeError(str(exc), status=exc.status) from exc
+                if info.get("is_dir"):
+                    raise MediaProbeError("文件夹无法探测媒体信息", status=400)
+                fsize = int(info.get("size") or 0)
+                if fsize <= 0:
+                    raise MediaProbeError("空文件无法探测媒体信息", status=400)
+                rel = str(info.get("id") or fid)
+                meta = {
+                    "id": rel,
+                    "name": str(info.get("name") or fid),
+                    "path": f"/{rel}" if rel else "/",
+                    "size": fsize,
+                    "mtime": int(info.get("mtime") or 0),
+                    "sha1": "",
+                }
+                src = StorageMountRangeSource(drv, rel_path=rel, size=fsize)
+                ck = f"{mkind}:{mid}:{rel}:{meta['mtime']}:{fsize}"
+                return src, meta, ck
+
         raise MediaProbeError(f"不支持的云存储类型: {prov}", status=400)
 
     def probe(self, *, provider: str, file_id: str, force: bool = False) -> dict[str, Any]:
         cfg = self._cfg_getter().mediainfo
-        if not cfg.enabled:
-            raise MediaProbeError("系统设置中已禁用 MediaInfo 探测功能", status=403)
         det = detect_mediainfo_binary(cfg.bin)
         if not det["available"]:
             raise MediaProbeError(det["hint"] or "系统未安装官方 mediainfo CLI", status=503)

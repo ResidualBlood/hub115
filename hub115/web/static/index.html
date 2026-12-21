@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>hub115</title>
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-    <link rel="stylesheet" href="/static/app.css?v=20261218r3">
+    <link rel="stylesheet" href="/static/app.css?v=20261221p115r5">
     <script>
         (function () {
             var t = localStorage.getItem("hub115_theme") || "dark";
@@ -739,33 +739,6 @@
                 </div>
                 <div id="schedList"></div>
                 <div class="set-foot"><button class="btn btn-primary btn-block" id="schedSaveBtn">保存定时计划</button></div>
-            </div>
-
-            <!-- 卡片 4.5：官方 MediaInfo CLI 洗版探测 -->
-            <div class="card">
-                <div class="card-h">
-                    <h3><span class="h-ic cyan"><i data-ic="film"></i></span>MediaInfo 媒体探测（官方 CLI）</h3>
-                    <span class="badge b-gray" id="setMiStatusBadge">检测中…</span>
-                </div>
-                <div class="hint" id="setMiInstallHint" style="margin-bottom:12px;line-height:1.55">基于本机 127.0.0.1 一次性 Range 回环代理零落盘探测，115 与 Google Drive 跨云共享 SHA-1 缓存。</div>
-                <div class="set-grid">
-                    <div class="field full"><label>自定义 <code>mediainfo</code> 可执行路径（留空自动查找系统 PATH）</label><input class="input mono" data-k="mediainfo.bin" placeholder="留空自动使用 /usr/bin/mediainfo"></div>
-                    <div class="field"><label>并发探测上限 (1–4)</label><input class="input mono" type="number" min="1" max="4" data-k="mediainfo.max_concurrency"></div>
-                    <div class="field"><label>单次超时时间 (秒，10–120)</label><input class="input mono" type="number" min="10" max="120" data-k="mediainfo.timeout_sec"></div>
-                    <div class="field"><label>单次上游拉流上限 (MiB，8–256)</label><input class="input mono" type="number" min="8" max="256" data-k="mediainfo.max_bytes_mb"></div>
-                    <div class="field"><label>115 每小时探测上限 (1–300)</label><input class="input mono" type="number" min="1" max="300" data-k="mediainfo.p115_probes_per_hour"></div>
-                    <div class="field"><label>解析速度 (<code>--ParseSpeed</code>)</label>
-                        <select class="input" data-k="mediainfo.parse_speed">
-                            <option value="0">0（云端推荐，仅读头尾 1~2 MiB）</option>
-                            <option value="0.5">0.5（官方标准，多字幕可能拉流较大）</option>
-                            <option value="1">1（全文件扫描，耗流量）</option>
-                        </select>
-                    </div>
-                </div>
-                <div class="set-toggles">
-                    <label class="check"><input type="checkbox" data-k="mediainfo.enabled">启用云盘文件 MediaInfo 媒体探测与洗版对比</label>
-                </div>
-                <div class="set-foot"><button class="btn btn-primary btn-block" data-saveset>保存探测配置</button></div>
             </div>
 
             <!-- 卡片 4.6：115 媒体智能整理与离线元数据库 -->
@@ -1516,35 +1489,41 @@
     </div>
 </div>
 
-<!-- ================= 云存储：添加存储卡片选择器 ================= -->
+<!-- ================= 云存储：仿 CD2 分组添加存储卡片选择器 ================= -->
 <div class="modal" id="clPickerModal">
     <div class="modal-box" style="max-width:560px">
-        <div class="modal-h"><h3>添加云存储</h3><button class="icon-btn x" data-close><i data-ic="x"></i></button></div>
-        <div class="modal-b">
-            <div class="cl-sec-title">云存储</div>
-            <div class="cl-grid" id="clPickerGrid">
-                <button class="cl-card" type="button" data-provider="gdrive">
+        <div class="modal-h"><h3>添加存储</h3><button class="icon-btn x" data-close><i data-ic="x"></i></button></div>
+        <div class="modal-b" style="padding:18px 20px 22px">
+            <div class="cl-sec-title" style="line-height:1.5;margin:0 0 10px">云存储</div>
+            <div class="cl-grid" id="clPickerGrid" style="grid-template-columns:repeat(2,minmax(0,1fr));gap:10px">
+                <button class="cl-card cl-card-cd2" type="button" data-provider="gdrive" title="支持团队盘 · 隔离代理 · 秒传到 115">
                     <div class="cl-card-ic gd">
                         <svg viewBox="0 0 24 24" fill="none"><path d="M8.6 3.5h6.8l6.3 11H14.9L8.6 3.5Z" fill="#fbbc04"/><path d="M2.3 14.5 8.6 3.5l3.4 5.9-6.3 11-3.4-5.9Z" fill="#34a853"/><path d="M5.7 20.4h12.6l3.4-5.9H9.1l-3.4 5.9Z" fill="#4285f4"/></svg>
                     </div>
                     <div class="cl-card-name">Google Drive</div>
-                    <div class="cl-card-sub">支持团队盘 · 隔离代理 · 秒传到 115</div>
                 </button>
-                <button class="cl-card" type="button" data-provider="115">
+                <button class="cl-card cl-card-cd2" type="button" data-provider="115" title="独立添加新的 115 账号（不会覆盖主账号），支持 115↔115 跨号 4.0 秒传镜像">
                     <div class="cl-card-ic p115"><img src="/static/icon-115.svg?v=1" alt="115" class="p115-logo"></div>
-                    <div class="cl-card-name">115 网盘</div>
-                    <div class="cl-card-sub">主账号扫码登录 / 续登母端</div>
+                    <div class="cl-card-name">115open</div>
+                    <div class="cl-card-sub">独立添加账号</div>
                 </button>
-                <div class="cl-card disabled" title="敬请期待">
-                    <div class="cl-card-ic muted"><i data-ic="cloud"></i></div>
-                    <div class="cl-card-name">OneDrive</div>
-                    <div class="cl-card-sub">即将支持</div>
-                </div>
-                <div class="cl-card disabled" title="敬请期待">
-                    <div class="cl-card-ic muted"><i data-ic="server"></i></div>
-                    <div class="cl-card-name">WebDAV / Alist</div>
-                    <div class="cl-card-sub">即将支持</div>
-                </div>
+            </div>
+            <div class="cl-sec-title" style="line-height:1.5;margin:18px 0 10px">本地存储</div>
+            <div class="cl-grid cl-grid-cd2" id="clPickerLocalGrid">
+                <button class="cl-card cl-card-cd2" type="button" data-provider="local" title="挂载宿主机本地文件夹（自动屏蔽系统敏感目录）">
+                    <div class="cl-card-ic local">
+                        <svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 6.5A2.5 2.5 0 0 1 5.5 4h3.9a2 2 0 0 1 1.4.58L12.2 6H18.5A2.5 2.5 0 0 1 21 8.5v9A2.5 2.5 0 0 1 18.5 20h-13A2.5 2.5 0 0 1 3 17.5v-11Z"/></svg>
+                    </div>
+                    <div class="cl-card-name">本地文件夹</div>
+                </button>
+                <button class="cl-card cl-card-cd2" type="button" data-provider="smb" title="挂载局域网 / NAS SMB (CIFS) 共享目录">
+                    <div class="cl-card-ic smb"><span>SMB</span></div>
+                    <div class="cl-card-name">SMB</div>
+                </button>
+                <button class="cl-card cl-card-cd2" type="button" data-provider="sftp" title="挂载远程 SSH / SFTP 服务器目录（支持密码或私钥）">
+                    <div class="cl-card-ic sftp"><span>SFTP</span></div>
+                    <div class="cl-card-name">SFTP</div>
+                </button>
             </div>
         </div>
     </div>
@@ -1679,6 +1658,181 @@
             <button class="btn btn-ghost" id="gdCfgTestBtn" type="button"><i data-ic="zap"></i>测试连接</button>
             <button class="btn btn-ghost" data-close>取消</button>
             <button class="btn btn-primary" id="gdCfgSaveBtn" type="button"><i data-ic="check"></i>保存</button>
+        </div>
+    </div>
+</div>
+
+<!-- ================= 本地文件夹 / SMB / SFTP 挂载配置弹窗 ================= -->
+<div class="modal" id="mountCfgModal">
+    <div class="modal-box" style="max-width:580px">
+        <div class="modal-h">
+            <h3 id="mtCfgTitle">添加存储</h3>
+            <button class="icon-btn x" data-close><i data-ic="x"></i></button>
+        </div>
+        <div class="modal-b" style="padding-top:14px">
+            <div class="gd-edit-hint" id="mtCapHint" style="display:none"></div>
+            <div class="set-grid" style="margin-bottom:10px">
+                <div class="field full">
+                    <label>显示名称（显示在左侧存储列表与备份向导）</label>
+                    <input class="input" id="mtName" placeholder="例如 群晖NAS / 德国VPS / 下载盘">
+                </div>
+            </div>
+
+            <!-- 本地文件夹 -->
+            <div id="mtPaneLocal" style="display:none">
+                <div class="field">
+                    <label>宿主机本地文件夹路径</label>
+                    <div class="input-group">
+                        <input class="input mono" id="mtLocalPath" placeholder="/mnt/media 或 /data/downloads">
+                        <button class="btn btn-ghost btn-sm" id="mtLocalBrowseBtn" type="button"><i data-ic="folder"></i>浏览</button>
+                    </div>
+                </div>
+                <div class="mt-local-picker" id="mtLocalPicker" style="display:none">
+                    <div class="drv-mv-quick" id="mtLocalQuick"></div>
+                    <nav class="drv-crumb drv-mv-crumb" id="mtLocalCrumb"></nav>
+                    <div class="drv-mv-list" id="mtLocalList" style="max-height:190px"></div>
+                    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px">
+                        <button class="btn btn-ghost btn-xs" id="mtLocalPickClose" type="button">收起</button>
+                        <button class="btn btn-primary btn-xs" id="mtLocalPickUse" type="button">选择当前目录</button>
+                    </div>
+                </div>
+                <div class="hint" style="margin-top:8px">自动屏蔽 <code>/proc</code>、<code>/sys</code>、<code>/etc</code> 及 hub115 自身配置与凭据目录，保障宿主机安全。</div>
+            </div>
+
+            <!-- SMB -->
+            <div id="mtPaneSmb" style="display:none">
+                <div class="set-grid">
+                    <div class="field"><label>主机地址 / IP</label><input class="input mono" id="mtSmbHost" placeholder="192.168.1.20 或 nas.local"></div>
+                    <div class="field"><label>端口</label><input class="input mono" id="mtSmbPort" type="number" min="1" max="65535" value="445"></div>
+                    <div class="field"><label>共享名（Share）</label><input class="input mono" id="mtSmbShare" placeholder="例如 Media 或 public"></div>
+                    <div class="field"><label>子路径（可选）</label><input class="input mono" id="mtSmbRoot" placeholder="/" value="/"></div>
+                    <div class="field full">
+                        <label>认证方式</label>
+                        <div class="seg" id="mtSmbAuthSeg">
+                            <button type="button" class="on" data-ma="password">账号密码</button>
+                            <button type="button" data-ma="guest">访客 / 匿名</button>
+                        </div>
+                    </div>
+                </div>
+                <div class="set-grid" id="mtSmbAuthFields" style="margin-top:10px">
+                    <div class="field"><label>域名 / 工作组（可选）</label><input class="input mono" id="mtSmbDomain" placeholder="WORKGROUP"></div>
+                    <div class="field"><label>用户名</label><input class="input mono" id="mtSmbUser" autocomplete="off"></div>
+                    <div class="field full"><label>密码</label><input class="input mono" id="mtSmbPass" type="password" autocomplete="new-password" placeholder="加密保存于 Vault"></div>
+                </div>
+                <label class="chk-row" style="margin-top:10px"><input type="checkbox" id="mtSmbEncrypt"> <span>强制启用 SMB3 传输加密（Encrypt）</span></label>
+            </div>
+
+            <!-- SFTP -->
+            <div id="mtPaneSftp" style="display:none">
+                <div class="set-grid">
+                    <div class="field"><label>主机地址 / IP</label><input class="input mono" id="mtSftpHost" placeholder="192.168.1.30 或 vps.example.com"></div>
+                    <div class="field"><label>端口</label><input class="input mono" id="mtSftpPort" type="number" min="1" max="65535" value="22"></div>
+                    <div class="field full"><label>初始路径</label><input class="input mono" id="mtSftpRoot" placeholder="/" value="/"></div>
+                    <div class="field full">
+                        <label>认证方式</label>
+                        <div class="seg" id="mtSftpAuthSeg">
+                            <button type="button" class="on" data-sa="password">密码</button>
+                            <button type="button" data-sa="key">SSH 私钥</button>
+                            <button type="button" data-sa="password_key">密码 + 私钥</button>
+                        </div>
+                    </div>
+                    <div class="field"><label>用户名</label><input class="input mono" id="mtSftpUser" placeholder="root" autocomplete="off"></div>
+                    <div class="field" id="mtSftpPassWrap"><label>密码</label><input class="input mono" id="mtSftpPass" type="password" autocomplete="new-password" placeholder="加密保存于 Vault"></div>
+                    <div class="field full" id="mtSftpKeyWrap" style="display:none">
+                        <label>SSH 私钥内容（支持 OpenSSH / PEM / Ed25519 / RSA）</label>
+                        <textarea class="input mono" id="mtSftpKey" rows="4" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----&#10;...&#10;-----END OPENSSH PRIVATE KEY-----"></textarea>
+                    </div>
+                    <div class="field" id="mtSftpKeyPassWrap" style="display:none">
+                        <label>私钥口令（可选）</label>
+                        <input class="input mono" id="mtSftpKeyPass" type="password" autocomplete="new-password" placeholder="无口令留空">
+                    </div>
+                    <div class="field">
+                        <label>主机指纹策略</label>
+                        <select class="input" id="mtSftpHostKeyPol">
+                            <option value="accept_new">首次连接信任并持续校验（推荐）</option>
+                            <option value="ignore">不校验主机指纹（不安全）</option>
+                        </select>
+                    </div>
+                    <div class="field full" id="mtSftpHkWrap">
+                        <div class="hint" id="mtSftpHkInfo">首次连接成功后会记录服务器公钥，之后指纹不一致将拒绝连接。</div>
+                        <label class="chk-row" id="mtSftpResetHkRow" style="display:none;margin-top:6px"><input type="checkbox" id="mtSftpResetHk"> <span>重置已信任的主机指纹（仅在确认服务器重装或更换公钥时勾选）</span></label>
+                    </div>
+                </div>
+            </div>
+
+            <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);display:flex;align-items:center;gap:14px">
+                <label class="chk-row" style="margin:0"><input type="checkbox" id="mtReadOnly"> <span>只读挂载（禁止新建、上传、改名、移动、删除及作为备份目标）</span></label>
+            </div>
+            <div class="gd-test-box" id="mtTestResult" style="display:none"></div>
+        </div>
+        <div class="modal-f">
+            <button class="btn btn-soft-danger btn-sm" id="mtCfgDeleteBtn" type="button" style="display:none;margin-right:auto"><i data-ic="trash"></i>移除</button>
+            <button class="btn btn-ghost" id="mtCfgTestBtn" type="button"><i data-ic="zap"></i>测试连接</button>
+            <button class="btn btn-ghost" data-close>取消</button>
+            <button class="btn btn-primary" id="mtCfgSaveBtn" type="button"><i data-ic="check"></i>保存</button>
+        </div>
+    </div>
+</div>
+
+<!-- ================= 多 115 账号独立挂载弹窗（不影响主账号） ================= -->
+<div class="modal" id="p115CfgModal">
+    <div class="modal-box" style="max-width:560px">
+        <div class="modal-h">
+            <h3 id="p115CfgTitle">添加 115 账号</h3>
+            <button class="icon-btn x" data-close><i data-ic="x"></i></button>
+        </div>
+        <div class="modal-b" style="padding-top:14px">
+            <div class="rp-pure-note" style="margin-bottom:12px">
+                <i data-ic="shield"></i>
+                <span>独立加密保存于 Vault，与左侧「<b>115 主账号（大号冷库）</b>」完全隔离，<b>不会覆盖大号</b>；支持浏览、下载、MediaInfo 及 <b>115 A ↔ 115 B 跨号 4.0 秒传镜像同步</b>（0 下载 / 0 上传 / 0 配额）。主账号续登请点击「115 主账号」右侧齿轮图标。</span>
+            </div>
+            <div class="gd-edit-hint" id="p115EditHint" style="display:none;margin-bottom:12px"></div>
+            <div class="set-grid" style="margin-bottom:12px">
+                <div class="field">
+                    <label>账号显示名称</label>
+                    <input class="input" id="p115Name" placeholder="例如：henry / 115-B / 备份盘">
+                </div>
+                <div class="field">
+                    <label>API 请求速率（次/秒，0.5–3.0）</label>
+                    <input class="input mono" id="p115Rate" type="number" min="0.5" max="3.0" step="0.5" value="2.0">
+                </div>
+            </div>
+            <div class="field" style="margin-bottom:10px">
+                <label>登录凭据方式</label>
+                <div class="seg" id="p115LoginSeg">
+                    <button type="button" class="on" data-pm="qr">115 App 扫码（推荐）</button>
+                    <button type="button" data-pm="cookie">粘贴 Cookie</button>
+                </div>
+            </div>
+            <div id="p115PaneQr">
+                <div style="display:flex;gap:8px;align-items:center">
+                    <select class="input" id="p115QrApp" style="flex:1">
+                        <option value="wechatmini">微信小程序（推荐）</option>
+                        <option value="alipaymini">支付宝小程序</option>
+                        <option value="qipad">115 Pad / qipad</option>
+                        <option value="web">网页端 (web)</option>
+                        <option value="tv">电视端 (tv)</option>
+                    </select>
+                    <button class="btn btn-primary btn-sm" id="p115QrStartBtn" type="button" style="flex:none">生成二维码</button>
+                </div>
+                <div id="p115QrBox" style="display:none;flex-direction:column;align-items:center;gap:8px;margin-top:12px;padding:12px;border-radius:10px;background:var(--panel-2);border:1px solid var(--border)">
+                    <img id="p115QrImg" alt="115 登录二维码" style="width:176px;height:176px;border-radius:8px;background:#fff;padding:6px">
+                    <div id="p115QrStatus" class="hint" style="text-align:center"></div>
+                </div>
+            </div>
+            <div id="p115PaneCookie" style="display:none">
+                <div class="field">
+                    <label>115 Cookie（UID=...; CID=...; SEID=...; KID=...）</label>
+                    <textarea class="input mono" id="p115Cookie" rows="3" placeholder="UID=...; CID=...; SEID=...; KID=..."></textarea>
+                </div>
+            </div>
+            <div class="gd-test-box" id="p115TestResult" style="display:none"></div>
+        </div>
+        <div class="modal-f">
+            <button class="btn btn-soft-danger btn-sm" id="p115CfgDeleteBtn" type="button" style="display:none;margin-right:auto"><i data-ic="trash"></i>移除</button>
+            <button class="btn btn-ghost" id="p115CfgTestBtn" type="button"><i data-ic="zap"></i>测试连接</button>
+            <button class="btn btn-ghost" data-close>取消</button>
+            <button class="btn btn-primary" id="p115CfgSaveBtn" type="button"><i data-ic="check"></i>保存</button>
         </div>
     </div>
 </div>
@@ -1855,10 +2009,15 @@
                     <div class="bk-ep-row">
                         <select class="input bk-ep-prov" id="bkSrcProv" title="选择源存储类型">
                             <option value="gdrive">Google Drive</option>
-                            <option value="115">115 主账号</option>
-                            <option value="local">本机目录</option>
+                            <option value="115">115 网盘</option>
+                            <option value="local">宿主机本机目录</option>
+                            <option value="mount_local">已挂载本地文件夹</option>
+                            <option value="smb">SMB 共享存储</option>
+                            <option value="sftp">SFTP 远程存储</option>
                         </select>
                         <select class="input bk-ep-gd" id="bkSrcGdSel" style="display:none" title="选择 Google Drive 账号"></select>
+                        <select class="input bk-ep-gd" id="bkSrc115Sel" style="display:none" title="选择源 115 账号"></select>
+                        <select class="input bk-ep-gd" id="bkSrcMountSel" style="display:none" title="选择挂载存储"></select>
                         <input class="input mono bk-ep-path" id="bkSrcPathInp" placeholder="点击右侧文件夹图标选择要备份的目录…" readonly>
                         <button class="btn btn-ghost bk-ep-browse" id="bkSrcBrowseBtn" type="button" title="浏览并选择源文件夹"><i data-ic="folder"></i></button>
                     </div>
@@ -1876,11 +2035,16 @@
                     </div>
                     <div class="bk-ep-row">
                         <select class="input bk-ep-prov" id="bkDstProv" title="选择目标存储类型">
-                            <option value="115">115 主账号</option>
+                            <option value="115">115 网盘</option>
                             <option value="gdrive">Google Drive</option>
-                            <option value="local">本机目录</option>
+                            <option value="local">宿主机本机目录</option>
+                            <option value="mount_local">已挂载本地文件夹</option>
+                            <option value="smb">SMB 共享存储</option>
+                            <option value="sftp">SFTP 远程存储</option>
                         </select>
                         <select class="input bk-ep-gd" id="bkDstGdSel" style="display:none" title="选择目标 Google Drive 账号"></select>
+                        <select class="input bk-ep-gd" id="bkDst115Sel" style="display:none" title="选择目标 115 账号"></select>
+                        <select class="input bk-ep-gd" id="bkDstMountSel" style="display:none" title="选择目标挂载存储"></select>
                         <input class="input mono bk-ep-path" id="bkDstPathInp" placeholder="点击右侧文件夹图标选择目标保存目录…" readonly>
                         <button class="btn btn-ghost bk-ep-browse" id="bkDstBrowseBtn" type="button" title="浏览并选择目标文件夹"><i data-ic="folder"></i></button>
                     </div>
@@ -2480,16 +2644,17 @@
     </div>
 </div>
 
+<div class="drv-upload-pop" id="drvUploadPop" style="display:none"></div>
 <div class="toasts" id="toasts"></div>
-<script src="/static/app.js?v=20261217geo1"></script>
-<script src="/static/clouds.js?v=20261215gd11"></script>
+<script src="/static/app.js?v=20261221mt5"></script>
+<script src="/static/clouds.js?v=20261221p115r5"></script>
 <script src="/static/rapid.js?v=20261216tk4"></script>
 <script src="/static/media.js?v=20261216m1"></script>
 <script src="/static/tidy.js?v=20261218m2"></script>
 <script src="/static/merge.js?v=20261218m3"></script>
 <script src="/static/reidentify.js?v=20261218r1"></script>
-<script src="/static/drive.js?v=20261218c2"></script>
-<script src="/static/backup.js?v=20261217p1"></script>
-<script src="/static/tasks.js?v=20261217geo1"></script>
+<script src="/static/drive.js?v=20261221p115r5"></script>
+<script src="/static/backup.js?v=20261221p115r5"></script>
+<script src="/static/tasks.js?v=20261221mt8"></script>
 </body>
 </html>

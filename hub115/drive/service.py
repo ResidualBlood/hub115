@@ -169,10 +169,20 @@ class DriveService:
         logger: Optional[LogFn] = None,
         on_local_op_queued: Optional[Callable[[], None]] = None,
         policy_store: Optional[DirCachePolicyStore] = None,
+        provider: str = "115",
+        account_id: int = 0,
+        account_label: str = "115 网盘",
+        account_cfg_getter: Optional[Callable[[], dict[str, Any]]] = None,
     ):
         self._cfg_getter = cfg_getter
         self._logger = logger
         self._on_local_op_queued = on_local_op_queued
+        self._provider = str(provider or "115").strip() or "115"
+        self._page_provider = f"{self._provider}_page"
+        self._account_id = int(account_id or 0)
+        self._is_master = self._account_id == 0
+        self._account_label = str(account_label or "115 网盘").strip() or "115 网盘"
+        self._account_cfg_getter = account_cfg_getter
         self.policies = policy_store if policy_store is not None else DirCachePolicyStore(cfg_getter)
 
         self._client_lock = threading.Lock()
@@ -230,14 +240,32 @@ class DriveService:
         # 整理/合并作业运行中由本服务新增的脏标记：job_key -> {root_cid: {cid,...}}
         self._job_marks_lock = threading.Lock()
         self._job_marks: dict[str, dict[str, set[str]]] = {}
-        # 启动后台预热磁盘快照轻量索引（旧版快照一次性补生成 .idx.json，绝不阻塞请求主线程）
-        if hasattr(self.policies, "ensure_index_loaded"):
+        # 启动后台预热磁盘快照轻量索引（仅主账号实例启动一次，避免多个实例重复扫描）
+        if self._is_master and hasattr(self.policies, "ensure_index_loaded"):
             try:
                 threading.Thread(
                     target=self.policies.ensure_index_loaded, name="hub115-dircache-idx", daemon=True
                 ).start()
             except Exception:
                 pass
+
+    def _account_cfg(self) -> dict[str, Any]:
+        if self._account_cfg_getter is not None:
+            return dict(self._account_cfg_getter())
+        acc = self._cfg_getter().account
+        return {
+            "cookie_path": acc.cookie_path,
+            "auth_cookie_path": acc.auth_cookie_path,
+            "open_token_path": acc.open_token_path,
+            "open_app_id": acc.open_app_id,
+            "cookie_only": acc.cookie_only,
+            "rate": acc.rate,
+        }
+
+    def _load_scopes(self, conn: Any, cfg: HubConfig) -> list[Any]:
+        if not self._is_master:
+            return []
+        return load_mapping_scopes(conn, cfg)
 
     def _log(self, msg: str) -> None:
         if self._logger:
@@ -306,7 +334,7 @@ class DriveService:
             return
         self._stats_loaded = True
         now = time.time()
-        for cid_k, rec in self.policies.load_dir_stats_index("115").items():
+        for cid_k, rec in self.policies.load_dir_stats_index(self._provider).items():
             ttl_v = max(0.0, float(rec.get("ttl") or 0.0))
             ts_v = float(rec.get("saved_at") or now)
             if ttl_v > 0.0 and (now - ts_v) > ttl_v:
@@ -334,7 +362,7 @@ class DriveService:
                 }
                 for k, v in self._dir_stats.items()
             }
-        self.policies.save_dir_stats_index("115", snap)
+        self.policies.save_dir_stats_index(self._provider, snap)
 
     def _remember_dir_stat(
         self,
@@ -415,11 +443,13 @@ class DriveService:
 
     def prewarm_emby_index(self) -> int:
         """后台预热全部已启用 Emby 映射的本地统计索引（启动后约 1.5s 执行，首点 #Best_Media 毫秒秒开）。"""
+        if not self._is_master:
+            return 0
         cfg = self._cfg_getter()
         with self._ro_conn() as conn:
             if conn is None:
                 return 0
-            scopes = load_mapping_scopes(conn, cfg)
+            scopes = self._load_scopes(conn, cfg)
             return self.emby_index.prewarm_all(conn, scopes)
 
     def invalidate_browse_caches(self) -> None:
@@ -472,7 +502,7 @@ class DriveService:
         if not all_cids:
             return all_cids
         self.cache.invalidate_cids(all_cids)
-        self.policies.delete_disk_snapshots("115_page", all_cids, reason="cheap-invalidate")
+        self.policies.delete_disk_snapshots(self._page_provider, all_cids, reason="cheap-invalidate")
         # 位于已加载树内的目录大小由树实时提供（且修补/对账后会重新登记树根大小），不必遗忘，避免界面闪「—」
         self._forget_dir_stats(
             c for c in all_cids if c != "0" and self.subtree_cache.find_tree(c) is None
@@ -510,7 +540,7 @@ class DriveService:
             pol = self._resolve_cache_policy(r, rpath)
             if not DirCachePolicyStore.should_persist_disk(pol["effective_ttl"], pol["source"]):
                 return None
-            disk_hit = self.policies.load_disk_snapshot("115", r, effective_ttl=pol["effective_ttl"])
+            disk_hit = self.policies.load_disk_snapshot(self._provider, r, effective_ttl=pol["effective_ttl"])
             if disk_hit is None:
                 return None
             snap_disk = P115SubtreeSnapshot.from_disk_dict(
@@ -551,7 +581,7 @@ class DriveService:
         if not cid_s or cid_s == "0":
             return None
         try:
-            rec = self.policies.find_disk_root("115", cid_s)
+            rec = self.policies.find_disk_root(self._provider, cid_s)
         except Exception:
             rec = None
         if rec is None or not rec.get("root_cid"):
@@ -627,9 +657,9 @@ class DriveService:
                 return False
             now_wall = time.time()
             orig_saved_at = now_wall - max(0.0, time.monotonic() - float(tree.built_at))
-            self.policies.save_disk_snapshot("115", tree.root_cid, tree.to_disk_dict(), saved_at=orig_saved_at)
+            self.policies.save_disk_snapshot(self._provider, tree.root_cid, tree.to_disk_dict(), saved_at=orig_saved_at)
             if hasattr(self.policies, "cleanup_covered_snapshots"):
-                self.policies.cleanup_covered_snapshots("115", tree.root_cid, set(tree.folder_ids))
+                self.policies.cleanup_covered_snapshots(self._provider, tree.root_cid, set(tree.folder_ids))
             return True
         except Exception as exc:
             self._log(f"[hub115-cache] 子树快照落盘失败 (root={tree.root_cid}, {reason}): {exc}")
@@ -663,11 +693,11 @@ class DriveService:
         """
         _ = unloaded_path_nodes
         for r in evicted_roots:
-            self.policies.delete_disk_snapshot("115", r, reason="root-deleted-in-cloud")
-            self.policies.delete_disk_snapshot("115_page", r, reason="root-deleted-in-cloud")
+            self.policies.delete_disk_snapshot(self._provider, r, reason="root-deleted-in-cloud")
+            self.policies.delete_disk_snapshot(self._page_provider, r, reason="root-deleted-in-cloud")
         page_cids = [str(c).strip() for c in unloaded_check_cids if str(c or "").strip()]
         if page_cids:
-            self.policies.delete_disk_snapshots("115_page", page_cids, reason="patched")
+            self.policies.delete_disk_snapshots(self._page_provider, page_cids, reason="patched")
         persist_list: list[P115SubtreeSnapshot] = []
         for tree in modified_trees:
             pol = self._resolve_cache_policy(tree.root_cid, tree.root_path)
@@ -779,7 +809,7 @@ class DriveService:
                     mod, ev = [], []
                     self._log(f"[hub115-cache] ops 日志 0-API 回放异常，回退标脏对账 ({src}): {exc}")
                 for r in ev:
-                    self.policies.delete_disk_snapshot("115", r, reason=f"root-deleted-by-{src}")
+                    self.policies.delete_disk_snapshot(self._provider, r, reason=f"root-deleted-by-{src}")
                 for t in mod:
                     touched_trees[t.root_cid] = t
                     ks = replay_keep.setdefault(t.root_cid, set())
@@ -845,11 +875,30 @@ class DriveService:
                     self._enqueue_reconcile_later(r, float(ed), source=f"{src}+{int(ed)}s", regraft_names=names_map)
 
     def invalidate_target_dir(self, dst_cid: str) -> None:
-        """跨云秒传 / 备份计划写入 115 目标目录后：便宜缓存失效 + 目标目录标脏对账（不删盘、不淘汰树）。"""
+        """跨云秒传 / 备份计划写入 115 目标目录后：便宜缓存失效 + 定点重扫目标子树并嫁接回父树（不删盘、不重扫父树）。"""
         cid_s = str(dst_cid or "").strip()
         if not cid_s:
             return
-        self.notify_cloud_changed([cid_s], source="rapid-or-backup")
+        self._invalidate_cheap([cid_s], ())
+        try:
+            self._ensure_trees_loaded_for([cid_s])
+            touched = self.subtree_cache.mark_dirty([cid_s])
+        except Exception:
+            touched = []
+        if not touched:
+            self.notify_cloud_changed([cid_s], source="rapid-or-backup")
+            return
+        for t in touched:
+            if cid_s == t.root_cid:
+                self._enqueue_reconcile(t.root_cid, delay=2.0, full=True, source="rapid-or-backup-full")
+            else:
+                self._enqueue_reconcile(
+                    t.root_cid,
+                    delay=2.0,
+                    grafts=[cid_s],
+                    graft_fallback_full=False,
+                    source="rapid-or-backup-graft",
+                )
 
     def invalidate_target_dirs(self, cids: Iterable[str]) -> None:
         """兼容旧调用：批量通知目录已变更（等价 notify_cloud_changed，绝不删盘）。"""
@@ -1135,7 +1184,7 @@ class DriveService:
                             grafts.add(str(it.get("id") or ""))
                 if res.get("gone_root"):
                     self.subtree_cache.invalidate_cids([root], reason="root-gone-in-cloud")
-                    self.policies.delete_disk_snapshot("115", root, reason="root-gone-in-cloud")
+                    self.policies.delete_disk_snapshot(self._provider, root, reason="root-gone-in-cloud")
                     return
             for g in sorted(grafts):
                 if not g or g not in tree.folder_ids:
@@ -1351,7 +1400,7 @@ class DriveService:
             if res.get("new_dirs"):
                 self._enqueue_reconcile(tree.root_cid, delay=1.0, grafts=res.get("new_dirs") or [], source="live-list")
         self.cache.invalidate_cids([cid_s])
-        self.policies.delete_disk_snapshot("115_page", cid_s, reason="live-list")
+        self.policies.delete_disk_snapshot(self._page_provider, cid_s, reason="live-list")
         path_nodes = (tree.get_ancestors(cid_s) if tree is not None else None) or self.registry.get_dir_path(cid_s)
         self.registry.remember_items(items, fallback_pid=cid_s, parent_path_nodes=path_nodes)
         return items
@@ -1370,7 +1419,7 @@ class DriveService:
         res = self.subtree_cache.reconcile(tree.root_cid, {cid_s: live}) or {}
         if res.get("gone_root"):
             self.subtree_cache.invalidate_cids([tree.root_cid], reason="root-gone-in-cloud")
-            self.policies.delete_disk_snapshot("115", tree.root_cid, reason="root-gone-in-cloud")
+            self.policies.delete_disk_snapshot(self._provider, tree.root_cid, reason="root-gone-in-cloud")
             raise DriveNotFoundError()
         if res.get("changed") or live is None:
             self._schedule_persist([tree])
@@ -1408,7 +1457,7 @@ class DriveService:
 
     def _resolve_cache_policy(self, cid_s: str, path_nodes: Optional[Sequence[Mapping[str, Any]]] = None) -> dict[str, Any]:
         return self.policies.resolve(
-            "115",
+            self._provider,
             cid_s,
             path_nodes,
             default_ttl=int(self.subtree_cache._ttl),
@@ -1417,7 +1466,7 @@ class DriveService:
     def set_dir_cache_policy(self, cid: str, ttl_sec: Optional[int]) -> dict[str, Any]:
         """设置或重置（ttl_sec=None）115 文件夹的自定义缓存时间（0 = 永久缓存，仅手动强制刷新失效）。"""
         cid_s = _validate_cid(cid, field="cid", allow_root=True)
-        eff_own = self.policies.set_policy("115", cid_s, ttl_sec)
+        eff_own = self.policies.set_policy(self._provider, cid_s, ttl_sec)
         if eff_own == 0:
             # 显式设为永久缓存(0)时解除超大黑名单，允许按温和限速模式为大归档目录建树并落盘
             self.subtree_cache.clear_oversized(cid_s)
@@ -1429,7 +1478,7 @@ class DriveService:
             if DirCachePolicyStore.should_persist_disk(pol["effective_ttl"], pol["source"]):
                 self._persist_tree_now(tree, reason="policy-change")
             elif eff_own is None:
-                self.policies.delete_disk_snapshot("115", tree.root_cid, reason="user-policy-reset")
+                self.policies.delete_disk_snapshot(self._provider, tree.root_cid, reason="user-policy-reset")
         # 若缩短或恢复默认 TTL，同时清理该目录旧分页缓存以防旧永久页残留
         if eff_own is None or (eff_own > 0):
             self.cache.invalidate_cids([cid_s])
@@ -1449,9 +1498,10 @@ class DriveService:
                 return self._meta_api, self._meta_gate
             if kind == "write" and self._write_api is not None and self._write_gate is not None:
                 return self._write_api, self._write_gate
+            acc_cfg = self._account_cfg()
             if self._cache_uid is None:
                 try:
-                    peek = _peek_cookie_uid(cfg.account.cookie_path)
+                    peek = _peek_cookie_uid(acc_cfg["cookie_path"])
                     if peek and peek != "default":
                         self._cache_uid = str(peek)
                 except Exception:
@@ -1460,12 +1510,12 @@ class DriveService:
             is_meta = kind == "meta"
             is_read = kind == "read"
             api, gate = create_client(
-                cookie_path=cfg.account.cookie_path,
-                auth_cookie_path=cfg.account.auth_cookie_path,
-                open_token_path=cfg.account.open_token_path,
-                open_app_id=cfg.account.open_app_id,
-                cookie_only=cfg.account.cookie_only,
-                rate=cfg.account.rate,
+                cookie_path=acc_cfg["cookie_path"],
+                auth_cookie_path=acc_cfg["auth_cookie_path"],
+                open_token_path=acc_cfg["open_token_path"],
+                open_app_id=acc_cfg.get("open_app_id") or "",
+                cookie_only=bool(acc_cfg.get("cookie_only", False)),
+                rate=float(acc_cfg.get("rate") or 2.0),
                 max_calls=0,
                 retries=1 if is_meta else (1 if is_read else 2),
                 timeout=22.0 if is_meta else (10.0 if is_read else 15.0),
@@ -1500,6 +1550,12 @@ class DriveService:
             return DriveNotFoundError(str(exc) or "目标目录在云端已不存在")
         if isinstance(exc, BatchFatalError):
             raw_msg = str(exc)
+            if not self._is_master:
+                return DriveError(
+                    f"115 账号「{self._account_label}」登录已失效，请重新扫码或粘贴新 Cookie: {raw_msg}",
+                    status=424,
+                    extra={"need_p115_login": True},
+                )
             if ("找不到 cookie 文件" in raw_msg) or ("cookie 文件为空" in raw_msg):
                 return DriveError(
                     "尚未登录 115 主账号，请点击扫码或粘贴 Cookie 接入",
@@ -1535,11 +1591,11 @@ class DriveService:
         """返回左侧快捷入口（全部文件 + 已配置映射列表 + 缓存空间信息），全程 0 次 115 API。"""
         cfg = self._cfg_getter()
         with self._ro_conn() as conn:
-            scopes = load_mapping_scopes(conn, cfg)
+            scopes = self._load_scopes(conn, cfg)
         mi = master_info or {}
         return {
-            "provider": "115",
-            "provider_label": "115 网盘",
+            "provider": self._provider,
+            "provider_label": self._account_label,
             "configured": bool(mi.get("configured", True)),
             "uid_masked": str(mi.get("uid_masked") or ""),
             "profile": {
@@ -1609,7 +1665,7 @@ class DriveService:
         tree = self._find_tree_or_disk(cid_s, pol)
         cfg = self._cfg_getter()
         with self._ro_conn() as conn:
-            scopes = load_mapping_scopes(conn, cfg)
+            scopes = self._load_scopes(conn, cfg)
             fetch_all: Optional[Callable[[str, bool, int], Optional[tuple[list[dict[str, Any]], int, list[dict[str, str]], bool]]]] = None
             source = ""
             root_path: list[dict[str, str]] = []
@@ -1819,7 +1875,7 @@ class DriveService:
                 self.registry.remember_items(raw_page.get("items") or [], fallback_pid=cid_s, parent_path_nodes=path_nodes)
                 cfg = self._cfg_getter()
                 with self._ro_conn() as conn:
-                    scopes = load_mapping_scopes(conn, cfg)
+                    scopes = self._load_scopes(conn, cfg)
                     dir_scope, decorated = decorate_page_items(scopes, cfg, cid_s, path_nodes, raw_page.get("items") or [])
                 rem_tree = hit_tree.remaining_ttl()
                 exp_ts = int(time.time() + rem_tree) if rem_tree > 0.0 else 0
@@ -1851,11 +1907,11 @@ class DriveService:
                     "cooldown": self._cooldown_seconds(),
                 }
 
-            # 1b) Emby 映射库零 API 本地 SQLite 直读（1.82 PB / 十万级大库 0 API 毫秒级秒开，自带递归文件夹大小）
-            if not self._is_live_bypassed(cid_s):
+            # 1b) Emby 映射库零 API 本地 SQLite 直读（1.82 PB / 十万级大库 0 API 毫秒级秒开，手动刷新时短暂回源云端）
+            if self._is_master and not self._is_live_bypassed(cid_s):
                 cfg = self._cfg_getter()
                 with self._ro_conn() as conn:
-                    scopes = load_mapping_scopes(conn, cfg)
+                    scopes = self._load_scopes(conn, cfg)
                     sq_page = self.emby_index.list_dir(
                         conn,
                         scopes,
@@ -1905,7 +1961,7 @@ class DriveService:
                 and bool(folders_first)
             )
             if is_disk_first_page:
-                disk_pg = self.policies.load_disk_snapshot("115_page", cid_s, effective_ttl=pol["effective_ttl"])
+                disk_pg = self.policies.load_disk_snapshot(self._page_provider, cid_s, effective_ttl=pol["effective_ttl"])
                 if disk_pg is not None and isinstance(disk_pg[0], dict):
                     cached_pg = dict(disk_pg[0])
                     if int(cached_pg.get("limit") or 0) >= lim or int(cached_pg.get("count") or 0) <= len(cached_pg.get("items") or []):
@@ -1929,7 +1985,7 @@ class DriveService:
                     raise self._wrap_api_exc(exc) from exc
             if should_disk_page and off == 0 and not dirs_only and eff_order == "file_name" and bool(asc) and bool(folders_first):
                 try:
-                    self.policies.save_disk_snapshot("115_page", cid_s, {"limit": lim, **fetched})
+                    self.policies.save_disk_snapshot(self._page_provider, cid_s, {"limit": lim, **fetched})
                 except Exception:
                     pass
             return fetched
@@ -1968,7 +2024,7 @@ class DriveService:
 
         cfg = self._cfg_getter()
         with self._ro_conn() as conn:
-            scopes = load_mapping_scopes(conn, cfg)
+            scopes = self._load_scopes(conn, cfg)
             # 用本地 SQLite 零 API 回填所有 Emby 映射根及其中间聚合父目录（如 01.Emby_Movies_Done）大小
             self.emby_index.backfill_mapping_root_sizes(conn, scopes, raw_items, parent_path_nodes=path_nodes)
             dir_scope, decorated = decorate_page_items(scopes, cfg, cid_s, path_nodes, raw_items)
@@ -2078,7 +2134,7 @@ class DriveService:
         cfg = self._cfg_getter()
         path_nodes = self.registry.get_dir_path(cid_s) or []
         with self._ro_conn() as conn:
-            scopes = load_mapping_scopes(conn, cfg)
+            scopes = self._load_scopes(conn, cfg)
             dir_scope, decorated = decorate_page_items(
                 scopes, cfg, cid_s, path_nodes, raw_res.get("items") or [], is_search=True
             )
@@ -2109,7 +2165,7 @@ class DriveService:
             if sub_hit is None and not self._is_live_bypassed(fid_s):
                 cfg_i = self._cfg_getter()
                 with self._ro_conn() as conn_i:
-                    scopes_i = load_mapping_scopes(conn_i, cfg_i)
+                    scopes_i = self._load_scopes(conn_i, cfg_i)
                     sub_hit = self.emby_index.get_item_info(
                         conn_i,
                         scopes_i,
@@ -2159,7 +2215,7 @@ class DriveService:
         cfg = self._cfg_getter()
         local_strm = 0
         with self._ro_conn() as conn:
-            scopes = load_mapping_scopes(conn, cfg)
+            scopes = self._load_scopes(conn, cfg)
             eff_scope = resolve_dir_scope(scopes, cfg, fid_s if is_dir else parent_cid, self_nodes)
             if eff_scope["controlled"] and conn is not None:
                 ms = next((s for s in scopes if s.name == eff_scope["mapping"]), None)
@@ -2293,7 +2349,7 @@ class DriveService:
         from_path = path_by_pid.get(from_s, [])
         cfg = self._cfg_getter()
         with self._ro_conn() as conn:
-            scopes = load_mapping_scopes(conn, cfg)
+            scopes = self._load_scopes(conn, cfg)
             impact = preview_delete_impact(
                 conn, cfg, scopes, items, from_s, from_path, path_by_pid=path_by_pid
             )
@@ -2311,10 +2367,10 @@ class DriveService:
 
     @contextmanager
     def _account_lock_if_needed(self, controlled: bool) -> Iterator[None]:
-        cfg = self._cfg_getter()
-        uid = _peek_cookie_uid(cfg.account.cookie_path)
+        uid = _peek_cookie_uid(self._account_cfg()["cookie_path"])
+        eff_ctrl = bool(controlled and self._is_master)
         lock = None
-        if controlled:
+        if eff_ctrl:
             try:
                 lock = acquire_lock_with_wait(
                     uid,
@@ -2353,6 +2409,8 @@ class DriveService:
         cloud_state: str = "done",
         cloud_detail: Any = "",
     ) -> tuple[int, str]:
+        if not self._is_master:
+            return 0, "skipped_outside"
         cfg = self._cfg_getter()
         uid = _peek_cookie_uid(cfg.account.cookie_path)
         local_state = "queued" if controlled else "skipped_outside"
@@ -2375,6 +2433,85 @@ class DriveService:
             except Exception:
                 pass
         return op_id, local_state
+
+    # ---------- 浏览器直传 115 支撑接口（复用写通道共享限速 / 风控冷却 / 账号锁 / STRM 联动）
+
+    def web_upload_scope(self, parent_cid: str) -> dict[str, Any]:
+        """解析上传目标目录的路径与 Emby 受控归属（与 mkdir 完全一致的判定口径）。"""
+        parent_s = _validate_cid(parent_cid, field="cid", allow_root=True)
+        parent_path = self._ensure_dir_path(parent_s)
+        cfg = self._cfg_getter()
+        with self._ro_conn() as conn:
+            scopes = self._load_scopes(conn, cfg)
+            dir_scope = resolve_dir_scope(scopes, cfg, parent_s, parent_path)
+            extra_maps: set[str] = set()
+            if conn is not None and parent_s != "0":
+                enabled_set = {s.name for s in scopes if s.enabled}
+                _, co = lookup_master_owners(conn, fids=[], cids=[parent_s])
+                extra_maps = {m for m in co.values() if m in enabled_set}
+        controlled = bool(dir_scope["controlled"] or extra_maps)
+        target_maps = sorted({*([dir_scope["mapping"]] if dir_scope.get("mapping") else []), *extra_maps})
+        return {"cid": parent_s, "path": list(parent_path or []), "controlled": controlled, "target_maps": target_maps}
+
+    def web_upload_api(self) -> P115ApiClient:
+        """返回与面板写操作共享 P115Gate 的写客户端（全局 3 次/秒硬上限与风控冷却统一生效）。"""
+        self._raise_if_cooldown()
+        api, _ = self._ensure_client("write")
+        return api
+
+    @contextmanager
+    def web_upload_guard(self, controlled: bool) -> Iterator[None]:
+        """仅包裹短促的 115 API 调用（列目录 / 秒传初始化 / 删除旧文件），OSS 分片传输期间不占用写通道与账号锁。"""
+        self._raise_if_cooldown()
+        with self._write_lane.acquire():
+            with self._account_lock_if_needed(controlled):
+                yield
+
+    def record_web_upload(
+        self,
+        *,
+        scope: Mapping[str, Any],
+        fid: str,
+        name: str,
+        sha1: str,
+        size: int,
+        pickcode: str,
+    ) -> tuple[int, str]:
+        """上传成功后：刷新目录缓存，并在 Emby 受控目录下登记 fs_ops 实时生成 STRM。"""
+        parent_s = str(scope.get("cid") or "0")
+        path_nodes = list(scope.get("path") or [])
+        controlled = bool(scope.get("controlled"))
+        self.notify_cloud_changed([parent_s], source="web-upload", path_nodes_list=[path_nodes])
+        try:
+            self.emby_index.invalidate()
+        except Exception:
+            pass
+        if controlled:
+            self._mark_live_bypass([parent_s], ttl=15.0)
+        payload = {
+            "items": [
+                {
+                    "fid": str(fid),
+                    "is_dir": False,
+                    "pid": parent_s,
+                    "new_pid": parent_s,
+                    "name": str(name),
+                    "new_name": str(name),
+                    "sha1": str(sha1 or "").upper(),
+                    "size": int(size or 0),
+                    "pickcode": str(pickcode or ""),
+                    "kind": "file",
+                }
+            ],
+            "target_mappings": list(scope.get("target_maps") or []),
+        }
+        return self._record_and_kick(
+            op="upload",
+            payload=payload,
+            controlled=controlled,
+            cloud_state="done",
+            cloud_detail={"fid": str(fid), "name": str(name), "source": "web_upload"},
+        )
 
     def rename(
         self,
@@ -2402,7 +2539,7 @@ class DriveService:
         from_path = self._ensure_dir_path(eff_pid)
         cfg = self._cfg_getter()
         with self._ro_conn() as conn:
-            scopes = load_mapping_scopes(conn, cfg)
+            scopes = self._load_scopes(conn, cfg)
             dir_scope = resolve_dir_scope(scopes, cfg, eff_pid, from_path)
             base_p = "/" + "/".join(n["name"] for n in from_path if n.get("name"))
             full_p = (base_p.rstrip("/") + "/" + item["name"]) if base_p != "/" else ("/" + item["name"])
@@ -2515,7 +2652,7 @@ class DriveService:
         cfg = self._cfg_getter()
         eff_confirm_local = 0
         with self._ro_conn() as conn:
-            scopes = load_mapping_scopes(conn, cfg)
+            scopes = self._load_scopes(conn, cfg)
             dst_scope = resolve_dir_scope(scopes, cfg, dst_s, dst_path)
             src_maps: set[str] = set()
             src_any_ctrl = False
@@ -2835,7 +2972,7 @@ class DriveService:
         cfg = self._cfg_getter()
         eff_confirm_local = 0
         with self._ro_conn() as conn:
-            scopes = load_mapping_scopes(conn, cfg)
+            scopes = self._load_scopes(conn, cfg)
             src_maps: set[str] = set()
             src_any_ctrl = False
             for it in items:
@@ -2976,7 +3113,7 @@ class DriveService:
         parent_path = self._ensure_dir_path(parent_s)
         cfg = self._cfg_getter()
         with self._ro_conn() as conn:
-            scopes = load_mapping_scopes(conn, cfg)
+            scopes = self._load_scopes(conn, cfg)
             dir_scope = resolve_dir_scope(scopes, cfg, parent_s, parent_path)
             extra_maps: set[str] = set()
             if conn is not None and parent_s != "0":
@@ -3105,7 +3242,7 @@ class DriveService:
 
         cfg = self._cfg_getter()
         with self._ro_conn() as conn:
-            scopes = load_mapping_scopes(conn, cfg)
+            scopes = self._load_scopes(conn, cfg)
             dst_scope = resolve_dir_scope(scopes, cfg, dst_s, dst_path)
             extra_maps: set[str] = set()
             if conn is not None and dst_s != "0":

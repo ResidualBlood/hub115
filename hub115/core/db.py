@@ -23,7 +23,7 @@ from typing import Any, Iterator, Optional
 
 from .contracts import MasterFileRef
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 10
 _VERIFIED_DB_KEYS: set[tuple[str, int]] = set()
 
 _MIGRATION_V1 = """
@@ -771,6 +771,50 @@ CREATE INDEX IF NOT EXISTS idx_tidy_jobs_parent ON tidy_jobs(parent_id);
 CREATE INDEX IF NOT EXISTS idx_tidy_jobs_kind   ON tidy_jobs(kind, id);
 """
 
+_MIGRATION_V9 = """
+-- ========== Phase 9：本地文件夹 / SMB / SFTP 统一存储挂载表（纯增量，不重建 cloud_drives） ==========
+CREATE TABLE IF NOT EXISTS storage_mounts (
+  id              INTEGER PRIMARY KEY,
+  kind            TEXT    NOT NULL CHECK (kind IN ('local','smb','sftp')),
+  name            TEXT    NOT NULL UNIQUE,
+  host            TEXT    NOT NULL DEFAULT '',
+  port            INTEGER NOT NULL DEFAULT 0,
+  share           TEXT    NOT NULL DEFAULT '',
+  root_path       TEXT    NOT NULL DEFAULT '/',
+  auth_kind       TEXT    NOT NULL DEFAULT 'none'
+                  CHECK (auth_kind IN ('none','guest','password','key','password_key')),
+  cred_secret_id  TEXT    NOT NULL DEFAULT '',
+  options_json    TEXT    NOT NULL DEFAULT '{}',
+  status          TEXT    NOT NULL DEFAULT 'unknown',
+  last_error      TEXT    NOT NULL DEFAULT '',
+  quota_json      TEXT    NOT NULL DEFAULT '{}',
+  enabled         INTEGER NOT NULL DEFAULT 1,
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_storage_mounts_kind ON storage_mounts(kind, enabled);
+"""
+
+_MIGRATION_V10 = """
+-- ========== Phase 10：多 115 账号独立挂载表（与主账号 cookies-115.txt 彻底隔离，纯增量） ==========
+CREATE TABLE IF NOT EXISTS p115_accounts (
+  id              INTEGER PRIMARY KEY,
+  name            TEXT    NOT NULL UNIQUE,
+  uid             TEXT    NOT NULL DEFAULT '',
+  user_name       TEXT    NOT NULL DEFAULT '',
+  vip_label       TEXT    NOT NULL DEFAULT '',
+  cred_secret_id  TEXT    NOT NULL DEFAULT '',
+  space_total     INTEGER NOT NULL DEFAULT 0,
+  space_remain    INTEGER NOT NULL DEFAULT 0,
+  rate            REAL    NOT NULL DEFAULT 2.0,
+  status          TEXT    NOT NULL DEFAULT 'unknown',
+  last_error      TEXT    NOT NULL DEFAULT '',
+  enabled         INTEGER NOT NULL DEFAULT 1,
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL
+);
+"""
+
 MIGRATIONS: list[tuple[int, str]] = [
     (1, _MIGRATION_V1),
     (2, _MIGRATION_V2),
@@ -780,6 +824,8 @@ MIGRATIONS: list[tuple[int, str]] = [
     (6, _MIGRATION_V6),
     (7, _MIGRATION_V7),
     (8, _MIGRATION_V8),
+    (9, _MIGRATION_V9),
+    (10, _MIGRATION_V10),
 ]
 
 

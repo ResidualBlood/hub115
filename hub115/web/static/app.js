@@ -1553,26 +1553,6 @@
         }
         S.schedDraft = JSON.parse(JSON.stringify((st.web && st.web.schedules) || []));
         renderSchedEditor();
-        api("/api/media/status").then((ms) => {
-            const b = $("#setMiStatusBadge");
-            const hint = $("#setMiInstallHint");
-            if (b) {
-                if (ms.available) {
-                    b.className = "badge b-green";
-                    b.textContent = `MediaInfo v${ms.version || "?"} 就绪`;
-                } else {
-                    b.className = "badge b-amber";
-                    b.textContent = ms.enabled ? "未检测到 CLI" : "已禁用";
-                }
-            }
-            if (hint) {
-                if (ms.available) {
-                    hint.innerHTML = `可执行路径：<code>${esc(ms.bin)}</code> · 近 1 小时 115 探测 <b>${ms.p115_hour_used}/${ms.p115_hour_limit}</b> 次`;
-                } else if (ms.install) {
-                    hint.innerHTML = `${esc(ms.hint || "未安装 mediainfo")} · Debian 12 官方最新源安装命令：<code style="user-select:all">${esc(ms.install)}</code>`;
-                }
-            }
-        }).catch(() => {});
     }
 
     async function saveSettings() {

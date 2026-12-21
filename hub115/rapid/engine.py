@@ -2447,6 +2447,16 @@ class RapidEngine:
             if job is None:
                 self._log(f"[hub115-rapid] 未找到任务 #{self._job_id}")
                 return 1
+            dst_ep_chk = job.get("dst_endpoint") if isinstance(job.get("dst_endpoint"), dict) else {}
+            if int(dst_ep_chk.get("account_id") or 0) != 0:
+                msg = f"安全拦截：RapidEngine 仅允许操作 115 主账号 (account_id=0)，拒绝执行任务 #{self._job_id} (account_id={dst_ep_chk.get('account_id')})"
+                self._log(f"[hub115-rapid] {msg}")
+                with transaction(conn):
+                    conn.execute(
+                        "UPDATE rapid_jobs SET state = 'failed', finished_at = ?, error = ? WHERE id = ?",
+                        (int(time.time()), msg, self._job_id),
+                    )
+                return 1
             if not job.get("drive_id"):
                 with transaction(conn):
                     conn.execute(

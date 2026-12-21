@@ -40,6 +40,7 @@ from api115 import (
 )
 
 from ..clouds import CloudRegistry, ProxyError
+from ..clouds.p115 import P115ExtraAccountRegistry
 from ..clouds.gdrive.api import GDriveApiError, GDriveClient
 from ..clouds.gdrive.auth import GDriveAuthError
 from ..clouds.gdrive.upload import GDriveUploadQuotaError, GDriveWriter
@@ -51,9 +52,16 @@ from ..rapid.dao import rapid_job_get, rapid_job_recount
 from ..rapid.quota import FileExceedsDailyLimitError, QuotaLedger, resolve_master_uid
 from ..rapid.scanner import sanitize_115_name
 from ..rapid.telemetry import TransferTelemetry
+from ..drive.policy import DirCachePolicyStore
 from .endpoints import LocalBrowseService, extract_job_endpoints
 from .filters import BackupFileFilter
 from .p115_stream import P115DownloadError, P115StreamReader, scan_115_tree
+from ..storages import StorageBrowseService, StorageDriver, StorageMountRegistry
+
+
+def _is_mount_ep(ep: Mapping[str, Any]) -> bool:
+    k = str(ep.get("kind") or "")
+    return k in ("smb", "sftp") or (k == "local" and int(ep.get("mount_id") or 0) > 0)
 
 LogFn = Callable[[str], None]
 _RAPID_SINGLETON_LOCK = "hub115-gd-rapid"
@@ -129,10 +137,15 @@ class UniversalTransferEngine:
 
         self._api115: Optional[P115ApiClient] = None
         self._gate115: Any = None
+        self._api115_src: Optional[P115ApiClient] = None
+        self._gate115_src: Any = None
         self._oss: Optional[OssMultipartClient] = None
         self._gd_src: Optional[GDriveClient] = None
         self._gd_dst: Optional[GDriveClient] = None
         self._gd_writer: Optional[GDriveWriter] = None
+        self._storage_svc: Optional[StorageBrowseService] = None
+        self._mount_src: Optional[StorageDriver] = None
+        self._mount_dst: Optional[StorageDriver] = None
 
         self._quota: Optional[QuotaLedger] = None
         self._budget: Optional[TransferBudget] = None
@@ -146,8 +159,10 @@ class UniversalTransferEngine:
         self._dst_dir_locks: dict[str, threading.Lock] = {}
         self._dst_files_index: dict[str, dict[str, dict[str, Any]]] = {}  # rel_dir_cf -> {name_cf: meta}
         self._dst_dirs_existing: dict[str, str] = {}  # rel_dir_cf -> id/path（供 sync 清理空目录）
+        self._dst_dirs_orig: dict[str, str] = {}  # rel_dir_cf -> 原始大小写相对目录名
         self._src_expected_keys: set[tuple[str, str]] = set()  # (rel_dir_cf, name_cf)
         self._src_expected_dirs: set[str] = set()
+        self._scan_incomplete: str = ""
         self._sync_stats: dict[str, Any] = {
             "moved": 0,
             "renamed": 0,
@@ -247,7 +262,7 @@ class UniversalTransferEngine:
             rapid_job_recount(self._conn, self._job_id, in_tx=True)
 
     def _flush_fs_ops(self, *, force: bool = False) -> None:
-        if not self._target_mappings or self._conn is None:
+        if not self._target_mappings or self._conn is None or int(self._dst_ep.get("account_id") or 0) != 0:
             return
         with self._meta_lock:
             if not self._fs_ops_buf:
@@ -257,10 +272,17 @@ class UniversalTransferEngine:
             batch = list(self._fs_ops_buf)
             self._fs_ops_buf.clear()
             self._fs_ops_last_flush = time.monotonic()
-        with self._db_lock, transaction(self._conn):
-            for op in batch:
-                fs_ops_add(self._conn, op, in_tx=True)
-            self._conn.execute("UPDATE rapid_jobs SET fs_ops_seq = fs_ops_seq + 1 WHERE id = ?", (self._job_id,))
+        with self._db_lock:
+            fs_ops_add(
+                self._conn,
+                op="upload",
+                uid=self._uid,
+                payload={"target_mappings": list(self._target_mappings), "items": batch},
+                cloud_state="done",
+                local_state="queued",
+            )
+            with transaction(self._conn):
+                self._conn.execute("UPDATE rapid_jobs SET fs_ops_seq = fs_ops_seq + 1 WHERE id = ?", (self._job_id,))
 
     def _maybe_hot_reload_limits(self) -> None:
         cfg_p = getattr(self._cfg, "config_path", None)
@@ -347,20 +369,15 @@ class UniversalTransferEngine:
 
         sk = self._src_ep["kind"]
         files: list[dict[str, Any]] = []
-        if sk == "local":
+        if _is_mount_ep(self._src_ep):
+            st, files = self._scan_mount_source()
+        elif sk == "local":
             st, files = self._scan_local_source()
         elif sk == "115":
-            assert self._api115 is not None
+            src_api = self._api115_src or self._api115
+            assert src_api is not None
             root_nm = os.path.basename(str(self._src_ep.get("path") or "").rstrip("/"))
-            st, files, _dirs = scan_115_tree(
-                self._api115,
-                str(self._src_ep["id"]),
-                dir_mode=self._dir_mode,
-                root_name=root_nm,
-                file_filter=self._filter,
-                check_control=self._read_control,
-                on_progress=self._set_current,
-            )
+            st, files = self._scan_115_source_fast(src_api, str(self._src_ep["id"] or "0"), root_nm)
         elif sk == "gdrive":
             st, files = self._scan_gdrive_source()
         else:
@@ -411,6 +428,210 @@ class UniversalTransferEngine:
         self._log(f"[hub115-backup] 任务 #{self._job_id} 源端扫描完成 ({sk}): 共 {len(rows_ins)} 个文件")
         return "done"
 
+    def _try_load_115_disk_snapshot(self, account_id: int, root_cid: str) -> Optional[tuple[list[dict[str, Any]], list[dict[str, Any]], str]]:
+        """优先从 data/dir_cache/*.json.gz 加载干净、未过期的永久/长效磁盘树快照（0 API 秒级复用）。"""
+        rcid = str(root_cid or "0").strip() or "0"
+        if rcid == "0":
+            return None
+        provider = "115" if int(account_id or 0) == 0 else f"p115:{int(account_id)}"
+        try:
+            ps = DirCachePolicyStore(lambda: self._cfg)
+            rec = ps.find_disk_root(provider, rcid)
+            if rec is None:
+                return None
+            snap_root = str(rec.get("root_cid") or "")
+            if not snap_root:
+                return None
+            root_pol = ps.resolve(provider, snap_root, rec.get("root_path") or [], default_ttl=900)
+            snap_res = ps.load_disk_snapshot(provider, snap_root, effective_ttl=int(root_pol["effective_ttl"]))
+            if snap_res is None:
+                return None
+            pl, age_sec = snap_res
+            if pl.get("needs_full_rebuild") or (pl.get("dirty_cids") or []):
+                self._log(f"[hub115-backup] 磁盘快照存在待对账变动 ({provider}:{snap_root})，改走实时平铺扫描")
+                return None
+            raw_dirs = pl.get("dirs")
+            raw_files = pl.get("files")
+            if not isinstance(raw_dirs, list) or not isinstance(raw_files, list):
+                return None
+            return raw_dirs, raw_files, f"{provider}:{snap_root} (age={int(age_sec)}s, ttl={'永久' if int(root_pol['effective_ttl']) == 0 else str(int(root_pol['effective_ttl'])) + 's'})"
+        except Exception as exc:
+            self._log(f"[hub115-backup] 读取永久缓存快照跳过 ({provider}:{rcid}): {exc}")
+            return None
+
+    def _save_115_disk_snapshot(
+        self,
+        account_id: int,
+        root_cid: str,
+        root_name: str,
+        ancestors: Any,
+        flat_dirs: list[dict[str, Any]],
+        flat_files: list[dict[str, Any]],
+    ) -> None:
+        """平铺全量扫描完成后原子回写 data/dir_cache/*.json.gz + .idx.json，确保后续迭代 0-API 秒级复用。"""
+        rcid = str(root_cid or "0").strip() or "0"
+        if rcid == "0" or (not flat_dirs and not flat_files):
+            return
+        provider = "115" if int(account_id or 0) == 0 else f"p115:{int(account_id)}"
+        try:
+            root_path: list[dict[str, str]] = []
+            for anc in (ancestors or []):
+                if isinstance(anc, Mapping):
+                    ac = str(anc.get("id") or anc.get("cid") or "").strip()
+                    an = str(anc.get("name") or "").strip()
+                elif isinstance(anc, (tuple, list)) and len(anc) >= 2:
+                    ac = str(anc[0] or "").strip()
+                    an = str(anc[1] or "").strip()
+                else:
+                    continue
+                if ac and ac != "0":
+                    root_path.append({"id": ac, "name": an})
+            if not root_path or root_path[-1].get("id") != rcid:
+                root_path.append({"id": rcid, "name": str(root_name or rcid).strip() or rcid})
+
+            dirs_out = [
+                {
+                    "id": str(d.get("id") or d.get("cid") or ""),
+                    "parent_id": str(d.get("parent_id") or d.get("pid") or ""),
+                    "name": str(d.get("name") or ""),
+                    "ctime": int(d.get("ctime") or 0),
+                    "mtime": int(d.get("mtime") or 0),
+                    "pickcode": str(d.get("pickcode") or d.get("pc") or ""),
+                }
+                for d in flat_dirs
+                if str(d.get("id") or d.get("cid") or "") and str(d.get("name") or "")
+            ]
+            files_out = [
+                {
+                    "id": str(f.get("id") or f.get("fid") or ""),
+                    "parent_id": str(f.get("parent_id") or f.get("pid") or f.get("cid") or ""),
+                    "name": str(f.get("name") or ""),
+                    "size": max(0, int(f.get("size") or 0)),
+                    "ctime": int(f.get("ctime") or 0),
+                    "mtime": int(f.get("mtime") or 0),
+                    "pickcode": str(f.get("pickcode") or f.get("pc") or ""),
+                    "sha1": str(f.get("sha1") or "").strip().upper(),
+                }
+                for f in flat_files
+                if str(f.get("id") or f.get("fid") or "") and str(f.get("name") or "")
+            ]
+            payload = {
+                "root_cid": rcid,
+                "root_path": root_path,
+                "root_info": {"name": str(root_name or rcid), "ctime": 0, "mtime": 0},
+                "dirs": dirs_out,
+                "files": files_out,
+                "rev": 0,
+                "dirty_cids": [],
+                "needs_full_rebuild": False,
+                "modified_at": time.time(),
+            }
+            ps = DirCachePolicyStore(lambda: self._cfg)
+            ps.save_disk_snapshot(provider, rcid, payload)
+            self._log(
+                f"[hub115-backup] [缓存落盘] 已保存 115 树快照 {provider}:{rcid} "
+                f"({len(dirs_out)} 目录 / {len(files_out)} 文件)"
+            )
+        except Exception as exc:
+            self._log(f"[hub115-backup] 回写 115 树快照跳过 ({provider}:{rcid}): {exc}")
+
+    def _scan_115_source_fast(self, api: P115ApiClient, root_cid: str, root_nm: str) -> tuple[str, list[dict[str, Any]]]:
+        """优先 0-API 复用永久/长效磁盘树快照，未命中时用平铺接口 2 次 API 拉出 115 源端完整目录树，失败回退 BFS。"""
+        rcid = str(root_cid or "0").strip() or "0"
+        base_rel = root_nm.strip("/") if (self._dir_mode == "keep_root" and root_nm and rcid != "0") else ""
+        src_aid = int(self._src_ep.get("account_id") or 0)
+        try:
+            src_anc: Any = []
+            cached = self._try_load_115_disk_snapshot(src_aid, rcid)
+            if cached is not None:
+                flat_dirs, flat_files, snap_lbl = cached
+                reported_cnt: Optional[int] = len(flat_files)
+                self._set_current("复用 115 源端永久缓存快照…")
+                self._log(f"[hub115-backup] [缓存命中] 115 源端 0-API 加载树快照: {snap_lbl} ({len(flat_dirs)} 目录 / {len(flat_files)} 文件)")
+            else:
+                self._set_current("平铺拉取 115 源目录树…")
+                flat_dirs = api.list_dirs_flat(rcid)
+                flat_files, src_anc, reported_cnt = api.list_files_flat(rcid)
+            id_to_rel: dict[str, str] = {rcid: base_rel}
+            pending_dirs: list[tuple[str, str, str]] = []
+            for d in flat_dirs:
+                cid_d = str(d.get("id") or d.get("cid") or "")
+                pid_d = str(d.get("parent_id") or d.get("pid") or "")
+                nm_d = str(d.get("name") or "")
+                if cid_d and nm_d:
+                    pending_dirs.append((cid_d, pid_d, nm_d))
+            while pending_dirs:
+                progressed = False
+                nxt: list[tuple[str, str, str]] = []
+                for cid_d, pid_d, nm_d in pending_dirs:
+                    prel = id_to_rel.get(pid_d)
+                    if prel is None:
+                        nxt.append((cid_d, pid_d, nm_d))
+                        continue
+                    rel = (f"{prel}/{nm_d}" if prel else nm_d) if self._dir_mode != "flatten" else base_rel
+                    id_to_rel[cid_d] = rel
+                    progressed = True
+                if not progressed:
+                    break
+                pending_dirs = nxt
+            if pending_dirs and cached is None:
+                raise RuntimeError(f"平铺目录存在 {len(pending_dirs)} 个孤立子目录无法解析父链")
+            if reported_cnt is not None and int(reported_cnt) > len(flat_files):
+                raise RuntimeError(f"平铺文件不完整（实得 {len(flat_files)} / 报告 {reported_cnt}）")
+            files_out: list[dict[str, Any]] = []
+            orphan_files = 0
+            for f in flat_files:
+                pid_f = str(f.get("parent_id") or f.get("pid") or f.get("cid") or "")
+                nm_f = str(f.get("name") or "").strip()
+                prel = id_to_rel.get(pid_f)
+                if prel is None:
+                    if cached is None:
+                        orphan_files += 1
+                    continue
+                if not nm_f:
+                    continue
+                if self._dir_mode != "flatten" and prel:
+                    parts_p = [seg for seg in prel.split("/") if seg]
+                    if any(self._filter.should_skip_dir(seg, "/".join(parts_p[: i + 1]))[0] for i, seg in enumerate(parts_p)):
+                        continue
+                sz = max(0, int(f.get("size") or 0))
+                mt = max(0, int(f.get("mtime") or 0))
+                pc = str(f.get("pickcode") or "").strip()
+                fid = str(f.get("id") or f.get("fid") or "").strip()
+                sha1 = str(f.get("sha1") or "").strip().upper()
+                keep, why = self._filter.evaluate_file(nm_f, rel_dir=prel, size=sz, mtime=mt)
+                files_out.append(
+                    {
+                        "src_id": pc or fid,
+                        "fid": fid,
+                        "pickcode": pc,
+                        "rel_dir": prel,
+                        "name": nm_f,
+                        "size": sz,
+                        "sha1": sha1,
+                        "mtime": mt,
+                        "state": "pending" if keep else "filtered",
+                        "reason": "" if keep else why,
+                    }
+                )
+            if orphan_files > 0:
+                raise RuntimeError(f"平铺文件存在 {orphan_files} 个文件无法匹配父目录")
+            if cached is None and not pending_dirs and orphan_files == 0:
+                self._save_115_disk_snapshot(src_aid, rcid, root_nm, src_anc, flat_dirs, flat_files)
+            return "done", files_out
+        except Exception as exc:
+            self._log(f"[hub115-backup] 115 源平铺扫描回退 BFS: {exc}")
+            st, fl, _dirs = scan_115_tree(
+                api,
+                rcid,
+                dir_mode=self._dir_mode,
+                root_name=root_nm,
+                file_filter=self._filter,
+                check_control=self._read_control,
+                on_progress=self._set_current,
+            )
+            return st, fl
+
     def _add_expected_dir_chain(self, rel_dir: str) -> None:
         rd = str(rel_dir or "").strip("/")
         if not rd:
@@ -418,6 +639,107 @@ class UniversalTransferEngine:
         parts = rd.split("/")
         for i in range(1, len(parts) + 1):
             self._src_expected_dirs.add("/".join(parts[:i]).casefold())
+
+    def _scan_mount_source(self) -> tuple[str, list[dict[str, Any]]]:
+        assert self._mount_src is not None
+        root_rel = str(self._src_ep.get("id") or "").strip("/")
+        root_name = root_rel.rsplit("/", 1)[-1] if root_rel else str(self._src_ep.get("mount_name") or "")
+        base_rel = root_name if (self._dir_mode == "keep_root" and root_name) else ""
+        files: list[dict[str, Any]] = []
+        q: deque[tuple[str, str, int]] = deque([(root_rel, base_rel, 0)])
+        seen: set[str] = {root_rel}
+        scanned_d = 0
+
+        while q:
+            ctrl = self._read_control()
+            if ctrl in ("pause", "cancel"):
+                return ("cancelled" if ctrl == "cancel" else "paused"), files
+            m_rel, cur_rel, depth = q.popleft()
+            scanned_d += 1
+            if scanned_d == 1 or scanned_d % 15 == 0:
+                self._set_current(f"扫描 {self._src_ep['kind'].upper()} 目录 ({scanned_d} 目录 / {len(files)} 文件)…")
+            try:
+                entries = self._mount_src.list_dir(m_rel)
+            except Exception as exc:
+                self._log(f"[hub115-backup] 跳过无法读取的挂载目录 /{m_rel}: {exc}")
+                continue
+            for ent in entries:
+                if ent.name.endswith(".hub115.part"):
+                    continue
+                if ent.is_dir:
+                    if depth >= 40 or ent.rel_path in seen:
+                        continue
+                    next_rel = (f"{cur_rel}/{ent.name}" if cur_rel else ent.name) if self._dir_mode != "flatten" else ""
+                    skip_d, _ = self._filter.should_skip_dir(ent.name, next_rel)
+                    if skip_d:
+                        continue
+                    seen.add(ent.rel_path)
+                    q.append((ent.rel_path, next_rel, depth + 1))
+                else:
+                    sz = max(0, int(ent.size or 0))
+                    mt = max(0, int(ent.mtime or 0))
+                    keep, why = self._filter.evaluate_file(ent.name, rel_dir=cur_rel, size=sz, mtime=mt)
+                    state = "pending" if keep else "filtered"
+                    reason = "" if keep else why
+                    if keep and sz <= 0 and self._dst_ep["kind"] == "115":
+                        state, reason = "no_sha1", "空文件 (0 B，115 不支持空文件秒传)"
+                    files.append(
+                        {
+                            "src_id": ent.rel_path,
+                            "rel_dir": cur_rel,
+                            "name": ent.name,
+                            "size": sz,
+                            "sha1": "",
+                            "mtime": mt,
+                            "state": state,
+                            "reason": reason,
+                        }
+                    )
+        return "done", files
+
+    def _hash_mount_file(self, rel_path: str, size: int) -> tuple[str, str, int]:
+        assert self._mount_src is not None
+        rh = self._mount_src.open_read(rel_path, size)
+        try:
+            sha_full = hashlib.sha1()
+            sha_pre = hashlib.sha1()
+            pre_rem = 128 * 1024
+            buf = bytearray(_HASH_CHUNK)
+            mv = memoryview(buf)
+            off = 0
+            while off < size or size <= 0:
+                if self._stop_event.is_set() or self._read_control() in ("pause", "cancel"):
+                    raise InterruptedError(self._read_control() or "pause")
+                want = _HASH_CHUNK if size <= 0 else min(_HASH_CHUNK, size - off)
+                n = int(rh.readinto_at(off, want, buf) or 0)
+                if n <= 0:
+                    break
+                sl = mv[:n]
+                sha_full.update(sl)
+                if pre_rem > 0:
+                    take = min(pre_rem, n)
+                    sha_pre.update(sl[:take])
+                    pre_rem -= take
+                off += n
+            return sha_full.hexdigest().upper(), sha_pre.hexdigest().upper(), off
+        finally:
+            rh.close()
+
+    def _read_mount_range(self, rel_path: str, size: int, range_spec: str) -> bytes:
+        assert self._mount_src is not None
+        s_i, e_i = map(int, str(range_spec).split("-", 1))
+        length = max(0, e_i - s_i + 1)
+        rh = self._mount_src.open_read(rel_path, size)
+        try:
+            out = bytearray()
+            while len(out) < length:
+                chunk = rh.read_at(s_i + len(out), length - len(out))
+                if not chunk:
+                    break
+                out.extend(chunk)
+            return bytes(out)
+        finally:
+            rh.close()
 
     def _scan_local_source(self) -> tuple[str, list[dict[str, Any]]]:
         lbs = LocalBrowseService(lambda: self._cfg)
@@ -563,7 +885,42 @@ class UniversalTransferEngine:
 
     def _preload_dest_snapshot(self) -> None:
         dk = self._dst_ep["kind"]
-        if dk == "local":
+        if _is_mount_ep(self._dst_ep):
+            assert self._mount_dst is not None
+            root_rel = str(self._dst_ep.get("id") or "").strip("/")
+            if root_rel:
+                try:
+                    self._mount_dst.mkdir(root_rel)
+                except Exception:
+                    pass
+            self._dst_dir_cache[""] = root_rel
+            q_m: deque[tuple[str, str]] = deque([(root_rel, "")])
+            seen_m: set[str] = {root_rel}
+            while q_m:
+                m_rel, cur_rel = q_m.popleft()
+                try:
+                    entries = self._mount_dst.list_dir(m_rel)
+                except Exception:
+                    continue
+                for ent in entries:
+                    if ent.name.endswith(".hub115.part"):
+                        continue
+                    if ent.is_dir:
+                        if ent.rel_path in seen_m:
+                            continue
+                        seen_m.add(ent.rel_path)
+                        nrel = f"{cur_rel}/{ent.name}" if cur_rel else ent.name
+                        self._dst_dir_cache[nrel.casefold()] = ent.rel_path
+                        self._dst_dirs_existing[nrel.casefold()] = ent.rel_path
+                        q_m.append((ent.rel_path, nrel))
+                    else:
+                        self._dst_files_index.setdefault(cur_rel.casefold(), {})[ent.name.casefold()] = {
+                            "id": ent.rel_path,
+                            "name": ent.name,
+                            "size": int(ent.size or 0),
+                            "sha1": "",
+                        }
+        elif dk == "local":
             lbs = LocalBrowseService(lambda: self._cfg)
             root_abs = lbs.assert_allowed_path(str(self._dst_ep["path"]), must_exist=False, role="dst")
             os.makedirs(root_abs, exist_ok=True)
@@ -600,38 +957,121 @@ class UniversalTransferEngine:
             rcid = str(self._dst_ep["id"] or "0")
             self._dst_dir_cache[""] = rcid
             # 若目标目录在 115 下可平铺拉取，一次性载入避免逐目录 list
+            dst_aid = int(self._dst_ep.get("account_id") or 0)
             try:
-                self._set_current("加载 115 目标目录快照…")
-                flat_dirs, flat_files = self._api115.iter_files_flat(rcid)
+                dst_anc: Any = []
+                cached_d = self._try_load_115_disk_snapshot(dst_aid, rcid)
+                if cached_d is not None:
+                    flat_dirs, flat_files, snap_lbl_d = cached_d
+                    reported_cnt: Optional[int] = len(flat_files)
+                    self._set_current("复用 115 目标端永久缓存快照…")
+                    self._log(f"[hub115-backup] [缓存命中] 115 目标端 0-API 加载树快照: {snap_lbl_d} ({len(flat_dirs)} 目录 / {len(flat_files)} 文件)")
+                else:
+                    self._set_current("加载 115 目标目录快照…")
+                    flat_dirs = self._api115.list_dirs_flat(rcid)
+                    flat_files, dst_anc, reported_cnt = self._api115.list_files_flat(rcid)
                 id_to_rel: dict[str, str] = {rcid: ""}
+                pending_dirs: list[tuple[str, str, str]] = []
                 for d in flat_dirs:
-                    cid_d = str(d.get("cid") or d.get("id") or "")
-                    pid_d = str(d.get("pid") or "")
+                    cid_d = str(d.get("id") or d.get("cid") or "")
+                    pid_d = str(d.get("parent_id") or d.get("pid") or "")
                     nm_d = str(d.get("name") or "")
-                    if not cid_d or not nm_d:
-                        continue
-                    prel = id_to_rel.get(pid_d)
-                    if prel is None:
-                        continue
-                    rel = f"{prel}/{nm_d}" if prel else nm_d
-                    id_to_rel[cid_d] = rel
-                    self._dst_dir_cache[rel.casefold()] = cid_d
-                    self._dst_dirs_existing[rel.casefold()] = cid_d
+                    if cid_d and nm_d:
+                        pending_dirs.append((cid_d, pid_d, nm_d))
+                # 迭代解析父子关系，兼容 download_folders_app 返回顺序不保证父先于子的情况
+                while pending_dirs:
+                    progressed = False
+                    nxt: list[tuple[str, str, str]] = []
+                    for cid_d, pid_d, nm_d in pending_dirs:
+                        prel = id_to_rel.get(pid_d)
+                        if prel is None:
+                            nxt.append((cid_d, pid_d, nm_d))
+                            continue
+                        rel = f"{prel}/{nm_d}" if prel else nm_d
+                        id_to_rel[cid_d] = rel
+                        rel_cf = rel.casefold()
+                        self._dst_dir_cache[rel_cf] = cid_d
+                        self._dst_dirs_existing[rel_cf] = cid_d
+                        self._dst_dirs_orig[rel_cf] = rel
+                        progressed = True
+                    if not progressed:
+                        break
+                    pending_dirs = nxt
+                if pending_dirs and cached_d is None:
+                    raise RuntimeError(f"目标平铺目录存在 {len(pending_dirs)} 个孤立子目录无法解析父链")
+                if reported_cnt is not None and int(reported_cnt) > len(flat_files):
+                    raise RuntimeError(f"目标平铺文件不完整（实得 {len(flat_files)} / 报告 {reported_cnt}）")
+                orphan_dst_files = 0
                 for f in flat_files:
-                    pid_f = str(f.get("pid") or f.get("cid") or "")
+                    pid_f = str(f.get("parent_id") or f.get("pid") or f.get("cid") or "")
                     nm_f = str(f.get("name") or "")
                     prel = id_to_rel.get(pid_f)
-                    if prel is None or not nm_f:
+                    if prel is None:
+                        if cached_d is None:
+                            orphan_dst_files += 1
+                        continue
+                    if not nm_f:
                         continue
                     self._dst_files_index.setdefault(prel.casefold(), {})[nm_f.casefold()] = {
-                        "id": str(f.get("fid") or f.get("id") or ""),
+                        "id": str(f.get("id") or f.get("fid") or ""),
                         "pickcode": str(f.get("pickcode") or f.get("pc") or ""),
                         "name": nm_f,
                         "size": int(f.get("size") or 0),
                         "sha1": str(f.get("sha1") or "").upper(),
+                        "mtime": int(f.get("mtime") or 0),
                     }
+                if orphan_dst_files > 0:
+                    raise RuntimeError(f"目标平铺文件存在 {orphan_dst_files} 个文件无法匹配父目录")
+                if cached_d is None and not pending_dirs and orphan_dst_files == 0:
+                    dst_nm_root = str(self._dst_ep.get("path") or "").strip("/").rsplit("/", 1)[-1] or rcid
+                    self._save_115_disk_snapshot(dst_aid, rcid, dst_nm_root, dst_anc, flat_dirs, flat_files)
             except Exception as exc:
-                self._log(f"[hub115-backup] 115 目标平铺快照失败（回退按目录列举）: {exc}")
+                self._log(f"[hub115-backup] 115 目标平铺快照失败（回退 BFS 逐目录列举）: {exc}")
+                self._dst_files_index.clear()
+                self._dst_dirs_existing.clear()
+                self._dst_dirs_orig.clear()
+                self._dst_dir_cache = {"": rcid}
+                try:
+                    q_115: deque[tuple[str, str, int]] = deque([(rcid, "", 0)])
+                    seen_115: set[str] = {rcid}
+                    while q_115:
+                        cur_cid_d, cur_rel_d, depth_d = q_115.popleft()
+                        if depth_d > 30:
+                            self._scan_incomplete = "115 目标目录深度超过 30 层，暂缓镜像清理"
+                            continue
+                        off_d = 0
+                        while True:
+                            pg_d = self._api115.list_dir_page(cur_cid_d, offset=off_d, limit=200)
+                            its_d = pg_d.get("items") or []
+                            for it_d in its_d:
+                                nm_it = str(it_d.get("name") or "").strip()
+                                id_it = str(it_d.get("id") or it_d.get("fid") or "")
+                                if not nm_it or not id_it:
+                                    continue
+                                if it_d.get("is_dir"):
+                                    if id_it not in seen_115:
+                                        seen_115.add(id_it)
+                                        nrel_d = f"{cur_rel_d}/{nm_it}" if cur_rel_d else nm_it
+                                        self._dst_dir_cache[nrel_d.casefold()] = id_it
+                                        self._dst_dirs_existing[nrel_d.casefold()] = id_it
+                                        self._dst_dirs_orig[nrel_d.casefold()] = nrel_d
+                                        q_115.append((id_it, nrel_d, depth_d + 1))
+                                else:
+                                    self._dst_files_index.setdefault(cur_rel_d.casefold(), {})[nm_it.casefold()] = {
+                                        "id": id_it,
+                                        "pickcode": str(it_d.get("pickcode") or it_d.get("pc") or ""),
+                                        "name": nm_it,
+                                        "size": int(it_d.get("size") or 0),
+                                        "sha1": str(it_d.get("sha1") or "").upper(),
+                                        "mtime": int(it_d.get("mtime") or 0),
+                                    }
+                            off_d += len(its_d)
+                            tot_d = int(pg_d.get("count") or 0)
+                            if not its_d or (tot_d > 0 and off_d >= tot_d) or len(its_d) < 200:
+                                break
+                except Exception as exc_bfs:
+                    self._scan_incomplete = f"115 目标 BFS 快照失败: {exc_bfs}"
+                    self._log(f"[hub115-backup] {self._scan_incomplete}")
         elif dk == "gdrive":
             assert self._gd_dst is not None
             root_id = str(self._dst_ep["id"] or "root")
@@ -695,13 +1135,18 @@ class UniversalTransferEngine:
             parent_rel, leaf = rd.rsplit("/", 1) if "/" in rd else ("", rd)
             parent_id = self._ensure_dest_dir(parent_rel)
             dk = self._dst_ep["kind"]
-            if dk == "local":
+            if _is_mount_ep(self._dst_ep):
+                assert self._mount_dst is not None
+                target_rel = f"{parent_id}/{leaf}" if parent_id else leaf
+                self._mount_dst.mkdir(target_rel)
+                new_id = target_rel
+            elif dk == "local":
                 target = os.path.normpath(os.path.join(parent_id, leaf))
                 os.makedirs(target, exist_ok=True)
                 new_id = target
             elif dk == "115":
                 assert self._api115 is not None
-                cid_new = self._api115.ensure_dir(parent_id, leaf)
+                cid_new = self._api115.ensure_dir(leaf, pid=parent_id)
                 new_id = str(cid_new)
             elif dk == "gdrive":
                 assert self._gd_writer is not None
@@ -718,6 +1163,29 @@ class UniversalTransferEngine:
     def _open_src_reader(self, src_id: str, size: int) -> tuple[Callable[[int, int, bytearray], int], Callable[[], None]]:
         """返回 (read_exact_at(offset, want, buf)->got, close_fn)。"""
         sk = self._src_ep["kind"]
+        if _is_mount_ep(self._src_ep):
+            assert self._mount_src is not None
+            rh = self._mount_src.open_read(src_id, size)
+
+            def _read_mount(offset: int, want: int, buf: bytearray) -> int:
+                # 挂载驱动单次读可能短读（SMB 原始 IO 受协议块大小限制），此处循环读满保证与其他源一致的 read_exact 语义
+                want_n = min(max(0, int(want)), len(buf))
+                mv = memoryview(buf)
+                got = 0
+                while got < want_n:
+                    ctrl = self._read_control()
+                    if ctrl in ("pause", "cancel"):
+                        raise InterruptedError(ctrl)
+                    step = min(_HASH_CHUNK * 8, want_n - got)
+                    tmp = bytearray(step)
+                    n = int(rh.readinto_at(offset + got, step, tmp) or 0)
+                    if n <= 0:
+                        break
+                    mv[got : got + n] = tmp[:n]
+                    got += n
+                return got
+
+            return _read_mount, rh.close
         if sk == "local":
             fp = open(src_id, "rb")
             pos = [0]
@@ -740,8 +1208,9 @@ class UniversalTransferEngine:
             return _read_local, fp.close
 
         if sk == "115":
-            assert self._api115 is not None
-            reader = P115StreamReader(self._api115, src_id, expected_size=size, timeout=60.0)
+            src_api = self._api115_src or self._api115
+            assert src_api is not None
+            reader = P115StreamReader(src_api, src_id, expected_size=size, timeout=60.0)
 
             def _read_115(offset: int, want: int, buf: bytearray) -> int:
                 return reader.read_exact_at(offset, want, buf, check_stop=self._read_control)
@@ -803,7 +1272,7 @@ class UniversalTransferEngine:
 
     # ============================================================ 4. 单文件传输执行（按目标类型分流）
 
-    def _resolve_conflict(self, rel_dir: str, name: str, size: int, sha1: str) -> tuple[str, str, Optional[dict[str, Any]]]:
+    def _resolve_conflict(self, rel_dir: str, name: str, size: int, sha1: str, *, src_mtime: int = 0) -> tuple[str, str, Optional[dict[str, Any]]]:
         """返回 (action: 'skip'|'proceed', final_name, existing_entry_or_None)。"""
         with self._meta_lock:
             dmap = self._dst_files_index.get(rel_dir.casefold()) or {}
@@ -813,11 +1282,15 @@ class UniversalTransferEngine:
 
         ex_sz = int(ex.get("size") or -1)
         ex_sha = str(ex.get("sha1") or "").upper()
-        # 同名同 SHA-1 直接跳过（若目标为本机则按需核对本机 SHA-1）
+        dst_mount = _is_mount_ep(self._dst_ep)
+        # 同名同 SHA-1 直接跳过（若目标为宿主机本机目录则按需核对本机 SHA-1）
         if ex_sz == size and size >= 0:
             if sha1 and ex_sha and sha1 == ex_sha:
                 return "skip", name, ex
-            if self._dst_ep["kind"] == "local" and sha1 and ex.get("id") and os.path.isfile(str(ex["id"])):
+            if dst_mount:
+                # 挂载存储（本地/SMB/SFTP）快照不含 SHA-1：同名同大小视为已存在，避免定时增量备份每次全量重传覆盖
+                return "skip", name, ex
+            if self._dst_ep["kind"] == "local" and sha1 and ex.get("id") and os.path.isabs(str(ex["id"])) and os.path.isfile(str(ex["id"])):
                 try:
                     loc_sha, _, _ = _hash_local_file(str(ex["id"]), stop_event=self._stop_event, check_ctrl=self._read_control)
                     if loc_sha == sha1:
@@ -829,6 +1302,11 @@ class UniversalTransferEngine:
             elif not sha1 and self._dst_ep["kind"] in ("local", "gdrive") and ex_sz == size:
                 # 双方均无 SHA-1 且同名同大小视为已存在
                 return "skip", name, ex
+            elif not sha1 and self._dst_ep["kind"] == "115" and ex_sz == size:
+                # 源端尚未计算 SHA-1（本地/挂载快速路径）时：若为 replace 且源 mtime 晚于目标，则放行算哈希核对
+                ex_mt = int(ex.get("mtime") or 0)
+                if not (self._conflict == "replace" and src_mtime > 0 and ex_mt > 0 and src_mtime > ex_mt):
+                    return "skip", name, ex
 
         if self._conflict == "skip":
             return "skip", name, ex
@@ -863,16 +1341,32 @@ class UniversalTransferEngine:
             if ctrl in ("pause", "cancel") or self._stop_event.is_set():
                 return
 
-            # 本机源按需在工作线程并发算 SHA-1（用于 115 秒传与端到端完整性校验）
+            # 本机/挂载源仅在确实需要传输（非跳过）时，才在工作线程并发算 SHA-1（用于 115 秒传与完整性校验）
+            if not sha1:
+                fast_act, _fast_nm, fast_ex = self._resolve_conflict(rel_dir, name, size, "", src_mtime=mtime)
+                if fast_act == "skip":
+                    why = "目标已存在同名同大小文件（秒跳）" if (fast_ex and int(fast_ex.get("size") or -1) == size) else "冲突策略=跳过"
+                    self._save_item_state(
+                        item_id,
+                        state="exists",
+                        reason=why,
+                        fid=str((fast_ex or {}).get("id") or ""),
+                        pickcode=str((fast_ex or {}).get("pickcode") or ""),
+                    )
+                    return
+
             preid = ""
-            if self._src_ep["kind"] == "local" and not sha1:
+            if _is_mount_ep(self._src_ep) and self._dst_ep["kind"] == "115" and not sha1:
+                sha1, preid, real_sz = self._hash_mount_file(src_id, size)
+                size = real_sz
+            elif self._src_ep["kind"] == "local" and not _is_mount_ep(self._src_ep) and not sha1:
                 if not os.path.isfile(src_id):
                     self._save_item_state(item_id, state="failed", reason=f"本机源文件不存在: {src_id}")
                     return
                 sha1, preid, real_sz = _hash_local_file(src_id, stop_event=self._stop_event, check_ctrl=self._read_control)
                 size = real_sz
 
-            act, final_name, existing = self._resolve_conflict(rel_dir, name, size, sha1)
+            act, final_name, existing = self._resolve_conflict(rel_dir, name, size, sha1, src_mtime=mtime)
             if act == "skip":
                 why = "目标已存在同名同内容文件（跳过）" if (existing and int(existing.get("size") or -1) == size) else "冲突策略=跳过"
                 self._save_item_state(
@@ -891,6 +1385,8 @@ class UniversalTransferEngine:
                 self._transfer_to_115(item_id, src_id, rel_dir, final_name, dst_parent, size, sha1, preid, existing)
             elif dk == "gdrive":
                 self._transfer_to_gdrive(item_id, src_id, rel_dir, final_name, dst_parent, size, sha1, existing)
+            elif _is_mount_ep(self._dst_ep):
+                self._transfer_to_mount(item_id, src_id, rel_dir, final_name, dst_parent, size, sha1, mtime, existing)
             elif dk == "local":
                 self._transfer_to_local(item_id, src_id, rel_dir, final_name, dst_parent, size, sha1, mtime, existing)
         except InterruptedError:
@@ -907,7 +1403,8 @@ class UniversalTransferEngine:
             if exc.invalid_grant:
                 self._stop_event.set()
         except BatchFatalError as exc:
-            self._save_item_state(item_id, state="failed", reason=f"115 主账号失效: {exc}")
+            acc_lbl = "115 主账号" if int(self._dst_ep.get("account_id") or 0) == 0 else f"115 账号「{self._dst_ep.get('account_name') or self._dst_ep.get('account_id')}」"
+            self._save_item_state(item_id, state="failed", reason=f"{acc_lbl}失效: {exc}")
             self._stop_event.set()
         except Exception as exc:
             self._save_item_state(item_id, state="failed", reason=f"传输异常: {type(exc).__name__}: {exc}"[:260])
@@ -916,7 +1413,79 @@ class UniversalTransferEngine:
                 self._telemetry.finish_item(item_id)
             self._budget.release_file_base()
 
-    # ---------- 目标 1：上传到 115（local → 115：秒传优先 + OSS sequential+sha1 + 24h 防封熔断） ----------
+    # ---------- 目标 1：上传到 115（local/mount/GD/115 → 115：秒传优先 + 先传后删原子替换 + OSS 兜底） ----------
+    def _read_gd_range(self, file_id: str, size: int, byte_range: str) -> bytes:
+        assert self._gd_src is not None
+        spec = str(byte_range or "").strip()
+        if spec.lower().startswith("bytes="):
+            spec = spec[6:].strip()
+        if "-" not in spec:
+            raise ValueError(f"非法 byte_range: {byte_range!r}")
+        s_raw, e_raw = spec.split("-", 1)
+        start = int(s_raw) if s_raw.strip().isdigit() else 0
+        end = int(e_raw) if e_raw.strip().isdigit() else max(0, size - 1)
+        if size > 0:
+            end = min(end, size - 1)
+        want = max(0, end - start + 1)
+        if want <= 0:
+            return b""
+        if want > 16 * 1024 * 1024:
+            raise ValueError(f"sign_check 区间过大 ({want} bytes)")
+        stream = self._gd_src.open_stream(file_id, offset=start, expected_size=size, timeout=30.0)
+        try:
+            out = bytearray()
+            while len(out) < want:
+                chunk = stream.read(min(262144, want - len(out)))
+                if not chunk:
+                    break
+                out.extend(chunk)
+            return bytes(out)
+        finally:
+            try:
+                stream.abort()
+            except Exception:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+    def _finalize_replace_115(self, old_id: str, new_fid: str, upload_name: str, final_name: str) -> tuple[bool, str]:
+        assert self._api115 is not None
+        nf = str(new_fid or "").strip()
+        oid = str(old_id or "").strip()
+        if not nf:
+            return False, f"覆盖替换未返回新文件 file_id，已保留原文件 ({oid})；临时文件 {upload_name} 请核对"
+        need_rename = (upload_name != final_name)
+        renamed_ok = not need_rename
+        deleted_old = False
+        if need_rename:
+            try:
+                # 优先直接改名成功后再删旧，最大化原子性；若 115 拒绝同名改名再兜底删旧后重试
+                self._api115.batch_rename([(nf, final_name)], allow_ext_change=True)
+                renamed_ok = True
+            except Exception as exc_r1:
+                if oid and oid != nf:
+                    try:
+                        self._api115.batch_delete([oid])
+                        deleted_old = True
+                    except Exception as exc_del:
+                        self._log(f"[hub115-backup] 覆盖替换删除旧文件失败 (old={oid}): {exc_del}")
+                        return False, f"覆盖替换改名冲突且删除旧文件失败: {exc_r1} / {exc_del}"
+                    try:
+                        self._api115.batch_rename([(nf, final_name)], allow_ext_change=True)
+                        renamed_ok = True
+                    except Exception as exc_r2:
+                        self._log(f"[hub115-backup] 覆盖替换重命名新文件失败 (new={nf}, tmp={upload_name}): {exc_r2}")
+                        return False, f"旧文件已移除但临时文件改名失败 ({upload_name} -> {final_name}): {exc_r2}"
+                else:
+                    return False, f"覆盖替换重命名失败 ({upload_name} -> {final_name}): {exc_r1}"
+        if oid and oid != nf and not deleted_old and renamed_ok:
+            try:
+                self._api115.batch_delete([oid])
+            except Exception as exc_del:
+                self._log(f"[hub115-backup] 覆盖替换删除旧文件告警 (old={oid}，新文件已就位): {exc_del}")
+        return True, ""
+
     def _transfer_to_115(
         self,
         item_id: int,
@@ -934,26 +1503,56 @@ class UniversalTransferEngine:
             self._save_item_state(item_id, state="no_sha1", reason="空文件或缺少 SHA-1，无法上传到 115")
             return
 
-        # 若同名覆盖，先删旧 115 文件（或采用上传后替换）
+        # 若同名覆盖，先用临时名上传，成功后再删旧文件并改回正式名，杜绝失败丢旧版本（P1-4）
+        replacing_old_id = ""
+        upload_name = final_name
         if existing is not None and self._conflict == "replace" and existing.get("id"):
-            try:
-                self._api115.delete_files([str(existing["id"])])
-            except Exception:
-                pass
+            replacing_old_id = str(existing["id"])
+            upload_name = f"{final_name}.hub115tmp_{item_id}"
 
         # 1) 115 4.0 秒传优先（0 配额消耗！）
-        ir = self._api115.upload_init_full(
-            filename=final_name,
-            sha1=sha1,
-            filesize=size,
-            pid=dst_cid,
-            preid=preid,
-            read_range_fn=(lambda sc: _read_local_range(src_id, sc)) if self._src_ep["kind"] == "local" else None,
-        )
+        rr_fn = None
+        if _is_mount_ep(self._src_ep):
+            rr_fn = lambda sc: self._read_mount_range(src_id, size, sc)
+        elif self._src_ep["kind"] == "115" and (self._api115_src or self._api115) is not None:
+            _sa = self._api115_src or self._api115
+            assert _sa is not None
+            rr_fn = lambda sc, _pc=src_id, _a=_sa: _a.download_range(_pc, sc)
+        elif self._src_ep["kind"] == "gdrive" and self._gd_src is not None:
+            rr_fn = lambda sc, _fid=src_id, _sz=size: self._read_gd_range(_fid, _sz, sc)
+        elif self._src_ep["kind"] == "local":
+            rr_fn = lambda sc: _read_local_range(src_id, sc)
+        try:
+            ir = self._api115.upload_init_full(
+                filename=upload_name,
+                sha1=sha1,
+                filesize=size,
+                pid=dst_cid,
+                preid=preid,
+                read_range_fn=rr_fn,
+            )
+        except ValueError as exc_rr:
+            if self._transfer_mode == "rapid_only":
+                self._save_item_state(item_id, state="miss", reason=f"纯秒传校验降级跳过: {str(exc_rr)[:160]}", dst_cid=dst_cid, sha1=sha1)
+                return
+            self._log(f"[hub115-backup] 秒传初始化回退重试 (无 read_range_fn): {exc_rr}")
+            ir = self._api115.upload_init_full(
+                filename=upload_name,
+                sha1=sha1,
+                filesize=size,
+                pid=dst_cid,
+                preid=preid,
+                read_range_fn=None,
+            )
         st_i = int(ir.get("status") or 0)
         if st_i == 2:
             fid = str(ir.get("file_id") or "")
             pc = str(ir.get("pickcode") or "")
+            if replacing_old_id:
+                ok_rep, err_rep = self._finalize_replace_115(replacing_old_id, fid, upload_name, final_name)
+                if not ok_rep:
+                    self._save_item_state(item_id, state="uncertain", reason=err_rep, fid=fid, pickcode=pc, dst_cid=dst_cid, sha1=sha1)
+                    return
             self._save_item_state(item_id, state="ok", via="rapid", reason="115 4.0 秒传命中（0 实体流量）", fid=fid, pickcode=pc, dst_cid=dst_cid, sha1=sha1)
             self._record_115_fs_op(dst_cid, fid, pc, final_name, sha1, size)
             return
@@ -1047,6 +1646,11 @@ class UniversalTransferEngine:
                     telem.on_part_committed(item_id, 1, n)
                 fid = str(cb_res.get("file_id") or "")
                 pc = str(cb_res.get("pickcode") or "")
+                if replacing_old_id:
+                    ok_rep, err_rep = self._finalize_replace_115(replacing_old_id, fid, upload_name, final_name)
+                    if not ok_rep:
+                        self._save_item_state(item_id, state="uncertain", reason=err_rep, fid=fid, pickcode=pc, dst_cid=dst_cid, bytes_sent=bytes_sent_tot, sha1=sha1)
+                        return
                 self._save_item_state(item_id, state="ok", via="upload", reason="实体上传完成 (Simple PUT)", fid=fid, pickcode=pc, dst_cid=dst_cid, bytes_sent=bytes_sent_tot, sha1=sha1)
                 self._record_115_fs_op(dst_cid, fid, pc, final_name, sha1, size)
                 return
@@ -1133,6 +1737,11 @@ class UniversalTransferEngine:
             cb_res = self._oss.complete(bucket, obj_key, upload_id, parts_done, callback=cb_str, callback_var=cbv_str)
             fid = str(cb_res.get("file_id") or "")
             pc = str(cb_res.get("pickcode") or "")
+            if replacing_old_id:
+                ok_rep, err_rep = self._finalize_replace_115(replacing_old_id, fid, upload_name, final_name)
+                if not ok_rep:
+                    self._save_item_state(item_id, state="uncertain", reason=err_rep, fid=fid, pickcode=pc, dst_cid=dst_cid, bytes_sent=bytes_sent_tot, sha1=sha1)
+                    return
             self._save_item_state(item_id, state="ok", via="upload", reason=f"实体分片上传完成 ({len(parts_done)} 片)", fid=fid, pickcode=pc, dst_cid=dst_cid, bytes_sent=bytes_sent_tot, sha1=sha1)
             self._record_115_fs_op(dst_cid, fid, pc, final_name, sha1, size)
         except RuntimeError as exc:
@@ -1155,7 +1764,7 @@ class UniversalTransferEngine:
                 self._quota.release_reservation(self._conn, res_id)
 
     def _record_115_fs_op(self, dst_cid: str, fid: str, pc: str, name: str, sha1: str, size: int) -> None:
-        if not self._target_mappings or not fid:
+        if not self._target_mappings or not fid or int(self._dst_ep.get("account_id") or 0) != 0:
             return
         with self._meta_lock:
             self._fs_ops_buf.append(
@@ -1256,7 +1865,109 @@ class UniversalTransferEngine:
         finally:
             close_src()
 
-    # ---------- 目标 3：下载/同步到本机目录（115/GD/本机 → 本机原子校验落盘） ----------
+    # ---------- 目标 3：下载/同步到挂载存储（local/smb/sftp 原子写入） ----------
+    def _transfer_to_mount(
+        self,
+        item_id: int,
+        src_id: str,
+        rel_dir: str,
+        final_name: str,
+        dst_parent_rel: str,
+        size: int,
+        sha1: str,
+        mtime: int,
+        existing: Optional[dict[str, Any]],
+    ) -> None:
+        assert self._mount_dst is not None
+        telem = self._telemetry
+        dst_rel = f"{dst_parent_rel}/{final_name}" if dst_parent_rel else final_name
+        part_sz = 16 * 1024 * 1024
+        dk = self._dst_ep["kind"]
+        self._save_item_state(item_id, state="uploading", reason=f"流式写入 {dk.upper()} 挂载存储中", dst_cid=dst_parent_rel, sha1=sha1)
+        if telem is not None:
+            telem.start_item(
+                item_id=item_id,
+                name=final_name,
+                rel_dir=rel_dir,
+                drive_name=str(self._src_ep.get("drive_name") or self._src_ep["kind"]),
+                dst_path=str(self._dst_ep.get("path") or "/"),
+                src_kind=self._src_ep["kind"],
+                dst_kind=dk,
+                size=size,
+                part_size=part_sz,
+                lanes=1,
+            )
+            telem.set_phase(item_id, "transferring")
+
+        read_fn, close_src = self._open_src_reader(src_id, size)
+        try:
+            sha_h = hashlib.sha1()
+            buf = bytearray(_HASH_CHUNK)
+            off = [0]
+            pno = [1]
+            p_acc = [0]
+
+            def _read_chunk(want: int) -> bytes:
+                if size > 0 and off[0] >= size:
+                    return b""
+                if self._stop_event.is_set() or self._read_control() in ("pause", "cancel"):
+                    raise InterruptedError(self._read_control() or "pause")
+                step = min(len(buf), int(want or len(buf)))
+                if size > 0:
+                    step = min(step, size - off[0])
+                if step <= 0:
+                    return b""
+                got = read_fn(off[0], step, buf)
+                if got <= 0:
+                    return b""
+                data = bytes(memoryview(buf)[:got])
+                if telem is not None:
+                    telem.on_dl_bytes(item_id, got)
+                if self._rate_lim is not None:
+                    self._rate_lim.wait(got, self._stop_event)
+                sha_h.update(data)
+                if telem is not None:
+                    telem.on_up_bytes(item_id, pno[0], got)
+                off[0] += got
+                p_acc[0] += got
+                if p_acc[0] >= part_sz:
+                    if telem is not None:
+                        telem.on_part_committed(item_id, pno[0], p_acc[0])
+                    pno[0] += 1
+                    p_acc[0] = 0
+                return data
+
+            self._mount_dst.write_stream(
+                dst_rel,
+                _read_chunk,
+                expected_size=size,
+                mtime=mtime,
+                atomic=True,
+                check_stop=lambda: (self._read_control() if not self._stop_event.is_set() else "pause"),
+            )
+            if off[0] != size and size > 0:
+                raise RuntimeError(f"写入长度不完整 ({off[0]}/{size})")
+            calc_sha = sha_h.hexdigest().upper()
+            if sha1 and len(sha1) == 40 and calc_sha != sha1:
+                try:
+                    self._mount_dst.delete(dst_rel)
+                except Exception:
+                    pass
+                raise RuntimeError(f"写入 SHA-1 校验不一致 (期望 {sha1[:10]} 实得 {calc_sha[:10]})")
+            self._save_item_state(
+                item_id,
+                state="ok",
+                via="upload",
+                reason=f"已写入 {dk.upper()} 挂载存储",
+                fid=dst_rel,
+                dst_cid=dst_parent_rel,
+                bytes_sent=off[0],
+                sha1=calc_sha,
+            )
+        finally:
+            close_src()
+
+    # ---------- 目标 4：下载/同步到本机目录（115/GD/本机 → 本机原子校验落盘） ----------
     def _transfer_to_local(
         self,
         item_id: int,
@@ -1355,10 +2066,767 @@ class UniversalTransferEngine:
         finally:
             close_src()
 
-    # ============================================================ 5. 严格镜像 sync 多余项清理
+    # ============================================================ 5. 同 SHA-1 批量搬迁/改名复用与顶层空子树清理
+
+    def _fs_count_115(self, cid: str) -> Optional[int]:
+        if self._api115 is None:
+            return None
+        ck = getattr(self._api115, "cookie_client", None)
+        if ck is None:
+            return None
+        for attempt in range(4):
+            try:
+                res = ck.fs_files({"cid": int(cid), "limit": 1, "offset": 0, "show_dir": 1})
+                if isinstance(res, dict) and res.get("state", True):
+                    return int(res.get("count") or 0)
+            except Exception:
+                pass
+            time.sleep(1.0 + attempt * 0.5)
+        return None
+
+    def _fs_move_chunk_verified_115(
+        self,
+        cids: list[str],
+        dst_parent_cid: str,
+        dst_label: str,
+        before_cnt: Optional[int],
+    ) -> tuple[list[str], Optional[int]]:
+        """使用实测最稳的 Cookie fs_move(chunk=50) 执行整批目录/文件移动，并轮询校验目标计数；遇 990009 自动退避重试，冲突二分隔离。"""
+        if not cids or self._api115 is None:
+            return [], before_cnt
+        ck = getattr(self._api115, "cookie_client", None)
+        if ck is None:
+            try:
+                bm_res = self._api115.batch_move(cids, dst_parent_cid, check_conflict=True)
+                return [str(x) for x in (bm_res.get("moved_fids") or [])], before_cnt
+            except Exception as exc:
+                self._log(f"[hub115-backup] batch_move 回退失败 ({dst_label}): {exc}")
+                return [], before_cnt
+
+        cur_before = self._fs_count_115(dst_parent_cid) if before_cnt is None else before_cnt
+        resp: Any = None
+        for attempt in range(10):
+            if self._stop_event.is_set() or self._read_control() in ("pause", "cancel"):
+                return [], cur_before
+            try:
+                with self._api115.gate.lock:
+                    resp = ck.fs_move([int(x) for x in cids], pid=int(dst_parent_cid))
+            except Exception as exc:
+                self._log(f"[hub115-backup] fs_move 异常 len={len(cids)} -> {dst_label} (try={attempt+1}): {exc}")
+                time.sleep(min(15.0, 2.5 * (attempt + 1)))
+                continue
+            if isinstance(resp, dict) and resp.get("state"):
+                break
+            errno = resp.get("errno") or resp.get("code") if isinstance(resp, dict) else None
+            msg = str((resp or {}).get("error") or (resp or {}).get("msg") or resp) if isinstance(resp, dict) else str(resp)
+            if errno in (990009, 990019, 590031):
+                time.sleep(min(15.0, 2.5 + attempt * 1.5))
+                continue
+            if len(cids) == 1:
+                self._log(f"[hub115-backup] 单项移动跳过 ({cids[0]} -> {dst_label}, errno={errno}): {msg}")
+                return [], cur_before
+            mid = len(cids) // 2
+            m1, cur_before = self._fs_move_chunk_verified_115(cids[:mid], dst_parent_cid, dst_label, cur_before)
+            m2, cur_before = self._fs_move_chunk_verified_115(cids[mid:], dst_parent_cid, dst_label, cur_before)
+            return m1 + m2, cur_before
+        else:
+            self._log(f"[hub115-backup] fs_move 重试耗尽 len={len(cids)} -> {dst_label}: {resp}")
+            return [], cur_before
+
+        if cur_before is None:
+            return list(cids), None
+
+        expected = cur_before + len(cids)
+        cur = self._fs_count_115(dst_parent_cid)
+        if cur is not None and cur >= expected:
+            return list(cids), cur
+
+        last_seen = cur if cur is not None else cur_before
+        stale_ticks = 0
+        for _ in range(40):
+            if self._stop_event.is_set() or self._read_control() in ("pause", "cancel"):
+                break
+            time.sleep(0.5)
+            cur = self._fs_count_115(dst_parent_cid)
+            if cur is None:
+                continue
+            if cur >= expected:
+                return list(cids), cur
+            if cur > last_seen:
+                last_seen = cur
+                stale_ticks = 0
+            else:
+                stale_ticks += 1
+                if stale_ticks >= 10:
+                    break
+
+        delta = (cur - cur_before) if cur is not None else 0
+        if delta >= len(cids):
+            return list(cids), cur
+        if delta == 0:
+            if len(cids) == 1:
+                return [], cur
+            mid = len(cids) // 2
+            m1, cur = self._fs_move_chunk_verified_115(cids[:mid], dst_parent_cid, dst_label, cur)
+            m2, cur = self._fs_move_chunk_verified_115(cids[mid:], dst_parent_cid, dst_label, cur)
+            return m1 + m2, cur
+        # 罕见部分到账：保守不盲目重搬，仅记未确认以防误删
+        self._log(f"[hub115-backup] fs_move 部分到账 ({dst_label}): +{delta}/{len(cids)}")
+        return [], cur
+
+    def _safe_batch_rename_115(self, pairs: list[tuple[str, str]], old_names_map: dict[str, str]) -> set[str]:
+        if not pairs or self._api115 is None:
+            return set()
+        renamed_set: set[str] = set()
+        for i in range(0, len(pairs), 1000):
+            if self._stop_event.is_set() or self._read_control() in ("pause", "cancel"):
+                break
+            chunk = pairs[i : i + 1000]
+            try:
+                br_res = self._api115.batch_rename(chunk, old_names=old_names_map, allow_ext_change=True)
+                renamed_set.update(str(x) for x in (br_res.get("renamed_fids") or []))
+            except Exception as exc:
+                pr = getattr(exc, "partial_result", None)
+                if isinstance(pr, Mapping):
+                    renamed_set.update(str(x) for x in (pr.get("renamed_fids") or []))
+                self._log(f"[hub115-backup] 批量改名复用异常: {exc}")
+        return renamed_set
+
+    def _plan_and_reuse_115_mirror(self, conn: sqlite3.Connection, cand_rows: list[dict[str, Any]], exact_ids: set[int]) -> int:
+        """
+        镜像同步阶段 2.5（三层高效复用，适配海量影片/剧集文件夹整理场景）：
+          1a) 同父桶整目录批量改名（batch_rename 1,000/批，0 移动秒级完成）；
+          1b) 跨父桶整目录分组批量移动（按目标父桶合并，Cookie fs_move chunk=50 同步校验 + 必要时整目录改名，零预建空影片目录）；
+          2)  同目录纯文件改名（含 Pass 1 带出的目录内文件名差异，batch_rename 1,000/批）；
+          3)  仅对已存在目标目录或 >=2 文件的同目标目录做文件级 batch_move，避免为单文件散落目录串行建目录退化。
+        """
+        if (
+            self._sync_mode != "sync"
+            or self._dst_ep["kind"] != "115"
+            or self._api115 is None
+            or self._scan_incomplete
+            or not cand_rows
+        ):
+            return 0
+
+        rem_pending = [
+            cr for cr in cand_rows
+            if int(cr["id"]) not in exact_ids and len(str(cr.get("sha1") or "").strip()) == 40
+        ]
+        if not rem_pending:
+            return 0
+
+        self._set_current("分析 115 整目录改名与搬移复用计划…")
+        emit_master_fs = bool(self._target_mappings and int(self._dst_ep.get("account_id") or 0) == 0)
+        fs_move_items: list[dict[str, Any]] = []
+        fs_rename_items: list[dict[str, Any]] = []
+        reused_total = 0
+
+        def _commit_reused_rows(rows_batch: list[tuple[dict[str, Any], dict[str, Any], str, str]]) -> None:
+            nonlocal reused_total
+            if not rows_batch:
+                return
+            now_r = int(time.time())
+            upd = [
+                (rs, str(sf.get("id") or ""), str(sf.get("pickcode") or ""), dcid, str(sf.get("sha1") or ""), now_r, int(it["id"]))
+                for it, sf, dcid, rs in rows_batch
+            ]
+            with self._db_lock, transaction(conn):
+                conn.executemany(
+                    "UPDATE rapid_job_items SET state='exists', reason=?, fid=?, pickcode=?, dst_cid=?, sha1=?, updated_at=? WHERE id=?",
+                    upd,
+                )
+                rapid_job_recount(conn, self._job_id, in_tx=True)
+            reused_total += len(rows_batch)
+
+        # 建立目标端目录/文件辅助索引（纯内存毫秒级）
+        with self._meta_lock:
+            dst_has_subdir: set[str] = set()
+            dst_children_cf: dict[str, set[str]] = {}
+            for r_cf in self._dst_dirs_existing:
+                par_cf, leaf_cf = r_cf.rsplit("/", 1) if "/" in r_cf else ("", r_cf)
+                dst_children_cf.setdefault(par_cf, set()).add(leaf_cf)
+                if par_cf:
+                    dst_has_subdir.add(par_cf)
+            dst_exact_dirs: set[str] = set()
+            for r_cf, fmap in self._dst_files_index.items():
+                for nm_cf in fmap:
+                    if (r_cf, nm_cf) in self._src_expected_keys:
+                        dst_exact_dirs.add(r_cf)
+                        break
+
+        pending_by_tdir: dict[str, list[dict[str, Any]]] = {}
+        tdir_orig: dict[str, str] = {}
+        sha1_to_tdirs: dict[str, set[str]] = {}
+        for it in rem_pending:
+            t_rel = str(it.get("rel_dir") or "").strip("/")
+            t_cf = t_rel.casefold()
+            sh_u = str(it.get("sha1") or "").strip().upper()
+            pending_by_tdir.setdefault(t_cf, []).append(it)
+            tdir_orig.setdefault(t_cf, t_rel)
+            sha1_to_tdirs.setdefault(sh_u, set()).add(t_cf)
+
+        claimed_pending_ids: set[int] = set()
+        claimed_surplus_fids: set[str] = set()
+        planned_dst_dirs: set[str] = set()
+        planned_children_cf: dict[str, set[str]] = {}
+        same_parent_dir_renames: list[dict[str, Any]] = []
+        dir_move_groups: dict[str, list[dict[str, Any]]] = {}
+
+        # ---------------- Pass 1：纯叶子目录整目录复用（同父桶改名 + 跨父桶批量移动） ----------------
+        for old_rel_cf in sorted(self._dst_files_index.keys()):
+            if not old_rel_cf:
+                continue
+            with self._meta_lock:
+                old_cid = self._dst_dirs_existing.get(old_rel_cf)
+                if not old_cid:
+                    continue
+                if old_rel_cf in self._src_expected_dirs or old_rel_cf in dst_has_subdir or old_rel_cf in dst_exact_dirs:
+                    continue
+                fmap = self._dst_files_index.get(old_rel_cf) or {}
+                if not fmap:
+                    continue
+                old_files = list(fmap.values())
+                old_rel_orig = self._dst_dirs_orig.get(old_rel_cf, old_rel_cf)
+            if not all(len(str(sf.get("sha1") or "").strip()) == 40 and sf.get("id") for sf in old_files):
+                continue
+
+            first_sha = str(old_files[0].get("sha1") or "").strip().upper()
+            cand_tdirs = sha1_to_tdirs.get(first_sha)
+            if not cand_tdirs:
+                continue
+
+            old_par_cf, old_leaf_cf = old_rel_cf.rsplit("/", 1) if "/" in old_rel_cf else ("", old_rel_cf)
+            old_leaf_orig = old_rel_orig.rsplit("/", 1)[-1] if "/" in old_rel_orig else old_rel_orig
+
+            def _tdir_rank(t_cf: str) -> tuple[int, int, str]:
+                t_par_cf, t_lf_cf = t_cf.rsplit("/", 1) if "/" in t_cf else ("", t_cf)
+                return (0 if t_par_cf == old_par_cf else 1, 0 if t_lf_cf == old_leaf_cf else 1, t_cf)
+
+            chosen_plan: Optional[dict[str, Any]] = None
+            for t_cf in sorted(cand_tdirs, key=_tdir_rank):
+                if not t_cf or t_cf == old_rel_cf:
+                    continue
+                if t_cf in planned_dst_dirs:
+                    continue
+                empty_t_cid: Optional[str] = None
+                with self._meta_lock:
+                    ex_t_cid = self._dst_dirs_existing.get(t_cf)
+                    if ex_t_cid:
+                        if t_cf in dst_has_subdir or bool(self._dst_files_index.get(t_cf)):
+                            continue
+                        empty_t_cid = str(ex_t_cid)
+                t_items = [x for x in (pending_by_tdir.get(t_cf) or []) if int(x["id"]) not in claimed_pending_ids]
+                if not t_items:
+                    continue
+                # 尝试将 old_files 全部 1-to-1 按 SHA-1 匹配到 t_items（优先同名）
+                used_t_ids: set[int] = set()
+                pairs_m: list[tuple[dict[str, Any], dict[str, Any]]] = []
+                by_sha_t: dict[str, list[dict[str, Any]]] = {}
+                for ti in t_items:
+                    by_sha_t.setdefault(str(ti.get("sha1") or "").strip().upper(), []).append(ti)
+                ok_all = True
+                for sf in old_files:
+                    s_sh = str(sf.get("sha1") or "").strip().upper()
+                    s_nm = str(sf.get("name") or "")
+                    cands_ti = [ti for ti in (by_sha_t.get(s_sh) or []) if int(ti["id"]) not in used_t_ids]
+                    if not cands_ti:
+                        ok_all = False
+                        break
+                    cands_ti.sort(key=lambda ti: 0 if str(ti.get("name") or "") == s_nm else 1)
+                    pick = cands_ti[0]
+                    used_t_ids.add(int(pick["id"]))
+                    pairs_m.append((pick, sf))
+                if not ok_all or not pairs_m:
+                    continue
+
+                t_rel_full = tdir_orig.get(t_cf, t_cf)
+                t_par_rel, t_leaf = t_rel_full.rsplit("/", 1) if "/" in t_rel_full else ("", t_rel_full)
+                t_par_cf = t_par_rel.casefold()
+                t_leaf_cf = t_leaf.casefold()
+                existing_ch = dst_children_cf.get(t_par_cf, set())
+                if empty_t_cid and t_leaf_cf in existing_ch:
+                    existing_ch = existing_ch - {t_leaf_cf}
+                planned_ch = planned_children_cf.setdefault(t_par_cf, set())
+
+                if old_par_cf == t_par_cf:
+                    if t_leaf_cf in existing_ch or t_leaf_cf in planned_ch:
+                        continue
+                    planned_ch.add(t_leaf_cf)
+                    chosen_plan = {
+                        "kind": "rename",
+                        "old_cid": old_cid,
+                        "old_rel_cf": old_rel_cf,
+                        "old_par_cf": old_par_cf,
+                        "old_leaf": old_leaf_orig,
+                        "old_leaf_cf": old_leaf_cf,
+                        "t_rel": t_rel_full,
+                        "t_rel_cf": t_cf,
+                        "t_par_rel": t_par_rel,
+                        "t_par_cf": t_par_cf,
+                        "t_leaf": t_leaf,
+                        "t_leaf_cf": t_leaf_cf,
+                        "empty_t_cid": empty_t_cid or "",
+                        "pairs": pairs_m,
+                    }
+                    break
+                else:
+                    if old_leaf_cf in existing_ch or old_leaf_cf in planned_ch:
+                        continue
+                    if old_leaf_cf != t_leaf_cf and (t_leaf_cf in existing_ch or t_leaf_cf in planned_ch):
+                        continue
+                    planned_ch.add(old_leaf_cf)
+                    planned_ch.add(t_leaf_cf)
+                    chosen_plan = {
+                        "kind": "move",
+                        "old_cid": old_cid,
+                        "old_rel_cf": old_rel_cf,
+                        "old_par_cf": old_par_cf,
+                        "old_leaf": old_leaf_orig,
+                        "old_leaf_cf": old_leaf_cf,
+                        "t_rel": t_rel_full,
+                        "t_rel_cf": t_cf,
+                        "t_par_rel": t_par_rel,
+                        "t_par_cf": t_par_cf,
+                        "t_leaf": t_leaf,
+                        "t_leaf_cf": t_leaf_cf,
+                        "empty_t_cid": empty_t_cid or "",
+                        "pairs": pairs_m,
+                    }
+                    break
+
+            if chosen_plan is not None:
+                planned_dst_dirs.add(chosen_plan["t_rel_cf"])
+                for ti, sf in chosen_plan["pairs"]:
+                    claimed_pending_ids.add(int(ti["id"]))
+                    claimed_surplus_fids.add(str(sf["id"]))
+                if chosen_plan["kind"] == "rename":
+                    same_parent_dir_renames.append(chosen_plan)
+                else:
+                    dir_move_groups.setdefault(chosen_plan["t_par_rel"], []).append(chosen_plan)
+
+        post_file_renames: list[tuple[dict[str, Any], str, dict[str, Any], str, str]] = []
+
+        def _apply_dir_relocated(plan: dict[str, Any], new_rel: str, new_rel_cf: str, reason_lbl: str) -> None:
+            old_rel_cf = plan["old_rel_cf"]
+            old_cid = plan["old_cid"]
+            with self._meta_lock:
+                self._dst_dirs_existing.pop(old_rel_cf, None)
+                self._dst_dirs_orig.pop(old_rel_cf, None)
+                self._dst_dir_cache.pop(old_rel_cf, None)
+                old_fmap = self._dst_files_index.pop(old_rel_cf, {})
+                self._dst_dirs_existing[new_rel_cf] = old_cid
+                self._dst_dirs_orig[new_rel_cf] = new_rel
+                self._dst_dir_cache[new_rel_cf] = old_cid
+                dst_children_cf.setdefault(plan["old_par_cf"], set()).discard(plan["old_leaf_cf"])
+                n_par_cf, n_lf_cf = new_rel_cf.rsplit("/", 1) if "/" in new_rel_cf else ("", new_rel_cf)
+                dst_children_cf.setdefault(n_par_cf, set()).add(n_lf_cf)
+                if old_fmap:
+                    self._dst_files_index.setdefault(new_rel_cf, {}).update(old_fmap)
+            if new_rel_cf == plan["t_rel_cf"]:
+                done_rows: list[tuple[dict[str, Any], dict[str, Any], str, str]] = []
+                for ti, sf in plan["pairs"]:
+                    if str(sf.get("name") or "") == str(ti.get("name") or ""):
+                        done_rows.append((ti, sf, old_cid, reason_lbl))
+                    else:
+                        post_file_renames.append((ti, new_rel_cf, sf, new_rel_cf, old_cid))
+                if done_rows:
+                    _commit_reused_rows(done_rows)
+
+        # 0) 批量清理挡路的空目标影片目录（0 文件 0 子目录），释放目标位置让 Pass 1a/1b 整目录直接搬移/改名
+        empty_blockers: dict[str, tuple[str, str, str]] = {}
+        for p in same_parent_dir_renames:
+            ec = str(p.get("empty_t_cid") or "")
+            if ec:
+                empty_blockers[p["t_rel_cf"]] = (ec, p["t_par_cf"], p["t_leaf_cf"])
+        for _par, plist in dir_move_groups.items():
+            for p in plist:
+                ec = str(p.get("empty_t_cid") or "")
+                if ec:
+                    empty_blockers[p["t_rel_cf"]] = (ec, p["t_par_cf"], p["t_leaf_cf"])
+
+        if empty_blockers and not self._stop_event.is_set() and self._read_control() not in ("pause", "cancel"):
+            self._set_current(f"批量清理 {len(empty_blockers)} 个占位空目录…")
+            del_ids = [v[0] for v in empty_blockers.values()]
+            deleted_cids: set[str] = set()
+            for i_e in range(0, len(del_ids), 200):
+                if self._stop_event.is_set() or self._read_control() in ("pause", "cancel"):
+                    break
+                ch_e = del_ids[i_e : i_e + 200]
+                try:
+                    dr = self._api115.batch_delete(ch_e, chunk_size=200)
+                    deleted_cids.update(str(x) for x in (dr.get("deleted_fids") or ch_e))
+                except Exception as exc_e:
+                    pr_e = getattr(exc_e, "partial_result", None)
+                    if isinstance(pr_e, Mapping):
+                        deleted_cids.update(str(x) for x in (pr_e.get("deleted_fids") or []))
+                    self._log(f"[hub115-backup] 批量清理占位空目录部分失败: {exc_e}")
+            with self._meta_lock:
+                for tcf_e, (ec_e, tpcf_e, tlcf_e) in empty_blockers.items():
+                    if ec_e in deleted_cids:
+                        self._dst_dirs_existing.pop(tcf_e, None)
+                        self._dst_dirs_orig.pop(tcf_e, None)
+                        self._dst_dir_cache.pop(tcf_e, None)
+                        dst_children_cf.setdefault(tpcf_e, set()).discard(tlcf_e)
+            if len(deleted_cids) < len(empty_blockers):
+                kept_ren = []
+                for p in same_parent_dir_renames:
+                    ec = str(p.get("empty_t_cid") or "")
+                    if ec and ec not in deleted_cids:
+                        for ti, sf in p["pairs"]:
+                            claimed_pending_ids.discard(int(ti["id"]))
+                            claimed_surplus_fids.discard(str(sf["id"]))
+                    else:
+                        kept_ren.append(p)
+                same_parent_dir_renames = kept_ren
+                new_mg: dict[str, list[dict[str, Any]]] = {}
+                for par_k, plist in dir_move_groups.items():
+                    kept_p = []
+                    for p in plist:
+                        ec = str(p.get("empty_t_cid") or "")
+                        if ec and ec not in deleted_cids:
+                            for ti, sf in p["pairs"]:
+                                claimed_pending_ids.discard(int(ti["id"]))
+                                claimed_surplus_fids.discard(str(sf["id"]))
+                        else:
+                            kept_p.append(p)
+                    if kept_p:
+                        new_mg[par_k] = kept_p
+                dir_move_groups = new_mg
+            self._log(f"[hub115-backup] 已批量清理 {len(deleted_cids)}/{len(empty_blockers)} 个占位空目录，转入整目录复用")
+
+        total_dir_ren = len(same_parent_dir_renames)
+        total_dir_mov = sum(len(v) for v in dir_move_groups.values())
+        self._log(
+            f"[hub115-backup] 复用计划：同桶整目录改名 {total_dir_ren} 个 | "
+            f"跨桶整目录移动 {total_dir_mov} 个（仅 {len(dir_move_groups)} 个目标父桶）"
+        )
+
+        # 1a) 同父桶整目录批量改名（1,000/批，秒级完成）
+        if same_parent_dir_renames and not self._stop_event.is_set() and self._read_control() not in ("pause", "cancel"):
+            self._set_current(f"批量改名影片目录 (0/{total_dir_ren})…")
+            ren_pairs = [(p["old_cid"], p["t_leaf"]) for p in same_parent_dir_renames]
+            old_map = {p["old_cid"]: p["old_leaf"] for p in same_parent_dir_renames}
+            ren_ok = self._safe_batch_rename_115(ren_pairs, old_map)
+            for p in same_parent_dir_renames:
+                if p["old_cid"] in ren_ok:
+                    self._sync_stats["renamed"] += 1
+                    _apply_dir_relocated(p, p["t_rel"], p["t_rel_cf"], "镜像同步：115 整目录改名复用（0 秒传）")
+                    if emit_master_fs:
+                        with self._meta_lock:
+                            ppid = str(self._dst_dir_cache.get(p["t_par_cf"]) or "")
+                        fs_rename_items.append({"is_dir": True, "fid": p["old_cid"], "pid": ppid, "name": p["old_leaf"], "new_name": p["t_leaf"]})
+                else:
+                    # 改名未成功则释放占位，让后续阶段兜底
+                    for ti, sf in p["pairs"]:
+                        claimed_pending_ids.discard(int(ti["id"]))
+                        claimed_surplus_fids.discard(str(sf["id"]))
+
+        # 1b) 跨父桶整目录分组移动（按目标父桶合并，Cookie fs_move chunk=50 逐批校验 + 实时上报进度）
+        done_mov_dirs = 0
+        for t_par_rel, plans in sorted(dir_move_groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            if self._stop_event.is_set() or self._read_control() in ("pause", "cancel"):
+                break
+            try:
+                dst_par_cid = self._ensure_dest_dir(t_par_rel)
+            except Exception as exc:
+                self._log(f"[hub115-backup] 创建目标父桶跳过 ({t_par_rel}): {exc}")
+                for p in plans:
+                    for ti, sf in p["pairs"]:
+                        claimed_pending_ids.discard(int(ti["id"]))
+                        claimed_surplus_fids.discard(str(sf["id"]))
+                continue
+
+            cur_cnt: Optional[int] = None
+            for idx_m in range(0, len(plans), 50):
+                if self._stop_event.is_set() or self._read_control() in ("pause", "cancel"):
+                    break
+                batch = plans[idx_m : idx_m + 50]
+                self._set_current(f"批量搬移目录复用 ({done_mov_dirs}/{total_dir_mov}) → {t_par_rel}…")
+                cids_b = [p["old_cid"] for p in batch]
+                moved_ids, cur_cnt = self._fs_move_chunk_verified_115(cids_b, dst_par_cid, t_par_rel, cur_cnt)
+                moved_set = set(moved_ids)
+
+                # 若移入后目录名仍需调整，紧接着一次批量改名完成
+                need_ren = [p for p in batch if p["old_cid"] in moved_set and p["old_leaf"] != p["t_leaf"]]
+                ren_after_ok: set[str] = set()
+                if need_ren:
+                    ren_after_ok = self._safe_batch_rename_115(
+                        [(p["old_cid"], p["t_leaf"]) for p in need_ren],
+                        {p["old_cid"]: p["old_leaf"] for p in need_ren},
+                    )
+                for p in batch:
+                    if p["old_cid"] in moved_set:
+                        self._sync_stats["moved"] += 1
+                        done_mov_dirs += 1
+                        if emit_master_fs:
+                            with self._meta_lock:
+                                old_ppid = str(self._dst_dir_cache.get(p["old_par_cf"]) or "")
+                            fs_move_items.append({"is_dir": True, "fid": p["old_cid"], "pid": old_ppid, "new_pid": dst_par_cid, "name": p["old_leaf"]})
+                        if p["old_leaf"] == p["t_leaf"] or p["old_cid"] in ren_after_ok:
+                            if p["old_cid"] in ren_after_ok:
+                                self._sync_stats["renamed"] += 1
+                                if emit_master_fs:
+                                    fs_rename_items.append({"is_dir": True, "fid": p["old_cid"], "pid": dst_par_cid, "name": p["old_leaf"], "new_name": p["t_leaf"]})
+                            _apply_dir_relocated(p, p["t_rel"], p["t_rel_cf"], "镜像同步：115 整目录批量移动复用（0 秒传）")
+                        else:
+                            # 移动已生效但改名失败：如实更新当前路径，释放 pending 供兜底
+                            moved_rel = f"{t_par_rel}/{p['old_leaf']}" if t_par_rel else p["old_leaf"]
+                            _apply_dir_relocated(p, moved_rel, moved_rel.casefold(), "镜像同步：115 整目录批量移动复用（0 秒传）")
+                            for ti, sf in p["pairs"]:
+                                claimed_pending_ids.discard(int(ti["id"]))
+                                claimed_surplus_fids.discard(str(sf["id"]))
+                    else:
+                        for ti, sf in p["pairs"]:
+                            claimed_pending_ids.discard(int(ti["id"]))
+                            claimed_surplus_fids.discard(str(sf["id"]))
+                self._set_current(f"批量搬移目录复用 ({done_mov_dirs}/{total_dir_mov}) → {t_par_rel}…")
+
+        # ---------------- Pass 2：同目录纯文件批量改名（含 Pass 1 带出的目录内文件名差异） ----------------
+        surplus_by_sha1: dict[str, deque[tuple[str, dict[str, Any]]]] = {}
+        with self._meta_lock:
+            for rdir_cf, fmap in self._dst_files_index.items():
+                for nm_cf, ent in fmap.items():
+                    if (rdir_cf, nm_cf) in self._src_expected_keys:
+                        continue
+                    fid_e = str(ent.get("id") or "")
+                    if not fid_e or fid_e in claimed_surplus_fids:
+                        continue
+                    sh = str(ent.get("sha1") or "").strip().upper()
+                    if len(sh) == 40:
+                        surplus_by_sha1.setdefault(sh, deque()).append((rdir_cf, ent))
+
+        planned_names: dict[str, set[str]] = {}
+        # 优先收集同目录纯改名
+        for it in rem_pending:
+            iid = int(it["id"])
+            if iid in claimed_pending_ids:
+                continue
+            sha_u = str(it.get("sha1") or "").strip().upper()
+            dq = surplus_by_sha1.get(sha_u)
+            if not dq:
+                continue
+            t_rel_cf = str(it.get("rel_dir") or "").strip("/").casefold()
+            t_nm_cf = str(it.get("name") or "").casefold()
+            with self._meta_lock:
+                dst_idx_map = self._dst_files_index.get(t_rel_cf) or {}
+                dst_cid_ex = self._dst_dir_cache.get(t_rel_cf)
+            if not dst_cid_ex or t_nm_cf in dst_idx_map:
+                continue
+            same_hit: Optional[tuple[str, dict[str, Any]]] = None
+            for cand in dq:
+                if cand[0] == t_rel_cf:
+                    same_hit = cand
+                    break
+            if same_hit is None:
+                continue
+            dst_pl = planned_names.setdefault(dst_cid_ex, set())
+            if t_nm_cf in dst_pl:
+                continue
+            dq.remove(same_hit)
+            dst_pl.add(t_nm_cf)
+            claimed_pending_ids.add(iid)
+            claimed_surplus_fids.add(str(same_hit[1]["id"]))
+            post_file_renames.append((it, t_rel_cf, same_hit[1], t_rel_cf, dst_cid_ex))
+
+        if post_file_renames and not self._stop_event.is_set() and self._read_control() not in ("pause", "cancel"):
+            self._set_current(f"批量改名文件复用 (0/{len(post_file_renames)})…")
+            ren_ok_f = self._safe_batch_rename_115(
+                [(str(e[2]["id"]), str(e[0]["name"])) for e in post_file_renames],
+                {str(e[2]["id"]): str(e[2]["name"]) for e in post_file_renames},
+            )
+            ren_rows_done: list[tuple[dict[str, Any], dict[str, Any], str, str]] = []
+            for it, cur_rel_cf, src_f, t_rel_cf, dst_cid in post_file_renames:
+                sfid = str(src_f["id"])
+                if sfid not in ren_ok_f:
+                    continue
+                self._sync_stats["renamed"] += 1
+                old_nm = str(src_f.get("name") or "")
+                t_nm = str(it.get("name") or "")
+                new_ent = {**src_f, "name": t_nm}
+                with self._meta_lock:
+                    cur_map = self._dst_files_index.get(cur_rel_cf)
+                    if cur_map:
+                        cur_map.pop(old_nm.casefold(), None)
+                    self._dst_files_index.setdefault(t_rel_cf, {})[t_nm.casefold()] = new_ent
+                if emit_master_fs:
+                    fs_rename_items.append(
+                        {
+                            "is_dir": False,
+                            "fid": sfid,
+                            "pid": dst_cid,
+                            "name": old_nm,
+                            "new_name": t_nm,
+                            "sha1": str(src_f.get("sha1") or ""),
+                            "size": int(src_f.get("size") or 0),
+                            "pickcode": str(src_f.get("pickcode") or ""),
+                        }
+                    )
+                ren_rows_done.append((it, new_ent, dst_cid, "镜像同步：115 批量改名复用（0 秒传）"))
+            _commit_reused_rows(ren_rows_done)
+
+        # ---------------- Pass 3：仅对“目标目录已存在”或“同目标目录 >=2 项”的散文件做文件级批量移动 ----------------
+        file_move_plan: dict[str, list[tuple[dict[str, Any], str, dict[str, Any], str]]] = {}
+        for it in rem_pending:
+            iid = int(it["id"])
+            if iid in claimed_pending_ids:
+                continue
+            sha_u = str(it.get("sha1") or "").strip().upper()
+            dq = surplus_by_sha1.get(sha_u)
+            if not dq:
+                continue
+            t_rel = str(it.get("rel_dir") or "").strip("/")
+            t_rel_cf = t_rel.casefold()
+            t_nm_cf = str(it.get("name") or "").casefold()
+            with self._meta_lock:
+                dst_idx_map = self._dst_files_index.get(t_rel_cf) or {}
+            if t_nm_cf in dst_idx_map:
+                continue
+            old_rel_cf, src_f = dq[0]
+            if old_rel_cf == t_rel_cf:
+                continue
+            old_nm_cf = str(src_f.get("name") or "").casefold()
+            if old_nm_cf in dst_idx_map or t_nm_cf in dst_idx_map:
+                continue
+            dq.popleft()
+            file_move_plan.setdefault(t_rel, []).append((it, old_rel_cf, src_f, t_rel_cf))
+
+        is_p115_to_p115 = (self._src_ep.get("kind") == "115" and self._dst_ep.get("kind") == "115")
+        eligible_file_moves: list[tuple[str, list[tuple[dict[str, Any], str, dict[str, Any], str]]]] = []
+        skipped_single_missing = 0
+        for t_rel, entries in file_move_plan.items():
+            with self._meta_lock:
+                exists_dir = t_rel.casefold() in self._dst_dir_cache
+            if is_p115_to_p115 and len(entries) < 20 and self._transfer_mode in ("rapid_only", "rapid_then_upload"):
+                skipped_single_missing += len(entries)
+            elif exists_dir or len(entries) >= 2:
+                eligible_file_moves.append((t_rel, entries))
+            else:
+                skipped_single_missing += len(entries)
+
+        if skipped_single_missing:
+            self._log(
+                f"[hub115-backup] 已跳过 {skipped_single_missing} 个低效单/小目录散文件跨目录搬移，"
+                "交由阶段 3 走 4.0 秒传（并发更高效）+ 阶段 4 批量清理旧目录"
+            )
+
+        if eligible_file_moves and not self._stop_event.is_set() and self._read_control() not in ("pause", "cancel"):
+            fm_ren_queue: list[tuple[dict[str, Any], str, dict[str, Any], str, str]] = []
+            for idx_g, (t_rel, entries) in enumerate(eligible_file_moves, 1):
+                if self._stop_event.is_set() or self._read_control() in ("pause", "cancel"):
+                    break
+                if idx_g == 1 or idx_g % 10 == 0 or idx_g == len(eligible_file_moves):
+                    self._set_current(f"散文件批量搬移复用 ({idx_g}/{len(eligible_file_moves)})…")
+                try:
+                    dst_cid_g = self._ensure_dest_dir(t_rel)
+                except Exception:
+                    continue
+                fids_g = [str(e[2]["id"]) for e in entries]
+                moved_ids_g, _ = self._fs_move_chunk_verified_115(fids_g, dst_cid_g, t_rel, None)
+                moved_set_g = set(moved_ids_g)
+                done_g: list[tuple[dict[str, Any], dict[str, Any], str, str]] = []
+                for it, old_rel_cf, src_f, t_rel_cf in entries:
+                    sfid = str(src_f["id"])
+                    if sfid not in moved_set_g:
+                        continue
+                    self._sync_stats["moved"] += 1
+                    old_nm = str(src_f.get("name") or "")
+                    old_nm_cf = old_nm.casefold()
+                    t_nm = str(it.get("name") or "")
+                    with self._meta_lock:
+                        old_pid = str(self._dst_dir_cache.get(old_rel_cf) or "")
+                        old_map = self._dst_files_index.get(old_rel_cf)
+                        if old_map:
+                            old_map.pop(old_nm_cf, None)
+                        self._dst_files_index.setdefault(t_rel_cf, {})[old_nm_cf] = src_f
+                    if emit_master_fs:
+                        fs_move_items.append(
+                            {
+                                "is_dir": False,
+                                "fid": sfid,
+                                "pid": old_pid,
+                                "new_pid": dst_cid_g,
+                                "name": old_nm,
+                                "sha1": str(src_f.get("sha1") or ""),
+                                "size": int(src_f.get("size") or 0),
+                                "pickcode": str(src_f.get("pickcode") or ""),
+                            }
+                        )
+                    if old_nm != t_nm:
+                        fm_ren_queue.append((it, t_rel_cf, src_f, t_rel_cf, dst_cid_g))
+                    else:
+                        done_g.append((it, src_f, dst_cid_g, "镜像同步：115 批量移动复用（0 秒传）"))
+                _commit_reused_rows(done_g)
+            if fm_ren_queue and not self._stop_event.is_set() and self._read_control() not in ("pause", "cancel"):
+                ren_ok_fm = self._safe_batch_rename_115(
+                    [(str(e[2]["id"]), str(e[0]["name"])) for e in fm_ren_queue],
+                    {str(e[2]["id"]): str(e[2]["name"]) for e in fm_ren_queue},
+                )
+                done_fr: list[tuple[dict[str, Any], dict[str, Any], str, str]] = []
+                for it, cur_rel_cf, src_f, t_rel_cf, dst_cid in fm_ren_queue:
+                    sfid = str(src_f["id"])
+                    if sfid not in ren_ok_fm:
+                        continue
+                    self._sync_stats["renamed"] += 1
+                    old_nm = str(src_f.get("name") or "")
+                    t_nm = str(it.get("name") or "")
+                    new_ent = {**src_f, "name": t_nm}
+                    with self._meta_lock:
+                        cur_map = self._dst_files_index.get(cur_rel_cf)
+                        if cur_map:
+                            cur_map.pop(old_nm.casefold(), None)
+                        self._dst_files_index.setdefault(t_rel_cf, {})[t_nm.casefold()] = new_ent
+                    if emit_master_fs:
+                        fs_rename_items.append(
+                            {
+                                "is_dir": False,
+                                "fid": sfid,
+                                "pid": dst_cid,
+                                "name": old_nm,
+                                "new_name": t_nm,
+                                "sha1": str(src_f.get("sha1") or ""),
+                                "size": int(src_f.get("size") or 0),
+                                "pickcode": str(src_f.get("pickcode") or ""),
+                            }
+                        )
+                    done_fr.append((it, new_ent, dst_cid, "镜像同步：115 批量移动/改名复用（0 秒传）"))
+                _commit_reused_rows(done_fr)
+
+        if emit_master_fs and (fs_move_items or fs_rename_items):
+            with self._db_lock:
+                if fs_move_items:
+                    fs_ops_add(
+                        conn,
+                        op="move",
+                        uid=self._uid,
+                        payload={"target_mappings": list(self._target_mappings), "items": fs_move_items},
+                        cloud_state="done",
+                        local_state="queued",
+                    )
+                if fs_rename_items:
+                    fs_ops_add(
+                        conn,
+                        op="rename",
+                        uid=self._uid,
+                        payload={"target_mappings": list(self._target_mappings), "items": fs_rename_items},
+                        cloud_state="done",
+                        local_state="queued",
+                    )
+                with transaction(conn):
+                    conn.execute("UPDATE rapid_jobs SET fs_ops_seq = fs_ops_seq + 1 WHERE id = ?", (self._job_id,))
+
+        if reused_total:
+            self._log(
+                f"[hub115-backup] 批量复用完成：原位移动 {self._sync_stats['moved']} 项 / 改名 {self._sync_stats['renamed']} 项（共复用 {reused_total} 项，0 秒传）"
+            )
+        return reused_total
 
     def _prune_mirror_extras(self) -> None:
         if self._sync_mode != "sync" or self._conn is None:
+            return
+        if self._scan_incomplete:
+            self._sync_stats["prune_held"] = f"安全保护：{self._scan_incomplete}，已暂缓镜像清理防误删"
+            self._log(f"[hub115-backup] {self._sync_stats['prune_held']}")
             return
         # 严格守卫：只要有任何失败/待核对/延后/未完成项，整条规则暂缓清理目标多余文件防误删！
         with self._db_lock:
@@ -1371,68 +2839,104 @@ class UniversalTransferEngine:
             self._sync_stats["prune_held"] = f"安全保护：存在 {pending_bad} 个未完成/延后/失败项，暂缓清理目标多余文件"
             self._log(f"[hub115-backup] {self._sync_stats['prune_held']}")
             return
+        # 比例熔断：目标端文件 >= 10 且待删文件比例 > 50% 时暂缓清理（防止源扫描异常清空目标）
+        total_dst_files = sum(len(fm) for fm in self._dst_files_index.values())
+        cand_del_cnt = sum(
+            1
+            for rdir_cf, fmap in self._dst_files_index.items()
+            for nm_cf in fmap
+            if (rdir_cf, nm_cf) not in self._src_expected_keys
+        )
+        if total_dst_files >= 10 and (cand_del_cnt / total_dst_files) > 0.5:
+            self._sync_stats["prune_held"] = f"安全熔断：待清理目标文件 {cand_del_cnt}/{total_dst_files} 超过 50%，已暂缓清理（请人工核对源目录）"
+            self._log(f"[hub115-backup] {self._sync_stats['prune_held']}")
+            return
 
         dk = self._dst_ep["kind"]
         pruned_f = 0
         pruned_d = 0
         # 1) 删除多余文件
-        del_ids_115: list[str] = []
+        del_entries_115: list[tuple[str, str]] = []
+        failed_del_dirs: set[str] = set()
         for rdir_cf, fmap in self._dst_files_index.items():
             for nm_cf, ent in fmap.items():
                 if (rdir_cf, nm_cf) in self._src_expected_keys:
                     continue
-                if dk == "local":
+                if _is_mount_ep(self._dst_ep) and self._mount_dst is not None:
+                    try:
+                        self._mount_dst.delete(str(ent["id"]))
+                        pruned_f += 1
+                    except Exception:
+                        failed_del_dirs.add(rdir_cf)
+                elif dk == "local":
                     try:
                         os.remove(str(ent["id"]))
                         pruned_f += 1
                     except OSError:
-                        pass
+                        failed_del_dirs.add(rdir_cf)
                 elif dk == "gdrive" and self._gd_writer is not None:
                     try:
                         self._gd_writer.trash_file(str(ent["id"]))
                         pruned_f += 1
                     except Exception:
-                        pass
+                        failed_del_dirs.add(rdir_cf)
                 elif dk == "115" and ent.get("id"):
-                    del_ids_115.append(str(ent["id"]))
+                    del_entries_115.append((rdir_cf, str(ent["id"])))
 
-        if del_ids_115 and self._api115 is not None:
-            for i in range(0, len(del_ids_115), 200):
+        if del_entries_115 and self._api115 is not None:
+            for i in range(0, len(del_entries_115), 200):
+                chunk = del_entries_115[i : i + 200]
+                ids_c = [x[1] for x in chunk]
                 try:
-                    self._api115.delete_files(del_ids_115[i : i + 200])
-                    pruned_f += len(del_ids_115[i : i + 200])
-                except Exception:
-                    pass
+                    self._api115.batch_delete(ids_c, chunk_size=200)
+                    pruned_f += len(ids_c)
+                except Exception as exc_df:
+                    self._log(f"[hub115-backup] 批量删除多余文件失败（暂缓其父目录清理）: {exc_df}")
+                    for r_f, _id_f in chunk:
+                        failed_del_dirs.add(r_f)
 
-        # 2) 按深度从深到浅清理空目录
+        # 2) 清理多余空目录（115 仅收集最顶层多余空子树，子目录随父目录一次 batch_delete 合并删除！）
         if self._clean_empty:
-            extra_dirs = sorted(
-                [(k, v) for k, v in self._dst_dirs_existing.items() if k not in self._src_expected_dirs],
-                key=lambda kv: (-kv[0].count("/"), kv[0]),
-            )
-            del_dirs_115: list[str] = []
-            for _k, did in extra_dirs:
-                if dk == "local":
-                    try:
-                        os.rmdir(str(did))
-                        pruned_d += 1
-                    except OSError:
-                        pass
-                elif dk == "gdrive" and self._gd_writer is not None:
-                    try:
-                        self._gd_writer.trash_file(str(did))
-                        pruned_d += 1
-                    except Exception:
-                        pass
-                elif dk == "115":
-                    del_dirs_115.append(str(did))
-            if del_dirs_115 and self._api115 is not None:
-                for i in range(0, len(del_dirs_115), 200):
-                    try:
-                        self._api115.delete_files(del_dirs_115[i : i + 200])
-                        pruned_d += len(del_dirs_115[i : i + 200])
-                    except Exception:
-                        pass
+            if dk == "115":
+                extra_map = {k: v for k, v in self._dst_dirs_existing.items() if k not in self._src_expected_dirs}
+                top_keys = [
+                    k for k in extra_map
+                    if (k.rsplit("/", 1)[0] if "/" in k else "") not in extra_map
+                    and not any(fd == k or fd.startswith(k + "/") for fd in failed_del_dirs)
+                ]
+                top_dir_ids = [str(extra_map[k]) for k in top_keys if extra_map[k]]
+                if top_dir_ids and self._api115 is not None:
+                    for i in range(0, len(top_dir_ids), 200):
+                        chunk_d = top_dir_ids[i : i + 200]
+                        try:
+                            self._api115.batch_delete(chunk_d, chunk_size=200)
+                            pruned_d += len(chunk_d)
+                        except Exception as exc_dd:
+                            self._log(f"[hub115-backup] 批量删除多余顶层空目录失败: {exc_dd}")
+            else:
+                extra_dirs = sorted(
+                    [(k, v) for k, v in self._dst_dirs_existing.items() if k not in self._src_expected_dirs],
+                    key=lambda kv: (-kv[0].count("/"), kv[0]),
+                )
+                for _k, did in extra_dirs:
+                    if _is_mount_ep(self._dst_ep) and self._mount_dst is not None:
+                        try:
+                            self._mount_dst.delete(str(did))
+                            pruned_d += 1
+                        except Exception:
+                            pass
+                    elif dk == "local":
+                        try:
+                            os.rmdir(str(did))
+                            pruned_d += 1
+                        except OSError:
+                            pass
+                    elif dk == "gdrive" and self._gd_writer is not None:
+                        try:
+                            self._gd_writer.trash_file(str(did))
+                            pruned_d += 1
+                        except Exception:
+                            pass
 
         self._sync_stats["pruned_files"] = pruned_f
         self._sync_stats["pruned_dirs"] = pruned_d
@@ -1441,12 +2945,10 @@ class UniversalTransferEngine:
 
     # ============================================================ 6. 主入口生命周期
 
-    def _init_clients(self) -> None:
-        sk = self._src_ep["kind"]
-        dk = self._dst_ep["kind"]
-        need_115 = (sk == "115" or dk == "115")
-        if need_115:
-            self._uid = resolve_master_uid(self._cfg)
+    def _make_115_client(self, account_id: int) -> tuple[P115ApiClient, Any, str]:
+        aid = int(account_id or 0)
+        if aid <= 0:
+            uid = resolve_master_uid(self._cfg)
             api, gate = create_client(
                 cookie_path=self._cfg.account.cookie_path,
                 auth_cookie_path=self._cfg.account.auth_cookie_path,
@@ -1459,14 +2961,53 @@ class UniversalTransferEngine:
                 timeout=20.0,
                 logger=self._logger,
             )
-            self._api115 = api
-            self._gate115 = gate
-            if dk == "115":
-                self._oss = OssMultipartClient(lambda force: api.get_upload_token(force_refresh=force))
-                self._quota = QuotaLedger(
-                    daily_limit_bytes=self._cfg.backup.daily_limit_bytes,
-                    window_slack_min=self._cfg.backup.window_slack_min,
-                )
+            return api, gate, uid
+        reg = P115ExtraAccountRegistry(lambda: self._cfg)
+        rt = reg.get_account_runtime(aid)
+        if not rt.enabled:
+            raise RuntimeError(f"115 账号「{rt.name}」已停用")
+        api, gate = create_client(
+            cookie_path=rt.cookie_path,
+            auth_cookie_path=rt.auth_cookie_path,
+            open_token_path=rt.open_token_path,
+            cookie_only=False,
+            rate=max(0.5, min(3.0, float(rt.rate or 2.0))),
+            max_calls=0,
+            retries=2,
+            timeout=20.0,
+            logger=self._logger,
+        )
+        return api, gate, (rt.uid or f"p115_{aid}")
+
+    def _init_clients(self) -> None:
+        sk = self._src_ep["kind"]
+        dk = self._dst_ep["kind"]
+        src_aid = int(self._src_ep.get("account_id") or 0) if sk == "115" else -1
+        dst_aid = int(self._dst_ep.get("account_id") or 0) if dk == "115" else -1
+        if sk == "115":
+            api_s, gate_s, uid_s = self._make_115_client(src_aid)
+            self._api115_src = api_s
+            self._gate115_src = gate_s
+            if dk != "115":
+                self._api115 = api_s
+                self._gate115 = gate_s
+                self._uid = uid_s
+        if dk == "115":
+            if sk == "115" and dst_aid == src_aid and self._api115_src is not None:
+                self._api115 = self._api115_src
+                self._gate115 = self._gate115_src
+                self._uid = uid_s
+            else:
+                api_d, gate_d, uid_d = self._make_115_client(dst_aid)
+                self._api115 = api_d
+                self._gate115 = gate_d
+                self._uid = uid_d
+            assert self._api115 is not None
+            self._oss = OssMultipartClient(lambda force, _a=self._api115: _a.get_upload_token(force_refresh=force))
+            self._quota = QuotaLedger(
+                daily_limit_bytes=self._cfg.backup.daily_limit_bytes,
+                window_slack_min=self._cfg.backup.window_slack_min,
+            )
 
         if sk == "gdrive" or dk == "gdrive":
             reg = CloudRegistry(lambda: self._cfg)
@@ -1492,6 +3033,25 @@ class UniversalTransferEngine:
                     self._gd_dst = _make_gd(int(self._dst_ep["drive_id"]))
                 assert self._gd_dst is not None
                 self._gd_writer = GDriveWriter(self._gd_dst)
+
+        if _is_mount_ep(self._src_ep) or _is_mount_ep(self._dst_ep):
+            m_reg = StorageMountRegistry(lambda: self._cfg)
+            m_lbs = LocalBrowseService(lambda: self._cfg)
+            self._storage_svc = StorageBrowseService(
+                m_reg,
+                m_lbs,
+                logger=self._logger,
+                known_hosts_dir=str(self._cfg.db_path.parent / "ssh_known_hosts"),
+            )
+            if _is_mount_ep(self._src_ep):
+                self._mount_src = self._storage_svc.get_driver(int(self._src_ep["mount_id"]))
+            if _is_mount_ep(self._dst_ep):
+                if _is_mount_ep(self._src_ep) and int(self._src_ep["mount_id"]) == int(self._dst_ep["mount_id"]):
+                    self._mount_dst = self._mount_src
+                else:
+                    self._mount_dst = self._storage_svc.get_driver(int(self._dst_ep["mount_id"]))
+                if self._mount_dst is not None and self._mount_dst.read_only:
+                    raise RuntimeError("目标挂载存储已设为只读模式，禁止写入")
 
     def run(self) -> int:
         self._cfg.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1577,11 +3137,12 @@ class UniversalTransferEngine:
                     )
                 return 0
 
-            # 阶段 2：目标预对比快照 + 恢复待处理项
+            # 阶段 2：目标预对比快照 + 内存级树 diff 批量秒跳（0 读盘 / 0 算哈希 / 0 逐条 API）
+            t_snap0 = time.monotonic()
             self._preload_dest_snapshot()
             with self._db_lock, transaction(conn):
                 conn.execute(
-                    "UPDATE rapid_jobs SET state='running', wait_reason='', cooldown_until=0, heartbeat_at=? WHERE id=?",
+                    "UPDATE rapid_jobs SET state='running', current_name='内存树比对中…', wait_reason='', cooldown_until=0, heartbeat_at=? WHERE id=?",
                     (int(time.time()), self._job_id),
                 )
                 conn.execute(
@@ -1593,7 +3154,79 @@ class UniversalTransferEngine:
                     "WHERE job_id=? AND state='quota_deferred' AND (defer_until=0 OR defer_until<=?)",
                     (int(time.time()), self._job_id, int(time.time())),
                 )
+                cand_rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT id, rel_dir, name, size, sha1, mime FROM rapid_job_items "
+                        "WHERE job_id=? AND state='pending'",
+                        (self._job_id,),
+                    ).fetchall()
+                ]
+                skip_updates: list[tuple[str, str, str, int, int]] = []
+                exact_ids_set: set[int] = set()
+                now_diff = int(time.time())
+                for cr in cand_rows:
+                    rdir_c = str(cr["rel_dir"] or "").strip("/")
+                    nm_c = str(cr["name"] or "")
+                    sz_c = max(0, int(cr["size"] or 0))
+                    sha_c = str(cr["sha1"] or "").strip().upper()
+                    try:
+                        src_mt_c = int(str(cr.get("mime") or "0"))
+                    except ValueError:
+                        src_mt_c = 0
+                    dmap_c = self._dst_files_index.get(rdir_c.casefold())
+                    if not dmap_c:
+                        continue
+                    ex_c = dmap_c.get(nm_c.casefold())
+                    if ex_c is None:
+                        continue
+                    ex_sz_c = int(ex_c.get("size") or -1)
+                    ex_sha_c = str(ex_c.get("sha1") or "").upper()
+                    ex_mt_c = int(ex_c.get("mtime") or 0)
+                    matched_same = False
+                    if ex_sz_c == sz_c and sz_c >= 0:
+                        if sha_c and ex_sha_c:
+                            matched_same = (sha_c == ex_sha_c)
+                        elif self._conflict != "replace":
+                            # 非覆盖模式下，任一方无 SHA-1 时同名同大小直接跳过
+                            matched_same = True
+                        elif not sha_c and self._dst_ep["kind"] == "115":
+                            # 本地/挂载源尚未计算 SHA-1 时：仅当源 mtime 不晚于目标才保持快速跳过
+                            if not (src_mt_c > 0 and ex_mt_c > 0 and src_mt_c > ex_mt_c):
+                                matched_same = True
+                        elif not ex_sha_c and _is_mount_ep(self._dst_ep):
+                            matched_same = True
+                    elif self._conflict == "skip":
+                        matched_same = True
+                    if matched_same:
+                        exact_ids_set.add(int(cr["id"]))
+                        why_c = "目标已存在同名同内容文件（树比对跳过）" if ex_sz_c == sz_c else "冲突策略=跳过"
+                        skip_updates.append(
+                            (
+                                why_c,
+                                str(ex_c.get("id") or ""),
+                                str(ex_c.get("pickcode") or ""),
+                                now_diff,
+                                int(cr["id"]),
+                            )
+                        )
+                if skip_updates:
+                    conn.executemany(
+                        "UPDATE rapid_job_items SET state='exists', reason=?, fid=?, pickcode=?, updated_at=? WHERE id=?",
+                        skip_updates,
+                    )
+                conn.execute("UPDATE rapid_jobs SET current_name='', heartbeat_at=? WHERE id=?", (now_diff, self._job_id))
                 rapid_job_recount(conn, self._job_id, in_tx=True)
+
+            n_reused = self._plan_and_reuse_115_mirror(conn, cand_rows, exact_ids_set)
+            n_dst_dirs = len(self._dst_dirs_existing)
+            n_dst_files = sum(len(m) for m in self._dst_files_index.values())
+            n_left = max(0, len(cand_rows) - len(skip_updates) - n_reused)
+            self._log(
+                f"[hub115-backup] 树预对比完成 ({time.monotonic() - t_snap0:.2f}s): "
+                f"目标 {n_dst_dirs} 目录 / {n_dst_files} 文件 | "
+                f"瞬间跳过 {len(skip_updates)} | 批量搬迁/改名复用 {n_reused} | 剩余待处理 {n_left}"
+            )
 
             # 阶段 3：高并发流式传输（固定 10 worker 由 TransferBudget 实时热控）
             with self._db_lock:
@@ -1660,7 +3293,7 @@ class UniversalTransferEngine:
                     )
                 else:
                     final_st = "done"
-                    conn.execute("UPDATE rapid_jobs SET state='done', control='', pid=NULL, finished_at=? WHERE id=?", (now_end, self._job_id))
+                    conn.execute("UPDATE rapid_jobs SET state='done', current_name='', control='', pid=NULL, finished_at=? WHERE id=?", (now_end, self._job_id))
 
             if self._rule_id is not None:
                 try:
@@ -1711,9 +3344,19 @@ class UniversalTransferEngine:
                     self._gd_dst.close()
                 except Exception:
                     pass
+            if self._storage_svc is not None:
+                try:
+                    self._storage_svc.close()
+                except Exception:
+                    pass
             if self._gate115 is not None:
                 try:
                     self._gate115.close()
+                except Exception:
+                    pass
+            if self._gate115_src is not None and self._gate115_src is not self._gate115:
+                try:
+                    self._gate115_src.close()
                 except Exception:
                     pass
             if prev_sigterm is not None:
@@ -1725,7 +3368,10 @@ class UniversalTransferEngine:
                 conn.close()
             except Exception:
                 pass
-            proc_guard.release()
+            try:
+                proc_guard.__exit__(None, None, None)
+            except Exception:
+                pass
 
 
 __all__ = ["UniversalTransferEngine"]

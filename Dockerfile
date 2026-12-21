@@ -1,5 +1,5 @@
-# hub115 — 100% 纯 Python 标准库、零第三方依赖的 115 STRM 同步与 Emby 302 播放中枢
-# 支持 linux/amd64 与 linux/arm64，构建过程无需 pip install，秒级成镜像
+# hub115 — 核心功能 100% 纯 Python 标准库的 115 STRM 同步与 Emby 302 播放中枢
+# 支持 linux/amd64 与 linux/arm64；仅可选的 SMB/SFTP 挂载驱动（WITH_REMOTE_FS=1，默认开启）会 pip 安装 paramiko / smbprotocol
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -26,6 +26,12 @@ RUN if [ "$WITH_MEDIAINFO" = "1" ]; then set -eux; \
       apt-get update && apt-get install -y --no-install-recommends mediainfo; \
       rm -rf /var/lib/apt/lists/* /tmp/ma.deb; \
       mediainfo --Version; \
+    fi
+
+# 可选集成 SMB / SFTP 远程挂载驱动（paramiko + smbprotocol；传 --build-arg WITH_REMOTE_FS=0 可构建零第三方依赖精简版）
+ARG WITH_REMOTE_FS=1
+RUN if [ "$WITH_REMOTE_FS" = "1" ]; then set -eux; \
+      pip install --no-cache-dir paramiko smbprotocol; \
     fi
 
 # 仅拷贝纯源码，绝不包含任何本地配置/Cookie/数据库（配合 .dockerignore 双重兜底）

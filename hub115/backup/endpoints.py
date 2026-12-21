@@ -17,11 +17,13 @@ from typing import Any, Optional
 
 from ..core.config import HubConfig
 
-ENDPOINT_KINDS: tuple[str, ...] = ("gdrive", "115", "local")
+ENDPOINT_KINDS: tuple[str, ...] = ("gdrive", "115", "local", "smb", "sftp")
 ENDPOINT_LABELS: dict[str, str] = {
     "gdrive": "Google Drive",
     "115": "115 主账号",
     "local": "本机目录",
+    "smb": "SMB",
+    "sftp": "SFTP",
 }
 
 _LINUX_BLOCKED_EXACT: frozenset[str] = frozenset(
@@ -59,9 +61,13 @@ def normalize_endpoint(
         raise ValueError(f"不支持的{('源' if role == 'src' else '目标')}存储类型: {kind!r}")
 
     drive_id = int(src.get("drive_id") or 0) if kind == "gdrive" else 0
+    account_id = int(src.get("account_id") or 0) if kind == "115" else 0
+    account_name = str(src.get("account_name") or "").strip() if account_id > 0 else ""
+    mount_id = int(src.get("mount_id") or 0) if kind in ("local", "smb", "sftp") else 0
+    mount_name = str(src.get("mount_name") or "").strip() if mount_id > 0 else ""
     drive_name = str(src.get("drive_name") or "").strip()
     if not drive_name:
-        drive_name = ENDPOINT_LABELS.get(kind, kind)
+        drive_name = account_name or mount_name or ENDPOINT_LABELS.get(kind, kind)
 
     ep_id = str(src.get("id") or "").strip()
     ep_path = str(src.get("path") or "").strip()
@@ -86,6 +92,23 @@ def normalize_endpoint(
             ep_path = "/根目录" if ep_id == "0" else f"cid:{ep_id}"
         corpus = ""
         shared_drive_id = ""
+    elif kind in ("smb", "sftp") or (kind == "local" and mount_id > 0):
+        if mount_id <= 0:
+            raise ValueError(f"请选择已挂载的 {ENDPOINT_LABELS.get(kind, kind)} 存储作为{('源' if role == 'src' else '目标')}存储")
+        raw_rel = (ep_path or ep_id).replace("\\", "/")
+        parts: list[str] = []
+        for seg in raw_rel.split("/"):
+            seg = seg.strip()
+            if not seg or seg == ".":
+                continue
+            if seg == "..":
+                raise ValueError("挂载目录路径不允许包含 '..'")
+            parts.append(seg)
+        rel_norm = "/".join(parts)
+        ep_id = rel_norm
+        ep_path = f"/{rel_norm}" if rel_norm else "/"
+        corpus = ""
+        shared_drive_id = ""
     elif kind == "local":
         raw_p = ep_path or ep_id
         if not raw_p:
@@ -100,6 +123,10 @@ def normalize_endpoint(
         "kind": kind,
         "drive_id": drive_id,
         "drive_name": drive_name,
+        "account_id": account_id,
+        "account_name": account_name,
+        "mount_id": mount_id,
+        "mount_name": mount_name,
         "id": ep_id,
         "path": ep_path,
         "corpus": corpus,
@@ -155,11 +182,22 @@ def validate_endpoint_pair(src_ep: Mapping[str, Any], dst_ep: Mapping[str, Any])
     dk = str(dst_ep.get("kind") or "")
     if sk != dk:
         return
-    if sk == "115" and str(src_ep.get("id")) == str(dst_ep.get("id")):
-        raise ValueError("源目录与目标目录不能是同一个 115 目录")
+    if sk == "115" and int(src_ep.get("account_id") or 0) == int(dst_ep.get("account_id") or 0) and str(src_ep.get("id")) == str(dst_ep.get("id")):
+        raise ValueError("源目录与目标目录不能是同一 115 账号下的同一个目录")
     if sk == "gdrive" and int(src_ep.get("drive_id") or 0) == int(dst_ep.get("drive_id") or 0) and str(src_ep.get("id")) == str(dst_ep.get("id")):
         raise ValueError("源目录与目标目录不能是同一个 Google Drive 目录")
     if sk == "local":
+        sm = int(src_ep.get("mount_id") or 0)
+        dm = int(dst_ep.get("mount_id") or 0)
+        if sm > 0 or dm > 0:
+            if sm > 0 and sm == dm:
+                sr = str(src_ep.get("id") or "").strip("/")
+                dr = str(dst_ep.get("id") or "").strip("/")
+                if sr == dr:
+                    raise ValueError("挂载存储的源目录与目标目录不能相同")
+                if not sr or dr.startswith(sr + "/") or (not dr) or sr.startswith(dr + "/"):
+                    raise ValueError("挂载存储的源目录与目标目录不能互为上下级嵌套关系，防止递归拷贝")
+            return
         sp = os.path.realpath(str(src_ep.get("path") or ""))
         dp = os.path.realpath(str(dst_ep.get("path") or ""))
         if sp == dp:
@@ -167,6 +205,13 @@ def validate_endpoint_pair(src_ep: Mapping[str, Any], dst_ep: Mapping[str, Any])
         sep = os.sep
         if dp.startswith(sp.rstrip(sep) + sep) or sp.startswith(dp.rstrip(sep) + sep):
             raise ValueError("本机源目录与目标目录不能互为上下级嵌套关系，防止递归拷贝")
+    if sk in ("smb", "sftp") and int(src_ep.get("mount_id") or 0) == int(dst_ep.get("mount_id") or 0):
+        sr = str(src_ep.get("id") or "").strip("/")
+        dr = str(dst_ep.get("id") or "").strip("/")
+        if sr == dr:
+            raise ValueError(f"{ENDPOINT_LABELS.get(sk, sk)} 源目录与目标目录不能相同")
+        if not sr or dr.startswith(sr + "/") or (not dr) or sr.startswith(dr + "/"):
+            raise ValueError(f"{ENDPOINT_LABELS.get(sk, sk)} 源目录与目标目录不能互为上下级嵌套关系，防止递归拷贝")
 
 
 class LocalBrowseService:

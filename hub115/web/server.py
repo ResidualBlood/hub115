@@ -72,6 +72,7 @@ from ..backup import (
 )
 from ..clouds import CloudRegistry, CloudRegistryError, ProxyError, ProxySpec, mask_client_id, parse_rclone_conf
 from ..clouds.gdrive import GDriveApiError, GDriveAuthError, GDriveBrowseService, GDriveServiceError, extract_gd_folder_id
+from ..clouds.p115 import P115ExtraAccountRegistry, P115ExtraBrowseService, P115ExtraError
 from ..core.config import HARD_MAX_DAILY_UPLOAD_BYTES, MAPPING_GROUPS, ConfigError, HubConfig, load_config
 from ..core.cronexpr import CronError, parse_cron
 from ..core.db import connect, get_status_summary, life_set_state, transaction, utc_now_iso
@@ -80,6 +81,9 @@ from ..drive import DirCachePolicyStore, DriveApplier, DriveError, DriveService
 from ..drive.scope import load_mapping_scopes
 from ..media import MediaProbeError, MediaProbeService
 from ..playback.accounts import AccountManager, mask_uid
+from ..storages import StorageBrowseService, StorageError, StorageMountRegistry
+from ..storages.base import MOUNT_KINDS, join_rel_path
+from ..storages.p115_upload import P115UploadManager
 from ..proxy.emby import EmbyBridge
 from ..rapid import (
     ACTIVE_JOB_STATES,
@@ -326,26 +330,40 @@ class WebApp:
         )
         self.clouds = CloudRegistry(lambda: self.cfg, self.vault)
         self.gdrive = GDriveBrowseService(self.clouds, logger=self.log.info, policy_store=self.dir_policies)
+        self.p115_extra_reg = P115ExtraAccountRegistry(lambda: self.cfg, self.vault)
+        self.p115_extra = P115ExtraBrowseService(self.p115_extra_reg, logger=self.log.info)
+        self._p115_drives_lock = threading.Lock()
+        self._p115_drives: dict[int, DriveService] = {}
+        self.local_fs = LocalBrowseService(lambda: self.cfg)
+        self.mounts = StorageMountRegistry(lambda: self.cfg, self.vault)
+        self.storage = StorageBrowseService(
+            self.mounts,
+            self.local_fs,
+            logger=self.log.info,
+            known_hosts_dir=str(cfg.db_path.parent / "ssh_known_hosts"),
+        )
         self._media_log_lock = threading.Lock()
         self.media = MediaProbeService(
             lambda: self.cfg,
             self.drive,
             self.gdrive,
+            storage_service=self.storage,
+            p115_extra_service=self.p115_extra,
             logger=self._log_media,
         )
-        self.local_fs = LocalBrowseService(lambda: self.cfg)
         self.rapid_runner = RapidRunner(
             lambda: self.cfg,
             REPO_ROOT,
             logger=self.log.info,
             on_fs_ops=self.drive_applier.kick,
-            on_target_changed=self.drive.invalidate_target_dir,
+            on_target_changed=self._on_rapid_target_changed,
         )
         self.backup_scheduler = BackupScheduler(
             lambda: self.cfg,
             self.backup_run_rule,
             logger=self.log.info,
         )
+        self.p115_uploads = P115UploadManager(lambda: self.cfg, self.drive, logger=self.log.info)
         self.sysmon = SysMonitor(cfg.db_path.parent)
         self.ipgeo = IpGeoResolver(cfg.db_path.parent / "ip_geo_cache.json")
         self.started_at = time.time()
@@ -664,7 +682,7 @@ class WebApp:
         enabled_scopes = [s for s in scopes if s.enabled]
         for r in rules:
             dst_ep = r.get("dst_endpoint") if isinstance(r.get("dst_endpoint"), dict) else {}
-            if str(dst_ep.get("kind") or "115") != "115":
+            if str(dst_ep.get("kind") or "115") != "115" or int(dst_ep.get("account_id") or 0) > 0:
                 r["emby_mapping"] = ""
                 continue
             dp = str(r.get("dst_path") or "").rstrip("/")
@@ -679,6 +697,175 @@ class WebApp:
             r["emby_mapping"] = hit_map
         return {"ok": True, "rules": rules}
 
+    def mount_references(self, mount_id: int) -> dict[str, Any]:
+        """列出引用指定挂载存储的备份计划与进行中的任务（删除挂载前的安全检查）。"""
+        mid = int(mount_id)
+        rules_out: list[dict[str, Any]] = []
+        jobs_out: list[dict[str, Any]] = []
+        if not self.cfg.db_path.is_file():
+            return {"rules": rules_out, "active_jobs": jobs_out}
+
+        def _uses(ep: Any) -> bool:
+            if not isinstance(ep, dict):
+                return False
+            k = str(ep.get("kind") or "")
+            return k in ("local", "smb", "sftp") and int(ep.get("mount_id") or 0) == mid
+
+        conn = connect(self.cfg.db_path, readonly=True)
+        try:
+            for r in backup_rule_list(conn):
+                if _uses(r.get("src_endpoint")) or _uses(r.get("dst_endpoint")):
+                    rules_out.append({"id": int(r["id"]), "name": str(r.get("name") or "")})
+            try:
+                for j in rapid_job_list(conn, active_only=True, limit=200):
+                    if _uses(j.get("src_endpoint")) or _uses(j.get("dst_endpoint")):
+                        jobs_out.append({"id": int(j["id"]), "state": str(j.get("state") or "")})
+            except Exception:
+                pass
+        finally:
+            conn.close()
+        return {"rules": rules_out, "active_jobs": jobs_out}
+
+    def _on_rapid_target_changed(self, dst_cid: str, account_id: int = 0) -> None:
+        """跨云同步/备份完成后，实时刷新对应 115 账号（主号或任意已添加账号）的目录树与永久缓存快照。"""
+        cid_s = str(dst_cid or "").strip()
+        if not cid_s or not cid_s.isdigit():
+            return
+        aid = int(account_id or 0)
+        try:
+            drv = self.get_p115_drive(aid) if aid > 0 else self.drive
+            # 若目标存在磁盘永久快照但尚未装载进当前进程内存，先预装载确保后续 mark_dirty + 后台重拉会无缝更新磁盘快照
+            prov = "115" if aid == 0 else f"p115:{aid}"
+            rec = self.dir_policies.find_disk_root(prov, cid_s)
+            if rec is not None:
+                root_c = str(rec.get("root_cid") or "")
+                if root_c and drv.subtree_cache.find_tree(cid_s) is None:
+                    pol = drv._resolve_cache_policy(root_c, rec.get("root_path") or [])
+                    drv._find_tree_or_disk(root_c, pol)
+            drv.invalidate_target_dir(cid_s)
+        except Exception as exc:
+            self.log.warning("[hub115-web] 写后刷新 115 缓存失败 (account_id=%s, cid=%s): %s", aid, cid_s, exc)
+
+    def get_p115_drive(self, account_id: int) -> DriveService:
+        """为每个已添加的 115 账号提供与主账号完全一致的独立 DriveService（含 TTL/永久缓存、磁盘快照、子树预热与云端搜索），零 Emby / fs_ops 耦合。"""
+        aid = int(account_id)
+        if aid <= 0:
+            return self.drive
+        rt = self.p115_extra_reg.get_account_runtime(aid)
+        if not rt.enabled:
+            raise P115ExtraError(f"115 账号「{rt.name}」已停用", status=403)
+        with self._p115_drives_lock:
+            drv = self._p115_drives.get(aid)
+            if drv is not None:
+                drv._account_label = rt.name
+                return drv
+
+            def _acc_cfg(_aid: int = aid) -> dict[str, Any]:
+                r = self.p115_extra_reg.get_account_runtime(_aid)
+                return {
+                    "cookie_path": r.cookie_path,
+                    "auth_cookie_path": r.auth_cookie_path,
+                    "open_token_path": r.open_token_path,
+                    "open_app_id": "",
+                    "cookie_only": False,
+                    "rate": max(0.5, min(3.0, float(r.rate or 2.0))),
+                }
+
+            drv = DriveService(
+                lambda: self.cfg,
+                logger=self.log.info,
+                on_local_op_queued=None,
+                policy_store=self.dir_policies,
+                provider=f"p115:{aid}",
+                account_id=aid,
+                account_label=rt.name,
+                account_cfg_getter=_acc_cfg,
+            )
+            self._p115_drives[aid] = drv
+            return drv
+
+    def invalidate_p115_drive(self, account_id: int, *, clear_policies: bool = False) -> None:
+        aid = int(account_id)
+        with self._p115_drives_lock:
+            drv = self._p115_drives.pop(aid, None)
+        if drv is not None:
+            try:
+                drv.close()
+            except Exception:
+                pass
+        if clear_policies:
+            try:
+                self.dir_policies.clear_provider(f"p115:{aid}")
+                self.dir_policies.clear_provider(f"p115:{aid}_page")
+            except Exception:
+                pass
+
+    def close_p115_drives(self) -> None:
+        with self._p115_drives_lock:
+            drvs = list(self._p115_drives.values())
+            self._p115_drives.clear()
+        for drv in drvs:
+            try:
+                drv.close()
+            except Exception:
+                pass
+
+    def p115_shortcuts(self, account_id: int) -> dict[str, Any]:
+        aid = int(account_id)
+        pub = self.p115_extra_reg.get_account_public(aid)
+        if pub is None:
+            raise P115ExtraError(f"未找到挂载的 115 账号 (id={aid})", status=404)
+        drv = self.get_p115_drive(aid)
+        d = self.p115_extra_reg.cred_dir_for(aid)
+        open_ready = (d / "open-token-115.json").is_file()
+        sp_total = int(pub.get("space_total") or 0)
+        sp_remain = int(pub.get("space_remain") or 0)
+        info = {
+            "configured": bool(pub.get("has_cookie")),
+            "uid_masked": str(pub.get("uid_masked") or ""),
+            "user_name": str(pub.get("user_name") or ""),
+            "vip_level": str(pub.get("vip_label") or ""),
+            "vip_expire_text": "",
+            "vip_active": bool(pub.get("vip_label")),
+            "open_ready": open_ready,
+            "space_total": sp_total,
+            "space_used": max(0, sp_total - sp_remain) if sp_total > 0 else 0,
+            "space_remain": sp_remain,
+        }
+        out = drv.shortcuts(info)
+        out["account_id"] = aid
+        out["rate"] = float(pub.get("rate") or 2.0)
+        out["status"] = str(pub.get("status") or "unknown")
+        return out
+
+    def p115_account_references(self, account_id: int) -> dict[str, Any]:
+        """列出引用指定 115 副账号的备份计划与进行中的任务（移除账号前的安全检查）。"""
+        aid = int(account_id)
+        rules_out: list[dict[str, Any]] = []
+        jobs_out: list[dict[str, Any]] = []
+        if not self.cfg.db_path.is_file():
+            return {"rules": rules_out, "active_jobs": jobs_out}
+
+        def _uses(ep: Any) -> bool:
+            if not isinstance(ep, dict):
+                return False
+            return str(ep.get("kind") or "") == "115" and int(ep.get("account_id") or 0) == aid
+
+        conn = connect(self.cfg.db_path, readonly=True)
+        try:
+            for r in backup_rule_list(conn):
+                if _uses(r.get("src_endpoint")) or _uses(r.get("dst_endpoint")):
+                    rules_out.append({"id": int(r["id"]), "name": str(r.get("name") or "")})
+            try:
+                for j in rapid_job_list(conn, active_only=True, limit=200):
+                    if _uses(j.get("src_endpoint")) or _uses(j.get("dst_endpoint")):
+                        jobs_out.append({"id": int(j["id"]), "state": str(j.get("state") or "")})
+            except Exception:
+                pass
+        finally:
+            conn.close()
+        return {"rules": rules_out, "active_jobs": jobs_out}
+
     def _enrich_endpoint_meta(self, ep: dict[str, Any], *, role: str) -> dict[str, Any]:
         """补全端点的云盘名称/115 展示路径，并对本机路径执行安全目录检查。"""
         out = dict(ep)
@@ -692,16 +879,55 @@ class WebApp:
                 except Exception:
                     pass
         elif kind == "115":
-            out["drive_name"] = "115 主账号"
+            aid = int(out.get("account_id") or 0)
+            out["account_id"] = aid
             cid = str(out.get("id") or "0").strip() or "0"
-            if cid != "0" and (not out.get("path") or str(out["path"]).startswith("cid:")):
+            if aid > 0:
                 try:
-                    pg = self.drive.list_dir(cid, offset=0, limit=1, dirs_only=True)
-                    pnodes = pg.get("path") or []
-                    dp = "/" + "/".join(str(n.get("name") or "") for n in pnodes if n.get("name"))
-                    out["path"] = dp if dp != "/" else "/根目录"
-                except Exception:
-                    out["path"] = f"cid:{cid}"
+                    rt = self.p115_extra_reg.get_account_runtime(aid)
+                except P115ExtraError as exc:
+                    raise BackupRuleError(str(exc), status=exc.status) from exc
+                if not rt.enabled:
+                    raise BackupRuleError(f"115 账号「{rt.name}」已停用", status=403)
+                out["account_name"] = rt.name
+                out["drive_name"] = rt.name
+                if cid != "0" and (not out.get("path") or str(out["path"]).startswith("cid:")):
+                    try:
+                        pg = self.p115_extra.list_dir(aid, cid, offset=0, limit=1, dirs_only=True)
+                        pnodes = pg.get("path") or []
+                        dp = "/" + "/".join(str(n.get("name") or "") for n in pnodes if n.get("name"))
+                        out["path"] = dp if dp != "/" else "/根目录"
+                    except Exception:
+                        out["path"] = f"cid:{cid}"
+            else:
+                out["account_name"] = "115 主账号"
+                out["drive_name"] = "115 主账号"
+                if cid != "0" and (not out.get("path") or str(out["path"]).startswith("cid:")):
+                    try:
+                        pg = self.drive.list_dir(cid, offset=0, limit=1, dirs_only=True)
+                        pnodes = pg.get("path") or []
+                        dp = "/" + "/".join(str(n.get("name") or "") for n in pnodes if n.get("name"))
+                        out["path"] = dp if dp != "/" else "/根目录"
+                    except Exception:
+                        out["path"] = f"cid:{cid}"
+        elif kind in ("smb", "sftp") or (kind == "local" and int(out.get("mount_id") or 0) > 0):
+            mid = int(out.get("mount_id") or 0)
+            if mid <= 0:
+                raise BackupRuleError(f"请选择有效的 {kind.upper()} 挂载存储", status=400)
+            try:
+                rt = self.mounts.get_mount_runtime(mid)
+            except StorageError as exc:
+                raise BackupRuleError(str(exc), status=exc.status) from exc
+            if not rt.enabled:
+                raise BackupRuleError(f"存储「{rt.name}」已停用", status=403)
+            if role == "dst" and bool((rt.options or {}).get("read_only", False)):
+                raise BackupRuleError(f"存储「{rt.name}」已设为只读模式，不可作为备份目标", status=403)
+            out["mount_id"] = rt.id
+            out["mount_name"] = rt.name
+            out["drive_name"] = rt.name
+            rel = str(out.get("path") or out.get("id") or "").replace("\\", "/").strip("/")
+            out["id"] = rel
+            out["path"] = f"/{rel}" if rel else "/"
         elif kind == "local":
             out["drive_name"] = "本机目录"
             safe_p = self.local_fs.assert_allowed_path(
@@ -737,6 +963,29 @@ class WebApp:
                     payload["dst_path"] = dp if dp != "/" else "/根目录"
                 except Exception:
                     payload["dst_path"] = f"cid:{dst_cid}"
+        # P2-6: 同一 115 账号下禁止源/目标目录互为父子嵌套（防递归自复制/死循环）
+        sep_chk = payload.get("src_endpoint")
+        dep_chk = payload.get("dst_endpoint")
+        if (
+            isinstance(sep_chk, dict)
+            and isinstance(dep_chk, dict)
+            and str(sep_chk.get("kind") or "") == "115"
+            and str(dep_chk.get("kind") or "") == "115"
+            and int(sep_chk.get("account_id") or 0) == int(dep_chk.get("account_id") or 0)
+        ):
+            scid = str(sep_chk.get("id") or "0")
+            dcid = str(dep_chk.get("id") or "0")
+            sp_n = _norm_dir_path(str(sep_chk.get("path") or ""))
+            dp_n = _norm_dir_path(str(dep_chk.get("path") or ""))
+            if sp_n == "/根目录":
+                sp_n = "/"
+            if dp_n == "/根目录":
+                dp_n = "/"
+            if scid == dcid:
+                raise BackupRuleError("源目录与目标目录不能是同一 115 账号下的同一个目录", status=400)
+            if sp_n.startswith("/") and dp_n.startswith("/") and not sp_n.startswith("cid:") and not dp_n.startswith("cid:"):
+                if sp_n == "/" or dp_n == "/" or dp_n.startswith(sp_n + "/") or sp_n.startswith(dp_n + "/"):
+                    raise BackupRuleError("同一 115 账号下源目录与目标目录不能互为上下级嵌套关系，防止递归拷贝", status=400)
         conn = connect(self.cfg.db_path, readonly=False)
         try:
             rule = backup_rule_update(conn, rule_id, payload) if rule_id is not None else backup_rule_create(conn, payload)
@@ -761,8 +1010,8 @@ class WebApp:
         opts_r = rule.get("options") or {}
         flt_r = rule.get("filters") or {}
 
-        # GD -> 115 走原有 rapid_create_job（附带完整 filters 与端点）；其他全组合直建任务交由 UniversalTransferEngine
-        if src_ep["kind"] == "gdrive" and dst_ep["kind"] == "115":
+        # GD -> 115 主账号走原有 rapid_create_job；115 副账号及其他全组合交由 UniversalTransferEngine
+        if src_ep["kind"] == "gdrive" and dst_ep["kind"] == "115" and int(dst_ep.get("account_id") or 0) == 0:
             src_ids = [str(s.get("id") or "") for s in (rule.get("src") or []) if str(s.get("id") or "").strip()]
             if not src_ids:
                 src_ids = [str(src_ep["id"])]
@@ -789,14 +1038,32 @@ class WebApp:
             jid = int(res["job_id"])
             job_obj = res["job"]
         else:
-            # 校验本机路径存在且不在受保护目录内
-            if src_ep["kind"] == "local":
+            # 校验本机路径或挂载存储存在且不在受保护目录/只读模式内
+            if src_ep["kind"] in ("smb", "sftp") or (src_ep["kind"] == "local" and int(src_ep.get("mount_id") or 0) > 0):
+                rt_s = self.mounts.get_mount_runtime(int(src_ep.get("mount_id") or 0))
+                if not rt_s.enabled:
+                    raise BackupRuleError(f"源存储「{rt_s.name}」已停用", status=403)
+            elif src_ep["kind"] == "local":
                 self.local_fs.assert_allowed_path(str(src_ep["path"]), must_exist=True, role="src")
-            if dst_ep["kind"] == "local":
+            elif src_ep["kind"] == "115" and int(src_ep.get("account_id") or 0) > 0:
+                rt_p_s = self.p115_extra_reg.get_account_runtime(int(src_ep["account_id"]))
+                if not rt_p_s.enabled:
+                    raise BackupRuleError(f"源 115 账号「{rt_p_s.name}」已停用", status=403)
+            if dst_ep["kind"] in ("smb", "sftp") or (dst_ep["kind"] == "local" and int(dst_ep.get("mount_id") or 0) > 0):
+                rt_d = self.mounts.get_mount_runtime(int(dst_ep.get("mount_id") or 0))
+                if not rt_d.enabled:
+                    raise BackupRuleError(f"目标存储「{rt_d.name}」已停用", status=403)
+                if bool((rt_d.options or {}).get("read_only", False)):
+                    raise BackupRuleError(f"目标存储「{rt_d.name}」已设为只读模式", status=403)
+            elif dst_ep["kind"] == "local":
                 self.local_fs.assert_allowed_path(str(dst_ep["path"]), must_exist=False, role="dst")
-            # 若目标为 115，匹配关联的 Emby 映射以便入库实时联动 STRM
+            elif dst_ep["kind"] == "115" and int(dst_ep.get("account_id") or 0) > 0:
+                rt_p_d = self.p115_extra_reg.get_account_runtime(int(dst_ep["account_id"]))
+                if not rt_p_d.enabled:
+                    raise BackupRuleError(f"目标 115 账号「{rt_p_d.name}」已停用", status=403)
+            # 若目标为 115 主账号，匹配关联的 Emby 映射以便入库实时联动 STRM
             target_maps: list[str] = []
-            if dst_ep["kind"] == "115":
+            if dst_ep["kind"] == "115" and int(dst_ep.get("account_id") or 0) == 0:
                 conn_sc = connect(self.cfg.db_path, readonly=True) if self.cfg.db_path.is_file() else None
                 try:
                     scopes = load_mapping_scopes(conn_sc, self.cfg)
@@ -2785,6 +3052,10 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 self._json(exc.status, {"ok": False, "error": str(exc)})
             except (BackupRuleError, LocalBrowseError) as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc)})
+            except StorageError as exc:
+                self._json(exc.status, {"ok": False, "error": str(exc)})
+            except P115ExtraError as exc:
+                self._json(exc.status, {"ok": False, "error": str(exc)})
             except MediaProbeError as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc)})
             except ValueError as exc:
@@ -2808,6 +3079,10 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
             except CloudRegistryError as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc)})
             except (BackupRuleError, LocalBrowseError) as exc:
+                self._json(exc.status, {"ok": False, "error": str(exc)})
+            except StorageError as exc:
+                self._json(exc.status, {"ok": False, "error": str(exc)})
+            except P115ExtraError as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc)})
             except MediaProbeError as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc)})
@@ -2843,6 +3118,50 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                         app.gdrive.invalidate_drive(did)
                         self._json(200, {"ok": True, "drive": drive})
                         return
+                elif path.startswith("/api/p115-accounts/"):
+                    aid_s = path[len("/api/p115-accounts/") :].strip("/")
+                    if aid_s.isdigit():
+                        aid = int(aid_s)
+                        qsid = str(body.get("session_id") or "").strip()
+                        raw_ck = str(body.get("cookie") or "").strip()
+                        if qsid:
+                            try:
+                                raw_ck, _login_app = app.accounts.qr.consume_cookie(qsid, owner_scope="p115_extra")
+                            except RuntimeError as exc_qr:
+                                self._json(400, {"ok": False, "error": str(exc_qr)})
+                                return
+                        prof = None
+                        if raw_ck:
+                            v_rate = body.get("rate") if body.get("rate") not in (None, "") else 2.0
+                            vres = app.p115_extra.verify_cookie(raw_ck, rate=float(v_rate))
+                            if not vres.get("ok"):
+                                self._json(400, {"ok": False, "error": str(vres.get("error") or "Cookie 校验失败")})
+                                return
+                            prof = vres.get("profile")
+                        acc = app.p115_extra_reg.update_account(
+                            aid,
+                            name=body.get("name") if "name" in body else None,
+                            cookie=raw_ck if raw_ck else None,
+                            rate=float(body["rate"]) if body.get("rate") not in (None, "") else None,
+                            enabled=bool(body["enabled"]) if "enabled" in body else None,
+                            profile=prof,
+                            master_uid=app._master_uid(),
+                        )
+                        app.p115_extra.invalidate_account(aid)
+                        app.invalidate_p115_drive(aid, clear_policies=False)
+                        self._json(200, {"ok": True, "account": acc})
+                        return
+                elif path.startswith("/api/mounts/"):
+                    mid_s = path[len("/api/mounts/") :].strip("/")
+                    if mid_s.isdigit():
+                        mid = int(mid_s)
+                        mount = app.mounts.update_mount(mid, body)
+                        opts_b = body.get("options") if isinstance(body.get("options"), dict) else {}
+                        if opts_b.get("reset_host_key"):
+                            app.storage.reset_known_hosts(mid)
+                        app.storage.invalidate_mount(mid)
+                        self._json(200, {"ok": True, "mount": mount})
+                        return
                 elif path.startswith("/api/backup/rules/"):
                     rid_s = path[len("/api/backup/rules/") :].strip("/")
                     if rid_s.isdigit():
@@ -2863,6 +3182,10 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
             except (BackupRuleError, LocalBrowseError) as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc)})
             except CloudRegistryError as exc:
+                self._json(exc.status, {"ok": False, "error": str(exc)})
+            except StorageError as exc:
+                self._json(exc.status, {"ok": False, "error": str(exc)})
+            except P115ExtraError as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc)})
             except GDriveServiceError as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc), **exc.extra})
@@ -2923,6 +3246,72 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                         app.dir_policies.clear_provider(f"gd:{did}")
                         self._json(200, {"ok": ok})
                         return
+                elif path.startswith("/api/p115-accounts/"):
+                    aid_s = path[len("/api/p115-accounts/") :].strip("/")
+                    if aid_s.isdigit():
+                        aid = int(aid_s)
+                        qs_p = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                        force_p = (qs_p.get("force") or ["0"])[0].lower() in ("1", "true", "yes")
+                        refs = app.p115_account_references(aid)
+                        if refs["active_jobs"]:
+                            self._json(
+                                409,
+                                {
+                                    "ok": False,
+                                    "error": f"该 115 账号正被 {len(refs['active_jobs'])} 个进行中的任务使用，请先在任务中心停止或取消后再移除",
+                                    **refs,
+                                },
+                            )
+                            return
+                        if refs["rules"] and not force_p:
+                            self._json(
+                                409,
+                                {
+                                    "ok": False,
+                                    "need_force": True,
+                                    "error": "该 115 账号仍被备份计划引用：" + "、".join(r["name"] for r in refs["rules"]),
+                                    **refs,
+                                },
+                            )
+                            return
+                        ok = app.p115_extra_reg.delete_account(aid)
+                        app.p115_extra.invalidate_account(aid)
+                        app.invalidate_p115_drive(aid, clear_policies=True)
+                        self._json(200, {"ok": ok, "orphan_rules": refs["rules"]})
+                        return
+                elif path.startswith("/api/mounts/"):
+                    mid_s = path[len("/api/mounts/") :].strip("/")
+                    if mid_s.isdigit():
+                        mid = int(mid_s)
+                        qs_d = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                        force_d = (qs_d.get("force") or ["0"])[0].lower() in ("1", "true", "yes")
+                        refs = app.mount_references(mid)
+                        if refs["active_jobs"]:
+                            self._json(
+                                409,
+                                {
+                                    "ok": False,
+                                    "error": f"该存储正被 {len(refs['active_jobs'])} 个进行中的备份任务使用，请先在任务中心停止或取消后再移除",
+                                    **refs,
+                                },
+                            )
+                            return
+                        if refs["rules"] and not force_d:
+                            self._json(
+                                409,
+                                {
+                                    "ok": False,
+                                    "need_force": True,
+                                    "error": "该存储仍被备份计划引用：" + "、".join(r["name"] for r in refs["rules"]),
+                                    **refs,
+                                },
+                            )
+                            return
+                        ok = app.mounts.delete_mount(mid)
+                        app.storage.invalidate_mount(mid)
+                        app.storage.reset_known_hosts(mid)
+                        self._json(200, {"ok": ok, "orphan_rules": refs["rules"]})
+                        return
                 elif path.startswith("/api/backup/rules/"):
                     rid_s = path[len("/api/backup/rules/") :].strip("/")
                     if rid_s.isdigit():
@@ -2982,6 +3371,10 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
             except (BackupRuleError, LocalBrowseError) as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc)})
             except CloudRegistryError as exc:
+                self._json(exc.status, {"ok": False, "error": str(exc)})
+            except StorageError as exc:
+                self._json(exc.status, {"ok": False, "error": str(exc)})
+            except P115ExtraError as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc)})
             except ValueError as exc:
                 self._err(400, str(exc))
@@ -3120,6 +3513,149 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                         self._json(200, {"ok": True, "item": app.gdrive.get_item_info(did, fid, refresh=rf)})
                         return
                 self._err(404, "unknown gd api")
+            elif path == "/api/p115-accounts":
+                self._json(200, {"ok": True, "accounts": app.p115_extra_reg.list_accounts()})
+            elif path.startswith("/api/p115-accounts/qr/image/"):
+                qsid = path.rsplit("/", 1)[-1]
+                try:
+                    png = app.accounts.qr.fetch_qr_png(qsid, owner_scope="p115_extra")
+                    self._send_bytes(200, png, "image/png")
+                except Exception as exc:
+                    self._err(404, str(exc))
+            elif path.startswith("/api/p115-accounts/qr/poll/"):
+                qsid = path.rsplit("/", 1)[-1]
+                self._json(200, {"ok": True, **app.accounts.qr.poll(qsid, owner_scope="p115_extra")})
+            elif path.startswith("/api/p115/"):
+                parts_p = [p for p in path[len("/api/p115/") :].split("/") if p]
+                if len(parts_p) == 3 and parts_p[0].isdigit() and parts_p[1] == "dl":
+                    self._stream_p115_extra_download(int(parts_p[0]), parts_p[2])
+                    return
+                if len(parts_p) == 2 and parts_p[0].isdigit():
+                    aid = int(parts_p[0])
+                    sub_p = parts_p[1]
+                    if sub_p == "shortcuts":
+                        self._json(200, {"ok": True, **app.p115_shortcuts(aid)})
+                        return
+                    if sub_p == "list":
+                        cid_p = (qs.get("cid") or ["0"])[0]
+                        off_p = int((qs.get("offset") or ["0"])[0] or 0)
+                        lim_p = int((qs.get("limit") or ["100"])[0] or 100)
+                        ord_p = (qs.get("o") or qs.get("order") or ["file_name"])[0]
+                        asc_p = (qs.get("asc") or ["1"])[0].lower() not in ("0", "false", "no")
+                        do_p = (qs.get("dirs_only") or ["0"])[0].lower() in ("1", "true", "yes")
+                        qk_p = (qs.get("q") or [""])[0]
+                        rf_p = (qs.get("force") or qs.get("refresh") or ["0"])[0].lower() in ("1", "true", "yes")
+                        drv_p = app.get_p115_drive(aid)
+                        if qk_p:
+                            self._json(200, {"ok": True, **drv_p.search(cid_p, qk_p, offset=off_p, limit=lim_p, force=rf_p)})
+                        else:
+                            self._json(
+                                200,
+                                {
+                                    "ok": True,
+                                    **drv_p.list_dir(
+                                        cid_p,
+                                        offset=off_p,
+                                        limit=lim_p,
+                                        order=ord_p,
+                                        asc=asc_p,
+                                        dirs_only=do_p,
+                                        force=rf_p,
+                                    ),
+                                },
+                            )
+                        return
+                    if sub_p == "flat":
+                        cid_p = (qs.get("cid") or ["0"])[0]
+                        ord_p = (qs.get("o") or ["file_name"])[0]
+                        asc_p = (qs.get("asc") or ["1"])[0].lower() not in ("0", "false", "no")
+                        try:
+                            mx_p = int((qs.get("max") or ["5000"])[0] or 5000)
+                        except ValueError:
+                            mx_p = 5000
+                        roots_raw_p = (qs.get("roots") or [""])[0].strip()
+                        roots_p = [r.strip() for r in roots_raw_p.split(",") if r.strip()] if roots_raw_p else None
+                        self._json(200, {"ok": True, **app.get_p115_drive(aid).list_flat(cid_p, order=ord_p, asc=asc_p, max_items=mx_p, roots=roots_p)})
+                        return
+                    if sub_p == "dirs":
+                        cid_p = (qs.get("cid") or ["0"])[0]
+                        off_p = int((qs.get("offset") or ["0"])[0] or 0)
+                        lim_p = int((qs.get("limit") or ["100"])[0] or 100)
+                        rf_p = (qs.get("force") or qs.get("refresh") or ["0"])[0].lower() in ("1", "true", "yes")
+                        self._json(200, {"ok": True, **app.get_p115_drive(aid).list_dir(cid_p, offset=off_p, limit=lim_p, order="file_name", asc=True, dirs_only=True, force=rf_p)})
+                        return
+                    if sub_p == "search":
+                        cid_p = (qs.get("cid") or ["0"])[0]
+                        qk_p = (qs.get("q") or [""])[0]
+                        off_p = int((qs.get("offset") or ["0"])[0] or 0)
+                        lim_p = int((qs.get("limit") or ["100"])[0] or 100)
+                        rf_p = (qs.get("force") or qs.get("refresh") or ["0"])[0].lower() in ("1", "true", "yes")
+                        self._json(200, {"ok": True, **app.get_p115_drive(aid).search(cid_p, qk_p, offset=off_p, limit=lim_p, force=rf_p)})
+                        return
+                    if sub_p == "info":
+                        fid_p = (qs.get("fid") or [""])[0]
+                        rf_p = (qs.get("force") or qs.get("refresh") or ["0"])[0].lower() in ("1", "true", "yes")
+                        self._json(200, {"ok": True, **app.get_p115_drive(aid).get_item_info(fid_p, force=rf_p)})
+                        return
+                self._err(404, "unknown p115 api")
+            elif path == "/api/mounts":
+                self._json(
+                    200,
+                    {
+                        "ok": True,
+                        "mounts": app.mounts.list_mounts(),
+                        "capabilities": app.storage.capabilities(),
+                    },
+                )
+            elif path.startswith("/api/mounts/"):
+                parts = [p for p in path[len("/api/mounts/") :].split("/") if p]
+                if len(parts) == 3 and parts[0].isdigit() and parts[1] == "dl":
+                    self._stream_mount_download(int(parts[0]), parts[2])
+                    return
+                if len(parts) == 2 and parts[0].isdigit():
+                    mid = int(parts[0])
+                    sub_ep = parts[1]
+                    if sub_ep == "list":
+                        rp = (qs.get("path") or [""])[0]
+                        off = int((qs.get("offset") or ["0"])[0] or 0)
+                        lim = int((qs.get("limit") or ["100"])[0] or 100)
+                        order = (qs.get("o") or qs.get("order") or ["file_name"])[0]
+                        asc = (qs.get("asc") or ["1"])[0].lower() not in ("0", "false", "no")
+                        do = (qs.get("dirs_only") or ["0"])[0].lower() in ("1", "true", "yes")
+                        qk = (qs.get("q") or [""])[0]
+                        rf_m = (qs.get("refresh") or ["0"])[0].lower() in ("1", "true", "yes")
+                        self._json(
+                            200,
+                            {
+                                "ok": True,
+                                **app.storage.list_dir(
+                                    mid,
+                                    rp,
+                                    offset=off,
+                                    limit=lim,
+                                    order=order,
+                                    asc=asc,
+                                    dirs_only=do,
+                                    q=qk,
+                                    refresh=rf_m,
+                                ),
+                            },
+                        )
+                        return
+                    if sub_ep == "info":
+                        rp = (qs.get("path") or [""])[0]
+                        self._json(200, {"ok": True, "item": app.storage.stat(mid, rp)})
+                        return
+                self._err(404, "unknown mount api")
+            elif path == "/api/drive/upload/tasks":
+                self._json(200, {"ok": True, "tasks": app.p115_uploads.list()})
+            elif path.startswith("/api/drive/upload/tasks/"):
+                tid_g = path[len("/api/drive/upload/tasks/") :].strip("/")
+                t_g = app.p115_uploads.get(tid_g)
+                if t_g is None:
+                    self._err(404, "上传任务不存在或已过期")
+                    return
+                self._json(200, {"ok": True, "task": t_g})
             elif path == "/api/local/list":
                 lp = (qs.get("path") or [""])[0]
                 do = (qs.get("dirs_only") or ["1"])[0].lower() not in ("0", "false", "no")
@@ -3456,6 +3992,88 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 self.close_connection = True
                 self._err(403, "缺少 X-Hub115 请求头")
                 return
+
+            # 流式原始二进制上传分支：在 _read_json() 之前处理，避免将大文件读入内存
+            qs_post = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            if path == "/api/drive/upload":
+                cid_u = (qs_post.get("cid") or ["0"])[0]
+                name_u = (qs_post.get("name") or [""])[0]
+                conf_u = (qs_post.get("conflict") or ["rename"])[0]
+                try:
+                    clen = int(self.headers.get("Content-Length") or -1)
+                except ValueError:
+                    clen = -1
+                try:
+                    task_u = app.p115_uploads.receive(
+                        cid=cid_u,
+                        raw_name=name_u,
+                        rfile=self.rfile,
+                        content_length=clen,
+                        conflict=conf_u,
+                    )
+                except Exception:
+                    # 请求体未读完就失败时必须关闭连接，防止残留字节污染同一连接的下一个请求
+                    self.close_connection = True
+                    raise
+                self._json(200, {"ok": True, "task": task_u})
+                return
+            if path.startswith("/api/mounts/") and path.endswith("/upload"):
+                parts_u = [p for p in path[len("/api/mounts/") :].split("/") if p]
+                if len(parts_u) == 2 and parts_u[0].isdigit() and parts_u[1] == "upload":
+                    mid_u = int(parts_u[0])
+                    rel_dir_u = (qs_post.get("path") or [""])[0]
+                    name_u = (qs_post.get("name") or [""])[0]
+                    conf_u = (qs_post.get("conflict") or ["rename"])[0]
+                    try:
+                        clen = int(self.headers.get("Content-Length") or -1)
+                    except ValueError:
+                        clen = -1
+                    if clen < 0:
+                        self._err(411, "缺少有效的 Content-Length 请求头")
+                        return
+                    drv_u = app.storage.get_driver(mid_u)
+                    if drv_u.read_only:
+                        raise StorageError("该挂载存储为只读模式，禁止上传", status=403)
+                    clean_nm = str(name_u or "").replace("\\", "/").split("/")[-1].strip()
+                    if not clean_nm or clean_nm in (".", ".."):
+                        raise StorageError("上传文件名非法", status=400)
+                    final_nm, skipped = app.storage.resolve_unique_name(mid_u, rel_dir_u, clean_nm, conf_u)
+                    if skipped:
+                        # 跳过时尽量读完请求体（≤ 64 MiB），让浏览器能拿到 JSON 而不是连接被重置；更大的请求体直接关闭连接
+                        if clen <= 64 * 1024 * 1024:
+                            rem_d = clen
+                            while rem_d > 0:
+                                ck_d = self.rfile.read(min(1024 * 1024, rem_d))
+                                if not ck_d:
+                                    break
+                                rem_d -= len(ck_d)
+                        else:
+                            self.close_connection = True
+                        self._json(200, {"ok": True, "skipped": True, "name": final_nm, "size": 0})
+                        return
+                    dst_rel = join_rel_path(rel_dir_u, final_nm)
+                    rem_u = [clen]
+
+                    def _read_body_chunk(n: int) -> bytes:
+                        if rem_u[0] <= 0:
+                            return b""
+                        take = min(int(n), rem_u[0])
+                        ck = self.rfile.read(take)
+                        if not ck:
+                            raise StorageError(f"上传连接提前断开 ({clen - rem_u[0]}/{clen})", status=400)
+                        rem_u[0] -= len(ck)
+                        return ck
+
+                    try:
+                        wres = drv_u.write_stream(dst_rel, _read_body_chunk, expected_size=clen, atomic=True)
+                    except Exception:
+                        self.close_connection = True
+                        raise
+                    finally:
+                        app.storage.invalidate_listing(mid_u)
+                    self._json(200, {"ok": True, "name": final_nm, "path": dst_rel, **wres})
+                    return
+
             body = self._read_json()
 
             if path == "/api/auth/password":
@@ -3603,6 +4221,146 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                         "stages": probe.get("stages") or {},
                     },
                 )
+            elif path == "/api/p115-accounts/qr/start":
+                res = app.accounts.qr.start(app=str(body.get("app") or "wechatmini"), owner_scope="p115_extra")
+                self._json(200, {"ok": True, **res})
+            elif path == "/api/p115-accounts/test":
+                aid_t = body.get("id")
+                if aid_t not in (None, "", 0, "0") and not str(body.get("cookie") or "").strip() and not str(body.get("session_id") or "").strip():
+                    self._json(200, app.p115_extra.test_account(int(aid_t)))
+                else:
+                    qsid_t = str(body.get("session_id") or "").strip()
+                    raw_ck_t = str(body.get("cookie") or "").strip()
+                    if qsid_t:
+                        try:
+                            raw_ck_t, _la = app.accounts.qr.consume_cookie(qsid_t, owner_scope="p115_extra")
+                        except RuntimeError as exc_qr:
+                            self._json(400, {"ok": False, "error": str(exc_qr)})
+                            return
+                    r_t = float(body["rate"]) if body.get("rate") not in (None, "") else 2.0
+                    self._json(200, app.p115_extra.verify_cookie(raw_ck_t, rate=r_t))
+            elif path == "/api/p115-accounts":
+                qsid_c = str(body.get("session_id") or "").strip()
+                raw_ck_c = str(body.get("cookie") or "").strip()
+                if qsid_c:
+                    try:
+                        raw_ck_c, _la = app.accounts.qr.consume_cookie(qsid_c, owner_scope="p115_extra")
+                    except RuntimeError as exc_qr:
+                        self._json(400, {"ok": False, "error": str(exc_qr)})
+                        return
+                r_c = float(body["rate"]) if body.get("rate") not in (None, "") else 2.0
+                vres_c = app.p115_extra.verify_cookie(raw_ck_c, rate=r_c)
+                if not vres_c.get("ok"):
+                    self._json(400, {"ok": False, "error": str(vres_c.get("error") or "Cookie 校验失败")})
+                    return
+                acc_c = app.p115_extra_reg.create_account(
+                    name=str(body.get("name") or "").strip(),
+                    cookie=raw_ck_c,
+                    rate=r_c,
+                    profile=vres_c.get("profile"),
+                    master_uid=app._master_uid(),
+                )
+                self._json(200, {"ok": True, "account": acc_c})
+            elif path.startswith("/api/p115/"):
+                parts_px = [p for p in path[len("/api/p115/") :].split("/") if p]
+                if len(parts_px) == 2 and parts_px[0].isdigit():
+                    aid_px = int(parts_px[0])
+                    act_px = parts_px[1]
+                    drv_px = app.get_p115_drive(aid_px)
+                    if act_px == "mkdir":
+                        res = drv_px.mkdir(
+                            parent_cid=str(body.get("parent_cid") if body.get("parent_cid") is not None else "0"),
+                            name=str(body.get("name") or ""),
+                        )
+                        self._json(200, res)
+                        return
+                    if act_px == "rename":
+                        res = drv_px.rename(
+                            fid=str(body.get("fid") or ""),
+                            from_cid=str(body.get("from_cid") or "0"),
+                            new_name=str(body.get("new_name") or body.get("name") or ""),
+                            allow_ext_change=bool(body.get("allow_ext_change", False)),
+                        )
+                        self._json(200, res)
+                        return
+                    if act_px == "move":
+                        raw_dst_m = body.get("dst_cid")
+                        if raw_dst_m is None or str(raw_dst_m).strip() == "":
+                            raise DriveError("缺少目标目录 dst_cid", status=400)
+                        res = drv_px.move(
+                            fids=[str(x) for x in (body.get("fids") or [])],
+                            from_cid=str(body.get("from_cid") or "0"),
+                            dst_cid=str(raw_dst_m),
+                        )
+                        self._json(200, res)
+                        return
+                    if act_px == "copy":
+                        raw_dst_c = body.get("dst_cid")
+                        if raw_dst_c is None or str(raw_dst_c).strip() == "":
+                            raise DriveError("缺少目标目录 dst_cid", status=400)
+                        pub_c = app.p115_extra_reg.get_account_public(aid_px) or {}
+                        rem_c = int(pub_c.get("space_remain") or 0) or None
+                        res = drv_px.copy(
+                            fids=[str(x) for x in (body.get("fids") or [])],
+                            from_cid=str(body.get("from_cid") or "0"),
+                            dst_cid=str(raw_dst_c),
+                            space_remaining=rem_c,
+                        )
+                        self._json(200, res)
+                        return
+                    if act_px == "delete":
+                        res = drv_px.delete(
+                            fids=[str(x) for x in (body.get("fids") or [])],
+                            from_cid=str(body.get("from_cid") or "0"),
+                        )
+                        self._json(200, res)
+                        return
+                    if act_px == "download-link":
+                        res = app.p115_extra.make_download_link(aid_px, str(body.get("fid") or ""))
+                        self._json(200, {"ok": True, **res})
+                        return
+                self._err(404, "unknown p115 action")
+            elif path == "/api/mounts":
+                mount = app.mounts.create_mount(body)
+                self._json(200, {"ok": True, "mount": mount})
+            elif path.startswith("/api/drive/upload/tasks/") and path.endswith("/cancel"):
+                tid_c = path[len("/api/drive/upload/tasks/") : -len("/cancel")].strip("/")
+                t_c = app.p115_uploads.cancel(tid_c)
+                if t_c is None:
+                    self._err(404, "上传任务不存在或已过期")
+                    return
+                self._json(200, {"ok": True, "task": t_c})
+            elif path == "/api/mounts/test":
+                res = app.storage.test_mount(body)
+                self._json(200, res)
+            elif path.startswith("/api/mounts/"):
+                parts_m = [p for p in path[len("/api/mounts/") :].split("/") if p]
+                if len(parts_m) == 2 and parts_m[0].isdigit():
+                    mid = int(parts_m[0])
+                    act_m = parts_m[1]
+                    if act_m == "mkdir":
+                        res = app.storage.mkdir(mid, str(body.get("path") or ""), str(body.get("name") or ""))
+                        self._json(200, res)
+                        return
+                    if act_m == "rename":
+                        res = app.storage.rename(mid, str(body.get("path") or ""), str(body.get("name") or ""))
+                        self._json(200, res)
+                        return
+                    if act_m == "move":
+                        paths_m = [str(p) for p in (body.get("paths") or [])]
+                        res = app.storage.move(mid, paths_m, str(body.get("dst_dir") or ""))
+                        self._json(200, res)
+                        return
+                    if act_m == "delete":
+                        paths_m = [str(p) for p in (body.get("paths") or [])]
+                        res = app.storage.delete(mid, paths_m)
+                        self._json(200, res)
+                        return
+                    if act_m == "download-link":
+                        res = app.storage.make_download_link(mid, str(body.get("path") or ""))
+                        self._json(200, {"ok": True, **res})
+                        return
+                self._err(404, "unknown mount action")
             elif path == "/api/rapid/preview":
                 res = app.rapid_preview(
                     drive_id=int(body.get("drive_id") or 0),
@@ -3696,6 +4454,8 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 ttl_val: Optional[int] = None if (raw_ttl is None or str(raw_ttl).strip() == "") else int(raw_ttl)
                 if prov == "115":
                     pol = app.drive.set_dir_cache_policy(fid or "0", ttl_val)
+                elif prov.startswith("p115:") and prov[5:].isdigit():
+                    pol = app.get_p115_drive(int(prov[5:])).set_dir_cache_policy(fid or "0", ttl_val)
                 elif prov.startswith("gd:") and prov[3:].isdigit():
                     pol = app.gdrive.set_dir_cache_policy(int(prov[3:]), fid or "root", ttl_val)
                 else:
@@ -4152,6 +4912,227 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                             pass
                 app.gdrive.release_download_slot()
 
+        def _stream_p115_extra_download(self, account_id: int, token: str) -> None:
+            resolved = app.p115_extra.consume_download_token(account_id, token)
+            if resolved is None:
+                self._err(404, "下载链接已过期，请重新点击下载")
+                return
+            aid, pc, fname_raw, size = resolved
+            resp = None
+            try:
+                api, _, _rt = app.p115_extra.get_client(aid)
+                url_obj = api.get_download_url(pc, strict=True)
+                url = str(url_obj or "").strip()
+                if not url:
+                    self._err(502, "获取 115 下载直链失败")
+                    return
+                up_hdrs = dict(getattr(url_obj, "headers", None) or {})
+                fname = str(fname_raw or "download.bin").replace("\r", "").replace("\n", "")
+                ascii_fb = "".join(ch if (32 <= ord(ch) < 127 and ch not in '"\\/;') else "_" for ch in fname) or "download.bin"
+                utf8_nm = urllib.parse.quote(fname, safe="")
+                disp = f'attachment; filename="{ascii_fb}"; filename*=UTF-8\'\'{utf8_nm}'
+
+                start = 0
+                end = size - 1 if size > 0 else -1
+                is_partial = False
+                rng = (self.headers.get("Range") or "").strip()
+                if rng and size > 0 and rng.startswith("bytes="):
+                    spec = rng[6:].split(",", 1)[0].strip()
+                    if "-" in spec:
+                        s_raw, e_raw = spec.split("-", 1)
+                        if s_raw == "" and e_raw.isdigit():
+                            suf = int(e_raw)
+                            if suf <= 0:
+                                self.send_response(416)
+                                self.send_header("Content-Range", f"bytes */{size}")
+                                self.send_header("Content-Length", "0")
+                                self._common_headers()
+                                self.end_headers()
+                                return
+                            start = max(0, size - suf)
+                            end = size - 1
+                            is_partial = True
+                        elif s_raw.isdigit():
+                            start = int(s_raw)
+                            end = int(e_raw) if e_raw.isdigit() else (size - 1)
+                            if start >= size or start > end:
+                                self.send_response(416)
+                                self.send_header("Content-Range", f"bytes */{size}")
+                                self.send_header("Content-Length", "0")
+                                self._common_headers()
+                                self.end_headers()
+                                return
+                            end = min(end, size - 1)
+                            is_partial = True
+
+                total_out = (end - start + 1) if (size > 0 and end >= start) else 0
+                if self.command == "HEAD":
+                    self.send_response(206 if is_partial else 200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Disposition", disp)
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Cache-Control", "no-store")
+                    if is_partial:
+                        self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                    if total_out > 0 or size == 0:
+                        self.send_header("Content-Length", str(total_out))
+                    self.send_header("Connection", "close")
+                    self._common_headers()
+                    self.end_headers()
+                    self.close_connection = True
+                    return
+
+                orig_host = (urllib.parse.urlsplit(url).hostname or "").lower()
+
+                class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+                    def redirect_request(self, req, fp, code, msg, headers, newurl):
+                        nxt = super().redirect_request(req, fp, code, msg, headers, newurl)
+                        if nxt is not None:
+                            nh = (urllib.parse.urlsplit(newurl).hostname or "").lower()
+                            if nh and nh != orig_host:
+                                for hk in list(nxt.headers.keys()):
+                                    if hk.lower() in ("cookie", "authorization"):
+                                        nxt.remove_header(hk)
+                        return nxt
+
+                req_h = dict(up_hdrs)
+                if not any(k.lower() == "user-agent" for k in req_h):
+                    req_h["User-Agent"] = "hub115-download/1.0"
+                if is_partial:
+                    req_h["Range"] = f"bytes={start}-{end}"
+                req_h["Accept-Encoding"] = "identity"
+                req = urllib.request.Request(url, headers=req_h, method="GET")
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _SafeRedirect())
+                resp = opener.open(req, timeout=30.0)
+                up_status = int(getattr(resp, "status", 200) or 200)
+                if is_partial and up_status == 200 and start > 0:
+                    skip = start
+                    while skip > 0:
+                        buf = resp.read(min(262144, skip))
+                        if not buf:
+                            break
+                        skip -= len(buf)
+
+                self.send_response(206 if is_partial else 200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Disposition", disp)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Cache-Control", "no-store")
+                if is_partial:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                if total_out > 0 or size == 0:
+                    self.send_header("Content-Length", str(total_out))
+                self.send_header("Connection", "close")
+                self._common_headers()
+                self.end_headers()
+                self.close_connection = True
+
+                rem = total_out if total_out > 0 else None
+                while True:
+                    want = 262144 if rem is None else min(262144, rem)
+                    if want <= 0:
+                        break
+                    chunk = resp.read(want)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    if rem is not None:
+                        rem -= len(chunk)
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+            finally:
+                if resp is not None:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+
+        def _stream_mount_download(self, mount_id: int, token: str) -> None:
+            resolved = app.storage.consume_download_token(mount_id, token)
+            if resolved is None:
+                self._err(404, "下载链接已过期，请重新点击下载")
+                return
+            mid, rel, fname_raw, size = resolved
+            rh = None
+            try:
+                drv = app.storage.get_driver(mid)
+                fname = str(fname_raw or "download.bin").replace("\r", "").replace("\n", "")
+                ascii_fb = "".join(ch if (32 <= ord(ch) < 127 and ch not in '"\\/;') else "_" for ch in fname) or "download.bin"
+                utf8_nm = urllib.parse.quote(fname, safe="")
+                disp = f'attachment; filename="{ascii_fb}"; filename*=UTF-8\'\'{utf8_nm}'
+
+                start = 0
+                end = size - 1 if size > 0 else -1
+                is_partial = False
+                rng = (self.headers.get("Range") or "").strip()
+                if rng and size > 0 and rng.startswith("bytes="):
+                    spec = rng[6:].split(",", 1)[0].strip()
+                    if "-" in spec:
+                        s_raw, e_raw = spec.split("-", 1)
+                        if s_raw == "" and e_raw.isdigit():
+                            suf = int(e_raw)
+                            if suf <= 0:
+                                self.send_response(416)
+                                self.send_header("Content-Range", f"bytes */{size}")
+                                self.send_header("Content-Length", "0")
+                                self._common_headers()
+                                self.end_headers()
+                                return
+                            start = max(0, size - suf)
+                            end = size - 1
+                            is_partial = True
+                        elif s_raw.isdigit():
+                            start = int(s_raw)
+                            end = int(e_raw) if e_raw.isdigit() else (size - 1)
+                            if start >= size or start > end:
+                                self.send_response(416)
+                                self.send_header("Content-Range", f"bytes */{size}")
+                                self.send_header("Content-Length", "0")
+                                self._common_headers()
+                                self.end_headers()
+                                return
+                            end = min(end, size - 1)
+                            is_partial = True
+
+                total_out = (end - start + 1) if (size > 0 and end >= start) else 0
+                self.send_response(206 if is_partial else 200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Disposition", disp)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Cache-Control", "no-store")
+                if is_partial:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                if total_out > 0 or size == 0:
+                    self.send_header("Content-Length", str(total_out))
+                self.send_header("Connection", "close")
+                self._common_headers()
+                self.end_headers()
+                self.close_connection = True
+                if self.command == "HEAD" or total_out <= 0:
+                    return
+
+                rh = drv.open_read(rel, size)
+                off = start
+                rem = total_out
+                while rem > 0:
+                    want = min(262144, rem)
+                    chunk = rh.read_at(off, want)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    off += len(chunk)
+                    rem -= len(chunk)
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+            finally:
+                if rh is not None:
+                    try:
+                        rh.close()
+                    except Exception:
+                        pass
+
         def _task_log(self, tid_s: str, *, download: bool) -> None:
             try:
                 tid = int(tid_s)
@@ -4315,6 +5296,10 @@ def serve_web(cfg: HubConfig, *, host: Optional[str] = None, port: Optional[int]
         httpd.serve_forever(poll_interval=0.5)
     finally:
         app.media.close()
+        app.close_p115_drives()
+        app.p115_extra.close()
+        app.storage.close()
+        app.p115_uploads.close()
         app.backup_scheduler.stop()
         app.tidy_runner.stop()
         app.rapid_runner.stop()

@@ -4,6 +4,52 @@
 
 ---
 
+## [v0.7.0] - 2026-12-21
+
+### 核心亮点：多 115 账号独立挂载、本地/SMB/SFTP 存储接入、跨 115 4.0 秒传镜像同步与三层极速复用引擎
+
+这是一次面向**多存储统一管理与大规模跨账号镜像同步**的大版本升级：新增多 115 账号独立挂载（与主账号 100% 隔离、界面/缓存/能力完全对齐），接入本机目录 / SMB / SFTP 存储挂载（含 Docker 默认集成驱动），并将 115 ↔ 115 镜像同步全面升级为“永久树快照 0-API 复用 + 占位空目录清理 + 整目录改名/跨桶搬移 + 4.0 秒传并发兜底”。
+
+### 新增功能 (Added)
+
+- **多 115 账号独立挂载与全功能对齐 (`hub115/clouds/p115/`、`core/db.py`、`drive/service.py`、`web/server.py`、`clouds.js`、`drive.js`)**
+  - 新增 `p115_accounts` 表（SQLite Schema `v9 → v10` 自动迁移），凭据经 Vault 独立加密（`AAD="p115:<id>:cred"`）并按账号物理隔离在 `<data_dir>/p115_accounts/<id>/`（0700/0600 权限，自动受本机浏览安全屏障屏蔽），绝不影响主账号冷库或 Emby STRM 同步。
+  - 支持扫码登录或直接粘贴 Cookie 添加多个 115 账号（自动校验 UID 唯一性、自动签发/续期 OpenAPI、支持单独启停/编辑名称与限速/删除即销毁凭据）。
+  - 为每个已添加的 115 账号挂载完全独立的 `DriveService`：与主账号共享同等浏览体验、VIP/UID/空间展示、独立 `data/dir_cache/` TTL/永久缓存与磁盘快照、云端搜索、平面显示（`0ms`）、文件夹内联展开、新建/改名/移动/复制/移入新建目录/删除、下载、MediaInfo 探测与跨账号快捷入口（同步隔离剪贴板与 `EmbyLocalIndex`/`fs_ops`）。
+
+- **本机文件夹 / SMB / SFTP 存储挂载 (`hub115/storages/`、`backup/endpoints.py`、`Dockerfile`、`requirements.txt`、`clouds.js`)**
+  - 统一抽象 `StorageDriver` 驱动层，支持参考 CloudDrive2 风格添加并管理 **本机目录**、**SMB**、**SFTP**（独立凭据加密存储与连接测试），左侧边栏明确区分「云存储」与「本地存储」。
+  - `Dockerfile` 新增可选构建参数 `WITH_REMOTE_FS=1`（默认开启，安装 `paramiko` 与 `smbprotocol`；传 `--build-arg WITH_REMOTE_FS=0` 可构建零第三方依赖精简版）。
+  - 全面打通挂载存储的文件浏览、CRUD、流式上传/下载及作为备份/镜像同步的源或目标端；同步收紧备份任务历史记录与每次运行时间展示。
+
+- **跨 115 4.0 秒传镜像同步与三层极速复用引擎 (`hub115/backup/transfer_engine.py`、`rapid/engine.py`、`rapid/runner.py`、`cli.py`)**
+  - **严格路由隔离**：`cli.py` 与 `rapid/engine.py` 双重校验，仅 `gdrive → 115 主账号` 走旧 `RapidEngine`，其余全部组合（含跨 115 账号与本地/SMB/SFTP）统一走 `UniversalTransferEngine`。
+  - **三层高效复用（`sync` 镜像模式）**：
+    - `Pass 0`：规划前批量删除挡路的纯空占位目标目录（0 文件 0 子目录，`batch_delete 200/批`）；
+    - `Pass 1a`：同父桶纯叶子目录整目录批量改名（`batch_rename 1,000/批, allow_ext_change=True`）；
+    - `Pass 1b`：跨父桶整目录按目标父桶分组批量移动（实测最稳 `Cookie fs_move chunk=50` + 目标计数实时轮询 + `990009` 退避重试 + 冲突二分隔离），移入后如需改名紧接批量改名，且逐批实时提交 SQLite 进度与文案；
+    - `Pass 2`：同目录纯文件批量改名（含 Pass 1 带出的目录内文件名差异，`batch_rename 1,000/批`）；
+    - `Pass 3`：对 `115 → 115` 自动跳过 `< 20` 文件的低效单/小目录跨目录散搬移，直接交由阶段 3 并发 4.0 秒传（`0` 配额 / `0` 实体流量）+ 阶段 4 顶层空子树折叠 `batch_delete(200/批)` 一键收尾。
+  - **全量树快照 0-API 复用与回写**：`_scan_115_source_fast` 与 `_preload_dest_snapshot` 优先从 `data/dir_cache/*.json.gz` 加载干净未过期/永久树快照，未命中时完成平铺扫树与完整性校验后自动原子回写 `.json.gz` + `.idx.json`（携带 `root_path` 祖先链以自动继承父级永久策略）。
+  - **同步后实时刷缓存**：`RapidRunner` 对所有 115 账号（主账号与全部已添加账号）均触发 `on_target_changed(dst_cid, account_id)` 自动预装载并刷新磁盘永久快照。
+
+### 重要修复与安全加固 (Fixed & Security)
+
+- **同步安全护栏补强 (`hub115/backup/transfer_engine.py`)**：
+  - `replace` 覆盖模式严格校对 SHA-1（无 SHA-1 本地/挂载源追加 `mtime` 校验）；
+  - 扫描完整性校验（`pending_dirs` / `reported_cnt` / `orphan_files`）+ `_scan_incomplete` 守卫 + 待删文件超 50% 自动熔断；
+  - 同名覆盖采用临时名上传 + 先改名后删旧原子替换，失败标 `uncertain` 严防丢旧文件；
+  - 115 目标平铺快照失败自动回退真实 BFS 逐目录列举；统一 `QuotaLedger` UID；修复 `_flush_fs_ops` 调用参数与事务边界。
+- **多 115 账号审查修复与细节打磨 (`clouds/p115/`、`web/server.py`、`drive.js`、`backup.js`、`clouds.js`、`index.html`、`app.css`)**：
+  - 修复 `parse_cookie_meta` 元组返回值解析、Vault 加解密嵌套事务报错、VIP 等级字段读取与 `same-115` 目录嵌套校验；
+  - 修复跨账号剪贴板隔离、`masterSnap` 状态切换保存/恢复、`loadedKinds` 标签修剪、扫码轮询竞态与默认启用 MediaInfo 精简设置面板。
+- **Emby 刷新折叠去重优化 (`hub115/sync/executor.py`)**：剔除已被本批非空现存祖先桶覆盖的非删除冗余子项，防止重复刷屏 Emby。
+- **MediaInfo 探测与来源兼容 (`hub115/media/probe.py`、`sources.py`)**：适配多 115 账号与挂载存储的探测链路。
+
+> **升级提醒**：本版本含 SQLite Schema `v9 → v10` 自动迁移（新增 `p115_accounts` 表），升级前请先停服并备份 `hub115.db`。
+
+---
+
 ## [v0.6.1] - 2026-12-18
 
 ### 核心亮点：合并入库 M5 源空目录清理提速百倍（6 分钟 → 3 秒）与实时进度推送

@@ -722,6 +722,7 @@ def execute_plan(
             write_outcomes = [_exec_write_one(op) for op in runnable_ops]
 
     seen_new_emby_ancestors: set[str] = set()
+    new_emby_rep_keys: set[tuple[str, str]] = set()
     for op, fsize, fmtime_ns, need_emby, err_msg in write_outcomes:
         assert op.fid and op.dst_rel and op.remote_file is not None
         if err_msg is not None:
@@ -740,6 +741,7 @@ def execute_plan(
                 elif new_anc not in seen_new_emby_ancestors:
                     # 全新作品目录：同现存父目录（如 movies_new/2024）只发 1 条代表，防 Emby 重复刷屏 N 次
                     seen_new_emby_ancestors.add(new_anc)
+                    new_emby_rep_keys.add((local_key(op.dst_rel), "Created"))
                     res.emby_items.append((op.dst_rel, "Created", True))
             else:
                 res.emby_items.append((p_rel_e, "Modified", False))
@@ -896,6 +898,22 @@ def execute_plan(
             res.stats["pruned_dirs"] = res.pruned_dirs
 
     # ---- Step 8: 汇总并折叠本 mapping 需刷新 Emby 的局部目录
+    # 剔除已被本批非空现存祖先桶（如 movies_new/1980-1989）覆盖的其他非删除冗余子项（顺序无关，保留代表项本身与全部 Deleted 项）
+    if seen_new_emby_ancestors and res.emby_items:
+        covered_anc_keys = tuple(local_key(a) for a in seen_new_emby_ancestors if a and a.strip("/"))
+        if covered_anc_keys:
+            res.emby_items = [
+                (r_p, r_k, r_f)
+                for r_p, r_k, r_f in res.emby_items
+                if (
+                    r_k == "Deleted"
+                    or (local_key(r_p), r_k) in new_emby_rep_keys
+                    or not any(
+                        local_key(r_p) == ak or local_key(r_p).startswith(ak + "/")
+                        for ak in covered_anc_keys
+                    )
+                )
+            ]
     if emby_raw_rel:
         res.emby_updates = _collapse_rel_emby(emby_raw_rel, mcfg, cfg)
 

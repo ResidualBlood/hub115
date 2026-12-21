@@ -242,4 +242,82 @@ class GDriveRangeSource:
             self._abort_stream()
 
 
-__all__ = ["RangeSource", "RangeSourceError", "P115RangeSource", "GDriveRangeSource"]
+class StorageMountRangeSource:
+    """本地 / SMB / SFTP 统一挂载存储只读 Range 读取源（复用 StorageDriver.open_read）。"""
+
+    def __init__(self, driver: Any, *, rel_path: str, size: int):
+        self._drv = driver
+        self._rel = str(rel_path)
+        self.size = max(0, int(size))
+        self._lock = threading.Lock()
+        self._rh: Any = None
+
+    def read_range(self, offset: int, length: int) -> bytes:
+        if self.size <= 0 or offset >= self.size or length <= 0:
+            return b""
+        want = min(int(length), self.size - int(offset))
+        with self._lock:
+            if self._rh is None:
+                self._rh = self._drv.open_read(self._rel, self.size)
+            out = bytearray()
+            while len(out) < want:
+                chunk = self._rh.read_at(int(offset) + len(out), want - len(out))
+                if not chunk:
+                    break
+                out.extend(chunk)
+            return bytes(out)
+
+    def close(self) -> None:
+        with self._lock:
+            rh = self._rh
+            self._rh = None
+        if rh is not None:
+            try:
+                rh.close()
+            except Exception:
+                pass
+
+
+class P115ClientRangeSource:
+    """挂载 115 副账号闭区间有界 Range 读取源（复用该账号独立 P115ApiClient，与主账号隔离）。"""
+
+    def __init__(self, api: Any, *, pickcode: str, size: int):
+        self._api = api
+        self._pc = str(pickcode)
+        self.size = max(0, int(size))
+        self._url = ""
+        self._hdrs: dict[str, str] = {}
+        self._lock = threading.Lock()
+
+    def _ensure_link(self, *, force_refresh: bool = False) -> tuple[str, dict[str, str]]:
+        if not force_refresh and self._url:
+            return self._url, self._hdrs
+        url_obj = self._api.get_download_url(self._pc, user_agent=_PROBE_115_UA, strict=True)
+        url = str(url_obj or "").strip()
+        if not url:
+            raise RangeSourceError("获取 115 下载直链失败")
+        hdrs = dict(getattr(url_obj, "headers", None) or {})
+        if not any(k.lower() == "user-agent" for k in hdrs):
+            hdrs["User-Agent"] = _PROBE_115_UA
+        self._url, self._hdrs = url, hdrs
+        return url, hdrs
+
+    def read_range(self, offset: int, length: int) -> bytes:
+        if self.size <= 0 or offset >= self.size or length <= 0:
+            return b""
+        end = min(self.size - 1, offset + length - 1)
+        with self._lock:
+            url, hdrs = self._ensure_link(force_refresh=False)
+            st, data = _http_range_get_direct(url, offset, end, headers=hdrs)
+            if st in (401, 403, 410):
+                url, hdrs = self._ensure_link(force_refresh=True)
+                st, data = _http_range_get_direct(url, offset, end, headers=hdrs)
+            if st not in (200, 206):
+                raise RangeSourceError(f"115 CDN Range 读取失败 (HTTP {st})")
+            return data
+
+    def close(self) -> None:
+        pass
+
+
+__all__ = ["RangeSource", "RangeSourceError", "P115RangeSource", "P115ClientRangeSource", "GDriveRangeSource", "StorageMountRangeSource"]

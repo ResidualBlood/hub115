@@ -50,13 +50,15 @@
 
     function kindIcon(kind) {
         if (kind === "115") return P115_MINI_IMG;
-        if (kind === "local") return LOCAL_MINI_SVG;
+        if (kind === "local" || kind === "smb" || kind === "sftp") return LOCAL_MINI_SVG;
         return GD_MINI_SVG;
     }
 
     function kindLabel(kind) {
         if (kind === "115") return "115";
         if (kind === "local") return "本机";
+        if (kind === "smb") return "SMB";
+        if (kind === "sftp") return "SFTP";
         return "Google Drive";
     }
 
@@ -65,7 +67,7 @@
         const buffered = !!(opts && opts.buffered);
         const dir = (opts && opts.dir) || (kind === "115" ? "up" : "dl");
         const arr = dir === "up" ? "↑" : "↓";
-        const cls = kind === "115" ? "p115" : (kind === "local" ? "local" : "gd");
+        const cls = kind === "115" ? "p115" : ((kind === "local" || kind === "smb" || kind === "sftp") ? "local" : "gd");
         const kLbl = kindLabel(kind);
         if (dir === "dl" && v <= 0 && buffered) {
             return `<span class="spd-pill ${cls}" title="${kLbl} 已提前拉满内存分片缓冲，等待目标端写入">${kindIcon(kind)}<b>缓冲满</b></span>`;
@@ -900,7 +902,21 @@
                 <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
                     ${liveHtml}
                     <span class="badge ${sm.cls}">${esc(sm.lbl)}</span>
-                    <span class="mono hint" style="font-size:11.5px">${fmtShortTs(j.created_at)}</span>
+                    ${(() => {
+                        const st = Number(j.started_at || j.created_at || 0);
+                        const fi = Number(j.finished_at || 0);
+                        if (!st) return "";
+                        const end = isActive ? Math.floor(Date.now() / 1000) : fi;
+                        if (end < st) return "";
+                        const sec = Math.max(0, end - st);
+                        const h = Math.floor(sec / 3600);
+                        const m = Math.floor((sec % 3600) / 60);
+                        const s = sec % 60;
+                        const txt = h > 0 ? `${h}h${m}m` : (m > 0 ? `${m}m${s}s` : `${s}s`);
+                        const tip = `${fmtShortTs(st)} 开始` + (fi ? ` · ${fmtShortTs(fi)} 结束` : " · 进行中");
+                        return `<span class="mono hint" style="font-size:11.5px" title="${esc(tip)}">${isActive ? "已运行" : "耗时"} ${esc(txt)}</span>`;
+                    })()}
+                    <span class="mono hint" style="font-size:11.5px">${fmtShortTs(j.started_at || j.created_at)}</span>
                 </div>
             </div>
             ${segBar}

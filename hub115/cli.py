@@ -492,8 +492,8 @@ def _cmd_gd_rapid(args: argparse.Namespace) -> int:
         if jid <= 0:
             raise ConfigError("请指定有效的 --job 任务 ID")
         log = _setup_logger(cfg, enable_file=True, verbose=bool(getattr(args, "verbose", False)), file_name="rapid.log")
-        # 根据任务的源/目标端点智能路由：GD -> 115 沿用原生高速 RapidEngine，其他全组合走 UniversalTransferEngine
-        src_kind, dst_kind = "gdrive", "115"
+        # 根据任务的源/目标端点智能路由：仅 GD -> 115 主账号（account_id==0）沿用原生高速 RapidEngine，其余全组合（含 115 副号）走 UniversalTransferEngine
+        src_kind, dst_kind, dst_aid = "gdrive", "115", 0
         if cfg.db_path.is_file():
             conn_r = connect(cfg.db_path, readonly=True)
             try:
@@ -502,9 +502,11 @@ def _cmd_gd_rapid(args: argparse.Namespace) -> int:
                 if jrow is not None:
                     src_kind = str(jrow.get("src_kind") or "gdrive")
                     dst_kind = str(jrow.get("dst_kind") or "115")
+                    dst_ep_r = jrow.get("dst_endpoint") if isinstance(jrow.get("dst_endpoint"), dict) else {}
+                    dst_aid = int(dst_ep_r.get("account_id") or 0)
             finally:
                 conn_r.close()
-        if src_kind == "gdrive" and dst_kind == "115":
+        if src_kind == "gdrive" and dst_kind == "115" and dst_aid == 0:
             return RapidEngine(cfg, jid, logger=log.info).run()
         from .backup.transfer_engine import UniversalTransferEngine
 
