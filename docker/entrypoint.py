@@ -126,6 +126,23 @@ def _emby_stack_configured(raw_cfg: dict[str, Any], *, env_emby_url: bool) -> bo
     return False
 
 
+def _reap_children(procs: dict[str, Optional[subprocess.Popen]]) -> None:
+    """PID 1 非阻塞回收已退出子进程（孤儿与受管子进程均处理，受管子进程保留真实退出码）。"""
+    if not (hasattr(os, "waitpid") and hasattr(os, "WNOHANG")):
+        return
+    tracked_by_pid = {p.pid: p for p in procs.values() if p is not None and p.returncode is None}
+    try:
+        while True:
+            pid_r, st_r = os.waitpid(-1, os.WNOHANG)
+            if pid_r <= 0:
+                break
+            proc_r = tracked_by_pid.pop(pid_r, None)
+            if proc_r is not None:
+                proc_r.returncode = os.waitstatus_to_exitcode(st_r)
+    except (ChildProcessError, OSError):
+        pass
+
+
 def main() -> int:
     _init_config()
     cfg_arg = str(CONFIG_PATH)
@@ -180,18 +197,8 @@ def main() -> int:
     try:
         while not stopping:
             now = time.monotonic()
-            # PID 1 回收可能遗留的孤儿孙进程，防僵尸进程累积
-            if hasattr(os, "waitpid") and hasattr(os, "WNOHANG"):
-                try:
-                    tracked = {p.pid for p in procs.values() if p is not None and p.poll() is None}
-                    while True:
-                        pid_r, _st = os.waitpid(-1, os.WNOHANG)
-                        if pid_r <= 0 or pid_r in tracked:
-                            break
-                except ChildProcessError:
-                    pass
-                except OSError:
-                    pass
+            # PID 1 回收已退出孤儿与受管子进程，防僵尸进程累积并保留受管进程真实退出码
+            _reap_children(procs)
 
             raw_cfg = _read_config_raw()
             cookie_ok = _master_cookie_ready(raw_cfg)

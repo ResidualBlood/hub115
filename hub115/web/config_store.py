@@ -191,6 +191,11 @@ class ConfigStore:
         emby = out["emby"]
         emby["api_key_set"] = bool(str(emby.get("api_key") or "").strip())
         emby["api_key"] = SECRET_PLACEHOLDER if emby["api_key_set"] else ""
+        proxy = out.get("proxy")
+        if isinstance(proxy, dict):
+            pk = str(proxy.get("emby_api_key") or "").strip()
+            proxy["emby_api_key_set"] = bool(pk)
+            proxy["emby_api_key"] = SECRET_PLACEHOLDER if pk else ""
         td = out.get("tidy")
         if isinstance(td, dict):
             tk = str(td.get("tmdb_api_key") or "").strip()

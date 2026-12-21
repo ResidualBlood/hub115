@@ -74,7 +74,7 @@ from ..clouds import CloudRegistry, CloudRegistryError, ProxyError, ProxySpec, m
 from ..clouds.gdrive import GDriveApiError, GDriveAuthError, GDriveBrowseService, GDriveServiceError, extract_gd_folder_id
 from ..core.config import HARD_MAX_DAILY_UPLOAD_BYTES, MAPPING_GROUPS, ConfigError, HubConfig, load_config
 from ..core.cronexpr import CronError, parse_cron
-from ..core.db import connect, get_status_summary, life_set_state, transaction, utc_now_iso
+from ..core.db import connect, fs_ops_has_pending, get_status_summary, life_set_state, transaction, utc_now_iso
 from ..core.locks import AccountLockBusyError, LifeSingletonBusyError, WriteLockBusyError
 from ..drive import DirCachePolicyStore, DriveApplier, DriveError, DriveService
 from ..drive.scope import load_mapping_scopes
@@ -307,13 +307,20 @@ class WebApp:
         def _is_life_busy() -> bool:
             if self.tidy_runner.is_cloud_writing():
                 return True
+            conn_chk = None
             try:
                 if self.cfg.db_path.is_file():
-                    with self._ro_conn() as c_chk:
-                        if fs_ops_has_pending(c_chk):
-                            return True
-            except Exception:
-                pass
+                    conn_chk = connect(self.cfg.db_path, readonly=True)
+                    if fs_ops_has_pending(conn_chk, raise_on_error=True):
+                        return True
+            except Exception as exc:
+                self.log.warning("[hub115-web] _is_life_busy 检查失败: %s: %s", type(exc).__name__, exc)
+            finally:
+                if conn_chk is not None:
+                    try:
+                        conn_chk.close()
+                    except Exception as exc_c:
+                        self.log.warning("[hub115-web] _is_life_busy 关闭连接失败: %s: %s", type(exc_c).__name__, exc_c)
             return False
 
         self.life_runner = LifeRunner(
@@ -2246,9 +2253,15 @@ class WebApp:
             {"client": k, "count": v["count"], "users_cnt": len(v["users"]), "raw_sample": v["raw_sample"]}
             for k, v in ua_play_map.items()
         ])
-        ua_direct_raw = ((proxy_st or {}).get("stats") or {}).get("ua") or []
+        proxy_stats = (proxy_st or {}).get("stats") or {}
+        ua_direct_raw = proxy_stats.get("user_agents") or proxy_stats.get("ua") or []
         ua_direct = _fmt_ua_list([
-            {"client": str(x.get("client") or "其他"), "count": int(x.get("req") or 0), "users_cnt": 0, "raw_sample": ""}
+            {
+                "client": str(x.get("label") or x.get("client") or "其他"),
+                "count": int(x.get("req") or 0),
+                "users_cnt": 0,
+                "raw_sample": "",
+            }
             for x in ua_direct_raw
         ])
 
@@ -2848,13 +2861,6 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                     if rid_s.isdigit():
                         self._json(200, app.backup_save_rule(body, rule_id=int(rid_s)))
                         return
-                elif path.startswith("/api/tidy/jobs/"):
-                    jid_s = path[len("/api/tidy/jobs/") :].strip("/")
-                    if jid_s.isdigit():
-                        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-                        purge = (qs.get("purge") or ["0"])[0].lower() in ("1", "true", "yes")
-                        self._json(200, tidy_ep.handle_job_delete(app, int(jid_s), purge=purge))
-                        return
                 self._err(404, "unknown api")
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -2884,13 +2890,6 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 if path == "/api/backup/limits":
                     self._json(200, app.backup_save_limits(body))
                     return
-                elif path.startswith("/api/tidy/jobs/"):
-                    jid_s = path[len("/api/tidy/jobs/") :].strip("/")
-                    if jid_s.isdigit():
-                        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-                        purge = (qs.get("purge") or ["0"])[0].lower() in ("1", "true", "yes")
-                        self._json(200, tidy_ep.handle_job_delete(app, int(jid_s), purge=purge))
-                        return
                 self._err(404, "unknown api")
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -3611,8 +3610,9 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 )
                 self._json(200, res)
             elif path == "/api/local/list":
-                lp = (qs.get("path") or [""])[0]
-                do = (qs.get("dirs_only") or ["1"])[0].lower() not in ("0", "false", "no")
+                lp = str(body.get("path") or "")
+                raw_do = body.get("dirs_only", True)
+                do = raw_do if isinstance(raw_do, bool) else str(raw_do).strip().lower() not in ("0", "false", "no")
                 self._json(200, {"ok": True, **app.local_fs.list_dir(lp, dirs_only=do)})
             elif path == "/api/rapid/jobs":
                 self._json(200, app.rapid_create_job(body))

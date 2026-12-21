@@ -1960,13 +1960,15 @@ def fs_ops_list_pending(conn: sqlite3.Connection, *, limit: int = 50) -> list[di
     return out
 
 
-def fs_ops_has_pending(conn: sqlite3.Connection) -> bool:
+def fs_ops_has_pending(conn: sqlite3.Connection, *, raise_on_error: bool = False) -> bool:
     try:
         row = conn.execute(
             "SELECT 1 FROM fs_ops WHERE local_state IN ('queued', 'applying') LIMIT 1"
         ).fetchone()
         return row is not None
     except sqlite3.OperationalError:
+        if raise_on_error:
+            raise
         return False
 
 
