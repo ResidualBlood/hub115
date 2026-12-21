@@ -71,6 +71,7 @@ class ExecResult:
     pruned_dirs: int = 0
     deferred_prune_dirs: list[str] = field(default_factory=list)
     pending_sub_ops: list[Op] = field(default_factory=list)
+    pending_sub_replace_deletes: dict[str, Op] = field(default_factory=dict)
     failed_vacate_keys: set[str] = field(default_factory=set)
     failed_move_dir_dsts: list[str] = field(default_factory=list)
     newly_created_dirs: set[str] = field(default_factory=set)
@@ -338,6 +339,32 @@ def _execute_moves_safely(
     return succeeded
 
 
+def _prune_empty_dirs_bounded(start_dirs: list[Path], stop_root: Path, limit: Optional[int]) -> int:
+    if limit is None:
+        return prune_empty_dirs(start_dirs, stop_root)
+    if limit <= 0 or not start_dirs:
+        return 0
+    prefix = os.path.normcase(os.path.abspath(str(stop_root))).rstrip(os.sep) + os.sep
+    all_dirs: dict[str, Path] = {}
+    for d in start_dirs:
+        cur = d
+        while cur and os.path.normcase(os.path.abspath(str(cur))).startswith(prefix):
+            k = os.path.normcase(os.path.abspath(str(cur)))
+            if k in all_dirs:
+                break
+            all_dirs[k], cur = cur, cur.parent
+    removed = 0
+    for cur in sorted(all_dirs.values(), key=lambda p: len(p.parts), reverse=True):
+        if removed >= limit:
+            break
+        try:
+            os.rmdir(str(cur))
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 def execute_plan(
     plan: SyncPlan,
     *,
@@ -396,20 +423,39 @@ def execute_plan(
     failed_vacate_keys: set[str] = set()
     failed_move_dir_dsts: list[str] = []
 
-    # ---- Step 1: DELETE（delete_db_row=True 的 gone 文件 + 改名更新前的旧字幕清理）
+    # ---- Step 1: DELETE（max_delete_count==0 执行器入口硬拒绝一切本地文件/目录删除）
+    zero_delete_guard = cfg.safety.max_delete_count == 0
     deleted_fids_ok: list[str] = []
     disk_delete_db_fids = {op.fid for op in delete_ops if op.fid and op.delete_db_row}
     for fid in plan.file_deletes:
         if fid not in disk_delete_db_fids:
             deleted_fids_ok.append(fid)
 
-    # 先执行旧目录位置上的 DELETE（delete_db_row=True 或未入库孤儿 fid=None），
-    # 替换旧字幕/旧移动 legacy 的 DELETE（基于 post_probe 且 fid 非空）放在 MOVE_DIR 之后
-    pre_movedir_deletes = [op for op in delete_ops if op.delete_db_row or op.fid is None]
-    post_movedir_deletes = [op for op in delete_ops if not op.delete_db_row and op.fid is not None]
+    sub_fetch_fids = {op.fid for op in sub_fetch_ops if op.fid}
+    pre_movedir_deletes, post_movedir_deletes, sub_replace_deletes = [], [], {}
+    if zero_delete_guard:
+        for op in delete_ops:
+            if op.src_rel:
+                failed_vacate_keys.add(local_key(op.src_rel))
+            if op.reason != "subtitle_replaced_at_new_path":
+                res.tripped.append(f"零删除护栏 (max_delete_count=0) 拒绝删除: {op.src_rel}")
+                res.errors.append(f"ZERO_DELETE_GUARD 拒绝删除: {op.src_rel}")
+                res.stats["delete_blocked"] += 1
+        res.stats["delete"] = 0
+    else:
+        for op in delete_ops:
+            if op.delete_db_row or op.fid is None:
+                pre_movedir_deletes.append(op)
+            elif op.reason == "subtitle_replaced_at_new_path" and op.fid in sub_fetch_fids:
+                sub_replace_deletes[op.fid] = op
+            else:
+                post_movedir_deletes.append(op)
+
+    actual_file_deletes = 0
 
     def _delete_companion_mediainfo(strm_path: Path) -> None:
-        if not cfg.safety.prune_orphan_mediainfo:
+        nonlocal actual_file_deletes
+        if zero_delete_guard or not cfg.safety.prune_orphan_mediainfo:
             return
         if not strm_path.name.lower().endswith(".strm"):
             return
@@ -417,6 +463,7 @@ def execute_plan(
         if stat_safe(mi_path) is not None:
             try:
                 if delete_file_safe(mi_path):
+                    actual_file_deletes += 1
                     res.stats["mediainfo_deleted"] += 1
             except OSError:
                 pass
@@ -425,7 +472,8 @@ def execute_plan(
         assert op.src_rel
         p = _rel_to_path(mcfg.local_root, op.src_rel)
         try:
-            delete_file_safe(p)
+            if delete_file_safe(p):
+                actual_file_deletes += 1
             if op.file_type == "video":
                 _delete_companion_mediainfo(p)
             if op.delete_db_row and op.fid:
@@ -469,7 +517,8 @@ def execute_plan(
             continue
         p = _rel_to_path(mcfg.local_root, op.src_rel)
         try:
-            delete_file_safe(p)
+            if delete_file_safe(p):
+                actual_file_deletes += 1
             if op.file_type == "video":
                 _delete_companion_mediainfo(p)
             prune_candidates.append(p.parent)
@@ -863,6 +912,8 @@ def execute_plan(
     res.failed_vacate_keys = failed_vacate_keys
     res.failed_move_dir_dsts = failed_move_dir_dsts
     res.newly_created_dirs = {d for d, anc in create_new_ancestor.items() if anc is not None}
+    res.pending_sub_replace_deletes = dict(sub_replace_deletes)
+    res.stats["actual_file_deletes"] = actual_file_deletes
     if defer_subtitles:
         res.pending_sub_ops = list(sub_fetch_ops)
     elif sub_fetch_ops:
@@ -881,9 +932,15 @@ def execute_plan(
         )
         emby_raw_rel.extend(sub_emby)
 
-    # ---- Step 7: 空目录逐级剪枝（合并本轮受影响目录 + 扫描顺带发现的历史纯空叶目录）
-    for empty_rel in plan.empty_dir_candidates:
-        prune_candidates.append(_rel_to_path(mcfg.local_root, empty_rel))
+    # ---- Step 7: 空目录逐级剪枝（零删除护栏激活时直接硬拒绝任何目录删除）
+    if zero_delete_guard:
+        if plan.empty_dir_candidates:
+            res.stats["delete_blocked"] += len(plan.empty_dir_candidates)
+            res.warnings.append(f"零删除护栏 (max_delete_count=0) 跳过 {len(plan.empty_dir_candidates)} 个空目录剪枝")
+        prune_candidates.clear()
+    else:
+        for empty_rel in plan.empty_dir_candidates:
+            prune_candidates.append(_rel_to_path(mcfg.local_root, empty_rel))
     if prune_candidates:
         if defer_empty_dir_prune:
             # D4 延迟剪枝：暂留刚被洗空的本地目录壳 5 分钟，让 Emby 只扫空目录即可精准清旧、绝不回溯扫大库根
@@ -894,7 +951,9 @@ def execute_plan(
                     seen_dp.add(dps)
                     res.deferred_prune_dirs.append(dps)
         else:
-            res.pruned_dirs = prune_empty_dirs(prune_candidates, mcfg.local_root)
+            used_del = actual_file_deletes + res.stats.get("sub_replace_deleted", 0) + len(res.pending_sub_replace_deletes) + res.pruned_dirs
+            prune_limit = None if plan.stats["delete"] > cfg.safety.max_delete_count else max(0, cfg.safety.max_delete_count - used_del)
+            res.pruned_dirs += _prune_empty_dirs_bounded(prune_candidates, mcfg.local_root, prune_limit)
             res.stats["pruned_dirs"] = res.pruned_dirs
 
     # ---- Step 8: 汇总并折叠本 mapping 需刷新 Emby 的局部目录
@@ -977,6 +1036,7 @@ def execute_subtitles(
     sub_err_cnt = 0
     sub_batch: list[dict[str, Any]] = []
     emby_raw_rel: list[tuple[str, str]] = []
+    sub_prune_dirs: list[Path] = []
     total_n = len(sub_fetch_ops)
     if logger and total_n >= 10:
         logger(f"[hub115-sub] {mapping_cfg.name} 开始补齐外挂字幕 (共 {total_n} 个)...")
@@ -1008,6 +1068,19 @@ def execute_subtitles(
                 skip_dirs = newly_created_dirs if newly_created_dirs is not None else res.newly_created_dirs
                 if not skip_dirs or sub_p_rel not in skip_dirs:
                     res.emby_items.append((sub_p_rel, "Modified", False))
+                old_del = res.pending_sub_replace_deletes.pop(op.fid, None)
+                if old_del is not None and old_del.src_rel and cfg.safety.max_delete_count > 0 and local_key(old_del.src_rel) != local_key(op.dst_rel):
+                    old_p = _rel_to_path(mapping_cfg.local_root, old_del.src_rel)
+                    old_st, pr = stat_safe(old_p), old_del.prev_row
+                    if old_st is not None and (pr is None or pr.local_size is None or pr.local_mtime_ns is None or (old_st.st_size == pr.local_size and old_st.st_mtime_ns == pr.local_mtime_ns)):
+                        try:
+                            if delete_file_safe(old_p):
+                                res.stats["sub_replace_deleted"] += 1
+                                emby_raw_rel.append((_parent_rel(old_del.src_rel), "Modified"))
+                                res.emby_items.append((_parent_rel(old_del.src_rel), "Modified", False))
+                                sub_prune_dirs.append(old_p.parent)
+                        except OSError as exc:
+                            res.errors.append(f"DELETE(旧字幕清理) 失败 {old_del.src_rel}: {exc}")
                 sub_batch.append(
                     _build_upsert_dict(
                         rf,
@@ -1029,15 +1102,19 @@ def execute_subtitles(
                 if new_att <= 5 and logger:
                     logger(f"[hub115-sub] 字幕拉取失败（已隔离跳过）{op.dst_rel}: {detail}")
                 res.errors.append(f"SUB_FETCH 失败 {op.dst_rel}: {detail}")
+                keep_prev = bool(
+                    op.prev_row is not None
+                    and (op.prev_row.local_rel == op.dst_rel or op.fid in res.pending_sub_replace_deletes)
+                )
                 sub_batch.append(
                     _build_upsert_dict(
                         rf,
                         mapping_id=mapping_id,
                         run_id=run_id,
                         first_seen_run=first_seen,
-                        local_rel=op.prev_row.local_rel if (op.prev_row and op.prev_row.local_rel == op.dst_rel) else None,
-                        local_size=op.prev_row.local_size if (op.prev_row and op.prev_row.local_rel == op.dst_rel) else None,
-                        local_mtime_ns=op.prev_row.local_mtime_ns if (op.prev_row and op.prev_row.local_rel == op.dst_rel) else None,
+                        local_rel=op.prev_row.local_rel if keep_prev and op.prev_row else None,
+                        local_size=op.prev_row.local_size if keep_prev and op.prev_row else None,
+                        local_mtime_ns=op.prev_row.local_mtime_ns if keep_prev and op.prev_row else None,
                         state="error",
                         state_detail=detail[:240],
                         attempts=new_att,
@@ -1053,6 +1130,11 @@ def execute_subtitles(
         raise
     finally:
         _flush_sub_batch()
+        if sub_prune_dirs and cfg.safety.max_delete_count > 0:
+            used_sub_del = res.stats.get("actual_file_deletes", 0) + res.stats.get("sub_replace_deleted", 0) + len(res.pending_sub_replace_deletes) + res.pruned_dirs
+            sub_lim = max(0, cfg.safety.max_delete_count - used_sub_del)
+            res.pruned_dirs += _prune_empty_dirs_bounded(sub_prune_dirs, mapping_cfg.local_root, sub_lim)
+            res.stats["pruned_dirs"] = res.pruned_dirs
 
     res.stats["sub_ok"] += sub_ok_cnt
     res.stats["sub_error"] += sub_err_cnt
