@@ -63,7 +63,8 @@
     "fsync": false,
     "owner": "",
     "file_mode": "",
-    "dir_mode": ""
+    "dir_mode": "",
+    "naming_mode": "portable"
   },
   "mappings": [
     {

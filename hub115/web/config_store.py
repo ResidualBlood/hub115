@@ -30,6 +30,7 @@ _SECTION_KEYS: dict[str, tuple[str, ...]] = {
         "owner",
         "file_mode",
         "dir_mode",
+        "naming_mode",
     ),
     "subtitles": ("enabled", "exts", "match", "max_size_mb", "max_downloads_per_run"),
     "filters": ("video_exts", "min_video_size_mb", "exclude_dir_names", "exclude_regex"),

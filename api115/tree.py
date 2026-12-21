@@ -135,7 +135,7 @@ def build_paths_from_nodes(
     for d in raw_dirs:
         did = str(d.get("id") or d.get("cid") or "").strip()
         pid = str(d.get("parent_id") or d.get("pid") or "").strip()
-        nm = str(d.get("name") or "").strip()
+        nm = str(d.get("name") or "")
         if did and nm:
             parent_map[did] = (pid, nm)
     if extra_ancestors:

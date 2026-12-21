@@ -255,13 +255,14 @@ def rematch_subtitles_in_dir(
         if include_subs is None
         else bool(include_subs)
     )
+    preserve_leading = cfg.safety.naming_mode == "posix"
     video_stems: set[str] = set()
     dir_subs: dict[str, RemoteFile] = {}
     for fid, rf in list(tree.files.items()):
         if rf.pid != pid:
             continue
         if rf.kind == "video":
-            st, _ = split_stem_ext(rf.name)
+            st, _ = split_stem_ext(rf.name, preserve_leading=preserve_leading)
             video_stems.add(st.casefold())
         elif rf.kind == "subtitle":
             dir_subs[fid] = rf
@@ -282,7 +283,7 @@ def rematch_subtitles_in_dir(
         if match_mode == "same_dir":
             tree.files[fid] = sub
         else:
-            s_stem, _ = split_stem_ext(sub.name)
+            s_stem, _ = split_stem_ext(sub.name, preserve_leading=preserve_leading)
             if _sub_matches_video_stems(s_stem.casefold(), video_stems):
                 tree.files[fid] = sub
             else:
@@ -450,7 +451,7 @@ def load_remote_tree(
                 kind="video",
             )
             videos[fid] = rf
-            v_stem, _ = split_stem_ext(fname)
+            v_stem, _ = split_stem_ext(fname, preserve_leading=(cfg.safety.naming_mode == "posix"))
             video_stems_by_pid.setdefault(fpid, set()).add(v_stem.casefold())
         elif subs_on and ext in sub_exts:
             candidate_subs.append(
@@ -481,7 +482,7 @@ def load_remote_tree(
             if match_mode == "same_dir":
                 files[sub.fid] = sub
             else:
-                s_stem, _ = split_stem_ext(sub.name)
+                s_stem, _ = split_stem_ext(sub.name, preserve_leading=(cfg.safety.naming_mode == "posix"))
                 if _sub_matches_video_stems(s_stem.casefold(), v_stems):
                     files[sub.fid] = sub
                 else:
@@ -621,12 +622,17 @@ def peek_tree_cache_meta(cfg: HubConfig, mapping_name: str) -> Optional[dict[str
         fa = int(m_fa.group(1)) if m_fa else int(p.stat().st_mtime)
         sa = int(m_sa.group(1)) if m_sa else max(0, fa - 3600)
         lc = int(m_lc.group(1)) if m_lc else 0
+        m_nm = re.search(r'"naming_mode"\s*:\s*"([^"]*)"', head)
+        cached_nm = (m_nm.group(1).strip().lower() if m_nm else "") or "portable"
+        if cached_nm != cfg.safety.naming_mode:
+            return None
         return {
             "v": v,
             "fetched_at": fa,
             "snapshot_at": sa,
             "life_cursor": lc,
             "scan_cid": m_cid.group(1) if m_cid else "",
+            "naming_mode": cached_nm,
         }
     except Exception:
         return None
@@ -645,6 +651,7 @@ def save_tree_cache(cfg: HubConfig, tree: RemoteTree, *, logger: Optional[LogFn]
             "v": 2,
             "mapping": tree.mapping.name,
             "scan_cid": tree.scan_cid,
+            "naming_mode": cfg.safety.naming_mode,
             "scan_path": tree.scan_path,
             "fetched_at": now_ts,
             "snapshot_at": snap_ts,
@@ -699,6 +706,11 @@ def load_tree_cache(
         if not scan_cid:
             return None
         if expected_cid and str(expected_cid).strip() != scan_cid:
+            return None
+        cached_nm = str(raw.get("naming_mode") or "").strip().lower() or "portable"
+        if cached_nm != cfg.safety.naming_mode:
+            if logger:
+                logger(f"[hub115-cache] 缓存 naming_mode 不匹配 ({cached_nm} != {cfg.safety.naming_mode})，忽略旧缓存 ({mapping_cfg.name})")
             return None
         subs_on = cfg.subtitles.enabled if include_subtitles is None else bool(include_subtitles)
         dirs: dict[str, tuple[str, str, tuple[str, ...]]] = {}
@@ -767,6 +779,22 @@ def load_tree_cache(
         return None
 
 
+def tree_cache_naming_mismatched(cfg: HubConfig, mapping_name: str) -> bool:
+    """判断本地 tree_cache 是否存在且 naming_mode 与当前配置不匹配（缺失字段按 portable 计）。"""
+    p = tree_cache_path(cfg, mapping_name)
+    if not p.is_file():
+        return False
+    try:
+        with gzip.open(p, "rt", encoding="utf-8") as gz:
+            head = gz.read(2048)
+        if not re.search(r'"v"\s*:\s*(\d+)', head):
+            return False
+        m_nm = re.search(r'"naming_mode"\s*:\s*"([^"]*)"', head)
+        return ((m_nm.group(1).strip().lower() if m_nm else "") or "portable") != cfg.safety.naming_mode
+    except Exception:
+        return False
+
+
 def build_tree_from_db(
     mapping_cfg: MappingCfg,
     db_m: Optional[MappingRow],
@@ -780,6 +808,8 @@ def build_tree_from_db(
     当本地尚无 tree_cache 文件、但 SQLite 已有完整目录/文件索引时，直接从 SQLite 零请求重建 RemoteTree。
     适合历史已建库目录直接秒级升级/重写 STRM，彻底免去重新拉取云端目录树。
     """
+    if cfg.safety.naming_mode != "portable" or tree_cache_naming_mismatched(cfg, mapping_cfg.name):
+        return None
     if db_m is None or not db_m.cloud_cid or not db_files:
         return None
     scan_cid = str(db_m.cloud_cid).strip()

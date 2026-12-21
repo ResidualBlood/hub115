@@ -355,6 +355,7 @@ def plan_mapping(
 ) -> SyncPlan:
     """纯函数生成单个 mapping 的完整或局部（scope）同步计划 SyncPlan。"""
     eff_adopt = cfg.safety.adopt_existing_strm if adopt_existing_strm is None else bool(adopt_existing_strm)
+    naming_mode = cfg.safety.naming_mode
     plan = SyncPlan(
         mapping=mapping_cfg,
         scan_cid=remote_tree.scan_cid,
@@ -451,11 +452,11 @@ def plan_mapping(
         else:
             disk_strm_rels = disk_probe.list_strm_rels()
         if disk_strm_rels:
-            pre_dir_map = allocate_dir_paths(remote_tree.dirs, remote_tree.scan_cid, db_dirs)
+            pre_dir_map = allocate_dir_paths(remote_tree.dirs, remote_tree.scan_cid, db_dirs, naming_mode=naming_mode)
             pre_sticky: dict[str, FileRow] = dict(db_files)
             for new_fid, old_row in sha1_pairs.items():
                 pre_sticky[new_fid] = old_row
-            pre_file_map = allocate_file_paths(remote_files, pre_dir_map, pre_sticky)
+            pre_file_map = allocate_file_paths(remote_files, pre_dir_map, pre_sticky, naming_mode=naming_mode)
             expected_strm_keys = {
                 local_key(pre_file_map[fid])
                 for fid, rf in remote_files.items()
@@ -613,6 +614,7 @@ def plan_mapping(
         remote_tree.scan_cid,
         db_dirs,
         reserved_keys=reserved_dir_keys,
+        naming_mode=naming_mode,
     )
 
     sticky_db_files: dict[str, FileRow] = dict(db_files)
@@ -623,6 +625,7 @@ def plan_mapping(
         desired_dir_local,
         sticky_db_files,
         reserved_keys=reserved_file_keys,
+        naming_mode=naming_mode,
     )
 
     # 6. 规划目录级 MOVE_DIR（由浅入深）
