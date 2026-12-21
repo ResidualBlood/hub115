@@ -298,6 +298,13 @@ def _verify_managed_for_delete(
     return True, "ok"
 
 
+def _has_companion_mediainfo(rel_path: str, probe: DiskProbeProtocol, cfg: HubConfig) -> bool:
+    if not cfg.safety.prune_orphan_mediainfo or not rel_path.lower().endswith(".strm"):
+        return False
+    st = probe.stat(rel_path[:-5] + "-mediainfo.json")
+    return st is not None and stat_mod.S_ISREG(st.st_mode)
+
+
 def _is_disk_modified_by_user(row: FileRow, st: os.stat_result) -> bool:
     if row.local_size is None or row.local_mtime_ns is None:
         return False
@@ -352,6 +359,7 @@ def plan_mapping(
     force_delete: bool = False,
     sub_download_budget: Optional[int] = None,
     scope: Optional[PlanScope] = None,
+    _hold_deletes_reason: Optional[str] = None,
 ) -> SyncPlan:
     """纯函数生成单个 mapping 的完整或局部（scope）同步计划 SyncPlan。"""
     eff_adopt = cfg.safety.adopt_existing_strm if adopt_existing_strm is None else bool(adopt_existing_strm)
@@ -471,16 +479,25 @@ def plan_mapping(
                 if rk not in expected_strm_keys and rk not in db_video_keys:
                     unmanaged_orphan_strms.append(rel)
 
-    # 4. 熔断评估（同时计入 DB gone 删除 + 磁盘孤儿 .strm 删除；首次建库以本地已有 .strm 总数为分母防误删）
+    # 4. 熔断评估（统一计入 DB gone + 磁盘孤儿 .strm + 伴随 -mediainfo.json + 空目录剪枝；首次建库以本地已有 .strm 总数为分母防误删）
     active_managed_count = sum(
         1 for fid, r in db_files.items() if fid not in frozen_db_fids and r.local_rel
     )
     base_count = max(active_managed_count, len(disk_strm_rels))
     db_gone_delete_count = sum(1 for fid in gone_fids if db_files[fid].local_rel)
-    candidate_delete_count = db_gone_delete_count + len(unmanaged_orphan_strms)
+    gone_mediainfo_count = sum(
+        1 for fid in gone_fids
+        if db_files[fid].local_rel and db_files[fid].file_type == "video" and _has_companion_mediainfo(db_files[fid].local_rel, disk_probe, cfg)
+    )
+    orphan_mediainfo_count = sum(1 for rel in unmanaged_orphan_strms if _has_companion_mediainfo(rel, disk_probe, cfg))
+    file_delete_candidates = db_gone_delete_count + len(unmanaged_orphan_strms)
+    candidate_delete_count = file_delete_candidates + gone_mediainfo_count + orphan_mediainfo_count + len(disk_empty_dirs)
 
     if not remote_tree.complete:
         plan.tripped.extend(remote_tree.incomplete_reasons)
+        plan.delete_held = True
+    elif _hold_deletes_reason:
+        plan.tripped.append(_hold_deletes_reason)
         plan.delete_held = True
     else:
         if remote_tree.listed_count == 0 and base_count > 0 and not force_delete:
@@ -495,12 +512,12 @@ def plan_mapping(
             plan.delete_held = True
         if (
             base_count >= 20
-            and (candidate_delete_count / base_count) > cfg.safety.max_delete_ratio
+            and (file_delete_candidates / base_count) > cfg.safety.max_delete_ratio
             and not force_delete
         ):
-            ratio_pct = (candidate_delete_count / base_count) * 100.0
+            ratio_pct = (file_delete_candidates / base_count) * 100.0
             plan.tripped.append(
-                f"待删比例 {ratio_pct:.1f}% ({candidate_delete_count}/{base_count}) "
+                f"待删比例 {ratio_pct:.1f}% ({file_delete_candidates}/{base_count}) "
                 f"超过阈值 {cfg.safety.max_delete_ratio * 100:.1f}%，已抑制删除（加 --force-delete 可强制放行）"
             )
             plan.delete_held = True
@@ -556,6 +573,9 @@ def plan_mapping(
                     plan.stats["delete"] += 1
                     if gf.file_type == "subtitle":
                         plan.stats["sub_delete"] += 1
+                    elif _has_companion_mediainfo(gf.local_rel, disk_probe, cfg):
+                        plan.stats["delete"] += 1
+                        plan.stats["mediainfo_delete"] += 1
                     plan.emby_preview_rel_dirs.append((_parent_rel_dir(gf.local_rel), "Modified"))
                 elif why != "already_missing":
                     plan.warnings.append(
@@ -579,11 +599,16 @@ def plan_mapping(
             vacated_keys.add(local_key(orphan_rel))
             plan.stats["delete"] += 1
             plan.stats["orphan_delete"] += 1
+            if _has_companion_mediainfo(orphan_rel, disk_probe, cfg):
+                plan.stats["delete"] += 1
+                plan.stats["mediainfo_delete"] += 1
             plan.emby_preview_rel_dirs.append((_parent_rel_dir(orphan_rel), "Modified"))
 
         # 顺带记录历史遗留的纯空叶目录，交给 executor 一并剪枝（永不误删非空目录）
         if disk_empty_dirs:
             plan.empty_dir_candidates.extend(disk_empty_dirs)
+            plan.stats["delete"] += len(disk_empty_dirs)
+            plan.stats["empty_dir_delete"] += len(disk_empty_dirs)
 
     # 预计算哪些 pinned 路径落在哪些祖先目录下，实现 O(1) 判定
     pinned_dir_keys: set[str] = set()
@@ -730,6 +755,7 @@ def plan_mapping(
     post_probe = _PostMoveDirProbe(disk_probe, planned_move_dirs)
 
     # 预收集计划移动文件的源路径（仅包含真正能移动的文件，供目标占槽检测使用）
+    all_target_keys = {local_key(rel) for rel in desired_file_local.values()}
     moving_src_keys: set[str] = set()
     for fid in scoped_remote_fids:
         cur_rel = virtual_file_rel.get(fid)
@@ -754,6 +780,20 @@ def plan_mapping(
 
     # 抽样校验 base_url 是否与磁盘现存 STRM 一致：命中后常规 NOOP 仅做 stat，无需逐文件读盘
     base_url_sample_ok: Optional[bool] = None
+    was_held_before_step7 = plan.delete_held
+    step7_trip_reason: Optional[str] = None
+
+    def _allow_extra_delete(count: int) -> bool:
+        nonlocal step7_trip_reason
+        if plan.delete_held:
+            plan.stats["delete_held"] += count
+            return False
+        if not force_delete and (plan.stats["delete"] + count) > cfg.safety.max_delete_count:
+            step7_trip_reason = f"待删数 {plan.stats['delete'] + count} 超过上限 {cfg.safety.max_delete_count}，已抑制删除（加 --force-delete 可强制放行）"
+            plan.delete_held = True
+            plan.stats["delete_held"] += count
+            return False
+        return True
 
     def _base_meta(rf: RemoteFile, prev: Optional[FileRow]) -> dict[str, Any]:
         return {
@@ -884,20 +924,14 @@ def plan_mapping(
                             continue
                         # 若 legacy 文件在云端移动/改名：开启严格一致时清理旧路径遗留 STRM，再落到下方在新路径生成新 STRM
                         if cfg.safety.prune_orphan_strm and cur_rel != desired_rel:
-                            plan.ops.append(
-                                Op(
-                                    kind=OpKind.DELETE,
-                                    fid=rf.fid,
-                                    file_type="video",
-                                    src_rel=cur_rel,
-                                    reason="legacy_moved_cleanup_old",
-                                    delete_db_row=False,
-                                    prev_row=prev,
-                                )
-                            )
-                            vacated_keys.add(local_key(cur_rel))
-                            plan.stats["delete"] += 1
-                            plan.emby_preview_rel_dirs.append((_parent_rel_dir(cur_rel), "Modified"))
+                            mi_cnt = 1 if _has_companion_mediainfo(cur_rel, post_probe, cfg) else 0
+                            if _allow_extra_delete(1 + mi_cnt):
+                                plan.ops.append(Op(kind=OpKind.DELETE, fid=rf.fid, file_type="video", src_rel=cur_rel, reason="legacy_moved_cleanup_old", delete_db_row=False, prev_row=prev))
+                                vacated_keys.add(local_key(cur_rel))
+                                plan.stats["delete"] += 1 + mi_cnt
+                                if mi_cnt:
+                                    plan.stats["mediainfo_delete"] += mi_cnt
+                                plan.emby_preview_rel_dirs.append((_parent_rel_dir(cur_rel), "Modified"))
                     else:
                         if cur_rel == desired_rel:
                             # 仅当磁盘字节长度恰好匹配新 SHA-1 URL 时才读盘核对，跳过数十万历史旧 STRM 的无效读盘
@@ -1319,6 +1353,7 @@ def plan_mapping(
             plan.metadata_sync_rows.append(meta)
             continue
 
+        replace_old_sub_rel: Optional[str] = None
         cur_st = post_probe.stat(cur_rel) if cur_rel else None
         if prev is not None and prev.state == "synced" and cur_rel and cur_st is not None and stat_mod.S_ISREG(cur_st.st_mode):
             if rf.sha1 and prev.sha1:
@@ -1409,23 +1444,26 @@ def plan_mapping(
                     plan.emby_preview_rel_dirs.append((_parent_rel_dir(desired_rel), "Created"))
                 continue
 
-            # 若字幕既改了路径又改了内容：核验旧路径未被人改过则清理旧文件，避免残留孤儿字幕
-            if cur_rel != desired_rel:
+            # 若字幕既改了路径又改了内容：核验旧路径未被本轮其他目标占用且未被人改过，待新路径确认后再登记删旧
+            if cur_rel != desired_rel and local_key(cur_rel) != local_key(desired_rel) and local_key(cur_rel) not in all_target_keys:
                 ok_old, _ = _verify_managed_for_delete(prev, post_probe, rel_override=cur_rel)
                 if ok_old:
-                    plan.ops.append(
-                        Op(
-                            kind=OpKind.DELETE,
-                            fid=rf.fid,
-                            file_type="subtitle",
-                            src_rel=cur_rel,
-                            reason="subtitle_replaced_at_new_path",
-                            delete_db_row=False,
-                            prev_row=prev,
-                        )
-                    )
-                    vacated_keys.add(local_key(cur_rel))
-                    plan.emby_preview_rel_dirs.append((_parent_rel_dir(cur_rel), "Modified"))
+                    replace_old_sub_rel = cur_rel
+        elif (
+            prev is not None and prev.state == "error" and cur_rel and cur_rel != desired_rel
+            and local_key(cur_rel) != local_key(desired_rel) and local_key(cur_rel) not in all_target_keys
+        ):
+            ok_old, _ = _verify_managed_for_delete(prev, post_probe, rel_override=cur_rel)
+            if ok_old:
+                replace_old_sub_rel = cur_rel
+
+        def _plan_old_sub_delete() -> None:
+            if not replace_old_sub_rel or (cfg.safety.max_delete_count == 0 and not force_delete) or not _allow_extra_delete(1):
+                return
+            plan.ops.append(Op(kind=OpKind.DELETE, fid=rf.fid, file_type="subtitle", src_rel=replace_old_sub_rel, reason="subtitle_replaced_at_new_path", delete_db_row=False, prev_row=prev))
+            plan.stats["delete"] += 1
+            plan.stats["sub_delete"] += 1
+            plan.emby_preview_rel_dirs.append((_parent_rel_dir(replace_old_sub_rel), "Modified"))
 
         # 新字幕 / 内容更新 / 磁盘缺失
         dst_pinned = local_key(desired_rel) in pinned_disk_keys
@@ -1464,6 +1502,7 @@ def plan_mapping(
                     }
                 )
                 plan.metadata_sync_rows.append(meta)
+                _plan_old_sub_delete()
             else:
                 reason_sc = "target_pinned_by_protected_file" if dst_pinned else "subtitle_exists_size_mismatch"
                 plan.ops.append(
@@ -1541,6 +1580,15 @@ def plan_mapping(
         )
         plan.stats["sub_fetch"] += 1
         plan.emby_preview_rel_dirs.append((_parent_rel_dir(desired_rel), "Modified" if is_managed_update else "Created"))
+        _plan_old_sub_delete()
+
+    if step7_trip_reason and not was_held_before_step7:
+        return plan_mapping(
+            mapping_cfg, db_dirs, db_files, remote_tree, disk_probe, cfg,
+            include_subtitles=include_subtitles, adopt_existing_strm=adopt_existing_strm,
+            force_delete=force_delete, sub_download_budget=sub_download_budget,
+            scope=scope, _hold_deletes_reason=step7_trip_reason,
+        )
 
     return plan
 
