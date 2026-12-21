@@ -137,24 +137,25 @@ class TestMultiVersionMediaSourceCache(unittest.TestCase):
         self.assertEqual(self.bridge._get_source("item1", "ms_4k"), (False, None))
 
         emby_item = {"MediaSources": [{"Id": "ms_4k", "Path": self.url_4k}, {"Id": "ms_hd", "Path": self.url_hd}]}
+        uid_g = "11111111111111111111111111111111"
         with patch.object(self.bridge, "_emby_json", return_value=emby_item):
-            ref = self.bridge.resolve_stream_target("item2", "ms_4k", token="t", user_id="u1")
+            ref = self.bridge.resolve_stream_target("item2", "ms_4k", token="t", user_id=uid_g)
         self.assertTrue(ref is not None and ref.pickcode == "aoy2a4xkji8rhhhg")
         self.assertNotIn(("item2", ""), self.bridge._source_cache)
         mixed = {"Id": "item3", "Path": "/data/local/main.mkv", "MediaSources": [{"Id": "1", "Path": "/data/local/main.mkv"}, {"Id": "", "Path": self.url_4k}]}
         with patch.object(self.bridge, "_emby_json", return_value=mixed):
-            self.assertIsNone(self.bridge.resolve_stream_target("item3", "", token="t", user_id="u1"))
+            self.assertIsNone(self.bridge.resolve_stream_target("item3", "", token="t", user_id=uid_g))
         # Missing Id in multi-version PlaybackInfo must not fall back to item_id and clobber Id==item_id local source
         pb_col = json.dumps({"MediaSources": [{"Id": "1", "Path": "/data/local/main.mkv"}, {"Id": "", "Path": self.url_4k}]}).encode("utf-8")
         self.bridge.rewrite_playback_info(pb_col, item_id="1", path_prefix="", token="t", allow_transcode=False)
-        self.assertIsNone(self.bridge.resolve_stream_target("1", "1", token="t", user_id="u1"))
+        self.assertIsNone(self.bridge.resolve_stream_target("1", "1", token="t", user_id=uid_g))
         self.assertTrue(self.bridge.is_known_non_hub("1", "1"))
         one_alt = json.dumps({"MediaSources": [{"Id": "ms_4k", "Path": self.url_4k}]}).encode("utf-8")
         self.bridge.rewrite_playback_info(one_alt, item_id="item1", path_prefix="", token="t", allow_transcode=False)
         with patch.object(self.bridge, "_emby_json", return_value={"Id": "item1", "Path": "/data/local/movie.mkv"}) as mock_q:
-            self.assertIsNone(self.bridge.resolve_stream_target("item1", "", token="t", user_id="u1"))
+            self.assertIsNone(self.bridge.resolve_stream_target("item1", "", token="t", user_id=uid_g))
             self.assertEqual(mock_q.call_count, 0)
-            self.assertIsNone(self.bridge.resolve_stream_target("item1", "ms_missing", token="t", user_id="u1"))
+            self.assertIsNone(self.bridge.resolve_stream_target("item1", "ms_missing", token="t", user_id=uid_g))
         self.assertNotIn(("item1", ""), self.bridge._source_cache)
         # Concurrent Path-only lookup reaching _put_source after multi-version mark must not overwrite explicit ("item_r", "hd")
         pb_race = json.dumps({"MediaSources": [{"Id": "4k", "Path": self.url_4k}, {"Id": "hd", "Path": "/data/local/hd.mkv"}]}).encode("utf-8")
@@ -165,7 +166,7 @@ class TestMultiVersionMediaSourceCache(unittest.TestCase):
             return orig_resolve(*a, **kw)
         with patch.object(self.bridge, "_emby_json", return_value={"Id": "item_r", "Path": self.url_4k}), \
              patch.object(self.bridge, "_resolve_parsed_to_master", side_effect=racing_resolve):
-            self.assertIsNone(self.bridge.resolve_stream_target("item_r", "hd", token="t", user_id="u1"))
+            self.assertIsNone(self.bridge.resolve_stream_target("item_r", "hd", token="t", user_id=uid_g))
         self.assertTrue(self.bridge.is_known_non_hub("item_r", "hd"))
         self.assertNotIn(("item_r", ""), self.bridge._source_cache)
 
@@ -219,6 +220,7 @@ class TestWebSocketTunnelStability(unittest.TestCase):
                     if self._first: self._first = False; return self._s.recv(n)
                     out = bytes(self._buf[:n]); del self._buf[:n]; return out
             fake_ssl = _FakeSSL(up_r); h_cls = _make_handler(self.rt); h = h_cls.__new__(h_cls)
+            h.client_address = ("127.0.0.1", 12345)
             h.command, h.path, h.headers, h.connection, h.close_connection = "GET", "/embywebsocket", {"Host": "localhost"}, cli_a, False
             threading.Thread(target=lambda: (up_w.recv(4096), up_w.sendall(b"PART1")), daemon=True).start()
             with patch.object(proxy_server, "_WS_IDLE_TIMEOUT", 1.0, create=True), patch.object(proxy_server.socket, "create_connection", return_value=fake_ssl):
