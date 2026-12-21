@@ -38,6 +38,10 @@ _PATH_USER_RE = re.compile(r"^(?:/emby)?/Users/([0-9a-fA-F-]{32,36})(?:/|$)", re
 def is_valid_emby_guid(value: str) -> bool:
     return bool(_GUID_RE.match(str(value or "").strip()))
 
+
+def _norm_guid(value: str) -> str:
+    return str(value or "").strip().lower().replace("-", "")
+
 _EXT_MIME: dict[str, str] = {
     ".mkv": "video/x-matroska",
     ".mp4": "video/mp4",
@@ -490,14 +494,24 @@ class EmbyBridge:
         except urllib.error.HTTPError as exc:
             raise RuntimeError(f"触发 Emby 媒体库刷新失败 (HTTP {exc.code})") from exc
 
-    def cache_token_user(self, token: str, user_id: str, user_name: str) -> None:
+    def cache_token_user(self, token: str, user_id: str, user_name: str, *, scoped_uid: str = "") -> None:
         if not token or not user_id:
             return
         tk = self.vault.hash_lookup(token)
         exp = time.monotonic() + 1800.0
+        keys: list[str] = []
+        if scoped_uid:
+            keys.append(f"{tk}:{_norm_guid(scoped_uid)}")
+            if is_valid_emby_guid(user_id) and _norm_guid(user_id) != _norm_guid(scoped_uid):
+                keys.append(f"{tk}:{_norm_guid(user_id)}")
+        else:
+            keys.append(tk)
+            if is_valid_emby_guid(user_id):
+                keys.append(f"{tk}:{_norm_guid(user_id)}")
         with self._lock:
-            self._token_cache[tk] = (str(user_id), str(user_name), exp)
-            self._token_cache.move_to_end(tk)
+            for k in keys:
+                self._token_cache[k] = (str(user_id), str(user_name), exp)
+                self._token_cache.move_to_end(k)
             while len(self._token_cache) > 4096:
                 self._token_cache.popitem(last=False)
 
@@ -543,36 +557,44 @@ class EmbyBridge:
         将 Emby AccessToken 解析为 (user_id, user_name)，带 30 分钟内存缓存。
         严禁调用 Emby 4.x 不存在的 /Users/Me（会触发 Emby Guid FormatException）。
         """
+        token = str(token or "").strip()
         if not token:
             return None
         tk = self.vault.hash_lookup(token)
+        explicit_uid = user_hint.strip() if is_valid_emby_guid(user_hint) else ""
+        cache_key = f"{tk}:{_norm_guid(explicit_uid)}" if explicit_uid else tk
         now = time.monotonic()
         with self._lock:
-            hit = self._token_cache.get(tk)
+            hit = self._token_cache.get(cache_key)
             if hit is not None and hit[2] > now:
-                self._token_cache.move_to_end(tk)
+                self._token_cache.move_to_end(cache_key)
                 return hit[0], hit[1]
-            self._token_cache.pop(tk, None)
-            observed_uid = self._token_uid_hints.get(tk, "")
+            self._token_cache.pop(cache_key, None)
 
-        uid_cand = user_hint if is_valid_emby_guid(user_hint) else observed_uid
-        if uid_cand and is_valid_emby_guid(uid_cand):
-            # 1) 优先查 Emby /emby/Users/{valid_guid}（100% 合法，永不报 Guid 异常）
+        if explicit_uid:
+            # 1) 显式携带 UserId 时，必须用调用方 token 向 Emby 实查 /emby/Users/{valid_guid}，禁止回退信任或污染无 UserId 缓存
             try:
-                data = self._emby_json(f"/emby/Users/{urllib.parse.quote(uid_cand)}", method="GET", token=token, timeout=6.0)
-                uid = str(data.get("Id") or uid_cand).strip()
-                uname = str(data.get("Name") or "").strip()
-                if uid and uname:
-                    self.cache_token_user(token, uid, uname)
-                    return uid, uname
+                data = self._emby_json(f"/emby/Users/{urllib.parse.quote(explicit_uid)}", method="GET", token=token, timeout=6.0)
             except Exception:
-                pass
-            # 2) 回退查本地 emby_users 登记名，或直接以合法 GUID 兜底
-            local_name = self._lookup_local_user_name(uid_cand) or uid_cand
-            self.cache_token_user(token, uid_cand, local_name)
-            return uid_cand, local_name
+                return None
+            if isinstance(data, dict):
+                uid = str(data.get("Id") or "").strip()
+                if uid:
+                    uname = str(data.get("Name") or "").strip() or self._lookup_local_user_name(uid) or uid
+                    self.cache_token_user(token, uid, uname, scoped_uid=explicit_uid)
+                    return uid, uname
+            return None
 
-        # 3) 若未携带且未观测到 UserId，尝试调合法的 /emby/Users/Query?Limit=1（仅管理员 token 有效，普通用户 403 不报 500）
+        # 2) 未携带 UserId 且未绑定登录令牌时，用 /emby/System/Info 校验令牌有效性，绝不继承此前观测到的其他用户
+        try:
+            data = self._emby_json("/emby/System/Info", method="GET", token=token, timeout=6.0)
+        except Exception:
+            return None
+        if isinstance(data, dict) and (data.get("Id") or data.get("ServerName") or data.get("Version")):
+            uid = f"token:{tk[:16]}"
+            uname = "emby-token"
+            self.cache_token_user(token, uid, uname)
+            return uid, uname
         return None
 
     def is_known_non_hub(self, item_id: str, media_source_id: str) -> bool:
@@ -652,7 +674,7 @@ class EmbyBridge:
 
         # 缓存未命中（如 Kodi 跳过 PlaybackInfo 直拉流）：向本地 Emby 补查一次 Items 详情
         try:
-            if user_id and token:
+            if user_id and is_valid_emby_guid(user_id) and token:
                 data = self._emby_json(
                     f"/emby/Users/{urllib.parse.quote(user_id)}/Items/{urllib.parse.quote(item_id)}",
                     method="GET",
@@ -707,6 +729,7 @@ class EmbyBridge:
         path_prefix: str,
         token: str,
         allow_transcode: bool,
+        user_id: Optional[str] = None,
     ) -> tuple[bytes, int]:
         """
         改写 Emby PlaybackInfo JSON 响应：
@@ -750,6 +773,17 @@ class EmbyBridge:
                 qs_parts.append(f"PlaySessionId={urllib.parse.quote(play_sid, safe='')}")
             if token:
                 qs_parts.append(f"api_key={urllib.parse.quote(token, safe='')}")
+            eff_uid = ""
+            if user_id is not None:
+                if is_valid_emby_guid(user_id):
+                    eff_uid = user_id.strip()
+            elif token:
+                with self._lock:
+                    cand = self._token_uid_hints.get(self.vault.hash_lookup(token), "")
+                if is_valid_emby_guid(cand):
+                    eff_uid = cand
+            if eff_uid:
+                qs_parts.append(f"UserId={urllib.parse.quote(eff_uid, safe='')}")
             # 严格遵循 Emby 原生规范：DirectStreamUrl 不带 /emby 前缀（由客户端自动拼接 /emby，避免 SenPlayer 拼出 /emby/emby/）
             direct_url = f"/Videos/{urllib.parse.quote(item_id, safe='')}/stream.{ext}?" + "&".join(qs_parts)
 

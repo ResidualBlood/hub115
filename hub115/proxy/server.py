@@ -46,7 +46,7 @@ from ..playback import (
     SlidingLinkCache,
 )
 from ..vault import Vault
-from .emby import EmbyBridge, extract_auth_user_hint, extract_emby_token, guess_video_mime
+from .emby import EmbyBridge, extract_auth_user_hint, extract_emby_token, guess_video_mime, is_valid_emby_guid
 from .portal import PortalService
 
 _HOP_BY_HOP = frozenset({
@@ -58,6 +58,13 @@ _HOP_BY_HOP = frozenset({
     "trailers",
     "transfer-encoding",
     "upgrade",
+})
+
+_INTERNAL_PROXY_HEADERS = frozenset({
+    "x-forwarded-for",
+    "forwarded",
+    "x-real-ip",
+    "cf-connecting-ip",
 })
 
 _RE_PLAYBACK_INFO = re.compile(r"^(?:/emby)*/Items/([^/]+)/PlaybackInfo/?$", re.I)
@@ -286,15 +293,12 @@ def _make_handler(rt: ProxyRuntime) -> type[http.server.BaseHTTPRequestHandler]:
             return ip in ("127.0.0.1", "::1") or ip.startswith("::ffff:127.")
 
         def _is_internal_authed(self) -> bool:
-            # 拒绝经由外部反代转发进来的 /_internal/* 请求；优先验派生内部共享令牌
-            if self.headers.get("X-Forwarded-For"):
+            # 拒绝经由外部反代转发进来的 /_internal/* 请求，强制校验派生内部共享令牌
+            if any(k.lower() in _INTERNAL_PROXY_HEADERS for k in self.headers):
                 return False
             tok = str(self.headers.get("X-Hub115-Internal") or "").strip()
-            expected = rt.vault.internal_token
-            if tok:
-                return hmac.compare_digest(tok, expected)
-            # 向后兼容：仅回环且无 XFF 时保留回环访问（但已拦截 Nginx/Lucky 反代公网转发）
-            return self._is_loopback()
+            expected = str(rt.vault.internal_token or "").strip()
+            return bool(tok and expected and hmac.compare_digest(tok, expected))
 
         def _read_body(self, max_bytes: int = 32 * 1024 * 1024) -> bytes:
             te = (self.headers.get("Transfer-Encoding") or "").lower()
@@ -686,12 +690,14 @@ def _make_handler(rt: ProxyRuntime) -> type[http.server.BaseHTTPRequestHandler]:
             try:
                 token = extract_emby_token(self.headers, query)
                 hint = extract_auth_user_hint(self.headers, query)
-                uinfo = rt.emby.resolve_token_user(token, user_hint=hint)
                 item_id = ""
                 if body:
                     obj = json.loads(body.decode("utf-8"))
                     if isinstance(obj, dict):
                         item_id = str(obj.get("ItemId") or "")
+                        if not hint and obj.get("UserId"):
+                            hint = str(obj["UserId"]).strip()
+                uinfo = rt.emby.resolve_token_user(token, user_hint=hint)
                 if uinfo is not None:
                     rt.sessions.touch_user_item(uinfo[0], item_id)
             except Exception:
@@ -704,12 +710,14 @@ def _make_handler(rt: ProxyRuntime) -> type[http.server.BaseHTTPRequestHandler]:
             try:
                 token = extract_emby_token(self.headers, query)
                 hint = extract_auth_user_hint(self.headers, query)
-                uinfo = rt.emby.resolve_token_user(token, user_hint=hint)
                 item_id = ""
                 if body:
                     obj = json.loads(body.decode("utf-8"))
                     if isinstance(obj, dict):
                         item_id = str(obj.get("ItemId") or "")
+                        if not hint and obj.get("UserId"):
+                            hint = str(obj["UserId"]).strip()
+                uinfo = rt.emby.resolve_token_user(token, user_hint=hint)
                 if uinfo is not None:
                     n = rt.sessions.release_user_item(uinfo[0], item_id)
                     if n:
@@ -767,6 +775,7 @@ def _make_handler(rt: ProxyRuntime) -> type[http.server.BaseHTTPRequestHandler]:
                         path_prefix=path,
                         token=token,
                         allow_transcode=allow_transcode,
+                        user_id=(uinfo_prewarm[0] if (uinfo_prewarm and is_valid_emby_guid(uinfo_prewarm[0])) else ""),
                     )
                     did_rewrite = cnt > 0
                 self.send_response_only(resp.status, resp.reason)
@@ -816,8 +825,16 @@ def _make_handler(rt: ProxyRuntime) -> type[http.server.BaseHTTPRequestHandler]:
             token = extract_emby_token(self.headers, query)
             hint = extract_auth_user_hint(self.headers, query)
             uinfo = rt.emby.resolve_token_user(token, user_hint=hint)
-            user_id = uinfo[0] if uinfo else hint
-            user_name = uinfo[1] if uinfo else (hint or "anonymous")
+            if uinfo is None:
+                self._send_bytes(
+                    401,
+                    b"missing or invalid Emby token\n",
+                    "text/plain; charset=utf-8",
+                    extra={"Cache-Control": "no-store"},
+                    head_only=(self.command == "HEAD"),
+                )
+                return True
+            user_id, user_name = uinfo
 
             ref = rt.emby.resolve_stream_target(item_id, ms_id, token=token, user_id=user_id)
             if ref is None:
@@ -826,10 +843,9 @@ def _make_handler(rt: ProxyRuntime) -> type[http.server.BaseHTTPRequestHandler]:
 
             # 若是非 Static 转码流，仅在用户允许转码时透传给 Emby，否则也直接按 302 处理或拒绝
             if static_v == "false" and any(k.lower() in ("videocodec", "maxstreamingbitrate") for k in query):
-                if uinfo is not None:
-                    pol = rt.router.get_or_create_user_policy(uinfo[0], uinfo[1])
-                    if pol.allow_transcode:
-                        return False
+                pol = rt.router.get_or_create_user_policy(user_id, user_name)
+                if pol.allow_transcode:
+                    return False
 
             # HEAD 探针：直接用主索引精确文件大小回答（0 秒传、0 115 API），兼容 Infuse / SenPlayer / AVPlayer
             if self.command == "HEAD":
@@ -842,10 +858,6 @@ def _make_handler(rt: ProxyRuntime) -> type[http.server.BaseHTTPRequestHandler]:
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Access-Control-Allow-Origin", origin)
                 self.end_headers()
-                return True
-
-            if not user_id:
-                self._send_bytes(401, b"missing or invalid Emby token\n", "text/plain; charset=utf-8")
                 return True
 
             decision = rt.router.route_stream(
