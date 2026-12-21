@@ -126,6 +126,8 @@ class EmbyBridge:
         self._token_uid_hints: OrderedDict[str, str] = OrderedDict()
         # (item_id, ms_id) -> (MasterFileRef | NON_HUB_SOURCE, expires_mono)
         self._source_cache: OrderedDict[tuple[str, str], tuple[Any, float]] = OrderedDict()
+        # 已知多版本 item_id -> expires_mono（避免 Path-only 补查回写默认键）
+        self._multi_source_items: OrderedDict[str, float] = OrderedDict()
 
     @property
     def emby_url(self) -> str:
@@ -618,25 +620,74 @@ class EmbyBridge:
         return False
 
     # ---------------------------------------------------------------- MediaSource 缓存与反查
-    def _put_source(self, item_id: str, ms_id: str, ref: Any) -> None:
-        exp = time.monotonic() + 43200.0
+    def _mark_multi_source(self, item_id: str) -> None:
+        iid = str(item_id)
         with self._lock:
-            for k in ((str(item_id), str(ms_id)), (str(item_id), "")):
+            self._source_cache.pop((iid, ""), None)
+            self._multi_source_items[iid] = time.monotonic() + 43200.0
+            self._multi_source_items.move_to_end(iid)
+            while len(self._multi_source_items) > 20000:
+                self._multi_source_items.popitem(last=False)
+
+    def _is_multi_source(self, item_id: str) -> bool:
+        iid = str(item_id)
+        now = time.monotonic()
+        with self._lock:
+            exp = self._multi_source_items.get(iid)
+            if exp is not None:
+                if exp > now:
+                    self._multi_source_items.move_to_end(iid)
+                    return True
+                self._multi_source_items.pop(iid, None)
+        return False
+
+    def _put_source(
+        self,
+        item_id: str,
+        ms_id: str,
+        ref: Any,
+        *,
+        allow_default: bool = True,
+        path_only: bool = False,
+    ) -> bool:
+        now = time.monotonic()
+        exp = now + 43200.0
+        iid = str(item_id)
+        mid = str(ms_id)
+        with self._lock:
+            m_exp = self._multi_source_items.get(iid)
+            is_multi = m_exp is not None and m_exp > now
+            if m_exp is not None and not is_multi:
+                self._multi_source_items.pop(iid, None)
+            if path_only and is_multi:
+                self._source_cache.pop((iid, ""), None)
+                return False
+            eff_default = bool(allow_default and not is_multi)
+            if not eff_default:
+                self._source_cache.pop((iid, ""), None)
+            if mid:
+                keys: tuple[tuple[str, str], ...] = ((iid, mid), (iid, "")) if eff_default else ((iid, mid),)
+            else:
+                keys = ((iid, ""),) if eff_default else ()
+            for k in keys:
                 self._source_cache[k] = (ref, exp)
                 self._source_cache.move_to_end(k)
             while len(self._source_cache) > 20000:
                 self._source_cache.popitem(last=False)
+        return True
 
     def _get_source(self, item_id: str, ms_id: str) -> tuple[bool, Any]:
         now = time.monotonic()
+        iid = str(item_id)
+        mid = str(ms_id)
+        key = (iid, mid) if mid else (iid, "")
         with self._lock:
-            for k in ((str(item_id), str(ms_id)), (str(item_id), "")):
-                hit = self._source_cache.get(k)
-                if hit is not None:
-                    if hit[1] > now:
-                        self._source_cache.move_to_end(k)
-                        return True, hit[0]
-                    self._source_cache.pop(k, None)
+            hit = self._source_cache.get(key)
+            if hit is not None:
+                if hit[1] > now:
+                    self._source_cache.move_to_end(key)
+                    return True, hit[0]
+                self._source_cache.pop(key, None)
         return False, None
 
     def _resolve_parsed_to_master(self, parsed: ParsedStrmPath, size_hint: int = 0) -> MasterFileRef:
@@ -671,6 +722,8 @@ class EmbyBridge:
         found, cached = self._get_source(item_id, media_source_id)
         if found:
             return None if cached is NON_HUB_SOURCE else cached
+        if not media_source_id and self._is_multi_source(item_id):
+            return None
 
         # 缓存未命中（如 Kodi 跳过 PlaybackInfo 直拉流）：向本地 Emby 补查一次 Items 详情
         try:
@@ -699,25 +752,28 @@ class EmbyBridge:
                 continue
             sources = it.get("MediaSources") or []
             if sources and isinstance(sources, list):
-                for ms in sources:
-                    if not isinstance(ms, dict):
-                        continue
+                dict_sources = [ms for ms in sources if isinstance(ms, dict)]
+                is_single = len(dict_sources) == 1
+                if len(dict_sources) > 1:
+                    self._mark_multi_source(item_id)
+                for ms in dict_sources:
                     msid = str(ms.get("Id") or "")
                     parsed = self.match_hub115_path(str(ms.get("Path") or ""))
                     if parsed is not None:
                         ref = self._resolve_parsed_to_master(parsed, int(ms.get("Size") or 0))
-                        self._put_source(item_id, msid, ref)
-                        if not media_source_id or msid == media_source_id:
+                        self._put_source(item_id, msid, ref, allow_default=is_single)
+                        if (media_source_id and msid == media_source_id) or (not media_source_id and is_single):
                             matched_ref = ref
                     else:
-                        self._put_source(item_id, msid, NON_HUB_SOURCE)
-            else:
+                        self._put_source(item_id, msid, NON_HUB_SOURCE, allow_default=is_single)
+            elif not self._is_multi_source(item_id):
                 parsed = self.match_hub115_path(str(it.get("Path") or ""))
                 if parsed is not None:
-                    matched_ref = self._resolve_parsed_to_master(parsed)
-                    self._put_source(item_id, media_source_id or item_id, matched_ref)
+                    cand_ref = self._resolve_parsed_to_master(parsed)
+                    if self._put_source(item_id, media_source_id or item_id, cand_ref, allow_default=True, path_only=True):
+                        matched_ref = cand_ref
                 else:
-                    self._put_source(item_id, media_source_id or item_id, NON_HUB_SOURCE)
+                    self._put_source(item_id, media_source_id or item_id, NON_HUB_SOURCE, allow_default=True, path_only=True)
         return matched_ref
 
     # ---------------------------------------------------------------- PlaybackInfo 精准改写（全客户端兼容核心）
@@ -751,18 +807,22 @@ class EmbyBridge:
 
         play_sid = str(obj.get("PlaySessionId") or "").strip()
         rewritten = 0
+        dict_sources = [ms for ms in sources if isinstance(ms, dict)]
+        if len(dict_sources) > 1:
+            self._mark_multi_source(item_id)
+        is_single = len(dict_sources) == 1 and not self._is_multi_source(item_id)
 
-        for ms in sources:
-            if not isinstance(ms, dict):
+        for ms in dict_sources:
+            ms_id = str(ms.get("Id") or "").strip() or (item_id if is_single else "")
+            if not ms_id:
                 continue
-            ms_id = str(ms.get("Id") or item_id)
             parsed = self.match_hub115_path(str(ms.get("Path") or ""))
             if parsed is None:
-                self._put_source(item_id, ms_id, NON_HUB_SOURCE)
+                self._put_source(item_id, ms_id, NON_HUB_SOURCE, allow_default=is_single)
                 continue
 
             ref = self._resolve_parsed_to_master(parsed, int(ms.get("Size") or 0))
-            self._put_source(item_id, ms_id, ref)
+            self._put_source(item_id, ms_id, ref, allow_default=is_single)
 
             ext = Path(ref.name).suffix.lstrip(".").lower() or str(ms.get("Container") or "mkv").split(",")[0].strip().lower() or "mkv"
             if not ext.isalnum():

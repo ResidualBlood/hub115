@@ -17,7 +17,7 @@ from typing import Any
 
 # 风控 / 登录失效 / Token 过期 / 目录已存在 的错误文本特征（严格边界与明确语境，避免误伤 fid 或 "does not exist"）
 RISK_PAT = re.compile(
-    r"操作过于频繁|请求过于频繁|访问过于频繁|频繁|过快|风控|too\s+many\s+requests?|rate\s*limit|\bHTTP\s*(?:405|429)\b|\bcode=(?:405|429)\b",
+    r"操作过于频繁|请求过于频繁|访问过于频繁|频繁|过快|风控|异常操作|安全验证|滑块验证|人机验证|too\s+many\s+requests?|rate\s*limit|\bHTTP\s*(?:405|429)\b|\bcode=(?:405|429)\b|(?:errno|errNo|code)\s*[:=]\s*911\b",
     re.I,
 )
 LOGIN_PAT = re.compile(

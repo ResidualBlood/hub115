@@ -412,8 +412,13 @@ def _http_json(
         try:
             parsed = _parse_json_bytes(err_raw, status_code=status, url=endpoint)
             if isinstance(parsed, dict) and parsed:
-                parsed.setdefault("state", False)
-                parsed.setdefault("code", status)
+                if status == 401:
+                    parsed["state"] = False
+                else:
+                    parsed.setdefault("state", False)
+                if all(parsed.get(k) in (None, "", 0, "0") for k in ("code", "errno", "errNo", "statuscode")):
+                    parsed["code"] = status
+                parsed["_http_status"] = status
                 if return_headers:
                     return parsed, resp_headers
                 return parsed
@@ -561,16 +566,17 @@ def _check_resp_ok(resp: Any, op: str) -> dict[str, Any]:
     if not isinstance(resp, dict):
         raise BatchError(f"{op} 响应非 JSON 对象: {resp!r}")
     state = resp.get("state")
-    code = resp.get("code")
-    if code in (None, "", 0, "0"):
-        code = resp.get("errno")
+    code = resp.get("errno")
     if code in (None, "", 0, "0"):
         code = resp.get("errNo")
+    if code in (None, "", 0, "0"):
+        code = resp.get("code")
     is_false_state = (state is False) or (state == 0) or (state == "0")
     has_err_code = code not in (None, "", 0, "0")
     if is_false_state or (state not in (True, 1) and has_err_code):
         msg = resp.get("error") or resp.get("message") or resp.get("msg") or ""
-        raise BatchError(f"{op} 失败: code={code} msg={msg}".strip())
+        prefix = f"{op} 失败 (HTTP 401):" if resp.get("_http_status") == 401 else f"{op} 失败:"
+        raise BatchError(f"{prefix} code={code} msg={msg}".strip())
     return resp
 
 
