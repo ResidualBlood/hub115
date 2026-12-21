@@ -4,6 +4,28 @@
 
 ---
 
+## [v0.7.1] - 2026-12-21
+
+### 核心亮点：合并社区 9 项安全与稳定性 PR（Emby 字幕 RCE 防护、反代鉴权加固、Life/删除护栏升级、`posix` 命名模式）+ 修复「更多 / 标签页」菜单常驻 bug
+
+### 新增功能 (Added)
+
+- **可选 Linux `posix` 文件命名模式（PR #4）**：`safety.naming_mode` 支持 `"portable"`（默认，100% 兼容既有行为）与 `"posix"`（保留 Linux 合法字符 `:?*"<>|`、首尾空格、尾点及 Windows 保留名，仍严格过滤控制字符与路径分隔符，并在 `tree_cache v2` 头部校验隔离）。
+- **Emby 反向代理安全防护层（PR #7）**：新增纯标准库 `hub115/proxy/security.py`，拦截字幕 `Stream.{Format}` 参数注入/RCE（`GHSA-vfxf-qh5w-fjfw`）、反代头 IP 伪造（`CVE-2023-33193`）、登录用户名与 Header 存储型 XSS（`GHSA-7mh4-f5q4-9j8m` / `CVE-2025-64325`）、`/Users/Public` 空 `DeviceId` fail-open（`GHSA-vjwp-fc43-pwj2`）、`/Connect/Exchange` 空 `ConnectUserId` 提权（`CVE-2026-144410`）与 `SortBy` SQL 盲注（`GHSA-qr2q-5c67-6r93`）。
+
+### 安全与稳定性修复 (Fixed & Security)
+
+- **修复「更多」与「标签页右键」菜单漏挂 `drv-menu` 类导致常驻左下角无法消失（`hub115/web/static/index.html`）**：为 `#drvMoreMenu` 与 `#drvTabCtxMenu` 补回 `drv-menu` 基础类，恢复深色浮层定位、隐藏与 `.show` 切换。
+- **Emby 流媒体鉴权前置与 `/_internal/*` 加固（PR #6）**：Token 实查校验按 `(token_hash, user_id)` 隔离缓存；流媒体 `401` 鉴权前置至 `resolve_stream_target` 与 `HEAD` 探针前，阻断伪造 Token 劫持 Vault DEK；`/_internal/*` 移除无令牌回环放行，强制 `X-Hub115-Internal` 常量时间校验并拒绝转发头请求。
+- **`cookie_only` 风控停顿重试、多版本 `MediaSource` 隔离与 WebSocket 加固（PR #9）**：`cookie_only` 命中风控触发停顿重试且 HTTP 401 优先按鉴权处理；多版本条目禁止写入/命中 `(item_id, "")` 兜底键防串流；WebSocket 隧道开启 `SO_KEEPALIVE` / 600s 空闲超时 / 30s 写超时与 `SSLSocket.pending()` 消费。
+- **Life 增量同步与 `tree_cache v2` 一致性全面加固（PR #1 & PR #8）**：已锚定游标按事件 ID 比较防时钟偏差漏事件；洪峰截断不推进游标并返回退出码 `5`；`tree_cache v2` 绑定并校验账号 `uid`；`delete_held` / `cache_stale` 保护旧缓存与游标；`life_pending_pull` 幂等补齐 `mapping_name` / `ancestors_json` 可空列；`deferred_probe_pids` 全局事件序号屏障；防止 `--no-subs` 污染完整缓存。
+- **删除护栏统一计数与主槽位粘性（PR #2 & PR #3）**：将伴随 `-mediainfo.json`、空目录剪枝与受管字幕替换统一纳入 `max_delete_count` 校验，`max_delete_count=0` 时在执行器入口硬拒绝一切本地删除；冲突组保留 DB 已绑定主 `.strm` 槽位粘性；`adopt_existing_strm=false` 严格校验 `(pickcode, sha1)` 防误认领。
+- **Web 面板与 Docker PID 1 运维修复（PR #5）**：修复 `_is_life_busy` 调用错误、控制台直链 UA 统计字段、`do_PATCH`/`do_PUT` 误删分支、`POST /api/local/list` 参数读取、`proxy.emby_api_key` 脱敏及 `docker/entrypoint.py` 子进程退出码回收。
+
+> **升级留意**：无数据库破坏性升级（`SCHEMA_VERSION` 保持 `v10`，`life_pending_pull` 自动幂等补齐可空列）。`/_internal/*` 现强制要求 `X-Hub115-Internal` 令牌；`hub115-proxy` 仅采信回环/RFC1918/ULA 来源的 `X-Forwarded-For`。
+
+---
+
 ## [v0.7.0] - 2026-12-21
 
 ### 核心亮点：多 115 账号独立挂载、本地/SMB/SFTP 存储接入、跨 115 4.0 秒传镜像同步与三层极速复用引擎
