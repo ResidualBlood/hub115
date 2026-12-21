@@ -2815,6 +2815,7 @@ def effective_settings(app: WebApp) -> dict[str, Any]:
             "owner": s.owner,
             "file_mode": s.file_mode,
             "dir_mode": s.dir_mode,
+            "naming_mode": s.naming_mode,
         },
         "subtitles": {
             "enabled": sub.enabled,

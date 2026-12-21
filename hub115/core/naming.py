@@ -27,6 +27,12 @@ _STRM_PATH_RE = re.compile(r"^/d/([0-9a-z]{6,32})/([0-9A-Fa-f]{40})(?:/(.*))?$")
 
 _CTRL_TRANS = str.maketrans({**{i: "_" for i in range(32)}, 127: "_"})
 
+# POSIX 模式保留 Linux 合法字符（: ? * " < > |、首尾空格、尾点与 Windows 保留名）；
+# '/' 与 '\' 均转全角以维持内部 POSIX 相对路径分隔符契约，杜绝路径切分与 '..\' 穿越。
+_POSIX_TRANS = str.maketrans({**{i: "_" for i in range(32)}, 127: "_", "/": "／", "\\": "＼"})
+
+NAMING_MODES: tuple[str, ...] = ("portable", "posix")
+
 _PORTABLE_TRANS = str.maketrans(
     {
         **{i: "_" for i in range(32)},
@@ -146,10 +152,10 @@ def parse_strm_request_path(raw_path: str) -> ParsedStrmPath | None:
     )
 
 
-def split_stem_ext(name: str) -> tuple[str, str]:
+def split_stem_ext(name: str, *, preserve_leading: bool = False) -> tuple[str, str]:
     """拆分文件主名与小写扩展名（含点，如 '.mkv'）；先去尾空白再按最后一个点切分，避免尾空格错切。"""
     raw = str(name or "")
-    trimmed = raw.strip()
+    trimmed = raw.rstrip() if preserve_leading else raw.strip()
     ext_raw = extract_file_ext(trimmed)
     if not ext_raw:
         return raw, ""
@@ -166,23 +172,27 @@ def truncate_utf8(text: str, max_bytes: int) -> str:
     return raw[:limit].decode("utf-8", errors="ignore")
 
 
-def safe_segment(name: str, *, max_bytes: int = 200, suffix_on_truncate: str = "") -> str:
+def safe_segment(name: str, *, max_bytes: int = 200, suffix_on_truncate: str = "", naming_mode: str = "portable") -> str:
     """
-    跨平台 Portable 路径段清洗（Linux LXC 与 Windows 输出完全一致）：
-      - NFC 归一化，控制字符转 '_'，Windows 非法字符转全角对应字符（单次 C 层 translate）
-      - 去掉首尾空格与尾点，规避 CON/PRN/AUX/NUL/COM1..9/LPT1..9 保留名
+    路径段清洗（支持 portable / posix 两种模式，均保持 NFC 与 local_key 一致）：
+      - portable（默认）：控制字符转 '_'，Windows 非法字符转全角，去掉首尾空格与尾点，规避 Windows 保留名
+      - posix：保留 Linux 合法字符（: ? * " < > |、首尾空格、尾点、CON/NUL 等），仅过滤控制字符及 '/'、'\\' 并禁止空段与 '.'/'..'
       - 超长按 UTF-8 字节截断并附加确定性短后缀
     """
+    if naming_mode not in NAMING_MODES:
+        raise ValueError(f"非法 naming_mode（仅支持 portable / posix）: {naming_mode!r}")
+    is_posix = naming_mode == "posix"
     raw = name if isinstance(name, str) else str(name or "")
     if not raw.isascii() and not unicodedata.is_normalized("NFC", raw):
         raw = unicodedata.normalize("NFC", raw)
-    s = raw.translate(_PORTABLE_TRANS).strip(" ").rstrip(". ")
+    s = raw.translate(_POSIX_TRANS) if is_posix else raw.translate(_PORTABLE_TRANS).strip(" ").rstrip(". ")
     if not s or s in (".", ".."):
         s = "_"
-    dot_i = s.find(".")
-    head = (s[:dot_i] if dot_i >= 0 else s).upper()
-    if head in _WIN_RESERVED:
-        s = "_" + s
+    if not is_posix:
+        dot_i = s.find(".")
+        head = (s[:dot_i] if dot_i >= 0 else s).upper()
+        if head in _WIN_RESERVED:
+            s = "_" + s
 
     limit = max(16, int(max_bytes))
     # 单字符最多 4 字节 UTF-8，99% 常规短文件名免调 encode('utf-8')
@@ -192,10 +202,10 @@ def safe_segment(name: str, *, max_bytes: int = 200, suffix_on_truncate: str = "
     sfx = str(suffix_on_truncate or "")
     sfx_len = len(sfx.encode("utf-8"))
     body_limit = max(1, limit - sfx_len)
-    body = truncate_utf8(s, body_limit).rstrip(". ")
-    if not body:
-        body = "_"
-    return body + sfx
+    body = truncate_utf8(s, body_limit)
+    body = body if is_posix else body.rstrip(". ")
+    res = (body or "_") + sfx
+    return "_" if res in ("", ".", "..") else res
 
 
 def local_key(rel_path: str) -> str:
@@ -239,6 +249,7 @@ def allocate_dir_paths(
     db_dirs: Mapping[str, Any],
     *,
     reserved_keys: frozenset[str] | set[str] = frozenset(),
+    naming_mode: str = "portable",
 ) -> dict[str, str]:
     """
     为远端目录树分配清洗后的本地相对路径（cid -> local_rel，根目录 scan_cid -> ''）。
@@ -248,6 +259,9 @@ def allocate_dir_paths(
       - reserved_keys 包含本轮保留在 DB 中不动（如熔断暂缓/冻结目录）的 local_key，新目录自动避让；
       - 同父目录下兄弟目录清洗后撞名时，DB 中已占有该路径段的目录优先保留原名，后来者追加 ' ~{cid后4位}'。
     """
+    if naming_mode not in NAMING_MODES:
+        raise ValueError(f"非法 naming_mode（仅支持 portable / posix）: {naming_mode!r}")
+    is_posix = naming_mode == "posix"
     result: dict[str, str] = {str(scan_cid): ""}
     by_depth: dict[int, list[tuple[str, str, str]]] = {}
     for cid, (pid, name, parts) in remote_dirs.items():
@@ -268,16 +282,16 @@ def allocate_dir_paths(
             used_keys: set[str] = set()
 
             def _base_seg(c_id: str, d_name: str) -> str:
-                return safe_segment(d_name, max_bytes=235, suffix_on_truncate=f"~{c_id[-4:]}")
+                return safe_segment(d_name, max_bytes=235, suffix_on_truncate=f"~{c_id[-4:]}", naming_mode=naming_mode)
 
             def _alt_segs(c_id: str, base: str) -> list[str]:
                 cands = [base]
                 short_tag = f" ~{c_id[-4:]}"
-                b1 = truncate_utf8(base, max(1, 235 - len(short_tag.encode("utf-8")))).rstrip(". ") or "_"
-                cands.append(f"{b1}{short_tag}")
+                b1 = truncate_utf8(base, max(1, 235 - len(short_tag.encode("utf-8"))))
+                cands.append(f"{(b1 if is_posix else b1.rstrip('. ')) or '_'}{short_tag}")
                 full_tag = f" ~{c_id}"
-                b2 = truncate_utf8(base, max(1, 235 - len(full_tag.encode("utf-8")))).rstrip(". ") or "_"
-                cands.append(f"{b2}{full_tag}")
+                b2 = truncate_utf8(base, max(1, 235 - len(full_tag.encode("utf-8"))))
+                cands.append(f"{(b2 if is_posix else b2.rstrip('. ')) or '_'}{full_tag}")
                 return cands
 
             # 第一轮：DB 已有同父同云端名的老目录优先保原本地段（粘性）
@@ -334,6 +348,7 @@ def allocate_file_paths(
     db_files: Mapping[str, Any],
     *,
     reserved_keys: frozenset[str] | set[str] = frozenset(),
+    naming_mode: str = "portable",
 ) -> dict[str, str]:
     """
     为远端视频与字幕文件分配确定性本地相对路径（fid -> local_rel）。
@@ -347,6 +362,9 @@ def allocate_file_paths(
       - 粘性：DB 已有记录且 parent_cid 与云端原名未变时优先保留原本地文件名（含 MOVE_DIR 场景下叶文件名不变）；
       - 其余文件按 int(fid) 升序确定性分配。
     """
+    if naming_mode not in NAMING_MODES:
+        raise ValueError(f"非法 naming_mode（仅支持 portable / posix）: {naming_mode!r}")
+    is_posix = naming_mode == "posix"
     by_parent_local: dict[str, list[Any]] = {}
     for rf in remote_files.values():
         p_local = dir_local_map.get(rf.pid, "")
@@ -359,21 +377,21 @@ def allocate_file_paths(
         used: dict[str, tuple[str, str, str]] = {}
 
         def _candidates(rf: Any) -> tuple[str, list[str]]:
-            stem, ext = split_stem_ext(rf.name)
+            stem, ext = split_stem_ext(rf.name, preserve_leading=is_posix)
             fid_s = str(rf.fid)
             tail = fid_s[-6:] if len(fid_s) >= 6 else fid_s
             if rf.kind == "video":
                 ext_tag = (ext.lstrip(".") or "vid").lower()
-                c0 = safe_segment(stem, max_bytes=235, suffix_on_truncate=f"~{tail}") + ".strm"
-                c1 = safe_segment(stem, max_bytes=220, suffix_on_truncate=f"~{tail}") + f" - {ext_tag}.strm"
-                c2 = safe_segment(stem, max_bytes=205, suffix_on_truncate=f"~{tail}") + f" - {ext_tag}.{tail}.strm"
-                c3 = safe_segment(stem, max_bytes=190) + f" - {ext_tag}.{fid_s}.strm"
+                c0 = safe_segment(stem, max_bytes=235, suffix_on_truncate=f"~{tail}", naming_mode=naming_mode) + ".strm"
+                c1 = safe_segment(stem, max_bytes=220, suffix_on_truncate=f"~{tail}", naming_mode=naming_mode) + f" - {ext_tag}.strm"
+                c2 = safe_segment(stem, max_bytes=205, suffix_on_truncate=f"~{tail}", naming_mode=naming_mode) + f" - {ext_tag}.{tail}.strm"
+                c3 = safe_segment(stem, max_bytes=190, naming_mode=naming_mode) + f" - {ext_tag}.{fid_s}.strm"
                 return c0, [c0, c1, c2, c3]
             ext_bytes = len(ext.encode("utf-8"))
             max_stem = max(32, 235 - ext_bytes)
-            c0 = safe_segment(stem, max_bytes=max_stem, suffix_on_truncate=f"~{tail}") + ext
-            c1 = safe_segment(stem, max_bytes=max(32, max_stem - 10), suffix_on_truncate=f"~{tail}") + f".{tail}{ext}"
-            c2 = safe_segment(stem, max_bytes=max(32, max_stem - 24)) + f".{fid_s}{ext}"
+            c0 = safe_segment(stem, max_bytes=max_stem, suffix_on_truncate=f"~{tail}", naming_mode=naming_mode) + ext
+            c1 = safe_segment(stem, max_bytes=max(32, max_stem - 10), suffix_on_truncate=f"~{tail}", naming_mode=naming_mode) + f".{tail}{ext}"
+            c2 = safe_segment(stem, max_bytes=max(32, max_stem - 24), naming_mode=naming_mode) + f".{fid_s}{ext}"
             return c0, [c0, c1, c2]
 
         incumbents: list[tuple[Any, str, list[str], int]] = []
@@ -432,7 +450,7 @@ def allocate_file_paths(
             if not chosen:
                 n = 2
                 base_leaf = cands[-1]
-                b_stem, b_ext = split_stem_ext(base_leaf)
+                b_stem, b_ext = split_stem_ext(base_leaf, preserve_leading=is_posix)
                 while True:
                     rel = _join_rel(parent_local, f"{b_stem}_{n}{b_ext}")
                     k = local_key(rel)

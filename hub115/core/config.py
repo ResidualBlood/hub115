@@ -108,6 +108,7 @@ class SafetyCfg:
     owner: str = ""
     file_mode: str = ""
     dir_mode: str = ""
+    naming_mode: Literal["portable", "posix"] = "portable"
 
 
 @dataclass(frozen=True, slots=True)
@@ -600,6 +601,15 @@ def load_config(config_path: str | Path = "") -> HubConfig:
     max_api_calls = _as_int(saf_raw.get("max_api_calls"), 20000, "safety.max_api_calls")
     if max_api_calls < 0:
         raise ConfigError("safety.max_api_calls 不能为负数")
+    raw_naming_mode = saf_raw.get("naming_mode", None)
+    if raw_naming_mode is None:
+        naming_mode = "portable"
+    elif not isinstance(raw_naming_mode, str):
+        raise ConfigError(f"safety.naming_mode 必须为字符串（portable / posix）: {raw_naming_mode!r}")
+    else:
+        naming_mode = raw_naming_mode.strip().lower()
+        if naming_mode not in ("portable", "posix"):
+            raise ConfigError(f"safety.naming_mode 非法（仅支持 portable / posix）: {raw_naming_mode!r}")
 
     safety = SafetyCfg(
         max_delete_ratio=max_ratio,
@@ -613,6 +623,7 @@ def load_config(config_path: str | Path = "") -> HubConfig:
         owner=str(saf_raw.get("owner") or "").strip(),
         file_mode=str(saf_raw.get("file_mode") or "").strip(),
         dir_mode=str(saf_raw.get("dir_mode") or "").strip(),
+        naming_mode=naming_mode,  # type: ignore[arg-type]
     )
 
     # ---- mappings（允许为空数组：纯多云文件管理 / 备份机无需配置 Emby 或 STRM 映射即可直接启动）

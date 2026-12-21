@@ -55,6 +55,7 @@ from .remote import (
     build_tree_from_db,
     load_remote_tree,
     load_tree_cache,
+    tree_cache_naming_mismatched,
     peek_tree_cache_meta,
     save_tree_cache,
     tree_cache_uid_mismatched,
@@ -538,7 +539,7 @@ def _mapping_has_local_baseline(conn: sqlite3.Connection, cfg: HubConfig, mcfg: 
     if meta is not None and meta.get("scan_cid"):
         if not expected_cid or meta["scan_cid"] == expected_cid:
             return True
-    if db_m is not None and db_m.cloud_cid:
+    if cfg.safety.naming_mode == "portable" and not tree_cache_naming_mismatched(cfg, mcfg.name) and db_m is not None and db_m.cloud_cid:
         row = conn.execute("SELECT 1 FROM master_files WHERE mapping_id = ? LIMIT 1", (db_m.id,)).fetchone()
         if row is not None:
             return True

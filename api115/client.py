@@ -629,7 +629,7 @@ class P115ApiClient:
             if not isinstance(node, Mapping):
                 continue
             ncid = str(node.get("cid") or node.get("id") or node.get("file_id") or "").strip()
-            nname = str(node.get("name") or node.get("n") or "").strip()
+            nname = str(node.get("name") or node.get("n") or "")
             if ncid and ncid != "0":
                 out.append((ncid, nname))
         if not out and self.has_open:
@@ -640,10 +640,10 @@ class P115ApiClient:
             for node in paths:
                 if isinstance(node, Mapping):
                     ncid = str(node.get("file_id") or node.get("cid") or "").strip()
-                    nname = str(node.get("file_name") or node.get("name") or "").strip()
+                    nname = str(node.get("file_name") or node.get("name") or "")
                     if ncid and ncid != "0":
                         out.append((ncid, nname))
-            fn = str(data.get("file_name") or "").strip()
+            fn = str(data.get("file_name") or "")
             if fn and (not out or out[-1][0] != cid_s):
                 out.append((cid_s, fn))
         return out
@@ -881,7 +881,7 @@ class P115ApiClient:
                 for node in (resp.get("path") or []):
                     if isinstance(node, Mapping):
                         ncid = str(node.get("cid") or node.get("id") or node.get("file_id") or "").strip()
-                        nname = str(node.get("name") or node.get("n") or "").strip()
+                        nname = str(node.get("name") or node.get("n") or "")
                         if ncid and ncid != "0":
                             ancestors.append((ncid, nname))
                 if cap > 0 and reported_count > cap:
@@ -969,7 +969,7 @@ class P115ApiClient:
                 if not isinstance(raw, Mapping):
                     continue
                 did = str(raw.get("fid") or raw.get("cid") or raw.get("id") or "").strip()
-                dname = str(raw.get("fn") or raw.get("n") or raw.get("name") or "").strip()
+                dname = str(raw.get("fn") or raw.get("n") or raw.get("name") or "")
                 dpid = str(raw.get("pid") or raw.get("parent_id") or "").strip()
                 if did and dname and did not in seen:
                     seen.add(did)
