@@ -200,7 +200,7 @@ def load_candidate_trees(
             db_files = {}
         db_snapshots[nm] = (db_m, db_dirs, db_files)
         eff_s = cfg.subtitles.enabled if mcfg.subtitles is None else bool(mcfg.subtitles)
-        hit = load_tree_cache(
+        hit = None if (db_m is not None and db_m.life_flag in ("cache_stale", "held")) else load_tree_cache(
             cfg,
             mcfg,
             expected_cid=db_m.cloud_cid if db_m is not None else "",
@@ -519,6 +519,8 @@ def apply_trees_locked(
 def _mapping_has_local_baseline(conn: sqlite3.Connection, cfg: HubConfig, mcfg: MappingCfg) -> bool:
     """只读快速判断某 mapping 是否已有本地缓存或 SQLite 历史索引（无需持 W 或 A）。"""
     db_m = load_mapping_row(conn, mcfg.name)
+    if db_m is not None and db_m.life_flag in ("cache_stale", "held"):
+        return False
     expected_cid = db_m.cloud_cid if db_m is not None else ""
     meta = peek_tree_cache_meta(cfg, mcfg.name)
     if meta is not None and meta.get("scan_cid"):
@@ -647,6 +649,11 @@ def run_sync(
                     loaded_trees[mcfg.name] = tree
                     continue
 
+                if db_m is not None and db_m.life_flag in ("cache_stale", "held"):
+                    aborted_map[mcfg.name] = "本地目录树缓存已陈旧或处于删除熔断保护，请勾选「强制拉取云端」重新同步"
+                    has_tripped = True
+                    continue
+
                 eff_s = _effective_subs(cfg, mcfg, no_subs)
                 hit = load_tree_cache(cfg, mcfg, expected_cid=expected_cid, include_subtitles=eff_s, logger=logger)
                 if hit is not None:
@@ -715,35 +722,59 @@ def run_sync(
                     pull_enqueue(conn, pr.cid, kind=pr.kind, reason=pr.reason, event_id=pr.event_id, delay_sec=pr.delay_sec)
 
                 report_by_name = {r.name: r for r in reports}
+                any_cache_stale = False
+                all_caches_saved = True
                 for mcfg in selected:
                     rep = report_by_name.get(mcfg.name)
                     if rep is None or rep.aborted or rep.plan is None or rep.result is None:
+                        all_caches_saved = False
                         continue
                     tree = loaded_trees.get(mcfg.name)
                     if tree is None:
+                        all_caches_saved = False
                         continue
-                    need_save = (
-                        mcfg.name in fresh_trees
-                        or mcfg.name in caught_up_names
-                        or mcfg.name in rebuilt_from_db
-                    )
+                    is_fresh = mcfg.name in fresh_trees
+                    need_save = is_fresh or mcfg.name in caught_up_names or mcfg.name in rebuilt_from_db
+                    mapping_subs_on = _effective_subs(cfg, mcfg, no_subs=False)
+                    skip_cache_for_no_subs = bool(no_subs and mapping_subs_on)
+                    if skip_cache_for_no_subs:
+                        tree.subs_complete = False
                     if rep.plan.delete_held and not force_delete:
-                        if logger and mcfg.name in fresh_trees:
+                        if logger and is_fresh:
                             logger(f"[hub115-cache] {mcfg.name} 触发删除熔断，保留旧 tree_cache 不覆盖")
                         # 仅写 life_flag='held'，绝不篡改旧 tree_cache 对应的 tree_life_id
                         mapping_set_life_flag(conn, mcfg.name, "held")
+                        all_caches_saved = False
+                        if is_fresh:
+                            any_cache_stale = True
                         continue
+                    cache_saved = False
                     cache_ok = True
-                    if need_save and not rep.result.errors:
-                        cache_ok = save_tree_cache(cfg, tree, logger=logger)
-                    if cache_ok and not rep.plan.tripped and not rep.result.errors:
+                    if need_save:
+                        if rep.result.errors:
+                            cache_ok = False
+                        elif skip_cache_for_no_subs and peek_tree_cache_meta(cfg, mcfg.name) is not None:
+                            if logger:
+                                logger(f"[hub115-cache] {mcfg.name} 本次使用 --no-subs，保留已有 tree_cache 不覆盖")
+                            cache_ok = False
+                        else:
+                            cache_ok = save_tree_cache(cfg, tree, logger=logger)
+                            cache_saved = cache_ok
+                            if not cache_ok:
+                                has_partial_err = True
+                    if is_fresh and (skip_cache_for_no_subs or not cache_saved):
+                        any_cache_stale = True
+                        mapping_set_life_flag(conn, mcfg.name, "cache_stale")
+                    if not cache_ok:
+                        all_caches_saved = False
+                    elif not rep.plan.tripped and not rep.result.errors and not (is_fresh and skip_cache_for_no_subs):
                         mapping_set_life_cursor(conn, mcfg.name, tree.life_cursor, life_flag="")
 
-                if rebuilt_from_db and cfg.life.enabled:
+                if any_cache_stale or (rebuilt_from_db and cfg.life.enabled):
                     life_set_state(conn, needs_full=1)
 
-                # 若本次是对全部启用映射的强刷全量且完全无熔断/错误，清除 needs_full（及洪峰标记）
-                if force_refresh and not has_tripped and not has_partial_err:
+                # 若本次是对全部启用映射的强刷全量且完全无熔断/错误且缓存均落盘，清除 needs_full（及洪峰标记）
+                if force_refresh and all_caches_saved and not has_tripped and not has_partial_err and not any_cache_stale:
                     enabled_names = {m.name for m in cfg.mappings if m.enabled}
                     sel_names = {m.name for m in selected}
                     if enabled_names and enabled_names.issubset(sel_names):

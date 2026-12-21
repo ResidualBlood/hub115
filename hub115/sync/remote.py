@@ -741,6 +741,10 @@ def load_tree_cache(
         snapshot_at = int(raw.get("snapshot_at") or 0) if ver >= 2 else max(0, fetched_at - 3600)
         life_cursor = int(raw.get("life_cursor") or 0) if ver >= 2 else 0
         subs_complete = bool(raw.get("subs_complete", False)) if ver >= 2 else False
+        if subs_on and int(mapping_cfg.files_type_filter or 0) != 4 and not subs_complete:
+            if logger:
+                logger(f"[hub115-cache] 缓存未含完整字幕 ({mapping_cfg.name})，忽略该缓存以防误删外挂字幕")
+            return None
         tree = RemoteTree(
             mapping=mapping_cfg,
             scan_cid=scan_cid,
@@ -755,7 +759,7 @@ def load_tree_cache(
             incomplete_reasons=[],
             snapshot_at=snapshot_at,
             life_cursor=life_cursor,
-            subs_complete=subs_complete,
+            subs_complete=subs_complete and subs_on,
             excluded_cids=excluded,
             aux_subs=aux_subs,
             pending_cids=pending,

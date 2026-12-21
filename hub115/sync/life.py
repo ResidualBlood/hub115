@@ -19,7 +19,7 @@ import json
 import signal
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
 from typing import Any, Optional
 
@@ -116,6 +116,20 @@ class LifeTickReport:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def _backfill_pull_meta(payload: dict[str, Any], row: Mapping[str, Any]) -> None:
+    mname = str(row.get("mapping_name") or "").strip()
+    if mname and not payload.get("mapping_name"):
+        payload["mapping_name"] = mname
+    anc_raw = str(row.get("ancestors_json") or "").strip()
+    if anc_raw and not payload.get("ancestors"):
+        try:
+            anc = json.loads(anc_raw)
+            if isinstance(anc, list) and anc:
+                payload["ancestors"] = anc
+        except Exception:
+            pass
 
 
 def _enabled_mappings(cfg: HubConfig) -> list[MappingCfg]:
@@ -271,8 +285,14 @@ class LifeEngine:
 
         if eff_mode == "auto":
             metas: list[dict[str, Any]] = []
-            all_ok = bool(enabled)
+            all_ok = bool(enabled) and not int(st.get("needs_full") or 0)
             for m in enabled:
+                if not all_ok:
+                    break
+                db_m = load_mapping_row(conn, m.name)
+                if db_m is not None and db_m.life_flag in ("cache_stale", "held"):
+                    all_ok = False
+                    break
                 meta = peek_tree_cache_meta(self.cfg, m.name)
                 if meta is None or int(meta.get("snapshot_at") or 0) <= 0:
                     all_ok = False
@@ -312,6 +332,12 @@ class LifeEngine:
                 if uid_changed:
                     self._log(f"[hub115-life] 检测到主号 UID 变更 ({st['uid']} -> {cur_uid})，已清空旧账号增量游标")
                     _reset_uid_tables(conn)
+                st_now = life_get_state(conn)
+                has_stale = any(
+                    (rm := load_mapping_row(conn, m.name)) is not None and rm.life_flag in ("cache_stale", "held")
+                    for m in enabled
+                )
+                keep_needs_full = 1 if (eff_mode != "backfill" or int(st_now.get("needs_full") or 0) or has_stale) else 0
                 life_set_state(
                     conn,
                     uid=cur_uid,
@@ -324,11 +350,11 @@ class LifeEngine:
                     paused=0,
                     fail_streak=0,
                     next_poll_at=0,
-                    needs_full=0 if eff_mode == "backfill" else 1,
+                    needs_full=keep_needs_full,
                     last_error="",
                 )
             self._log(f"[hub115-life] 游标已锚定 ({eff_mode})：from_time={ts}（监控 {len(enabled)} 个已启用 Emby 目录）")
-            return {"mode": eff_mode, "uid": cur_uid, "poll_id": 0, "poll_time": ts, "needs_full": 0 if eff_mode == "backfill" else 1}
+            return {"mode": eff_mode, "uid": cur_uid, "poll_id": 0, "poll_time": ts, "needs_full": keep_needs_full}
 
         # mode == "now"：先持 A 查最新事件，释放 A 后再持 W 写库
         with SyncSession(
@@ -368,6 +394,9 @@ class LifeEngine:
                 last_error="",
             )
             for m in enabled:
+                db_m = load_mapping_row(conn, m.name)
+                if db_m is not None and db_m.life_flag in ("held", "cache_stale"):
+                    continue
                 mapping_set_life_cursor(conn, m.name, lid)
         self._log(
             f"[hub115-life] 游标已锚定 (now)：poll_id=#{lid}（历史缺口将由下次定时全量自动补齐，监控 {len(enabled)} 个已启用 Emby 目录）"
@@ -606,6 +635,7 @@ class LifeEngine:
                                     payload = relist_dir_payload(sess.api, cid)
                                 else:
                                     payload = load_subtree_payload(sess.api, cid, type_filter=0, logger=self.logger)
+                                _backfill_pull_meta(payload, item)
                                 raw_gz = gzip.compress(
                                     json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
                                     compresslevel=3,
@@ -820,7 +850,15 @@ class LifeEngine:
                 continue
             top_cid = rel_chain[top_pos][0]
             attach_ancestors = [[c, n] for c, n in rel_chain[: top_pos + 1]]
-            pull_enqueue(conn, top_cid, kind="subtree", reason="unknown_parent")
+            anc_json = json.dumps(attach_ancestors, ensure_ascii=False, separators=(",", ":"))
+            pull_enqueue(
+                conn,
+                top_cid,
+                kind="subtree",
+                reason="unknown_parent",
+                mapping_name=hit_m.name,
+                ancestors_json=anc_json,
+            )
             if sess.gate.call_count < max(10, self.cfg.life.budget_per_tick - 8):
                 try:
                     payload = load_subtree_payload(sess.api, top_cid, type_filter=0, logger=self.logger)
@@ -883,19 +921,19 @@ class LifeEngine:
         st = life_get_state(conn)
         cur_applied_id = int(st.get("applied_id") or 0)
 
-        # 未完成未知父目录探测的事件保持 state='new' 留待下轮，绝不误判为 outside 清除
+        # 未完成未知父目录探测的事件保持 state='new' 留待下轮；按全局事件序号屏障截断，严禁乱序越过
         def_pids = deferred_probe_pids or set()
-        new_rows: list[dict[str, Any]] = []
-        deferred_ids: list[int] = []
-        for r in all_new_rows:
+        deferred_ids = [
+            int(r["id"])
+            for r in all_new_rows
             if (
                 def_pids
                 and int(r["type"]) in _PROBE_FILE_EVENT_TYPES
                 and str(r["parent_id"] or "") in def_pids
-            ):
-                deferred_ids.append(int(r["id"]))
-                continue
-            new_rows.append(r)
+            )
+        ]
+        barrier_id = min(deferred_ids) if deferred_ids else None
+        new_rows = [r for r in all_new_rows if int(r["id"]) < barrier_id] if barrier_id is not None else list(all_new_rows)
 
         if not new_rows and not ready_pulls:
             if str(st.get("status") or "") not in ("tripped", "paused"):
@@ -904,7 +942,7 @@ class LifeEngine:
 
         enabled_by_name = {m.name: m for m in enabled}
         raw_max_id = max([cur_applied_id, *(int(r["id"]) for r in new_rows)])
-        max_ev_id = max(cur_applied_id, min(deferred_ids) - 1) if deferred_ids else raw_max_id
+        max_ev_id = max(cur_applied_id, min(raw_max_id, barrier_id - 1)) if barrier_id is not None else raw_max_id
 
         # 解压 ready_pulls 载荷，同时提取可能携带的 mapping_name 与祖先 cid
         decoded_pulls: list[tuple[dict[str, Any], dict[str, Any]]] = []
@@ -918,6 +956,8 @@ class LifeEngine:
                 payload = json.loads(gzip.decompress(raw_bytes).decode("utf-8")) if raw_bytes else {}
             except Exception:
                 payload = {}
+            if isinstance(payload, dict):
+                _backfill_pull_meta(payload, p)
             if payload.get("mapping_name") in enabled_by_name:
                 forced_mappings.add(str(payload["mapping_name"]))
             decoded_pulls.append((p, payload))
@@ -936,40 +976,44 @@ class LifeEngine:
             if c in root_map:
                 cand_names.add(root_map[c][0].name)
         if any(
-            str(p["cid"]) not in cid_owners
+            cid_owners.get(str(p["cid"])) not in enabled_by_name
             and str(p["cid"]) not in root_map
             and payload.get("mapping_name") not in enabled_by_name
             for p, payload in decoded_pulls
         ):
             cand_names.update(enabled_by_name.keys())
         db_row_by_name: dict[str, Any] = {}
+        protected_mappings: set[str] = set()
         for m in enabled:
             db_m = load_mapping_row(conn, m.name)
             db_row_by_name[m.name] = db_m
-            if db_m is not None and db_m.tree_life_id < cur_applied_id:
+            if db_m is not None and db_m.life_flag in ("held", "cache_stale"):
+                protected_mappings.add(m.name)
+            elif db_m is not None and db_m.tree_life_id < cur_applied_id:
                 cand_names.add(m.name)
 
         untouched_caught_up = {
             m.name: max_ev_id
             for m in enabled
             if m.name not in cand_names
+            and m.name not in protected_mappings
             and db_row_by_name.get(m.name) is not None
             and (db_row_by_name[m.name].tree_life_id >= cur_applied_id or cur_applied_id == 0)
         }
 
         # 极速通道：所有事件全部属于非 Emby 外部目录且无待合并补拉 -> 0 MB 内存、毫秒级剔除并推进游标
-        if not cand_names:
+        if not cand_names and not decoded_pulls:
             purge_ids = [int(r["id"]) for r in new_rows]
-            drop_pulls = [str(p["cid"]) for p, _ in decoded_pulls]
             life_commit_applied(
                 conn,
                 event_marks=(),
                 applied_id=max_ev_id,
                 mapping_cursors=untouched_caught_up,
-                drop_pull_cids=drop_pulls,
+                drop_pull_cids=(),
                 purge_outside_ids=purge_ids,
             )
-            life_set_state(conn, status="idle")
+            if str(st.get("status") or "") not in ("tripped", "paused"):
+                life_set_state(conn, status="idle")
             rep.outside_purged = len(purge_ids)
             return None, [], False, False
 
@@ -982,33 +1026,38 @@ class LifeEngine:
             logger=self.logger,
         )
 
-        if not loaded_trees:
-            purge_ids = [int(r["id"]) for r in new_rows]
-            life_commit_applied(
-                conn,
-                event_marks=(),
-                applied_id=max_ev_id,
-                mapping_cursors={},
-                drop_pull_cids=[str(p["cid"]) for p, _ in decoded_pulls],
-                purge_outside_ids=purge_ids,
-            )
-            rep.outside_purged = len(purge_ids)
-            return None, [], False, False
+        missing_cands = cand_names - set(loaded_trees.keys())
+        if missing_cands:
+            miss_s = ", ".join(sorted(missing_cands))
+            msg = f"候选映射目录树缺失 ({miss_s})，请先执行一次全量同步"
+            self._log(f"[hub115-life] {msg}，已置 needs_full=1 并跳过本轮清理")
+            life_set_state(conn, needs_full=1, last_error=msg)
+            rep.needs_full = True
+            rep.error = msg
+            return None, [], False, True
 
         idx = TreeIndex(loaded_trees, self.cfg)
-        drop_pull_cids: list[str] = []
+        pull_merge_owners: list[tuple[str, Optional[str]]] = []
+        unknown_pull_cids: list[str] = []
         new_pulls: list[PullRequest] = list(catchup_pulls)
         for p, payload in decoded_pulls:
             cid = str(p["cid"])
-            if payload:
-                merged_m, merge_pulls = idx.merge_pull_payload(cid, payload)
-                if merged_m is not None:
-                    rep.pulls_merged += 1
-                if merge_pulls:
-                    new_pulls.extend(merge_pulls)
-            drop_pull_cids.append(cid)
+            if not payload:
+                unknown_pull_cids.append(cid)
+                continue
+            merged_m, merge_pulls = idx.merge_pull_payload(cid, payload)
+            if merged_m is not None:
+                pull_merge_owners.append((cid, merged_m))
+            else:
+                own_after = idx.dir_owner.get(cid)
+                if own_after is not None and own_after[1] == "excluded":
+                    pull_merge_owners.append((cid, None))
+                else:
+                    unknown_pull_cids.append(cid)
+            if merge_pulls:
+                new_pulls.extend(merge_pulls)
 
-        event_marks: list[tuple[int, str, str, str]] = []
+        raw_event_marks: list[tuple[int, str, str, tuple[str, ...]]] = []
         purge_outside_ids: list[int] = []
         mapping_flags: dict[str, str] = {}
         root_tripped = False
@@ -1020,14 +1069,13 @@ class LifeEngine:
                 purge_outside_ids.append(ev.id)
                 rep.outside_purged += 1
             else:
-                if out.state == "applied":
-                    rep.applied_events += 1
-                event_marks.append((ev.id, out.state, out.action, ",".join(out.mapping_names)))
+                raw_event_marks.append((ev.id, out.state, out.action, out.mapping_names))
             if out.pulls:
                 new_pulls.extend(out.pulls)
             if out.root_flag is not None:
                 rf_m, rf_flag = out.root_flag
-                mapping_flags[rf_m] = rf_flag
+                if rf_m not in protected_mappings:
+                    mapping_flags[rf_m] = rf_flag
                 if rf_flag == "root_deleted":
                     root_tripped = True
 
@@ -1049,6 +1097,7 @@ class LifeEngine:
         has_tripped = root_tripped
         has_partial_err = False
         failed_mappings: set[str] = set()
+        held_mappings: set[str] = set()
         stats_summary: dict[str, Any] = {}
 
         if touched_names:
@@ -1072,6 +1121,9 @@ class LifeEngine:
             has_partial_err = has_partial_err or partial_now
 
             for r in reports:
+                if r.plan is not None and r.plan.delete_held:
+                    mapping_flags[r.name] = "held"
+                    held_mappings.add(r.name)
                 if r.aborted or r.result is None or r.result.errors:
                     failed_mappings.add(r.name)
                     has_partial_err = True
@@ -1083,31 +1135,70 @@ class LifeEngine:
                 rep.strm_move += int(st_c.get("move", 0)) + int(st_c.get("move_dir", 0))
                 rep.strm_delete += int(st_c.get("delete", 0))
                 stats_summary[r.name] = dict(st_c)
-                if r.plan is not None and r.plan.delete_held:
-                    mapping_flags[r.name] = "held"
 
-        # L4a: 仅对成功（未失败且缓存成功落盘）的受触及 mapping 推进游标
-        mapping_cursors: dict[str, int] = dict(untouched_caught_up)
+        # L4a: 仅对成功（未失败、未删除熔断、非已有熔断/陈旧保护且缓存成功落盘）的受触及 mapping 推进游标
+        uncommitted_mappings = failed_mappings | held_mappings | (protected_mappings & set(loaded_trees.keys()))
+        committed_trees: dict[str, int] = {}
         for nm, tree in loaded_trees.items():
-            if nm in failed_mappings:
+            if nm in uncommitted_mappings:
                 continue
             tree.life_cursor = max(tree.life_cursor, max_ev_id)
             if nm in scopes or nm in rebuilt_from_db:
                 if not save_tree_cache(self.cfg, tree, logger=self.logger):
                     has_partial_err = True
+                    failed_mappings.add(nm)
+                    uncommitted_mappings.add(nm)
                     continue
-            mapping_cursors[nm] = tree.life_cursor
+            committed_trees[nm] = tree.life_cursor
+
+        event_marks: list[tuple[int, str, str, str]] = []
+        uncommitted_ev_ids: list[int] = []
+        for eid, ev_st, ev_act, mnames in raw_event_marks:
+            if mnames and all(m in uncommitted_mappings for m in mnames):
+                uncommitted_ev_ids.append(eid)
+                continue
+            if ev_st == "applied":
+                rep.applied_events += 1
+            event_marks.append((eid, ev_st, ev_act, ",".join(mnames)))
+
+        commit_applied_id = max(cur_applied_id, min(uncommitted_ev_ids) - 1) if uncommitted_ev_ids else max_ev_id
+        mapping_cursors: dict[str, int] = {
+            nm: min(cur, commit_applied_id) for nm, cur in untouched_caught_up.items()
+        }
+        mapping_cursors.update(committed_trees)
+        drop_pull_cids = [
+            cid
+            for cid, owner_m in pull_merge_owners
+            if owner_m is None or owner_m not in uncommitted_mappings
+        ]
+        rep.pulls_merged = sum(
+            1 for _, owner_m in pull_merge_owners if owner_m is not None and owner_m not in uncommitted_mappings
+        )
 
         # L4b: 单事务提交事件标记 + 剔除外部噪音 + 推进游标 + 清理已合并补拉
         life_commit_applied(
             conn,
             event_marks=event_marks,
-            applied_id=max_ev_id,
+            applied_id=commit_applied_id,
             mapping_cursors=mapping_cursors,
             mapping_flags=mapping_flags or None,
             drop_pull_cids=drop_pull_cids,
             purge_outside_ids=purge_outside_ids,
         )
+
+        if unknown_pull_cids:
+            now_u = int(time.time())
+            with transaction(conn):
+                conn.execute("UPDATE life_state SET needs_full = 1, updated_at = ? WHERE id = 1", (now_u,))
+                for ucid in unknown_pull_cids:
+                    conn.execute(
+                        "UPDATE life_pending_pull SET state = 'dead', attempts = attempts + 1, "
+                        "next_try_at = ?, last_error = ? WHERE cid = ?",
+                        (now_u + 86400, "补拉归属未知，无法挂载到受控目录树", str(ucid)),
+                    )
+            self._log(
+                f"[hub115-life] 发现 {len(unknown_pull_cids)} 条归属未知的补拉 ({', '.join(unknown_pull_cids[:5])})，已置 needs_full=1"
+            )
 
         # 登记本批新产生的补拉请求（去重，subtree 优先于 relist）
         dedup_pulls: dict[str, PullRequest] = {}
@@ -1127,7 +1218,13 @@ class LifeEngine:
                 status="tripped",
                 last_error="检测到受控 Emby 根目录被删除，已自动熔断（未删除本地任何 STRM）",
             )
-        else:
+        elif has_tripped:
+            life_set_state(
+                conn,
+                status="tripped",
+                last_error="检测到删除熔断或异常保护，已冻结受影响映射缓存与游标（未删除受保护本地 STRM）",
+            )
+        elif str(st.get("status") or "") not in ("tripped", "paused"):
             life_set_state(conn, status="idle")
 
         if run_id is not None and not pending_sub_tasks:

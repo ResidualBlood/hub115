@@ -25,6 +25,7 @@ from .contracts import MasterFileRef
 
 SCHEMA_VERSION = 8
 _VERIFIED_DB_KEYS: set[tuple[str, int]] = set()
+_VERIFIED_RO_DB_KEYS: set[tuple[str, int]] = set()
 
 _MIGRATION_V1 = """
 -- ========== Phase 1 核心表 ==========
@@ -853,6 +854,18 @@ def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         raise
 
 
+def _ensure_pull_meta_columns(conn: sqlite3.Connection) -> None:
+    """轻量向后兼容迁移：为既有库的 life_pending_pull 补齐 mapping_name/ancestors_json 可空列。"""
+    cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(life_pending_pull)").fetchall()}
+    if not cols or ("mapping_name" in cols and "ancestors_json" in cols):
+        return
+    with transaction(conn):
+        cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(life_pending_pull)").fetchall()}
+        for col in ("mapping_name", "ancestors_json"):
+            if col not in cols:
+                conn.execute(f"ALTER TABLE life_pending_pull ADD COLUMN {col} TEXT DEFAULT ''")
+
+
 def ensure_schema(conn: sqlite3.Connection) -> int:
     """按 PRAGMA user_version 顺序执行未应用的建表与迁移脚本。"""
     cur_ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
@@ -861,6 +874,7 @@ def ensure_schema(conn: sqlite3.Connection) -> int:
             f"数据库 schema 版本 (v{cur_ver}) 高于当前代码支持版本 (v{SCHEMA_VERSION})，请升级 hub115 后再运行。"
         )
     if cur_ver == SCHEMA_VERSION:
+        _ensure_pull_meta_columns(conn)
         return cur_ver
 
     with transaction(conn):
@@ -872,6 +886,7 @@ def ensure_schema(conn: sqlite3.Connection) -> int:
                     conn.execute(stmt)
                 conn.execute(f"PRAGMA user_version = {ver}")
                 cur_ver = ver
+    _ensure_pull_meta_columns(conn)
     return cur_ver
 
 
@@ -923,7 +938,7 @@ def connect(path: Path | None, *, readonly: bool = False, check_same_thread: boo
         for pr in ("query_only=ON", "foreign_keys=ON", "busy_timeout=30000", "temp_store=MEMORY", "cache_size=-20000"):
             conn.execute(f"PRAGMA {pr}")
         db_key = (str(p.resolve()), int(p.stat().st_ino or 0) if hasattr(p.stat(), "st_ino") else 0)
-        if db_key not in _VERIFIED_DB_KEYS:
+        if db_key not in _VERIFIED_DB_KEYS and db_key not in _VERIFIED_RO_DB_KEYS:
             cur_ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
             if cur_ver > SCHEMA_VERSION:
                 conn.close()
@@ -933,8 +948,8 @@ def connect(path: Path | None, *, readonly: bool = False, check_same_thread: boo
             if cur_ver == 0:
                 conn.close()
                 raise RuntimeError(f"数据库文件尚未初始化 (user_version=0): {p}")
-            if len(_VERIFIED_DB_KEYS) < 64:
-                _VERIFIED_DB_KEYS.add(db_key)
+            if len(_VERIFIED_RO_DB_KEYS) < 64:
+                _VERIFIED_RO_DB_KEYS.add(db_key)
         return conn
 
     existed_before = p.is_file()
@@ -1672,23 +1687,31 @@ def pull_enqueue(
     reason: str = "",
     event_id: int = 0,
     delay_sec: int = 0,
+    mapping_name: str = "",
+    ancestors_json: str = "",
 ) -> None:
     now = int(time.time())
     k = "relist" if kind == "relist" else "subtree"
+    mname = str(mapping_name or "")
+    anc_s = str(ancestors_json or "")
     with transaction(conn):
         cur = conn.execute("SELECT kind, state FROM life_pending_pull WHERE cid = ?", (str(cid),)).fetchone()
         if cur is None:
             conn.execute(
-                "INSERT INTO life_pending_pull(cid, kind, reason, event_id, since, state, attempts, next_try_at) "
-                "VALUES (?, ?, ?, ?, ?, 'queued', 0, ?)",
-                (str(cid), k, str(reason), int(event_id), now, now + max(0, int(delay_sec))),
+                "INSERT INTO life_pending_pull"
+                "(cid, kind, reason, event_id, since, state, attempts, next_try_at, mapping_name, ancestors_json) "
+                "VALUES (?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?)",
+                (str(cid), k, str(reason), int(event_id), now, now + max(0, int(delay_sec)), mname, anc_s),
             )
         else:
             eff_k = "subtree" if (cur["kind"] == "subtree" or k == "subtree") else "relist"
             conn.execute(
                 "UPDATE life_pending_pull SET kind = ?, reason = ?, event_id = MAX(event_id, ?), "
-                "state = 'queued', next_try_at = MIN(next_try_at, ?), payload = NULL WHERE cid = ?",
-                (eff_k, str(reason), int(event_id), now + max(0, int(delay_sec)), str(cid)),
+                "state = 'queued', next_try_at = MIN(next_try_at, ?), payload = NULL, "
+                "mapping_name = CASE WHEN ? != '' THEN ? ELSE COALESCE(mapping_name, '') END, "
+                "ancestors_json = CASE WHEN ? != '' THEN ? ELSE COALESCE(ancestors_json, '') END "
+                "WHERE cid = ?",
+                (eff_k, str(reason), int(event_id), now + max(0, int(delay_sec)), mname, mname, anc_s, anc_s, str(cid)),
             )
 
 
@@ -1696,24 +1719,39 @@ def pull_due(conn: sqlite3.Connection, *, now_ts: Optional[int] = None, limit: i
     now = int(time.time()) if now_ts is None else int(now_ts)
     try:
         rows = conn.execute(
-            "SELECT cid, kind, reason, event_id, since, attempts FROM life_pending_pull "
-            "WHERE state = 'queued' AND next_try_at <= ? ORDER BY since ASC, cid ASC LIMIT ?",
+            "SELECT cid, kind, reason, event_id, since, attempts, mapping_name, ancestors_json "
+            "FROM life_pending_pull WHERE state = 'queued' AND next_try_at <= ? ORDER BY since ASC, cid ASC LIMIT ?",
             (now, int(limit)),
         ).fetchall()
         return [dict(r) for r in rows]
     except sqlite3.OperationalError:
-        return []
+        try:
+            rows = conn.execute(
+                "SELECT cid, kind, reason, event_id, since, attempts FROM life_pending_pull "
+                "WHERE state = 'queued' AND next_try_at <= ? ORDER BY since ASC, cid ASC LIMIT ?",
+                (now, int(limit)),
+            ).fetchall()
+            return [dict(r) for r in rows]
+        except sqlite3.OperationalError:
+            return []
 
 
 def pull_ready(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     try:
         rows = conn.execute(
-            "SELECT cid, kind, reason, event_id, pulled_at, payload FROM life_pending_pull "
-            "WHERE state = 'ready' ORDER BY since ASC, cid ASC"
+            "SELECT cid, kind, reason, event_id, pulled_at, payload, mapping_name, ancestors_json "
+            "FROM life_pending_pull WHERE state = 'ready' ORDER BY since ASC, cid ASC"
         ).fetchall()
         return [dict(r) for r in rows]
     except sqlite3.OperationalError:
-        return []
+        try:
+            rows = conn.execute(
+                "SELECT cid, kind, reason, event_id, pulled_at, payload FROM life_pending_pull "
+                "WHERE state = 'ready' ORDER BY since ASC, cid ASC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+        except sqlite3.OperationalError:
+            return []
 
 
 def pull_store_payload(conn: sqlite3.Connection, cid: str, payload: bytes, *, pulled_at: int) -> None:
