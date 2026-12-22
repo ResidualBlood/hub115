@@ -4,6 +4,29 @@
 
 ---
 
+## [v0.9.1] - 2026-12-22
+
+### 核心亮点：通用外发 Webhook 告警（PR #28）、备份路径穿越安全修复、镜像清理与 Life 探测精确化（PR #27 / #29）
+
+### 新增功能 (Added)
+
+- **组件状态通用外发 Webhook 通知（PR #28，Closes #13，`hub115/web/webhook.py`、`core/config.py`、`web/server.py`、`app.js`、`index.html`）**：
+  - 默认关闭；开启后复用 `/health` 组件状态枚举每 20 秒检测一次，连续两次状态变化才发送 `alert` / `recovery` JSON 通知（去抖且持久化于 `webhook_state.json`，重启不重复发，零 SQLite Schema 变更）。
+  - 支持自定义请求头认证（如 `Authorization`），URL 与密钥均按敏感凭据脱敏保存、绝不落日志，失败退避重试（5s / 30s）不阻断同步与播放；系统设置「STRM 同步」新增配置卡片与「发送测试」按钮。
+
+### 安全与稳定性修复 (Fixed & Security)
+
+- **修复备份到本机及挂载目录的路径穿越安全漏洞（`hub115/backup/transfer_engine.py`、`hub115/storages/base.py`）**：
+  - 当源端（如 Google Drive / 115）存在名为 `..` / `.`、含路径分隔符、控制字符或盘符前缀的目录或文件时，备份写入本机/挂载目录前严格逐段校验并在本机写入/建目录/镜像清理前执行 `os.path.realpath` 根目录硬边界与符号链接防逃逸检查，杜绝越权读写目标目录之外的宿主机文件。
+- **收紧 Life 未知父目录删除判定，仅认 115 业务错误码 `20018`（PR #29，`api115/client.py`、`errors.py`、`hub115/sync/life.py`）**：
+  - `BatchError` 新增 `errno` 字段（仅在 115 HTTP 2xx 业务响应上填充）；`_probe_unknown_parents` 仅当 `errno == "20018"` 时记 `outside` 放行，HTTP 404/429/502/代理错误及风控正文中的 `not found`/`不存在` 一律保留重试，避免瞬时错误导致变动丢失或误删 STRM。
+- **镜像同步再加固：外层重名目录与 GD 超深源目录保护（PR #27，Refs #15/#16，`hub115/backup/transfer_engine.py`、`rapid/engine.py`）**：
+  - `keep_root` 模式下目标根存在多个同名或仅大小写不同的外层目录时自动标记扫描不完整，暂缓清理与移动/改名复用；Google Drive 源超过深度上限（40 层 / 64 层）同样标记不完整防误删。
+
+> **测试覆盖**：新增 34 项离线安全与功能单测（路径穿越防护 4 项 + 镜像身份/深度 14 项 + Webhook 13 项 + Life 探测错误分类 3 项），零 SQLite Schema 变更（保持 `v10`）。
+
+---
+
 ## [v0.9.0] - 2026-12-22
 
 ### 核心亮点：115 `.nfo`/图片元数据单向补缺同步（PR #23）、`/health` 组件状态枚举（PR #25）、Life 已删父目录探测死锁根治、墓碑行与镜像防误删加固（PR #24 / #26）
