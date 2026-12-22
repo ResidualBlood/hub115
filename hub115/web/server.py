@@ -129,6 +129,7 @@ from .scheduler import Scheduler, schedule_next_runs
 from .sysmon import SysMonitor
 from .tasks import TaskBusyError, TaskManager, TaskRecord, TaskSpec
 from .telegram import TelegramNotifier
+from .tgbot import TelegramBot
 from .webhook import WebhookNotifier, send_test as send_webhook_test
 
 _LIFE_TYPE_ZH: dict[int, str] = {
@@ -315,6 +316,7 @@ class WebApp:
             policy_store=self.dir_policies,
         )
         self.links = LinksApi(self.drive, logger=self.log.info)
+        self.telegram_bot = TelegramBot(self, logger)
         self.tidy_runner = TidyRunner(
             lambda: self.cfg,
             REPO_ROOT,
@@ -1351,6 +1353,7 @@ class WebApp:
             self.webhook.sync()
             self.emby_delete.sync()
             self.telegram.sync()
+            self.telegram_bot.sync()
             if self.cfg.life.enabled:
                 self.life_runner.kick(force=False)
             return self.cfg
@@ -2951,7 +2954,7 @@ def effective_settings(app: WebApp) -> dict[str, Any]:
             "max_files_per_event": cfg.emby_delete.max_files_per_event,
             "max_files_per_day": cfg.emby_delete.max_files_per_day,
         },
-        "telegram": telegram_view(cfg.telegram, app.telegram.migrated()),
+        "telegram": {**telegram_view(cfg.telegram, app.telegram.migrated()), "bot": app.telegram_bot.status()},
         "account": {
             "cookie_path": str(raw_acc.get("cookie_path") or ""),
             "rate": cfg.account.rate,
@@ -4791,6 +4794,8 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
             elif path == "/api/settings":
                 cfg = app.store.save_settings(body)
                 app.reload_cfg(cfg)
+                if "telegram" in body:
+                    app.telegram_bot.retry()
                 self._json(200, {"ok": True, "warnings": list(cfg.warnings)})
             elif path == "/api/emby-delete/decide":
                 ids = body.get("ids")
@@ -5414,6 +5419,7 @@ def serve_web(cfg: HubConfig, *, host: Optional[str] = None, port: Optional[int]
     app.emby_delete.sync()
     app.telegram.sync()
     app.life_runner.start()
+    app.telegram_bot.sync()
     app.meta_upload.start()
     app.drive_applier.start()
     app.rapid_runner.start()
@@ -5458,6 +5464,7 @@ def serve_web(cfg: HubConfig, *, host: Optional[str] = None, port: Optional[int]
         app.scheduler.stop()
         app.webhook.stop()
         app.telegram.stop()
+        app.telegram_bot.stop()
         app.tasks.shutdown()
         app.accounts.close_all()
         app.ipgeo.shutdown()

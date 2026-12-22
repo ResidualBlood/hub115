@@ -909,7 +909,7 @@
             <div class="card" data-stab-pane="sync">
                 <div class="card-h">
                     <h3><span class="h-ic amber"><i data-ic="shield"></i></span>Telegram 通知</h3>
-                    <div class="right"><label class="check"><input type="checkbox" data-k="telegram.enabled">启用（只发送，不接收命令）</label></div>
+                    <div class="right"><label class="check"><input type="checkbox" data-k="telegram.enabled">启用通知</label></div>
                 </div>
                 <div class="set-grid">
                     <div class="field full"><label>Bot Token（找 @BotFather 创建机器人后获得）</label><input class="input mono" type="password" data-k="telegram.bot_token" autocomplete="new-password"></div>
@@ -927,6 +927,18 @@
                     <button class="btn btn-ghost btn-sm" type="button" id="telegramTestBtn">发送测试（用已保存的配置）</button>
                 </div>
                 <div class="hint" id="tgTestResult" style="display:none;margin-top:8px;white-space:pre-line"></div>
+                <div class="set-toggles">
+                    <label class="check"><input type="checkbox" data-k="telegram.commands">启用机器人命令（发链接、查状态、触发同步）</label>
+                    <span class="hint" id="tgBotState"></span>
+                </div>
+                <div class="set-grid" style="margin-top:12px">
+                    <div class="field full"><label>允许发命令的用户 ID（每行一个；只在上面发送目标里的数字会话中响应）</label><textarea class="input mono" rows="2" data-k="telegram.users" data-type="lines" placeholder="123456789"></textarea></div>
+                    <div class="field full"><label>链接保存到的 115 目录 ID（留空不接收链接）</label><input class="input mono" data-k="telegram.link_dir" inputmode="numeric"></div>
+                </div>
+                <div class="set-toggles">
+                    <button class="btn btn-ghost btn-sm" type="button" id="tgUseDirBtn">用「添加链接」页上次选的目录</button>
+                    <span class="hint" id="tgDirPath"></span>
+                </div>
                 <div class="set-foot"><button class="btn btn-primary btn-block" data-saveset>保存 Telegram 设置</button></div>
             </div>
 

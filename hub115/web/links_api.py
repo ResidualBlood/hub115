@@ -45,6 +45,7 @@ _ERRORS = {
     _EXISTS_TASK: "任务已存在，没有重复添加", _EXISTS_SHARE: "这些内容已经接收过，115 不会重复接收",
 }
 _RISK_TEXT = "115 触发风控或要求验证，已停止请求。请到 115 网页或 App 完成验证，稍后再试"
+CANCELLED = "机器人命令已关闭或设置已变，没有提交"
 _UNKNOWN_TEXT = "提交结果不明（超时或连接中断），没有自动重发。请先查看任务列表或目标目录"
 
 
@@ -219,20 +220,25 @@ class LinksApi:
         self.drive = drive
         self._logger = logger
         self._lock = threading.Lock()
+        self._local = threading.local()
         self._seen: OrderedDict[str, dict[str, str]] = OrderedDict()  # 指纹 -> 已收下 / 已存在 / 结果不明
         self._busy: set[str] = set()
 
-    def handle(self, sub: str, body: dict[str, Any]) -> dict[str, Any]:
+    def handle(self, sub: str, body: dict[str, Any], guard: Optional[Callable[[], bool]] = None) -> dict[str, Any]:
+        """guard 供机器人使用：每个 115 请求真正发出前复核一次，返回 False 就不发。"""
         fn = {"parse": self.parse, "target": self.target, "share/list": self.share_list, "share/receive": self.share_receive,
               "offline/add": self.offline_add, "offline/list": self.offline_list, "offline/delete": self.offline_delete}.get(sub)
         if fn is None:
             raise DriveError("未知接口", status=404, extra={"submitted": False})
+        self._local.guard = guard
         try:
             return {"ok": True, **fn(body)}
         except DriveError as exc:
             # 写请求发出后只返回结果、不抛 DriveError，因此走到这里一定没有提交
             exc.extra.setdefault("submitted", False)
             raise
+        finally:
+            self._local.guard = None
 
     def _log(self, msg: str) -> None:
         if self._logger:
@@ -265,6 +271,9 @@ class LinksApi:
         """发且只发一次。返回 115 的 JSON；传输层问题抛 _Rejected / _Unknown。"""
         def run() -> Any:
             self._check_cooldown()  # 限速等待结束后、发送前复查：别的通道可能刚触发风控
+            guard = getattr(self._local, "guard", None)
+            if guard and not guard():
+                raise DriveError(CANCELLED, status=409)
             try:
                 return fn(api.cookie_client)
             except HttpApiError as exc:
