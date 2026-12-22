@@ -46,6 +46,7 @@ from ..core.fsutil import (
     resolve_file_perms,
     safe_rename,
     stat_safe,
+    win_long_path,
     write_dir_batch_posix,
 )
 from ..core.naming import local_key
@@ -151,6 +152,35 @@ def _rel_to_path(root: Path, rel_path: str) -> Path:
 def _parent_rel(rel_path: str) -> str:
     s = str(rel_path or "").replace("\\", "/").strip("/")
     return s.rsplit("/", 1)[0] if "/" in s else ""
+
+
+def _settle_tombstones(
+    conn: sqlite3.Connection, mapping_id: int, root: Path, ops: list[Op], written: set[str], upserts: list[dict[str, Any]], deletes: list[str]
+) -> list[str]:
+    """按磁盘结果增减 deletes 中的 __relocated__ 墓碑：路径已写入新内容、原文件确已不在，或新行接管了路径和保护才清；读不到的按仍存在处理。"""
+    planned = {op.dst_rel: op.kind for op in ops if op.kind in (OpKind.MOVE, OpKind.CREATE, OpKind.REWRITE, OpKind.SUB_FETCH)}
+    rows, out = {u["local_rel"]: u for u in upserts}, set(deletes)
+    for fid, rel, size, mtime_ns, state in conn.execute(
+        "SELECT fid, local_rel, local_size, local_mtime_ns, state FROM master_files WHERE fid > ? AND fid < ?",
+        (f"__relocated__:{mapping_id}:", f"__relocated__:{mapping_id};"),
+    ).fetchall():
+        u = rows.get(rel)  # 逐字比较：local_key 忽略大小写，可能是另一个文件
+        same = u and (u["local_size"], u["local_mtime_ns"]) == (size, mtime_ns) and (
+            u["state"] in ("synced", "conflict") or u["state"] == state == "legacy"  # 其余状态接不住保护，也会丢掉重试
+        )
+        if rel in written or same:
+            out.add(fid)
+        elif fid in out or fid.split(":", 2)[2] in out:
+            try:
+                st = os.lstat(win_long_path(_rel_to_path(root, rel)))
+                if state == "synced" and (st.st_size, st.st_mtime_ns) == (size, mtime_ns):
+                    out.discard(fid)
+            except FileNotFoundError:
+                if planned.get(rel) != OpKind.SUB_FETCH:  # 字幕还没下载，维持原判
+                    (out.discard if rel in planned else out.add)(fid)  # 计划写入却没写成的留到下一轮
+            except OSError:
+                out.discard(fid)
+    return list(out)
 
 
 def _build_upsert_dict(
@@ -452,6 +482,7 @@ def execute_plan(
                 post_movedir_deletes.append(op)
 
     actual_file_deletes = 0
+    written_rels: set[str] = set()
 
     def _delete_companion_mediainfo(strm_path: Path) -> None:
         nonlocal actual_file_deletes
@@ -778,6 +809,7 @@ def execute_plan(
             failed_fids.add(op.fid)
             res.errors.append(err_msg)
             continue
+        written_rels.add(op.dst_rel)
         if need_emby:
             utype = "Created" if op.kind == OpKind.CREATE else "Modified"
             p_rel_e = _parent_rel(op.dst_rel)
@@ -870,6 +902,7 @@ def execute_plan(
     for new_fid, old_fid in plan.paired_fid_map.items():
         if new_fid not in failed_fids:
             deleted_fids_ok.append(old_fid)
+    written_rels.update(op.dst_rel or "" for fid, op in moved_ok.items() if fid not in failed_fids)
 
     # ---- Step 5: 单事务原子提交 Phase A（差量更新，零冗余索引重建）
     dir_upserts_db = [
@@ -899,7 +932,7 @@ def execute_plan(
     apply_file_changes(
         conn,
         mapping_id=mapping_id,
-        deletes=deleted_fids_ok,
+        deletes=_settle_tombstones(conn, mapping_id, mcfg.local_root, plan.ops, written_rels, list(pending_file_upserts.values()), deleted_fids_ok),
         upserts=list(pending_file_upserts.values()),
         inplace_updates=pending_inplace_updates,
         moved_fids=[fid for fid in moved_file_fids if fid in pending_file_upserts],
@@ -1037,13 +1070,14 @@ def execute_subtitles(
     sub_batch: list[dict[str, Any]] = []
     emby_raw_rel: list[tuple[str, str]] = []
     sub_prune_dirs: list[Path] = []
+    written_rels: set[str] = set()
     total_n = len(sub_fetch_ops)
     if logger and total_n >= 10:
         logger(f"[hub115-sub] {mapping_cfg.name} 开始补齐外挂字幕 (共 {total_n} 个)...")
 
     def _flush_sub_batch() -> None:
         if sub_batch:
-            apply_file_changes(conn, mapping_id=mapping_id, deletes=[], upserts=sub_batch)
+            apply_file_changes(conn, mapping_id=mapping_id, deletes=_settle_tombstones(conn, mapping_id, mapping_cfg.local_root, [], written_rels, sub_batch, []), upserts=sub_batch)
             sub_batch.clear()
 
     try:
@@ -1063,6 +1097,7 @@ def execute_subtitles(
             ts_now = utc_now_iso()
             if ok_sub and st is not None:
                 sub_ok_cnt += 1
+                written_rels.add(op.dst_rel)
                 sub_p_rel = _parent_rel(op.dst_rel)
                 emby_raw_rel.append((sub_p_rel, "Created"))
                 skip_dirs = newly_created_dirs if newly_created_dirs is not None else res.newly_created_dirs
@@ -1075,6 +1110,7 @@ def execute_subtitles(
                     if old_st is not None and (pr is None or pr.local_size is None or pr.local_mtime_ns is None or (old_st.st_size == pr.local_size and old_st.st_mtime_ns == pr.local_mtime_ns)):
                         try:
                             if delete_file_safe(old_p):
+                                written_rels.add(old_del.src_rel)  # 旧路径已删
                                 res.stats["sub_replace_deleted"] += 1
                                 emby_raw_rel.append((_parent_rel(old_del.src_rel), "Modified"))
                                 res.emby_items.append((_parent_rel(old_del.src_rel), "Modified", False))
