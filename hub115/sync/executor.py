@@ -665,6 +665,9 @@ def execute_plan(
 
     # 快速结果项统一格式: (op, size, mtime_ns, need_emby, err_msg)
     write_outcomes: list[tuple[Op, int, int, bool, Optional[str]]] = []
+    # Emby 删片联动据此辨认「本地缺失后由 Hub115 补回」：只记独占创建成功的；
+    # 批量写盘内核不检查目标是否已存在，一律不记
+    recreated_fids: set[str] = set()
 
     if os.name == "posix" and not use_fsync and len(runnable_ops) >= 64:
         root_str = str(mcfg.local_root).rstrip("/")
@@ -767,7 +770,16 @@ def execute_plan(
                 preserve_ns: Optional[tuple[int, int]] = None
                 if op.kind == OpKind.REWRITE and preserve_mtime and old_st is not None:
                     preserve_ns = (old_st.st_atime_ns, old_st.st_mtime_ns)
-                if (
+                st: Optional[os.stat_result] = None
+                if old_st is None and op.reason == "recreate_missing" and cfg.emby_delete.enabled and mcfg.emby_delete:
+                    try:  # 独占创建成功才算由 Hub115 补回；目标刚出现或不支持硬链接时按原方式写入
+                        st = atomic_write_bytes(dst_p, content, tag=op.fid, fsync=use_fsync, perms=perms, replace=False)
+                        recreated_fids.add(op.fid)
+                    except OSError:
+                        pass
+                if st is not None:
+                    pass
+                elif (
                     op.kind == OpKind.REWRITE
                     and old_st is not None
                     and stat_mod.S_ISREG(old_st.st_mode)
@@ -858,7 +870,7 @@ def execute_plan(
             local_size=fsize,
             local_mtime_ns=fmtime_ns,
             state="synced",
-            state_detail=None,
+            state_detail="recreated" if op.fid in recreated_fids else None,  # 文件再被改动时规划器会清掉
             attempts=0,
             now=now,
         )

@@ -160,6 +160,12 @@
     "header_name": "Authorization",
     "header_value": ""
   },
+  "emby_delete": {
+    "enabled": false,
+    "token": "",
+    "max_files_per_event": 100,
+    "max_files_per_day": 300
+  },
   "life": {
     "enabled": false,
     "interval": 60,

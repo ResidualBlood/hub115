@@ -15,7 +15,15 @@ import threading
 from pathlib import Path
 from typing import Any, Optional
 
-from ..core.config import ConfigError, HubConfig, load_config, webhook_from_raw, webhook_problem
+from ..core.config import (
+    ConfigError,
+    HubConfig,
+    emby_delete_from_raw,
+    emby_delete_problem,
+    load_config,
+    webhook_from_raw,
+    webhook_problem,
+)
 
 _SECTION_KEYS: dict[str, tuple[str, ...]] = {
     "safety": (
@@ -169,6 +177,7 @@ _MAPPING_KEYS: tuple[str, ...] = (
     "metadata",
     "files_type_filter",
     "adopt_existing_strm",
+    "emby_delete",
 )
 
 SECRET_PLACEHOLDER = "********"
@@ -186,6 +195,19 @@ def _merge_webhook(cur: Any, patch: dict[str, Any]) -> dict[str, Any]:
     if new.get("url") != cur.get("url") and new.get("header_value") and "header_value" not in typed:
         raise ConfigError("更换 webhook 地址时请重新填写密钥，或勾选清除已保存的密钥")
     problem = webhook_problem(webhook_from_raw(new))
+    if problem:
+        raise ConfigError(problem)
+    return new
+
+
+def _merge_emby_delete(cur: Any, patch: dict[str, Any]) -> dict[str, Any]:
+    """token 留空即保留。"""
+    cur = cur if isinstance(cur, dict) else {}
+    new = {**cur, **{k: patch[k] for k in ("enabled", "max_files_per_event", "max_files_per_day") if k in patch}}
+    token = str(patch.get("token") or "").strip()
+    if token and token != SECRET_PLACEHOLDER:
+        new["token"] = token
+    problem = emby_delete_problem(emby_delete_from_raw(new))
     if problem:
         raise ConfigError(problem)
     return new
@@ -356,6 +378,8 @@ class ConfigStore:
                 raw[sec] = cur
             if isinstance(patch.get("webhook"), dict):
                 raw["webhook"] = _merge_webhook(raw.get("webhook"), patch["webhook"])
+            if isinstance(patch.get("emby_delete"), dict):
+                raw["emby_delete"] = _merge_emby_delete(raw.get("emby_delete"), patch["emby_delete"])
             return self._commit(raw)
 
     def update_tidy_metadb(self, patch: dict[str, Any]) -> HubConfig:
@@ -425,6 +449,8 @@ class ConfigStore:
                 new_item.pop("files_type_filter", None)
             if new_item.get("enabled", True) is True:
                 new_item.pop("enabled", None)
+            if new_item.get("emby_delete") is False:
+                new_item.pop("emby_delete")
             if idx_found >= 0:
                 maps[idx_found] = new_item
             else:

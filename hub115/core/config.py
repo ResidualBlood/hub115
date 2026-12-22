@@ -195,6 +195,7 @@ class MappingCfg:
     group: str = ""
     enabled: bool = True
     metadata: Optional[bool] = None
+    emby_delete: bool = False
 
     @property
     def effective_group(self) -> str:
@@ -269,6 +270,36 @@ def webhook_problem(wh: WebhookCfg) -> str:
         return "webhook.header_name 不是可用的请求头名"
     if not all(" " <= c <= "~" for c in wh.header_value):
         return "webhook.header_value 只能是可打印 ASCII 字符"
+    return ""
+
+
+@dataclass(frozen=True, slots=True)
+class EmbyDeleteCfg:
+    """Emby 删片联动 115（默认关闭；还须在映射上单独打开）。token 按密钥对待。"""
+
+    enabled: bool = False
+    token: str = ""
+    max_files_per_event: int = 100
+    max_files_per_day: int = 300
+
+
+def emby_delete_from_raw(raw: dict[str, Any]) -> EmbyDeleteCfg:
+    return EmbyDeleteCfg(
+        enabled=raw.get("enabled", False),
+        token=str(raw.get("token") or "").strip(),
+        max_files_per_event=raw.get("max_files_per_event", 100),
+        max_files_per_day=raw.get("max_files_per_day", 300),
+    )
+
+
+def emby_delete_problem(ed: EmbyDeleteCfg) -> str:
+    """返回配置问题说明（不带任何取值）；空串表示可用或未配置。"""
+    if not isinstance(ed.enabled, bool):
+        return "emby_delete.enabled 须为 true 或 false"
+    if (ed.enabled or ed.token) and not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", ed.token):
+        return "emby_delete.token 须为 16-128 位字母、数字、下划线或连字符"
+    if any(type(n) is not int or n < 1 for n in (ed.max_files_per_event, ed.max_files_per_day)):
+        return "emby_delete 的数量上限须为正整数"
     return ""
 
 
@@ -444,6 +475,7 @@ class HubConfig:
     warnings: tuple[str, ...] = ()
     metadata: MetadataCfg = MetadataCfg()
     webhook: WebhookCfg = WebhookCfg()
+    emby_delete: EmbyDeleteCfg = EmbyDeleteCfg()
 
     def metadata_exts(self, mapping: MappingCfg) -> frozenset[str]:
         """某映射实际要同步的元数据扩展名；空集表示关闭。"""
@@ -775,6 +807,10 @@ def load_config(config_path: str | Path = "") -> HubConfig:
         if m_type_filter == 4 and (metadata.enabled if m_meta is None else m_meta):
             warnings.append(f"mapping '{name}' 配置了 files_type_filter=4（115 仅返回视频），元数据文件不会被同步。")
 
+        m_emby_delete = item.get("emby_delete", False)
+        if not isinstance(m_emby_delete, bool):
+            raise ConfigError(f"mappings[{idx}].emby_delete 必须为布尔值")
+
         m_adopt_raw = item.get("adopt_existing_strm", None)
         if m_adopt_raw is None:
             m_adopt: Optional[bool] = None
@@ -809,6 +845,7 @@ def load_config(config_path: str | Path = "") -> HubConfig:
                 group=m_group,
                 enabled=m_enabled_raw,
                 metadata=m_meta,
+                emby_delete=m_emby_delete,
             )
         )
 
@@ -948,6 +985,14 @@ def load_config(config_path: str | Path = "") -> HubConfig:
     if wh_problem:
         warnings.append(f"webhook 通知已停用: {wh_problem}")
         webhook = replace(webhook, enabled=False)
+
+    # ---- emby_delete（同上：配置有误只停用本功能）
+    ed_raw = raw.get("emby_delete") or {}
+    emby_delete = emby_delete_from_raw(ed_raw if isinstance(ed_raw, dict) else {})
+    ed_problem = emby_delete_problem(emby_delete) if isinstance(ed_raw, dict) else "emby_delete 字段必须为对象"
+    if ed_problem:
+        warnings.append(f"Emby 删片联动已停用: {ed_problem}")
+        emby_delete = replace(emby_delete, enabled=False)
 
     # ---- life (115 生活事件实时增量同步)
     life_raw = raw.get("life") or {}
@@ -1200,6 +1245,7 @@ def load_config(config_path: str | Path = "") -> HubConfig:
         tidy=tidy,
         metadata=metadata,
         webhook=webhook,
+        emby_delete=emby_delete,
         warnings=tuple(warnings),
     )
 

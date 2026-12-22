@@ -133,7 +133,7 @@ python3 -m hub115 web --reset-password # 忘记密码时重置为随机密码并
   - 播放中枢：查看 `:8116` Emby 反代状态、实时活跃会话（支持强踢）、30 分钟直链 LRU 缓存、负缓存管理以及 `:8098` MediaInfo 网关统计；
   - 账号池：管理小号池（`pool`）与可选中转护盾号（`relay`），支持 115 扫码登录或粘贴 Cookie 加密封存、扫描已有 `/最近接收` 缓存目录入库与刷新空间；
   - 用户与邀请：同步已有 Emby 用户、分配播放模式（`pool` 池化 / `assigned` 指定小号 / `own` 自备 115 / `master` / `local` / `deny`），生成一次或多次邀请链接 `/hub/invite/{token}`；
-  - 系统设置：base_url / Emby 反代（`:8116`）/ MediaInfo 网关（`:8098`）/ 安全熔断 / 过滤 / 字幕 / Emby / 定时计划 / 状态通知 Webhook / 管理员密码。
+  - 系统设置：base_url / Emby 反代（`:8116`）/ MediaInfo 网关（`:8098`）/ 安全熔断 / 过滤 / 字幕 / Emby / 定时计划 / 状态通知 Webhook / Emby 删片联动 / 管理员密码。
 
 ## 三·六、Emby 302 反代播放与用户自助门户（`hub115 proxy`）
 
@@ -225,6 +225,7 @@ WantedBy=multi-user.target
 | `mappings[].metadata` | `null` | 可选单区覆盖是否同步元数据（`null` 继承全局、`true` 开启、`false` 关闭） |
 | `mappings[].adopt_existing_strm` | `null` | 可选单区覆盖是否接管升级已有旧 `.strm`（`null` 继承全局 `safety.adopt_existing_strm`） |
 | `mappings[].files_type_filter` | `0` | 可选 115 接口文件类型过滤（`0` 全量，`4` 仅视频，适合含大量图片/NFO 且无需字幕的目录大幅提速） |
+| `mappings[].emby_delete` | `false` | 是否允许 Emby 删片联动删除该映射的 115 文件，须同时开启全局 `emby_delete.enabled` |
 | `mappings[].label` | `""` | 面板显示名称（如「华语剧」） |
 | `mappings[].group` | `""` | 分组（`daily` / `movies` / `series` / `others` 或自定义小写英文）；留空按名称前缀自动推断 |
 | `mappings[].enabled` | `true` | `false` 时不参与「全部启用映射」与定时计划（显式 `-m` 指定仍可单独执行） |
@@ -234,6 +235,8 @@ WantedBy=multi-user.target
 | `web.schedules[]` | `[]` | 定时计划：`name` / `cron`（5 段）/ `mappings` / `groups`（均空=全部启用映射）/ `enabled` / `subs` / `emby`；一律以落盘模式执行 |
 | `webhook.enabled` / `url` | `false` / `""` | 组件异常与恢复时向该地址 POST JSON，见根目录 README「状态通知 Webhook」 |
 | `webhook.header_name` / `header_value` | `Authorization` / `""` | 可选密钥请求头 |
+| `emby_delete.enabled` / `token` | `false` / `""` | 在 Emby 删片时把对应 115 文件移入回收站，见根目录 README「Emby 删片联动 115」；`token` 为 16-128 位字母、数字、`_`、`-` |
+| `emby_delete.max_files_per_event` / `max_files_per_day` | `100` / `300` | 单个事件 / 24 小时累计的自动删除文件上限（含字幕），超出则整批转人工确认 |
 | `emby.enabled` | `false` | Phase 2 网关上线前建议保持 `false`；启用后仅精准刷新变更目录，永不扫全库 |
 | `emby.url` / `api_key` | — | Emby 服务地址（老版本可填 `http://host:8096/emby`）与 API Key |
 | `emby.batch_size` / `collapse_threshold` | `50` / `20` | 单批刷新目录上限与同父目录向上折叠阈值 |

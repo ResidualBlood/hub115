@@ -16,12 +16,14 @@ from __future__ import annotations
 
 import base64
 import gzip
+import hmac
 import html
 import http.server
 import ipaddress
 import json
 import mimetypes
 import os
+import re
 import secrets
 import signal
 import threading
@@ -79,6 +81,7 @@ from ..core.cronexpr import CronError, parse_cron
 from ..core.db import connect, fs_ops_has_pending, get_status_summary, life_set_state, transaction, utc_now_iso
 from ..core.locks import AccountLockBusyError, LifeSingletonBusyError, WriteLockBusyError
 from ..drive import DirCachePolicyStore, DriveApplier, DriveError, DriveService
+from ..drive.embydelete import EmbyDeleteService, parse_payload
 from ..drive.scope import load_mapping_scopes
 from ..media import MediaProbeError, MediaProbeService
 from ..playback.accounts import AccountManager, mask_uid
@@ -336,6 +339,7 @@ class WebApp:
                         self.log.warning("[hub115-web] _is_life_busy 关闭连接失败: %s: %s", type(exc_c).__name__, exc_c)
             return False
 
+        self.emby_delete = EmbyDeleteService(lambda: self.cfg, self.drive, _is_life_busy, logger)
         self.life_runner = LifeRunner(
             lambda: self.cfg,
             self.tasks,
@@ -1334,6 +1338,7 @@ class WebApp:
             invalidate_metadb_status_cache()
             self.notify_proxy_reload()
             self.webhook.sync()
+            self.emby_delete.sync()
             if self.cfg.life.enabled:
                 self.life_runner.kick(force=False)
             return self.cfg
@@ -1432,6 +1437,7 @@ class WebApp:
                     "emby_root": m.emby_root,
                     "subtitles": m.subtitles,
                     "metadata": m.metadata,
+                    "emby_delete": m.emby_delete,
                     "files_type_filter": m.files_type_filter,
                     "adopt_existing_strm": m.adopt_existing_strm,
                     "cache_ts": int(tree_cache_mtime(self.cfg, m.name) or 0),
@@ -2918,6 +2924,13 @@ def effective_settings(app: WebApp) -> dict[str, Any]:
             "header_value": "",
             "header_value_set": bool(cfg.webhook.header_value),
         },
+        "emby_delete": {
+            "enabled": cfg.emby_delete.enabled,
+            "token": "",
+            "token_set": bool(cfg.emby_delete.token),
+            "max_files_per_event": cfg.emby_delete.max_files_per_event,
+            "max_files_per_day": cfg.emby_delete.max_files_per_day,
+        },
         "account": {
             "cookie_path": str(raw_acc.get("cookie_path") or ""),
             "rate": cfg.account.rate,
@@ -2972,7 +2985,9 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             if verbose:
-                app.log.debug("[web] %s - %s", self.address_string(), format % args)
+                # Emby 只能把令牌放在 URL 里，日志去掉该接口的查询串
+                line = re.sub(r"(/api/emby/webhook)\?\S*", r"\1?***", format % args)
+                app.log.debug("[web] %s - %s", self.address_string(), line)
 
         # ---------------------------------------------------- 工具
         def _client_ip(self) -> str:
@@ -3461,6 +3476,8 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 if qs.get("force"):
                     app.db_summary(force=True)
                 self._json(200, app.overview())
+            elif path == "/api/emby-delete":
+                self._json(200, app.emby_delete.status())
             elif path == "/api/emby/libraries":
                 self._json(200, app.list_emby_libraries_view(force=bool(qs.get("force"))))
             elif path.startswith("/api/emby/libraries/image/"):
@@ -4009,8 +4026,33 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
             else:
                 self._err(404, "unknown api")
 
+        def _emby_webhook(self) -> None:
+            """接收 Emby 删除事件：令牌独立于面板会话；自行兜住异常，避免通用分支把带令牌的 URL 写进日志。"""
+            self.close_connection = True
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            token = self.headers.get("X-Hub115-Token") or (query.get("token") or [""])[0]
+            length = self.headers.get("Content-Length") or ""
+            n = int(length) if length.isdecimal() else 0
+            if not hmac.compare_digest(token.encode("utf-8", "replace"), app.cfg.emby_delete.token.encode()):
+                self.rfile.read(n if n <= 4096 else 0)  # 读掉小正文，避免对端收到连接重置而不是 401
+                self._err(401, "令牌无效")
+                return
+            try:
+                if self.headers.get("Transfer-Encoding") or not 0 < n <= 2 * 1024 * 1024:
+                    raise ValueError("请求体为空、过大或使用了 chunked")
+                code, out = app.emby_delete.receive(parse_payload(self.headers.get("Content-Type") or "", self.rfile.read(n)))
+            except ValueError as exc:
+                code, out = 400, {"ok": False, "error": f"无法解析: {exc}"}
+            except Exception as exc:
+                app.log.warning("[hub115-embydel] 接收事件失败: %s", type(exc).__name__)
+                code, out = 500, {"ok": False, "error": "事件未能保存"}
+            self._json(code, out)
+
         def _route_post(self) -> None:
             path = urllib.parse.urlsplit(self.path).path
+            if path == "/api/emby/webhook" and app.cfg.emby_delete.enabled:
+                self._emby_webhook()
+                return
             if path == "/api/auth/login":
                 body = self._read_json()
                 self._login(body)
@@ -4727,6 +4769,10 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 cfg = app.store.save_settings(body)
                 app.reload_cfg(cfg)
                 self._json(200, {"ok": True, "warnings": list(cfg.warnings)})
+            elif path == "/api/emby-delete/decide":
+                ids = body.get("ids")
+                n = app.emby_delete.decide(ids if isinstance(ids, list) else [], str(body.get("action") or ""))
+                self._json(200, {"ok": True, "count": n})
             elif path == "/api/webhook/test":
                 error = send_webhook_test(app.cfg.webhook)
                 self._json(200, {"ok": not error, "error": error})
@@ -5340,6 +5386,7 @@ def serve_web(cfg: HubConfig, *, host: Optional[str] = None, port: Optional[int]
 
     app.scheduler.start()
     app.webhook.sync()
+    app.emby_delete.sync()
     app.life_runner.start()
     app.drive_applier.start()
     app.rapid_runner.start()
@@ -5376,6 +5423,7 @@ def serve_web(cfg: HubConfig, *, host: Optional[str] = None, port: Optional[int]
         app.tidy_runner.stop()
         app.rapid_runner.stop()
         app.gdrive.close()
+        app.emby_delete.stop()
         app.drive_applier.stop()
         app.drive.close()
         app.life_runner.stop()

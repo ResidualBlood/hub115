@@ -1438,12 +1438,12 @@ class DriveService(RecycleMixin):
         )
         return False
 
-    def get_ancestors_pairs(self, cid: str) -> list[tuple[str, str]]:
-        """只读获取 115 目录的完整祖先链 [(cid, name), ...]（优先命中内存路径缓存，否则走只读通道拉取）。"""
+    def get_ancestors_pairs(self, cid: str, *, live: bool = False) -> list[tuple[str, str]]:
+        """只读获取 115 目录的完整祖先链 [(cid, name), ...]（优先命中内存路径缓存，否则走只读通道拉取；live 强制回源）。"""
         cid_s = _validate_cid(cid, field="cid", allow_root=True)
         if cid_s == "0":
             return []
-        cached = self.registry.get_dir_path(cid_s)
+        cached = None if live else self.registry.get_dir_path(cid_s)
         if cached:
             return [(str(n.get("cid") or ""), str(n.get("name") or "")) for n in cached if n.get("cid")]
         with self._read_lane.acquire():
@@ -2963,7 +2963,9 @@ class DriveService(RecycleMixin):
         from_cid: str,
         confirm_local: int = 0,
         confirm_text: str = "",
+        precheck: Optional[Callable[[], None]] = None,
     ) -> dict[str, Any]:
+        """precheck 在持有账号锁、即将提交云端前调用；抛出异常即放弃本次删除。"""
         fid_list = _validate_fids(list(fids))
         from_s = _validate_cid(from_cid, field="from_cid", allow_root=True)
         items, missing = self.registry.get_many(fid_list)
@@ -3028,6 +3030,8 @@ class DriveService(RecycleMixin):
         try:
             with self._write_lane.acquire():
                 with self._account_lock_if_needed(controlled):
+                    if precheck is not None:
+                        precheck()
                     try:
                         api, _ = self._ensure_client("write")
                         res = api.batch_delete(fid_list)
