@@ -915,11 +915,6 @@ def run_sync(
                 if any_cache_stale or (rebuilt_from_db and cfg.life.enabled):
                     life_set_state(conn, needs_full=1)
 
-        # 记录核心阶段（拉树 / STRM / 目录树缓存落盘）是否存在异常；
-        # 阶段 3 单条外挂字幕下载失败（如 115 code=50038 违规）已隔离记录在 master_files(state='error')，
-        # 仍计入 has_partial_err 以便任务状态体现 partial，但不应阻断目录树缓存缺口 needs_full 的清除。
-        core_partial_err = has_partial_err
-
         # 3. 全部 STRM 落盘完毕后，按 A -> W 顺序补齐外挂字幕
         if pending_sub_tasks and not dry_run:
             tot_sub_n = sum(len(er.pending_sub_ops) for _, _, _, er, _ in pending_sub_tasks)
@@ -995,8 +990,8 @@ def run_sync(
         if held:
             has_tripped = _settle_held(conn, cfg, held, reports, held_since, "", logger) or has_tripped
 
-        # 全部映射核心同步无熔断/错误且缓存落盘成功时，清除 needs_full / 解除同账号洪峰（单条外挂字幕隔离失败不阻断清零）
-        if not dry_run and force_refresh and not has_tripped and not core_partial_err and all_caches_saved and not any_cache_stale and not uid_switched:
+        # 全部映射（含延迟字幕阶段）均无熔断/错误且缓存落盘成功时，才清除 needs_full / 解除同账号洪峰
+        if not dry_run and force_refresh and not has_tripped and not has_partial_err and all_caches_saved and not any_cache_stale and not uid_switched:
             enabled_names = {m.name for m in cfg.mappings if m.enabled}
             sel_names = {m.name for m in selected}
             if enabled_names and enabled_names.issubset(sel_names):

@@ -1166,30 +1166,52 @@ def execute_subtitles(
                     )
                 )
             else:
-                sub_err_cnt += 1
-                new_att = prev_att + 1
-                if new_att <= 5 and logger:
-                    logger(f"[hub115-sub] 字幕拉取失败（已隔离跳过）{op.dst_rel}: {detail}")
-                res.errors.append(f"SUB_FETCH 失败 {op.dst_rel}: {detail}")
+                detail_s = str(detail or "")
+                is_perm_banned = ("code=50038" in detail_s) or ("违规内容" in detail_s)
                 keep_prev = bool(
                     op.prev_row is not None
                     and (op.prev_row.local_rel == op.dst_rel or op.fid in res.pending_sub_replace_deletes)
                 )
-                sub_batch.append(
-                    _build_upsert_dict(
-                        rf,
-                        mapping_id=mapping_id,
-                        run_id=run_id,
-                        first_seen_run=first_seen,
-                        local_rel=op.prev_row.local_rel if keep_prev and op.prev_row else None,
-                        local_size=op.prev_row.local_size if keep_prev and op.prev_row else None,
-                        local_mtime_ns=op.prev_row.local_mtime_ns if keep_prev and op.prev_row else None,
-                        state="error",
-                        state_detail=detail[:240],
-                        attempts=new_att,
-                        now=ts_now,
+                if is_perm_banned:
+                    res.stats["sub_skip"] += 1
+                    if logger:
+                        logger(f"[hub115-sub] 字幕因 115 违规限制永久不可下载（已标记跳过，不阻断全量对账）{op.dst_rel}: {detail_s}")
+                    sub_batch.append(
+                        _build_upsert_dict(
+                            rf,
+                            mapping_id=mapping_id,
+                            run_id=run_id,
+                            first_seen_run=first_seen,
+                            local_rel=op.prev_row.local_rel if keep_prev and op.prev_row else None,
+                            local_size=op.prev_row.local_size if keep_prev and op.prev_row else None,
+                            local_mtime_ns=op.prev_row.local_mtime_ns if keep_prev and op.prev_row else None,
+                            state="skipped",
+                            state_detail=f"banned:{detail_s[:220]}",
+                            attempts=0,
+                            now=ts_now,
+                        )
                     )
-                )
+                else:
+                    sub_err_cnt += 1
+                    new_att = prev_att + 1
+                    if new_att <= 5 and logger:
+                        logger(f"[hub115-sub] 字幕拉取失败（已隔离跳过）{op.dst_rel}: {detail}")
+                    res.errors.append(f"SUB_FETCH 失败 {op.dst_rel}: {detail}")
+                    sub_batch.append(
+                        _build_upsert_dict(
+                            rf,
+                            mapping_id=mapping_id,
+                            run_id=run_id,
+                            first_seen_run=first_seen,
+                            local_rel=op.prev_row.local_rel if keep_prev and op.prev_row else None,
+                            local_size=op.prev_row.local_size if keep_prev and op.prev_row else None,
+                            local_mtime_ns=op.prev_row.local_mtime_ns if keep_prev and op.prev_row else None,
+                            state="error",
+                            state_detail=detail[:240],
+                            attempts=new_att,
+                            now=ts_now,
+                        )
+                    )
             if len(sub_batch) >= 50:
                 _flush_sub_batch()
                 if logger and total_n >= 50:
