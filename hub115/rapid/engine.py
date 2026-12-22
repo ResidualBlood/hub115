@@ -171,6 +171,7 @@ class RapidEngine:
         self._upload_futs_lock = threading.Lock()
         self._upload_futs: set[Any] = set()
         self._sync_live_files: dict[tuple[str, str], dict[str, Any]] = {}
+        self._sync_dup_dirs: set[str] = set()
         self._sync_live_dirs: dict[str, _DirMeta] = {}
         self._sync_snapshot_from_sqlite: bool = False
         self._sync_tree: tuple[dict[str, list[tuple[str, str]]], Counter[str]] = ({}, Counter())
@@ -1393,25 +1394,36 @@ class RapidEngine:
             ]
         if not candidates:
             return 0
-        # 仅保留最顶层的空目录（其子目录同为 created_by_job 且 hit==0，删父目录一次搞定且无需多轮串行删）
-        cand_rels = {d.rel_dir for d in candidates}
-        top_cands = [d for d in candidates if d.parent_rel not in cand_rels]
-        top_cands.sort(key=lambda d: (d.rel_dir.count("/"), len(d.rel_dir)), reverse=True)
-
-        # 确认每个待删顶层目录确实没有残余文件（避免极端外部写入被误删）
-        confirmed_cids: list[str] = []
-        for dm in top_cands:
+        # 由深到浅逐层核验整棵子树均无文件（绝不只查 limit=1，避免同级或子目录存在外部新文件时误删，Issue #16b）
+        candidates.sort(key=lambda d: (d.rel_dir.count("/"), len(d.rel_dir)), reverse=True)
+        confirmed_empty_rels: set[str] = set()
+        confirmed_by_rel: dict[str, _DirMeta] = {}
+        for dm in candidates:
             try:
-                page = self._api.list_dir_page(dm.cid, limit=1)
-                if int(page.get("count") or 0) == 0:
-                    confirmed_cids.append(dm.cid)
+                page = self._api.list_dir_page(dm.cid, limit=200)
+                cnt = int(page.get("count") or 0)
+                sub_items = list(page.get("items") or [])
+                if cnt == 0 and not sub_items:
+                    confirmed_empty_rels.add(dm.rel_dir)
+                    confirmed_by_rel[dm.rel_dir] = dm
                     continue
-                # 若子项全是同样 hit==0 的 job 新建空子目录，也允许整体清空
-                sub_items = page.get("items") or []
-                if sub_items and all(it.get("is_dir") and f"{dm.rel_dir}/{it.get('name')}" in cand_rels for it in sub_items):
-                    confirmed_cids.append(dm.cid)
+                # 若 count 大于本页返回数（说明有未列出的子项）则不能假定为空，直接保守跳过
+                if cnt > len(sub_items):
+                    continue
+                if sub_items and all(
+                    it.get("is_dir") and f"{dm.rel_dir}/{it.get('name')}" in confirmed_empty_rels
+                    for it in sub_items
+                ):
+                    confirmed_empty_rels.add(dm.rel_dir)
+                    confirmed_by_rel[dm.rel_dir] = dm
             except Exception as exc:
                 self._log(f"[hub115-rapid] 检查空目录 {dm.rel_dir} 跳过: {exc}")
+
+        # 仅删除已确认整棵子树均为空的最顶层目录
+        confirmed_cids = [
+            dm.cid for rel, dm in confirmed_by_rel.items()
+            if dm.parent_rel not in confirmed_empty_rels
+        ]
 
         if not confirmed_cids:
             return 0
@@ -1682,6 +1694,7 @@ class RapidEngine:
                     bfs.append(cc)
 
         live_files: dict[tuple[str, str], dict[str, Any]] = {}
+        dup_dirs_cf: set[str] = set()
         for f in flat_files:
             pcid = str(f.get("parent_id") or "").strip()
             rdir = cid_to_rel.get(pcid)
@@ -1704,10 +1717,18 @@ class RapidEngine:
                 "by_job": False,
             }
             file_idx.setdefault(pcid, {})[nm.casefold()] = ent
-            live_files[(rdir.casefold(), nm.casefold())] = ent
+            lkey = (rdir.casefold(), nm.casefold())
+            prev_lf = live_files.get(lkey)
+            if prev_lf is not None and str(prev_lf.get("fid") or "") != ent["fid"]:
+                cur_d = rdir.casefold()
+                while cur_d:
+                    dup_dirs_cf.add(cur_d)
+                    cur_d = cur_d.rsplit("/", 1)[0] if "/" in cur_d else ""
+            live_files[lkey] = ent
 
         self._sync_tree = (children_by_p, Counter(str(f.get("parent_id") or "").strip() for f in flat_files))
         self._sync_live_files = live_files
+        self._sync_dup_dirs = dup_dirs_cf
         self._sync_live_dirs = live_dirs_cf
         with self._meta_lock:
             for rk, dmv in rel_to_dm.items():
@@ -2049,7 +2070,7 @@ class RapidEngine:
                 protected_cids.add(str(mr["cloud_cid"]))
 
         surplus_files: list[dict[str, Any]] = []
-        kept_dirs_cf: set[str] = set(gd_expected_dirs)
+        kept_dirs_cf: set[str] = set(gd_expected_dirs) | set(self._sync_dup_dirs)
 
         for (r_cf, n_cf), lf in self._sync_live_files.items():
             fid = str(lf.get("fid") or "")

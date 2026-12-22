@@ -82,12 +82,14 @@ def undo_115_ops_log(
     scan_cid = str(meta.get("scan_cid") or "0")
     stats: dict[str, Any] = {
         "restored": 0,
+        "restored_fids": [],
         "skipped": 0,
         "failed": 0,
         "dirs_removed": 0,
         "deleted_unrecoverable": deleted_files,
         "touched_cids": [],
     }
+    restored_fids: list[str] = []
     touched_cids: set[str] = {scan_cid} if scan_cid and scan_cid != "0" else set()
     out_cid_meta = str(meta.get("out_cid") or "").strip()
     if out_cid_meta and out_cid_meta != "0":
@@ -95,6 +97,7 @@ def undo_115_ops_log(
 
     if not fid_orig:
         log("[115 回滚] 日志中无文件移动/改名记录，无需恢复。")
+        stats["restored_fids"] = restored_fids
         stats["touched_cids"] = sorted(touched_cids)
         return stats
 
@@ -180,6 +183,7 @@ def undo_115_ops_log(
 
     if not undo_tasks:
         log("[115 回滚] 所有记录均跳过或无需恢复。")
+        stats["restored_fids"] = restored_fids
         stats["touched_cids"] = sorted(touched_cids)
         return stats
 
@@ -202,6 +206,7 @@ def undo_115_ops_log(
                 cur_names[st.task.fid] = st.pre_name
                 if st.mode == "INPLACE":
                     stats["restored"] += 1
+                    restored_fids.append(st.task.fid)
         except Exception as exc:
             log(f"  [回滚失败-P1改名] {exc}")
             stats["failed"] += len(sched.pre_renames)
@@ -249,8 +254,10 @@ def undo_115_ops_log(
         if st.mode in ("MR", "RM", "TMP") and st.task.fid in moved_ok:
             if not st.post_name or cur_names.get(st.task.fid) == st.post_name:
                 stats["restored"] += 1
+                restored_fids.append(st.task.fid)
         elif st.mode == "TMP_INPLACE" and cur_names.get(st.task.fid) == st.post_name:
             stats["restored"] += 1
+            restored_fids.append(st.task.fid)
 
     # 4. 清理本轮新建且回滚后确实为空的输出目录（按深度由深到浅逐层核验并删除，保证父目录随子目录清空一并回收）
     if created_dirs:
@@ -278,6 +285,7 @@ def undo_115_ops_log(
                 except Exception as exc:
                     log(f"  [警告] 清理回滚后第 {depth + 1} 层空目录失败: {exc}")
 
+    stats["restored_fids"] = restored_fids
     stats["touched_cids"] = sorted(touched_cids)
     log("=" * 90)
     log(

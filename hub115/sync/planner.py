@@ -322,7 +322,15 @@ def _verify_managed_for_delete(
         lines = text.splitlines()
         if len(lines) != 1:
             return False, "strm_multiline"
-        marker = f"/d/{row.pickcode}/{row.sha1}/" if row.sha1 else f"/d/{row.pickcode}/"
+        orig_pc = row.pickcode
+        orig_sha1 = row.sha1
+        if not orig_pc and str(row.state_detail or "").startswith("relocated:"):
+            parts_r = str(row.state_detail).split(":", 2)
+            if len(parts_r) >= 2:
+                orig_pc = parts_r[1]
+            if len(parts_r) >= 3:
+                orig_sha1 = parts_r[2]
+        marker = f"/d/{orig_pc}/{orig_sha1}/" if orig_sha1 else f"/d/{orig_pc}/"
         if marker not in lines[0]:
             return False, "strm_content_mismatch"
     return True, "ok"

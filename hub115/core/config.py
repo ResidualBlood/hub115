@@ -716,12 +716,13 @@ def load_config(config_path: str | Path = "") -> HubConfig:
         raise ConfigError("emby 字段必须为对象")
     emb_enabled = bool(emb_raw.get("enabled", False))
     emb_url = str(emb_raw.get("url") or "http://127.0.0.1:8096").strip().rstrip("/")
-    emb_key = str(emb_raw.get("api_key") or "").strip()
+    proxy_raw_for_emb = raw.get("proxy") if isinstance(raw.get("proxy"), dict) else {}
+    emb_key = str(emb_raw.get("api_key") or "").strip() or str(proxy_raw_for_emb.get("emby_api_key") or "").strip()
     if emb_enabled:
         if not emb_url.startswith(("http://", "https://")):
             raise ConfigError(f"emby.url 必须以 http:// 或 https:// 开头: {emb_url!r}")
         if not emb_key:
-            raise ConfigError("emby.enabled=true 时必须填写 emby.api_key")
+            raise ConfigError("emby.enabled=true 时必须填写 emby.api_key（或先配置 proxy.emby_api_key）")
     emby = EmbyCfg(
         enabled=emb_enabled,
         url=emb_url,

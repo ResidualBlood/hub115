@@ -111,6 +111,7 @@
         compare: '<path d="M18 21V8a2 2 0 0 0-2-2h-5"/><path d="m14 3-3 3 3 3"/><path d="M6 3v13a2 2 0 0 0 2 2h5"/><path d="m10 21 3-3-3-3"/>',
         keyboard: '<rect width="20" height="16" x="2" y="4" rx="2"/><path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M8 12h.01M12 12h.01M16 12h.01M7 16h10"/>',
         external: '<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
+        restore: '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>',
     };
     const ic = (name, extra) => `<svg class="ic ${extra || ""}" viewBox="0 0 24 24">${ICONS[name] || ""}</svg>`;
     function hydrate(root) {
@@ -144,6 +145,14 @@
         const p = (n) => String(n).padStart(2, "0");
         return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
     }
+    function fmtYmdHm(ts) {
+        ts = Number(ts || 0);
+        if (!ts) return "-";
+        const d = new Date(ts * 1000);
+        if (isNaN(d.getTime())) return "-";
+        const p = (n) => String(n).padStart(2, "0");
+        return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+    }
     function fmtDur(sec) {
         sec = Math.max(0, Math.round(Number(sec || 0)));
         if (sec < 60) return sec + "s";
@@ -162,10 +171,17 @@
             init.headers["Content-Type"] = "application/json";
             init.body = JSON.stringify(opts.body);
         }
+        if (opts.signal) init.signal = opts.signal;
         const r = await fetch(url, init);
         if (r.status === 401) { location.href = "/login"; throw new Error("会话已过期"); }
         const data = await r.json().catch(() => ({}));
-        if (!r.ok || data.ok === false) throw new Error(data.error || ("HTTP " + r.status));
+        if (!r.ok || data.ok === false) {
+            const e = new Error(data.error || ("HTTP " + r.status));
+            e.status = r.status;
+            e.code = data.code || "";
+            e.data = data;
+            throw e;
+        }
         return data;
     }
 
@@ -198,6 +214,10 @@
         if (!m) return;
         if (m.id === "masterModal") stopMasterQr();
         if (m.id === "accModal") stopAccQr();
+        if (m.id === "rbPinModal" && window.HubRecycle && typeof window.HubRecycle.cancelPinModal === "function") {
+            window.HubRecycle.cancelPinModal();
+            return;
+        }
         m.classList.remove("show");
     }
 
@@ -230,6 +250,7 @@
         logKind: "all",
         logTimer: null,
         settings: null,
+        setTab: localStorage.getItem("hub115_set_tab") || "play",
         schedDraft: [],
         life: null,
     };
@@ -249,7 +270,7 @@
         users: { title: "用户管理", load: () => loadUsersPage() },
         pool: { title: "账号与缓存", load: () => loadPoolPage() },
         logs: { title: "系统日志", load: () => loadLogs() },
-        settings: { title: "系统设置", load: () => loadSettings() },
+        settings: { title: "系统设置", load: (sub) => loadSettings(sub) },
     };
 
     const pageLoadedAt = {};
@@ -1512,16 +1533,30 @@
         cur[ps[ps.length - 1]] = v;
     }
 
-    async function loadSettings() {
-        const st = await api("/api/settings");
-        S.settings = st;
-        if (!S.ov) S.ov = await api("/api/overview").catch(() => null);
-        const tplSel = $("#setTplUser");
+    function applySettingsTab(tab, updateHash) {
+        const valid = ["play", "sync", "tidy", "merge", "security"];
+        const t = valid.includes(tab) ? tab : "play";
+        S.setTab = t;
+        localStorage.setItem("hub115_set_tab", t);
+        $$("#setTabSeg button[data-stab]").forEach((b) => b.classList.toggle("on", b.dataset.stab === t));
+        $$("#settingsForm [data-stab-pane]").forEach((el) => {
+            el.style.display = el.dataset.stabPane === t ? "" : "none";
+        });
+        if (updateHash && S.page === "settings") {
+            const h = `#settings/${t}`;
+            if (location.hash !== h) history.replaceState(null, "", h);
+        }
+    }
+
+    function fillSettingsScope(st, rootEl) {
+        const scope = rootEl || $("#settingsForm");
+        if (!scope || !st) return;
+        const tplSel = $("#setTplUser", scope);
         if (tplSel) {
             const embyUs = st.emby_users || [];
             tplSel.innerHTML = `<option value="">不指定（使用 Emby 默认权限）</option>` + embyUs.map((u) => `<option value="${esc(u.emby_user_id)}">${esc(u.name)}</option>`).join("");
         }
-        $$("#settingsForm [data-k]").forEach((el) => {
+        $$("[data-k]", scope).forEach((el) => {
             const v = getPath(st, el.dataset.k);
             if (el.type === "checkbox") el.checked = !!v;
             else if (el.tagName === "SELECT") {
@@ -1536,35 +1571,52 @@
             else if (el.dataset.type === "lines") el.value = (v || []).join("\n");
             else el.value = v === null || v === undefined ? "" : v;
         });
-        const pk = $('[data-k="proxy.emby_api_key"]');
+        const pk = $('[data-k="proxy.emby_api_key"]', scope);
         if (pk) { pk.value = ""; pk.placeholder = (st.proxy && st.proxy.emby_api_key_set) || (st.emby && st.emby.api_key_set) ? "已配置（留空保持不变）" : "请填入 Emby API Key"; }
-        const ek = $('[data-k="emby.api_key"]');
+        const ek = $('[data-k="emby.api_key"]', scope);
         if (ek) { ek.value = ""; ek.placeholder = st.emby && st.emby.api_key_set ? "已配置（留空保持不变）" : "留空则复用上方 API Key"; }
-        const tk = $('[data-k="tidy.tmdb_api_key"]');
+        const tk = $('[data-k="tidy.tmdb_api_key"]', scope);
         if (tk) { tk.value = ""; tk.placeholder = st.tidy && st.tidy.tmdb_api_key_set ? "已配置（留空保持不变）" : "填入 TMDB v3 Key 或 v4 Bearer Token"; }
-        const dk = $('[data-k="tidy.douban_api_key"]');
+        const dk = $('[data-k="tidy.douban_api_key"]', scope);
         if (dk) { dk.value = ""; dk.placeholder = st.tidy && st.tidy.douban_api_key_set ? "已配置（留空保持不变）" : "可选：豆瓣 IMDb 反查 API Key"; }
-        const tpx = $('[data-k="tidy.proxy"]');
+        const tpx = $('[data-k="tidy.proxy"]', scope);
         if (tpx && st.tidy && st.tidy.proxy_auth_set) {
             tpx.value = "";
             tpx.placeholder = `已配置带认证代理 (${st.tidy.proxy_display || ""})，留空保持不变`;
         } else if (tpx) {
             tpx.placeholder = "可选，如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7890";
         }
-        $("#envSummary").textContent = `配置：${st.config_path || "config.json"}`;
+    }
+
+    async function loadSettings(sub) {
+        if (Array.isArray(sub) && sub[0]) applySettingsTab(sub[0], false);
+        else applySettingsTab(S.setTab, false);
+        const st = await api("/api/settings");
+        S.settings = st;
+        if (!S.ov) S.ov = await api("/api/overview").catch(() => null);
+        fillSettingsScope(st, $("#settingsForm"));
+        const envEl = $("#envSummary");
+        if (envEl) envEl.textContent = `配置：${st.config_path || "config.json"}`;
         if (window.HubTidy && typeof window.HubTidy.loadSettingsCard === "function") {
             window.HubTidy.loadSettingsCard();
         }
         if (window.HubMerge && typeof window.HubMerge.loadSettingsCard === "function") {
             window.HubMerge.loadSettingsCard();
         }
+        if (window.HubRecycle && typeof window.HubRecycle.loadSettingsCard === "function") {
+            window.HubRecycle.loadSettingsCard();
+        }
         S.schedDraft = JSON.parse(JSON.stringify((st.web && st.web.schedules) || []));
         renderSchedEditor();
     }
 
-    async function saveSettings() {
+    async function saveSettings(triggerEl) {
+        const card = (triggerEl && typeof triggerEl.closest === "function") ? triggerEl.closest(".card") : null;
+        const scope = card || $("#settingsForm");
+        const prevProxyPort = S.settings && S.settings.proxy ? Number(S.settings.proxy.port) : null;
+        const prevGwPort = S.settings && S.settings.gateway ? Number(S.settings.gateway.port) : null;
         const patch = {};
-        for (const el of $$("#settingsForm [data-k]")) {
+        for (const el of $$("[data-k]", scope)) {
             const k = el.dataset.k;
             let v;
             if (el.type === "checkbox") v = el.checked;
@@ -1582,8 +1634,17 @@
         try {
             await api("/api/settings", { body: patch });
             S.ov = null;
-            toast("配置已保存并热生效", "ok");
-            loadSettings();
+            const portChanged = (
+                (patch.proxy && patch.proxy.port !== undefined && prevProxyPort !== null && Number(patch.proxy.port) !== prevProxyPort)
+                || (patch.gateway && patch.gateway.port !== undefined && prevGwPort !== null && Number(patch.gateway.port) !== prevGwPort)
+            );
+            toast(portChanged ? "配置已保存（端口变更需重启对应服务生效）" : "本卡片配置已保存并热生效", "ok");
+            // 仅刷新当前已保存卡片，不覆盖其他卡片/Tab 尚未保存的草稿
+            const fresh = await api("/api/settings").catch(() => null);
+            if (fresh) {
+                S.settings = fresh;
+                fillSettingsScope(fresh, scope);
+            }
         } catch (e) { toast("保存失败：" + e.message, "err"); }
     }
 
@@ -1659,7 +1720,7 @@
         document.addEventListener("click", (ev) => {
             const t = ev.target.closest("[data-saveset],[data-run],[data-run1],[data-libsync],[data-librefresh],[data-libopen],[data-viewlog],[data-edit],[data-filter],[data-close],[data-dir],[data-sdel],[data-killsess],[data-delcache],[data-delneg],[data-accscan],[data-accspace],[data-accedit],[data-useredit],[data-userdetail],[data-pickavatar],[data-usertoggle],[data-expq],[data-cuexpq],[data-invrevoke],[data-uaban],[data-unban],.tg");
             if (!t) return;
-            if (t.hasAttribute("data-saveset")) saveSettings();
+            if (t.hasAttribute("data-saveset")) saveSettings(t);
             else if (t.dataset.run === "all") startRun({ scope: "all" });
             else if (t.dataset.run === "group") startRun({ scope: "group", group: t.dataset.group }, { force_refresh: t.dataset.group === "daily" ? true : undefined });
             else if (t.dataset.run1) {
@@ -2207,7 +2268,15 @@
             catch (e) { toast(e.message, "err"); }
         };
 
-        // 系统设置（定时计划 + 密码 + 热重载反代）
+        // 系统设置（Tab 切换 + 定时计划 + 密码 + 热重载反代）
+        const setTabSeg = $("#setTabSeg");
+        if (setTabSeg) {
+            setTabSeg.addEventListener("click", (ev) => {
+                const b = ev.target.closest("button[data-stab]");
+                if (!b) return;
+                applySettingsTab(b.dataset.stab, true);
+            });
+        }
         $("#schedAddBtn").onclick = () => { S.schedDraft.push({ name: `计划${S.schedDraft.length + 1}`, cron: "*/30 * * * *", mappings: [], groups: [], enabled: true, subs: true, emby: true }); renderSchedEditor(); };
         $("#schedSaveBtn").onclick = async () => {
             try { await api("/api/schedules", { body: { schedules: S.schedDraft } }); toast("定时计划已保存", "ok"); loadSettings(); }
@@ -2267,7 +2336,18 @@
         $("#logoutBtn").onclick = async () => { try { localStorage.removeItem("hub115_drv_perm_snap_v1"); await api("/api/auth/logout", { body: {} }); } catch (e) {} location.href = "/login"; };
         window.addEventListener("hashchange", () => go(location.hash.slice(1) || "dashboard", true));
         window.addEventListener("resize", () => { if (S.page === "dashboard" && S.dash) renderDashChart(S.dash.timeline || []); });
-        document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") $$(".modal.show").forEach((m) => { if (m.id !== "confirmModal") m.classList.remove("show"); }); });
+        document.addEventListener("keydown", (ev) => {
+            if (ev.key === "Escape") {
+                $$(".modal.show").forEach((m) => {
+                    if (m.id === "confirmModal") return;
+                    if (m.id === "rbPinModal" && window.HubRecycle && typeof window.HubRecycle.cancelPinModal === "function") {
+                        window.HubRecycle.cancelPinModal();
+                        return;
+                    }
+                    m.classList.remove("show");
+                });
+            }
+        });
     }
 
     async function heartbeat() {
@@ -2293,7 +2373,7 @@
     // 暴露轻量公共桥接供独立模块（如 drive.js）复用，避免 app.js 继续膨胀
     window.Hub = {
         $, $$, esc, ic, hydrate, api, toast, confirmDlg, copyText,
-        fmtBytes, fmtNum, fmtShortTs, go, openMasterModal,
+        fmtBytes, fmtNum, fmtShortTs, fmtYmdHm, go, openMasterModal,
     };
 
     // 启动

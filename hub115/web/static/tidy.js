@@ -1124,11 +1124,7 @@
         $("#tdGotoSetBtn")?.addEventListener("click", () => {
             $("#tidyModal").classList.remove("show");
             stopModalPoll();
-            go("settings");
-            setTimeout(() => {
-                const card = $("#setTidyCard");
-                if (card) card.scrollIntoView({ behavior: "smooth", block: "start" });
-            }, 120);
+            go("settings/tidy");
         });
         $("#tdStartBtn")?.addEventListener("click", startPreview);
         $("#tdCancelPrevBtn")?.addEventListener("click", async () => {

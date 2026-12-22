@@ -19,7 +19,7 @@ from collections.abc import Callable
 from typing import Any, Optional
 
 from ..net.proxy import open_https_connection
-from .api import DRIVE_FILES_URL, FOLDER_MIME, GDriveApiError, GDriveClient, extract_gd_folder_id
+from .api import DRIVE_FILES_URL, FOLDER_MIME, GDriveApiError, GDriveClient, _parse_google_api_error, extract_gd_folder_id
 
 UPLOAD_FILES_URL = "https://www.googleapis.com/upload/drive/v3/files"
 _CHUNK_ALIGN = 256 * 1024  # Google Drive Resumable 分片必须为 256 KiB 整数倍
@@ -136,7 +136,7 @@ class GDriveWriter:
                 if not loc:
                     raise GDriveApiError("GD Resumable 初始化未返回 Location 上传会话地址", status_code=resp.status)
                 return loc
-            reason, msg = self._gd._parse_error(resp.body, resp.status)  # noqa: SLF001
+            reason, msg = _parse_google_api_error(resp.body, resp.status)
             if resp.status in (403, 429) and reason in ("userRateLimitExceeded", "quotaExceeded", "storageQuotaExceeded"):
                 raise GDriveUploadQuotaError(f"GD 上传配额或速率受限 ({reason}): {msg}", status_code=resp.status, reason=reason, retryable=True)
             if resp.status in (429, 500, 502, 503, 504) and attempt < 4:
@@ -326,7 +326,7 @@ class GDriveWriter:
                         on_chunk_committed(part_no, got)
                     sent_ok = True
                     break
-                reason, msg = self._gd._parse_error(body, st)  # noqa: SLF001
+                reason, msg = _parse_google_api_error(body, st)
                 if st in (403, 429) and reason in ("userRateLimitExceeded", "quotaExceeded", "storageQuotaExceeded"):
                     raise GDriveUploadQuotaError(f"GD 每日上传配额或速率受限 ({reason}): {msg}", status_code=st, reason=reason, retryable=True)
                 if st in (408, 429, 500, 502, 503, 504) and attempt < 4:

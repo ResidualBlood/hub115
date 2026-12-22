@@ -116,6 +116,11 @@
     function p115Base() { return isP115() ? `/api/p115/${D.src.p115Id}` : "/api/drive"; }
     function curShortcuts() { return isP115() ? (D.p115Shortcuts[D.src.p115Id] || null) : D.shortcuts; }
     function isMount() { return D.src.kind === "mount"; }
+    function closeRecycleIfOpen() {
+        if (window.HubRecycle && typeof window.HubRecycle.close === "function") {
+            window.HubRecycle.close();
+        }
+    }
     function curP115Obj() {
         const C = window.HubClouds;
         return isP115() && C && C.getP115Account ? C.getP115Account(D.src.p115Id) : null;
@@ -330,8 +335,9 @@
     }
 
     async function switchSource(target) {
+        closeRecycleIfOpen();
         if (D.warmTimer) { clearTimeout(D.warmTimer); D.warmTimer = null; }
-        // P1-6: 离开主账号视图前保存主号位置，切回时完整还原，避免把副号 cid 发往主号 API
+        // P1-6: 离开主账号视图前保存主号位置，切回时完整还原，避免把其他账号 cid 发往主号 API
         if (D.src.kind === "115") {
             D.masterSnap = {
                 cid: String(D.cid || "0"),
@@ -349,7 +355,11 @@
             D.src.mountKind = "";
             D.src.mountPath = "";
             D.src.mountReadOnly = false;
-            if (wasOther) {
+            if (target && target.cid !== undefined) {
+                D.cid = String(target.cid || "0");
+                D.page = 1;
+                D.path = [];
+            } else if (wasOther) {
                 const ms = D.masterSnap || { cid: "0", page: 1, path: [] };
                 D.cid = String(ms.cid || "0");
                 D.page = Math.max(1, Number(ms.page || 1));
@@ -717,10 +727,13 @@
     }
 
     function highlightShortcut() {
+        const rbOn = !!(window.HubRecycle && window.HubRecycle.isActive && window.HubRecycle.isActive());
         const rootBtn = $("#drvRootShortcut");
-        if (rootBtn) rootBtn.classList.toggle("on", !isGD() && D.cid === "0" && !D.searchMode);
+        if (rootBtn) rootBtn.classList.toggle("on", !rbOn && !isGD() && !isMount() && D.cid === "0" && !D.searchMode);
+        const rbBtn = $("#drvRecycleShortcut");
+        if (rbBtn) rbBtn.classList.toggle("on", rbOn);
         $$("#drvMapList .drv-nav-item").forEach((b) => {
-            b.classList.toggle("on", !isGD() && !D.searchMode && !!b.dataset.cid && b.dataset.cid === D.cid);
+            b.classList.toggle("on", !rbOn && !isGD() && !isMount() && !D.searchMode && !!b.dataset.cid && b.dataset.cid === D.cid);
         });
     }
 
@@ -2760,8 +2773,17 @@
     }
 
     async function switchTab(tabId) {
+        const rbWasActive = !!(window.HubRecycle && window.HubRecycle.isActive && window.HubRecycle.isActive());
+        if (rbWasActive) closeRecycleIfOpen();
         const target = D.tabs.find((t) => t.id === Number(tabId));
-        if (!target || target.id === D.activeTabId) return;
+        if (!target) return;
+        if (target.id === D.activeTabId) {
+            if (rbWasActive) {
+                highlightShortcut();
+                updateHash();
+            }
+            return;
+        }
         D.reqSeq++;
         if (D.abortCtrl) { try { D.abortCtrl.abort(); } catch (_) {} }
         stopExpTimer();
@@ -2812,6 +2834,7 @@
     }
 
     async function openNewTab(targetSpec) {
+        closeRecycleIfOpen();
         ensureAtLeastOneTab();
         if (D.tabs.length >= MAX_TABS) {
             toast(`最多同时打开 ${MAX_TABS} 个目录标签页`, "info");
@@ -3793,6 +3816,7 @@
     }
 
     function enterDir(cid, page) {
+        closeRecycleIfOpen();
         // 双击进入目录时立即取消第 1 下单击触发的详情探测，避免在 PB 级大目录上白发 16s get_item_info！
         if (D.insTimer) { clearTimeout(D.insTimer); D.insTimer = null; }
         if (D.insAbort) { try { D.insAbort.abort(); } catch (_) {} D.insAbort = null; }
@@ -4615,6 +4639,7 @@
     function isDriveShortcutActive(ev) {
         const pg = $("#page-drive");
         if (!pg || !pg.classList.contains("active")) return false;
+        if (window.HubRecycle && window.HubRecycle.isActive && window.HubRecycle.isActive()) return false;
         if ($(".modal.show")) return false;
         if (ev.isComposing) return false;
         const t = ev.target;
@@ -4976,6 +5001,26 @@
         });
 
         $("#drvRootShortcut").onclick = () => enterDir("0");
+        const rbShortcut = $("#drvRecycleShortcut");
+        if (rbShortcut) {
+            rbShortcut.onclick = () => {
+                if (!isAny115()) return;
+                $("#drvShell").classList.remove("rail-open");
+                closeCtxMenu();
+                closeMoreMenu();
+                closeTabCtxMenu();
+                closeInspector();
+                const pa = isP115() ? curP115Obj() : null;
+                const lbl = isP115() ? (pa ? pa.name : `115 #${D.src.p115Id}`) : "115 主账号";
+                if (window.HubRecycle) {
+                    window.HubRecycle.open({
+                        kind: isP115() ? "p115" : "115",
+                        p115Id: isP115() ? D.src.p115Id : 0,
+                        label: lbl,
+                    });
+                }
+            };
+        }
         const syncMapsOpen = (open) => {
             $("#drvMapsToggle").classList.toggle("collapsed", !open);
             $("#drvMapsToggle").setAttribute("aria-expanded", open ? "true" : "false");
@@ -5365,11 +5410,73 @@
 
     async function load(sub) {
         const hasSub = Array.isArray(sub) && sub.length > 0;
+        if (hasSub && sub[0] === "rb") {
+            if (!D.tabs.length) restoreTabsFromStorage(true);
+            ensureAtLeastOneTab();
+            if (window.HubClouds && (!window.HubClouds.isLoaded || !window.HubClouds.isLoaded("p115"))) {
+                await window.HubClouds.loadDrives().catch(() => {});
+            }
+            if (sub[1] === "p" && sub[2] && /^\d+$/.test(sub[2])) {
+                const pid = Number(sub[2]);
+                const pa = window.HubClouds && window.HubClouds.getP115Account ? window.HubClouds.getP115Account(pid) : null;
+                if (!pa) {
+                    toast("未找到该 115 账号配置", "err");
+                    await switchSource({ kind: "115" });
+                    return;
+                }
+                if (D.src.kind === "115") {
+                    D.masterSnap = {
+                        cid: String(D.cid || "0"),
+                        page: Math.max(1, Number(D.page || 1)),
+                        path: Array.isArray(D.path) ? D.path.slice() : [],
+                    };
+                }
+                D.src.kind = "p115";
+                D.src.driveId = 0;
+                D.src.p115Id = pid;
+                D.src.p115Cid = "0";
+                D.src.mountId = 0;
+                D.cid = "0";
+                D.page = 1;
+                D.path = [];
+                syncSourceChrome();
+                loadShortcuts().catch(() => {});
+                loadPins().catch(() => {});
+                if (window.HubRecycle) {
+                    window.HubRecycle.open({ kind: "p115", p115Id: pid, label: pa.name, fromHash: true });
+                }
+            } else {
+                const wasOther = D.src.kind !== "115";
+                D.src.kind = "115";
+                D.src.driveId = 0;
+                D.src.p115Id = 0;
+                D.src.p115Cid = "0";
+                D.src.mountId = 0;
+                if (wasOther) {
+                    const ms = D.masterSnap || { cid: "0", page: 1, path: [] };
+                    D.cid = String(ms.cid || "0");
+                    D.page = Math.max(1, Number(ms.page || 1));
+                    D.path = Array.isArray(ms.path) ? ms.path.slice() : [];
+                }
+                syncSourceChrome();
+                Promise.all([
+                    loadShortcuts().catch(() => {}),
+                    loadPins().catch(() => {}),
+                ]).then(() => renderCloudList());
+                if (window.HubRecycle) {
+                    window.HubRecycle.open({ kind: "115", p115Id: 0, label: "115 主账号", fromHash: true });
+                }
+            }
+            return;
+        }
+
+        closeRecycleIfOpen();
         const alreadyInited = D.tabs.length > 0 && D.fetchedAt > 0;
 
         // 1) 从其他侧栏页签切回「云盘文件」且无新子路径：0ms 秒出，绝不弹骨架屏也不阻塞等网络！
         if (!hasSub && alreadyInited) {
             syncSourceChrome();
+            highlightShortcut();
             renderTabs();
             renderActionState();
             const metaStale = (Date.now() - metaLoadedAt) > 60000;
@@ -5448,6 +5555,9 @@
     }
 
     async function refresh() {
+        if (window.HubRecycle && window.HubRecycle.isActive && window.HubRecycle.isActive()) {
+            return window.HubRecycle.refresh();
+        }
         D.insCache.clear();
         dropPermSnap(curProvKey(), isGD() ? (D.src.folderId || "root") : D.cid);
         if (window.HubClouds) await window.HubClouds.loadDrives().catch(() => {});
@@ -5483,18 +5593,46 @@
         }
     }
 
-    function invalidate(cids) {
+    async function openLocation(opts) {
+        opts = opts || {};
+        closeRecycleIfOpen();
+        const cid = String(opts.cid || "0");
+        if (opts.kind === "p115" && Number(opts.p115Id || 0) > 0) {
+            const aid = Number(opts.p115Id);
+            if (isP115() && Number(D.src.p115Id) === aid) {
+                enterDir(cid);
+            } else {
+                await switchSource({ kind: "p115", p115Id: aid, p115Cid: cid });
+            }
+            return;
+        }
+        if (isGD() || isP115() || isMount()) {
+            await switchSource({ kind: "115", cid });
+        } else {
+            enterDir(cid);
+        }
+    }
+
+    function invalidate(cids, prov) {
+        const targetProv = String(prov || "115");
+        const isTargetP115 = targetProv.startsWith("p115:");
+        const targetP115Id = isTargetP115 ? Number(targetProv.slice(5) || 0) : 0;
         D.insCache.clear();
         const isAll = cids === "*";
         const cidSet = Array.isArray(cids) ? new Set(cids.map((c) => String(c || "")).filter(Boolean)) : null;
         if (isAll) {
-            dropPageMem("115", "*");
+            dropPageMem(targetProv, "*");
         } else if (cidSet) {
-            cidSet.forEach((c) => dropPageMem("115", c));
+            cidSet.forEach((c) => dropPageMem(targetProv, c));
         }
-        // 清理非活跃 115 主账号标签页缓存中的展开子项，切回时自动重拉（不干扰 GD / 副号 / 挂载标签页）
+        // 清理匹配 provider 的非活跃标签页缓存，切回时自动重拉
         (D.tabs || []).forEach((t) => {
-            if (!t || t.id === D.activeTabId || !t.view || (t.view.src && t.view.src.kind !== "115")) return;
+            if (!t || t.id === D.activeTabId || !t.view) return;
+            const tk = (t.view.src && t.view.src.kind) || "115";
+            const tabMatches = isTargetP115
+                ? (tk === "p115" && Number(t.view.src.p115Id || 0) === targetP115Id)
+                : (tk === "115");
+            if (!tabMatches) return;
             if (t.view.expKids instanceof Map) {
                 if (isAll) { t.view.expKids.clear(); t.view.fetchedAt = 0; }
                 else if (cidSet) {
@@ -5510,23 +5648,31 @@
             let changed = false;
             if (isAll) {
                 for (const k of Object.keys(map)) {
-                    if (k.startsWith("115:")) { delete map[k]; changed = true; }
+                    if (k.startsWith(targetProv + ":")) { delete map[k]; changed = true; }
                 }
             } else if (cidSet) {
                 for (const c of cidSet) {
-                    const k = permSnapKeyFor("115", c);
+                    const k = permSnapKeyFor(targetProv, c);
                     if (k in map) { delete map[k]; changed = true; }
                 }
             }
             if (changed) localStorage.setItem(PERM_SNAP_KEY, JSON.stringify(map));
         } catch (_) {}
-        if (!isGD() && !isP115() && !isMount()) {
+        const curMatches = isTargetP115
+            ? (isP115() && Number(D.src.p115Id || 0) === targetP115Id)
+            : (!isGD() && !isP115() && !isMount());
+        if (curMatches) {
+            const rbOn = !!(window.HubRecycle && window.HubRecycle.isActive && window.HubRecycle.isActive());
             const hitCur = isAll || (!!cidSet && (cidSet.has(String(D.cid)) || (D.path || []).some((n) => cidSet.has(String(n.cid)))));
             if (hitCur && D.tabs.length) {
                 D.expKids.clear();
                 D.cacheRev = "";
-                // 绝不隐式发 force=1 触发后端整树重扫：后端已原地修补或排队局部对账，前端静默回源即可
-                fetchPage({ silent: true });
+                if (rbOn) {
+                    D.fetchedAt = 0;
+                } else {
+                    // 绝不隐式发 force=1 触发后端整树重扫：后端已原地修补或排队局部对账，前端静默回源即可
+                    fetchPage({ silent: true });
+                }
                 return;
             }
             // 未命中当前页本身，但命中已展开子文件夹或其后代时：仅清受影响子缓存并无 force 就地重载
@@ -5540,13 +5686,13 @@
                         D.expKids.delete(eid);
                     }
                 });
-                if (hitExp) syncExpandAfterFetch(false);
+                if (hitExp && !rbOn) syncExpandAfterFetch(false);
             }
         }
     }
 
     bindDrive();
-    window.HubDrive = { load, refresh, switchSource, onMasterSaved, prewarm, invalidate };
+    window.HubDrive = { load, refresh, switchSource, onMasterSaved, prewarm, invalidate, openLocation, itemIcon, highlightShortcut };
     if (location.hash.startsWith("#drive")) {
         load(location.hash.slice(1).split("/").slice(1)).catch((e) => toast(e.message, "err"));
     }

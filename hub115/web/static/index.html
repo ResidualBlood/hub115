@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>hub115</title>
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-    <link rel="stylesheet" href="/static/app.css?v=20261221r7">
+    <link rel="stylesheet" href="/static/app.css?v=20261222rb2">
     <script>
         (function () {
             var t = localStorage.getItem("hub115_theme") || "dark";
@@ -279,6 +279,9 @@
                         <button class="drv-nav-item on" id="drvRootShortcut" type="button" data-cid="0">
                             <i data-ic="home"></i><span>全部文件</span>
                         </button>
+                        <button class="drv-nav-item" id="drvRecycleShortcut" type="button">
+                            <i data-ic="trash"></i><span>回收站</span>
+                        </button>
                     </div>
                     <button class="drv-rail-sec collapsed" id="drvMapsToggle" type="button" aria-expanded="false" title="点击展开或折叠 Emby 映射目录">
                         <span class="drv-sec-l"><i data-ic="chevron" class="drv-chev"></i><span>Emby 映射目录</span></span>
@@ -384,6 +387,74 @@
                             <input class="input drv-jump-inp" id="drvJumpInp" type="number" min="1" placeholder="页">
                         </div>
                     </div>
+                </div>
+
+                <!-- 115 回收站视图（独立视图容器，仅在 #drvShell.mode-recycle 时显示） -->
+                <div class="rb-pane" id="drvRbPane">
+                    <div class="rb-head">
+                        <div class="rb-head-l">
+                            <h3 class="rb-title"><i data-ic="trash"></i><span>回收站</span></h3>
+                            <span class="rb-count" id="rbCountText">共 0 项</span>
+                            <span class="badge b-blue" id="rbAccBadge">115 主账号</span>
+                        </div>
+                        <div class="rb-toolbar">
+                            <button class="btn btn-ghost btn-sm" id="rbSelAllBtn" type="button">全选</button>
+                            <button class="btn btn-ghost btn-sm" id="rbRevertBtn" type="button" disabled><i data-ic="restore"></i>还原</button>
+                            <button class="btn btn-danger btn-sm" id="rbDelBtn" type="button" disabled><i data-ic="trash"></i>删除</button>
+                            <button class="btn btn-danger btn-sm" id="rbClearBtn" type="button" disabled>清空回收站</button>
+                            <button class="icon-btn" id="rbRefreshBtn" type="button" title="刷新回收站"><i data-ic="refresh"></i></button>
+                            <button class="icon-btn" id="rbPinSetBtn" type="button" title="hub115 回收站本地 6 位安全密码设置"><i data-ic="key"></i></button>
+                        </div>
+                    </div>
+
+                    <div class="rb-subbar">
+                        <span class="rb-sub-hint">还原到 Emby 映射目录后，本地 STRM 将由生活事件增量或下次全量同步自动补齐</span>
+                        <div class="drv-search-box rb-filter-box">
+                            <i data-ic="search"></i>
+                            <input class="drv-search-inp" id="rbFilterInp" placeholder="过滤当前页文件名…" autocomplete="off">
+                            <button class="drv-search-clr" id="rbFilterClr" type="button" style="display:none" title="清除">✕</button>
+                        </div>
+                    </div>
+
+                    <div id="rbBanners"></div>
+
+                    <div class="drv-tbl-wrap rb-tbl-wrap">
+                        <table class="tbl drv-tbl rb-tbl">
+                            <thead>
+                                <tr>
+                                    <th class="drv-col-chk"><input type="checkbox" id="rbChkAll" title="全选当前页"></th>
+                                    <th class="rb-col-name">文件名</th>
+                                    <th class="rb-col-origin">原位置</th>
+                                    <th class="rb-col-size num">大小</th>
+                                    <th class="rb-col-type nowrap">类型</th>
+                                    <th class="rb-col-time nowrap">删除时间</th>
+                                    <th class="rb-col-act nowrap">操作</th>
+                                </tr>
+                            </thead>
+                            <tbody id="rbTbody"></tbody>
+                        </table>
+                    </div>
+
+                    <div class="drv-pager" id="rbPager">
+                        <div class="drv-pager-l">
+                            <span id="rbTotalText">共 0 项</span>
+                            <select class="input drv-psize" id="rbPageSize" title="每页显示条数">
+                                <option value="50" selected>50 条/页</option>
+                                <option value="100">100 条/页</option>
+                                <option value="200">200 条/页</option>
+                            </select>
+                            <span class="drv-cache-tag" id="rbChanTag"></span>
+                        </div>
+                        <div class="drv-pager-r">
+                            <div class="drv-pages" id="rbPages"></div>
+                            <div class="drv-jump">
+                                <span class="hint">跳至</span>
+                                <input class="input drv-jump-inp" id="rbJumpInp" type="number" min="1" placeholder="页">
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="rb-foot-note">提示：彻底删除与清空回收站将从 115 云端永久移除且不可恢复；hub115 本地 6 位安全密码与 115 官方回收站密码无关。</div>
                 </div>
             </div>
 
@@ -590,11 +661,21 @@
         </div>
     </section>
 
-    <!-- ======== 6. 系统设置（NextEmby 傻瓜式单列大卡片） ======== -->
+    <!-- ======== 6. 系统设置（按主题分 Tab + 按卡片独立保存） ======== -->
     <section class="page" id="page-settings">
+        <div class="set-tabbar">
+            <div class="seg" id="setTabSeg">
+                <button type="button" class="on" data-stab="play">播放与反代</button>
+                <button type="button" data-stab="sync">STRM 同步</button>
+                <button type="button" data-stab="tidy">媒体整理</button>
+                <button type="button" data-stab="merge">合并入库</button>
+                <button type="button" data-stab="security">账号安全</button>
+            </div>
+            <span class="hint" id="envSummary"></span>
+        </div>
         <div class="set-stack" id="settingsForm">
             <!-- 卡片 1：Emby 与播放反代 -->
-            <div class="card">
+            <div class="card" data-stab-pane="play">
                 <div class="card-h">
                     <h3><span class="h-ic blue"><i data-ic="tv"></i></span>Emby 与 302 播放反代</h3>
                     <div class="right">
@@ -604,7 +685,7 @@
                 <div class="set-grid">
                     <div class="field"><label>Emby 服务端地址</label><input class="input" data-k="proxy.emby_url" placeholder="http://127.0.0.1:8096"></div>
                     <div class="field"><label>Emby API Key（用于同步用户与修改头像）</label><input class="input" type="password" data-k="proxy.emby_api_key" placeholder="留空保持不变" autocomplete="new-password"></div>
-                    <div class="field"><label>反代监听端口（客户端连接此端口）</label><input class="input" type="number" data-k="proxy.port" placeholder="8097"></div>
+                    <div class="field"><label>反代监听端口（客户端连接此端口，修改需重启反代生效）</label><input class="input" type="number" data-k="proxy.port" placeholder="8097"></div>
                     <div class="field"><label>对外访问地址（用于生成邀请链接）</label><input class="input" data-k="proxy.external_emby_url" placeholder="例如 https://emby.example.com"></div>
                     <div class="field full"><label>用户中心公告（可选）</label><input class="input" data-k="proxy.notice" placeholder="显示在 /hub/ 页面顶部的提示文字"></div>
                 </div>
@@ -612,7 +693,7 @@
             </div>
 
             <!-- 卡片 2：播放与调度策略（傻瓜式下拉） -->
-            <div class="card">
+            <div class="card" data-stab-pane="play">
                 <div class="card-h">
                     <h3><span class="h-ic amber"><i data-ic="shield"></i></span>播放与调度策略</h3>
                     <div class="right">
@@ -672,6 +753,7 @@
                             <input class="input" type="number" data-k="proxy.default_cache_quota_gb" style="max-width:110px" placeholder="5120">
                         </div>
                     </div>
+                    <div class="field"><label>防穿透负缓存时长 (秒)</label><input class="input" type="number" data-k="proxy.negative_cache_ttl"></div>
                 </div>
                 <div class="set-toggles">
                     <label class="check"><input type="checkbox" data-k="proxy.allow_transcode_strm">默认允许 STRM 服务端转码（推荐关闭以省 CPU）</label>
@@ -680,7 +762,7 @@
             </div>
 
             <!-- 卡片 3：STRM 同步设置（基础项直观 + 高级参数折叠） -->
-            <div class="card">
+            <div class="card" data-stab-pane="sync">
                 <div class="card-h">
                     <h3><span class="h-ic cyan"><i data-ic="link"></i></span>STRM 同步与字幕</h3>
                 </div>
@@ -718,8 +800,7 @@
                                     <input class="input" data-k="safety.dir_mode" placeholder="2777">
                                 </div>
                             </div>
-                            <div class="field"><label>本机 MediaInfo 网关端口</label><input class="input" type="number" data-k="gateway.port"></div>
-                            <div class="field"><label>防穿透负缓存 (秒)</label><input class="input" type="number" data-k="proxy.negative_cache_ttl"></div>
+                            <div class="field"><label>本机 MediaInfo 网关端口（修改需重启网关生效）</label><input class="input" type="number" data-k="gateway.port"></div>
                             <div class="field full"><label>视频扩展名（逗号分隔）</label><input class="input mono" data-k="filters.video_exts" data-type="list"></div>
                             <div class="field full"><label>排除目录名（逗号分隔）</label><input class="input mono" data-k="filters.exclude_dir_names" data-type="list"></div>
                             <div class="field full"><label>排除正则（每行一条）</label><textarea class="input" rows="2" data-k="filters.exclude_regex" data-type="lines"></textarea></div>
@@ -730,7 +811,7 @@
             </div>
 
             <!-- 卡片 4：定时同步计划 -->
-            <div class="card">
+            <div class="card" data-stab-pane="sync">
                 <div class="card-h">
                     <h3><span class="h-ic green"><i data-ic="clock"></i></span>定时自动同步</h3>
                     <div class="right">
@@ -742,7 +823,7 @@
             </div>
 
             <!-- 卡片 4.6：115 媒体智能整理与离线元数据库 -->
-            <div class="card" id="setTidyCard">
+            <div class="card" id="setTidyCard" data-stab-pane="tidy">
                 <div class="card-h">
                     <h3><span class="h-ic violet"><i data-ic="wand"></i></span>115 媒体智能整理 & 离线元数据库</h3>
                     <span class="badge b-gray" id="setTidyStatusBadge">检测中…</span>
@@ -864,17 +945,19 @@
                             </div>
                         </div>
                     </details>
+                </div>
+            </div>
 
-                    <!-- 合并入库默认路由与跨库洗版配置 -->
-                    <div class="td-mdb-sec" id="setMergeSec" style="margin-top:16px">
-                        <div class="td-mdb-head">
-                            <b><i data-ic="merge"></i> 115 合并入库默认路由与跨库洗版策略</b>
-                            <div style="display:flex;gap:6px">
-                                <button class="btn btn-ghost btn-xs" type="button" id="setMgAutoBtn">恢复智能推导</button>
-                                <button class="btn btn-primary btn-xs" type="button" id="setMgSaveBtn">保存合并路由</button>
-                            </div>
-                        </div>
-                        <div class="td-mdb-summary" id="setMgSummary">正在读取合并路由配置…</div>
+            <!-- 卡片 4.8：合并入库默认路由与跨库洗版配置 -->
+            <div class="card" id="setMergeSec" data-stab-pane="merge">
+                <div class="card-h">
+                    <h3><span class="h-ic cyan"><i data-ic="merge"></i></span>115 合并入库默认路由与跨库洗版策略</h3>
+                    <div class="right" style="gap:6px">
+                        <button class="btn btn-ghost btn-xs" type="button" id="setMgAutoBtn">恢复智能推导</button>
+                        <button class="btn btn-primary btn-xs" type="button" id="setMgSaveBtn">保存合并路由</button>
+                    </div>
+                </div>
+                <div class="td-mdb-summary" id="setMgSummary">正在读取合并路由配置…</div>
                         <div class="set-grid">
                             <div class="field">
                                 <label>默认目标模式</label>
@@ -971,15 +1054,12 @@
                             <label class="check"><input type="checkbox" id="setMgKeepCatChk">保留空的电影/剧集/分类框架目录</label>
                             <label class="check"><input type="checkbox" id="setMgSinkChk">入库成功后顺带沉淀 SHA-1 指纹至离线元数据库</label>
                         </div>
-                    </div>
-                </div>
             </div>
 
             <!-- 卡片 5：管理员密码 -->
-            <div class="card">
+            <div class="card" data-stab-pane="security">
                 <div class="card-h">
                     <h3><span class="h-ic violet"><i data-ic="key"></i></span>管理员账号安全</h3>
-                    <span class="sub" id="envSummary"></span>
                 </div>
                 <div class="set-grid">
                     <div class="field"><label>当前密码</label><input class="input" type="password" id="pwdOld" autocomplete="current-password"></div>
@@ -987,6 +1067,17 @@
                     <div class="field full"><label>确认新密码</label><input class="input" type="password" id="pwdNew2" autocomplete="new-password"></div>
                 </div>
                 <div class="set-foot"><button class="btn btn-primary btn-block" id="pwdBtn">修改管理员密码</button></div>
+            </div>
+
+            <!-- 卡片 6：回收站安全密码 -->
+            <div class="card" data-stab-pane="security">
+                <div class="card-h">
+                    <h3><span class="h-ic amber"><i data-ic="shield"></i></span>回收站安全密码</h3>
+                    <span class="badge b-gray" id="setRbPinBadge">加载中…</span>
+                </div>
+                <div id="setRbPinBody" class="rb-set-card">
+                    <div class="hint">正在读取本地安全密码状态…</div>
+                </div>
             </div>
         </div>
     </section>
@@ -2635,6 +2726,40 @@
     </div>
 </div>
 
+<!-- ================= 回收站 6 位本地安全密码弹窗（verify / setup / change） ================= -->
+<div class="modal" id="rbPinModal">
+    <div class="modal-box rb-pin-box">
+        <div class="modal-h">
+            <h3 id="rbPinTitle">安全验证</h3>
+            <button class="icon-btn x" id="rbPinCloseBtn" type="button" title="关闭"><i data-ic="x"></i></button>
+        </div>
+        <div class="modal-b">
+            <div class="rb-pin-note">
+                <i data-ic="shield"></i>
+                <span><b>此为 hub115 本地安全验证密码（与 115 官方回收站密码无关）</b>，仅用于本工具调用 115 OpenAPI 彻底删除/清空回收站前的二次防误删保护。</span>
+            </div>
+            <div class="rb-pin-sub" id="rbPinSub"></div>
+            <div id="rbPinRows" class="rb-pin-rows"></div>
+            <div class="rb-pin-err" id="rbPinErr" style="display:none"></div>
+            <div class="rb-pin-forgot-wrap" id="rbPinForgotWrap">
+                <button class="rb-pin-forgot-btn" id="rbPinForgotBtn" type="button">忘记密码？</button>
+                <div class="rb-pin-cli-box" id="rbPinCliBox" style="display:none">
+                    <div class="rb-pin-cli-t">在服务器终端执行以下命令重置（仅重置 hub115 本地安全密码，不影响 115 官方密码）：</div>
+                    <div class="rb-pin-cli-cmd">
+                        <code id="rbPinCliCode">python -m hub115 recycle-pin reset</code>
+                        <button class="btn btn-ghost btn-xs" id="rbPinCliCopy" type="button"><i data-ic="copy"></i>复制</button>
+                    </div>
+                    <div class="hint" style="margin-top:5px">若仅因输错 5 次被暂时锁定，可执行 <code>python -m hub115 recycle-pin unlock</code> 立即解锁。</div>
+                </div>
+            </div>
+        </div>
+        <div class="modal-f">
+            <button class="btn btn-ghost" id="rbPinCancelBtn" type="button">取消</button>
+            <button class="btn btn-primary" id="rbPinSubmitBtn" type="button">确认</button>
+        </div>
+    </div>
+</div>
+
 <!-- ================= 通用确认弹窗 ================= -->
 <div class="modal" id="confirmModal">
     <div class="modal-box" style="max-width:440px">
@@ -2646,14 +2771,15 @@
 
 <div class="drv-upload-pop" id="drvUploadPop" style="display:none"></div>
 <div class="toasts" id="toasts"></div>
-<script src="/static/app.js?v=20261222life"></script>
+<script src="/static/app.js?v=20261222rb3"></script>
 <script src="/static/clouds.js?v=20261221p115r5"></script>
 <script src="/static/rapid.js?v=20261222bk1"></script>
 <script src="/static/media.js?v=20261216m1"></script>
-<script src="/static/tidy.js?v=20261218m2"></script>
-<script src="/static/merge.js?v=20261218m3"></script>
+<script src="/static/tidy.js?v=20261222rb2"></script>
+<script src="/static/merge.js?v=20261222rb2"></script>
 <script src="/static/reidentify.js?v=20261218r1"></script>
-<script src="/static/drive.js?v=20261221p115r6"></script>
+<script src="/static/recycle.js?v=20261222rb2"></script>
+<script src="/static/drive.js?v=20261222rb2"></script>
 <script src="/static/backup.js?v=20261222bk1"></script>
 <script src="/static/tasks.js?v=20261222bk1"></script>
 </body>

@@ -47,7 +47,9 @@ from .errors import (
     BudgetExceededError,
     HttpApiError,
     PartialBatchError,
+    RecycleOpenRequiredError,
 )
+from .recycle import RB_CHUNK, RB_MAX_LIMIT, parse_rb_list, validate_tids
 from .life import (
     IGNORE_BEHAVIOR_TYPES,
     LIFE_COOLDOWN_MIN,
@@ -1410,6 +1412,129 @@ class P115ApiClient:
                 if on_chunk_done is not None:
                     on_chunk_done(list(part))
         return {"requested": len(ids), "deleted": len(deleted_fids), "deleted_fids": deleted_fids, "chunks": chunks}
+
+    # ---------------------------------------------------------------- 5.5 回收站（OpenAPI 优先；写操作严格限于 OpenAPI）
+
+    def _ensure_recycle_open(self) -> None:
+        if self.has_open:
+            return
+        if not self.cookie_only and self.ensure_open_client():
+            return
+        msg = (
+            "当前账号已开启纯 Cookie 模式（cookie_only=true），不支持回收站写操作；请关闭 cookie_only 并签发 OpenAPI 后重试"
+            if self.cookie_only
+            else "当前账号 OpenAPI 未就绪，回收站还原/彻底删除/清空需重新验证账号以签发 OpenAPI 授权"
+        )
+        raise RecycleOpenRequiredError(msg)
+
+    def recycle_list(self, offset: int = 0, limit: int = 50) -> dict[str, Any]:
+        """分页获取 115 回收站列表（OpenAPI 优先，自动降级 Cookie 只读浏览）。"""
+        off = max(0, int(offset))
+        lim = max(1, min(int(limit), RB_MAX_LIMIT))
+        if self.has_open or (not self.cookie_only and self.ensure_open_client()):
+            resp = self._call_open(
+                "recycle_list_open",
+                lambda c: c.recycle_list_open,
+                off,
+                lim,
+                idempotent=True,
+            )
+            channel = "open"
+        else:
+            resp = self._call_cookie(
+                "recycle_list_web",
+                lambda c: c.recycle_list_web,
+                off,
+                lim,
+                idempotent=True,
+            )
+            channel = "cookie"
+        items, total, meta = parse_rb_list(resp, req_offset=off, req_limit=lim)
+        return {
+            "items": items,
+            "total": total,
+            "offset": meta["offset"],
+            "limit": meta["limit"],
+            "channel": channel,
+            "rb_pass": bool(meta.get("rb_pass")),
+        }
+
+    def _call_recycle_open_retry(self, api_name: str, fn_getter, *args) -> None:
+        """执行非幂等回收站 OpenAPI 写操作，仅对 115 异步任务未完成（990019）做短退避重试。"""
+        last_exc: Optional[Exception] = None
+        for attempt in range(4):
+            try:
+                self._call_open(api_name, fn_getter, *args, idempotent=False)
+                return
+            except (BudgetExceededError, ValueError):
+                raise
+            except Exception as exc:
+                if ("990019" in str(exc) or "尚未执行完成" in str(exc)) and attempt < 3:
+                    last_exc = exc
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                raise
+        if last_exc is not None:
+            raise last_exc
+
+    def recycle_revert(self, tids: Iterable[Any], *, chunk_size: int = RB_CHUNK) -> dict[str, Any]:
+        """串行分片还原回收站条目（仅 OpenAPI；空/非法 tid 立即抛 ValueError）。"""
+        ids = validate_tids(tids)
+        self._ensure_recycle_open()
+        step = max(1, min(int(chunk_size), RB_CHUNK))
+        done_ids: list[str] = []
+        chunks = 0
+        with self.gate.lock:
+            for part in chunked(ids, step):
+                try:
+                    self._call_recycle_open_retry("recycle_revert_open", lambda c: c.recycle_revert_open, part)
+                except (BudgetExceededError, ValueError):
+                    raise
+                except Exception as exc:
+                    if done_ids:
+                        rem = [x for x in ids if x not in set(done_ids)]
+                        raise PartialBatchError(
+                            f"回收站还原第 {chunks + 1} 批失败（前 {len(done_ids)} 项已还原）: {exc}",
+                            partial_result={"requested": len(ids), "done": list(done_ids), "failed": rem, "chunks": chunks},
+                            cause=exc,
+                        ) from exc
+                    raise
+                done_ids.extend(part)
+                chunks += 1
+        return {"requested": len(ids), "reverted": len(done_ids), "done": done_ids, "failed": [], "chunks": chunks}
+
+    def recycle_delete(self, tids: Iterable[Any], *, chunk_size: int = RB_CHUNK) -> dict[str, Any]:
+        """串行分片彻底删除指定回收站条目（仅 OpenAPI；空/非法 tid 立即抛 ValueError，绝不静默返回或清空）。"""
+        ids = validate_tids(tids)
+        self._ensure_recycle_open()
+        step = max(1, min(int(chunk_size), RB_CHUNK))
+        done_ids: list[str] = []
+        chunks = 0
+        with self.gate.lock:
+            for part in chunked(ids, step):
+                try:
+                    self._call_recycle_open_retry("recycle_delete_open", lambda c: c.recycle_delete_open, part)
+                except (BudgetExceededError, ValueError):
+                    raise
+                except Exception as exc:
+                    if done_ids:
+                        rem = [x for x in ids if x not in set(done_ids)]
+                        raise PartialBatchError(
+                            f"回收站彻底删除第 {chunks + 1} 批失败（前 {len(done_ids)} 项已彻底删除）: {exc}",
+                            partial_result={"requested": len(ids), "done": list(done_ids), "failed": rem, "chunks": chunks},
+                            cause=exc,
+                        ) from exc
+                    raise
+                done_ids.extend(part)
+                chunks += 1
+        return {"requested": len(ids), "deleted": len(done_ids), "done": done_ids, "failed": [], "chunks": chunks}
+
+    def recycle_clear(self) -> dict[str, Any]:
+        """清空整个 115 回收站（仅 OpenAPI；独立无参方法，与定点删除完全物理隔离）。"""
+        self._ensure_recycle_open()
+        with self.gate.lock:
+            self._call_recycle_open_retry("recycle_clear_open", lambda c: c.recycle_clear_open)
+        return {"cleared": True}
 
     # ---------------------------------------------------------------- 6. 下载直链 / 小文件读取 / 扩展通用能力（直连底座）
 

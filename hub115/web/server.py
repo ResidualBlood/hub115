@@ -111,12 +111,13 @@ from ..tidy import endpoints as tidy_ep
 from ..tidy import reidentify as tidy_reid
 from ..tidy.metadb import invalidate_metadb_status_cache
 from ..tidy.net import proxy_safe_info
-from ..vault import Vault
+from ..vault import RecyclePinError, RecyclePinStore, Vault
 from .auth import COOKIE_NAME, AuthStore
 from .config_store import ConfigStore
 from .ipgeo import IpGeoResolver
 from .life_runner import LifeRunner
 from .logs import clear_logs, read_system_logs
+from .recycle_api import handle_pin_get, handle_pin_post, handle_recycle_get, handle_recycle_post
 from .scheduler import Scheduler, schedule_next_runs
 from .sysmon import SysMonitor
 from .tasks import TaskBusyError, TaskManager, TaskRecord, TaskSpec
@@ -272,6 +273,10 @@ class WebApp:
         conn0 = connect(cfg.db_path, readonly=False)
         conn0.close()
         self.vault = Vault(cfg.proxy.vault_key_path)
+        self.recycle_pin = RecyclePinStore(
+            cfg.db_path.parent / "recycle_pin.json",
+            pepper_fn=lambda: self.vault.pepper,
+        )
         self.accounts = AccountManager(cfg, self.vault, logger=self.log.info)
         self.emby = EmbyBridge(cfg, self.vault)
         self._summary_cache: tuple[float, Optional[dict[str, Any]]] = (0.0, None)
@@ -3060,6 +3065,9 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 pass
             except DriveError as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc), **exc.extra})
+            except RecyclePinError as exc:
+                hdrs = {"Retry-After": str(int(exc.extra["retry_after"]))} if (exc.status == 429 and exc.extra.get("retry_after")) else None
+                self._json(exc.status, exc.to_payload(), extra=hdrs)
             except GDriveServiceError as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc), **exc.extra})
             except CloudRegistryError as exc:
@@ -3088,6 +3096,9 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 pass
             except DriveError as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc), **exc.extra})
+            except RecyclePinError as exc:
+                hdrs = {"Retry-After": str(int(exc.extra["retry_after"]))} if (exc.status == 429 and exc.extra.get("retry_after")) else None
+                self._json(exc.status, exc.to_payload(), extra=hdrs)
             except GDriveServiceError as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc), **exc.extra})
             except CloudRegistryError as exc:
@@ -3530,6 +3541,9 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 if len(parts_p) == 3 and parts_p[0].isdigit() and parts_p[1] == "dl":
                     self._stream_p115_extra_download(int(parts_p[0]), parts_p[2])
                     return
+                if len(parts_p) == 3 and parts_p[0].isdigit() and parts_p[1] == "recycle":
+                    self._json(200, handle_recycle_get(app, app.get_p115_drive(int(parts_p[0])), parts_p[2], qs))
+                    return
                 if len(parts_p) == 2 and parts_p[0].isdigit():
                     aid = int(parts_p[0])
                     sub_p = parts_p[1]
@@ -3882,6 +3896,12 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 fid = (qs.get("fid") or [""])[0]
                 force = (qs.get("force") or ["0"])[0].lower() in ("1", "true", "yes")
                 self._json(200, {"ok": True, **app.drive.get_item_info(fid, force=force)})
+            elif path.startswith("/api/drive/recycle/"):
+                sub_rb = path[len("/api/drive/recycle/") :].strip("/")
+                self._json(200, handle_recycle_get(app, app.drive, sub_rb, qs))
+            elif path.startswith("/api/recycle-pin/"):
+                sub_pin = path[len("/api/recycle-pin/") :].strip("/")
+                self._json(200, handle_pin_get(app, sub_pin, qs=qs))
             elif path.startswith("/api/drive/ops/"):
                 oid_s = path.rsplit("/", 1)[-1].strip()
                 if not oid_s.isdigit():
@@ -4263,6 +4283,20 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 self._json(200, {"ok": True, "account": acc_c})
             elif path.startswith("/api/p115/"):
                 parts_px = [p for p in path[len("/api/p115/") :].split("/") if p]
+                if len(parts_px) == 3 and parts_px[0].isdigit() and parts_px[1] == "recycle":
+                    aid_rb = int(parts_px[0])
+                    self._json(
+                        200,
+                        handle_recycle_post(
+                            app,
+                            app.get_p115_drive(aid_rb),
+                            parts_px[2],
+                            body,
+                            qs=qs_post,
+                            p115_aid=aid_rb,
+                        ),
+                    )
+                    return
                 if len(parts_px) == 2 and parts_px[0].isdigit():
                     aid_px = int(parts_px[0])
                     act_px = parts_px[1]
@@ -4498,6 +4532,12 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                     confirm_text=str(body.get("confirm_text") or ""),
                 )
                 self._json(200, res)
+            elif path.startswith("/api/drive/recycle/"):
+                sub_rb = path[len("/api/drive/recycle/") :].strip("/")
+                self._json(200, handle_recycle_post(app, app.drive, sub_rb, body, qs=qs_post, p115_aid=0))
+            elif path.startswith("/api/recycle-pin/"):
+                sub_pin = path[len("/api/recycle-pin/") :].strip("/")
+                self._json(200, handle_pin_post(app, sub_pin, body, qs=qs_post))
             elif path == "/api/drive/mkdir":
                 res = app.drive.mkdir(
                     parent_cid=str(body.get("parent_cid") if body.get("parent_cid") is not None else "0"),

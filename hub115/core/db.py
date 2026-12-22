@@ -1282,7 +1282,61 @@ def apply_file_changes(
                 )
 
         if upserts:
+            # 跨映射迁移保护（Issue #21）：若某个 fid 原属其他 mapping 且本地已有受管 STRM，
+            # 在被目标 mapping 接管前为原 mapping 保留一条 __relocated__ 墓碑行（清 pickcode/sha1 避开唯一索引与 302 查表），
+            # 使原 mapping 后续同步时依然走 _verify_managed_for_delete 校验，避免用户修改过的 STRM 被误当作孤儿删除。
+            upsert_fids = [str(f["fid"]) for f in upserts if f.get("fid")]
+            relocated_rows: list[tuple[Any, ...]] = []
+            for part in _chunk_list(upsert_fids, 1000):
+                ph = ",".join("?" for _ in part)
+                # 若文件先前曾从当前 mapping 迁出并留下墓碑，重新迁回时先清除旧墓碑防撞 uq_files_local
+                old_tomb_fids = [f"__relocated__:{mapping_id}:{x}" for x in part]
+                ph_t = ",".join("?" for _ in old_tomb_fids)
+                conn.execute(f"DELETE FROM master_files WHERE mapping_id = ? AND fid IN ({ph_t})", [mapping_id, *old_tomb_fids])
+
+                prev_rows = conn.execute(
+                    f"SELECT fid, mapping_id, parent_cid, pickcode, sha1, size, name, ext, rel_path, mtime, "
+                    f"file_type, local_rel, local_key, local_size, local_mtime_ns, state, "
+                    f"attempts, first_seen_run, last_seen_run, updated_at "
+                    f"FROM master_files WHERE fid IN ({ph}) AND mapping_id <> ? AND local_rel IS NOT NULL AND local_rel <> ''",
+                    [*part, mapping_id],
+                ).fetchall()
+                for pr in prev_rows:
+                    old_mid = int(pr["mapping_id"])
+                    tomb_fid = f"__relocated__:{old_mid}:{pr['fid']}"
+                    old_pc = str(pr["pickcode"] or "")
+                    old_sha1 = str(pr["sha1"] or "")
+                    relocated_rows.append(
+                        (
+                            tomb_fid,
+                            old_mid,
+                            str(pr["parent_cid"] or ""),
+                            "",
+                            "",
+                            int(pr["size"] or 0),
+                            str(pr["name"] or ""),
+                            str(pr["ext"] or ""),
+                            str(pr["rel_path"] or ""),
+                            int(pr["mtime"] or 0),
+                            str(pr["file_type"] or "video"),
+                            pr["local_rel"],
+                            pr["local_key"],
+                            pr["local_size"],
+                            pr["local_mtime_ns"],
+                            str(pr["state"] or "synced"),
+                            f"relocated:{old_pc}:{old_sha1}",
+                            int(pr["attempts"] or 0),
+                            int(pr["first_seen_run"] or 0),
+                            int(pr["last_seen_run"] or 0),
+                            str(pr["updated_at"] or ""),
+                        )
+                    )
+
             null_targets = list(moved_fids) if moved_fids is not None else [str(f["fid"]) for f in upserts]
+            # 对将要被接管跨映射迁移的 fid 也先置空 local_key，随后立即写入墓碑行接续原 (old_mapping_id, local_key)
+            if relocated_rows:
+                reloc_orig_fids = [str(r[0]).split(":", 2)[2] for r in relocated_rows]
+                null_targets = list(dict.fromkeys([*null_targets, *reloc_orig_fids]))
             for part in _chunk_list(null_targets, 2000):
                 ph = ",".join("?" for _ in part)
                 conn.execute(f"UPDATE master_files SET local_key = NULL WHERE fid IN ({ph})", part)
@@ -1306,6 +1360,16 @@ def apply_file_changes(
                     "last_seen_run=excluded.last_seen_run, updated_at=excluded.updated_at",
                     part,
                 )
+            if relocated_rows:
+                for part in _chunk_list(relocated_rows, 2000):
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO master_files("
+                        "fid, mapping_id, parent_cid, pickcode, sha1, size, name, ext, rel_path, mtime, "
+                        "file_type, local_rel, local_key, local_size, local_mtime_ns, state, state_detail, "
+                        "attempts, first_seen_run, last_seen_run, updated_at"
+                        ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        part,
+                    )
 
 
 def touch_last_seen_files(conn: sqlite3.Connection, fids: Iterable[str], run_id: int) -> None:

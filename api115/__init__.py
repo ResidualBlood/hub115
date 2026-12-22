@@ -75,7 +75,18 @@ from .errors import (
     BudgetExceededError,
     HttpApiError,
     PartialBatchError,
+    RecycleOpenRequiredError,
     RetryableApiError,
+)
+from .recycle import (
+    RB_CHUNK,
+    RB_MAX_LIMIT,
+    RB_OP_MAX,
+    TID_JOINED_RE,
+    TID_RE,
+    normalize_rb_item,
+    parse_rb_list,
+    validate_tids,
 )
 from .life import (
     BEHAVIOR_NAME_TO_TYPE,
@@ -357,6 +368,16 @@ __all__ = [
     "RetryableApiError",
     "HttpApiError",
     "BudgetExceededError",
+    "RecycleOpenRequiredError",
+    # recycle bin
+    "RB_MAX_LIMIT",
+    "RB_CHUNK",
+    "RB_OP_MAX",
+    "TID_RE",
+    "TID_JOINED_RE",
+    "validate_tids",
+    "normalize_rb_item",
+    "parse_rb_list",
     # life events
     "BEHAVIOR_TYPE_TO_NAME",
     "BEHAVIOR_NAME_TO_TYPE",

@@ -8,6 +8,7 @@ hub115 极简命令行入口：
   python3 -m hub115 [-c CONFIG] web    [--host H] [--port P] [--reset-password]
   python3 -m hub115 [-c CONFIG] life   {status|once|run|anchor|resume|pause}
   python3 -m hub115 [-c CONFIG] drive-apply [--once] [-v]
+  python3 -m hub115 [-c CONFIG] recycle-pin {status|unlock|reset}
 
 退出码约定（多状态并存按严重度：5 > 3 > 4 > 0）：
   0  成功（含 dry-run 存在待执行变更）
@@ -754,6 +755,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_td_un.set_defaults(func=_cmd_tidy)
     p_td.set_defaults(func=_cmd_tidy, tidy_action="selftest")
 
+    p_rpin = sub.add_parser("recycle-pin", help="管理 hub115 本地 6 位回收站安全密码（与 115 官方回收站密码无关）")
+    rpin_sub = p_rpin.add_subparsers(dest="rpin_action")
+    p_rp_st = rpin_sub.add_parser("status", help="查看本地安全密码设置与锁定状态（不联网）")
+    p_rp_st.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+    p_rp_st.set_defaults(func=_cmd_recycle_pin)
+    p_rp_ul = rpin_sub.add_parser("unlock", help="解除本地安全密码锁定状态（保留现有密码）")
+    p_rp_ul.set_defaults(func=_cmd_recycle_pin)
+    p_rp_rs = rpin_sub.add_parser("reset", help="清除本地安全密码哈希（下次删除/清空时在 Web 界面重新设置）")
+    p_rp_rs.add_argument("--yes", "-y", action="store_true", help="跳过交互确认直接重置")
+    p_rp_rs.set_defaults(func=_cmd_recycle_pin)
+    p_rpin.set_defaults(func=_cmd_recycle_pin, rpin_action="status", json=False, yes=False)
+
     return ap
 
 
@@ -800,7 +813,60 @@ def _cmd_tidy(args: argparse.Namespace) -> int:
     return 2
 
 
-_SUBCOMMANDS = frozenset({"sync", "status", "serve", "proxy", "web", "life", "drive-apply", "gd-rapid", "gd", "backup", "tidy"})
+def _cmd_recycle_pin(args: argparse.Namespace) -> int:
+    from .vault import RecyclePinStore, Vault
+
+    cfg = load_config(args.config)
+    act = str(getattr(args, "rpin_action", "status") or "status").strip().lower()
+    pin_path = cfg.db_path.parent / "recycle_pin.json"
+
+    def _safe_pepper() -> bytes:
+        kp = cfg.proxy.vault_key_path
+        if not kp.is_file():
+            raise FileNotFoundError(str(kp))
+        return Vault(kp).pepper
+
+    store = RecyclePinStore(pin_path, pepper_fn=_safe_pepper if act == "status" else None)
+    note = "（说明：此为 hub115 本地 6 位安全密码，与 115 官方回收站密码完全无关）"
+
+    if act == "status":
+        st = store.status(check_pepper=cfg.proxy.vault_key_path.is_file())
+        if getattr(args, "json", False):
+            print(json.dumps({"path": str(pin_path), **st}, ensure_ascii=False, indent=2))
+            return 0
+        print(f"[hub115 recycle-pin] 文件: {pin_path} {note}")
+        print(f"  已设置: {'是' if st['set'] else '否'}")
+        if st["needs_reset"]:
+            print("  密钥状态: 本地加密主密钥已变更，需要执行 `python -m hub115 recycle-pin reset` 重置")
+        if st["locked"]:
+            print(f"  锁定状态: 已锁定（剩余 {st['retry_after']} 秒，可执行 `python -m hub115 recycle-pin unlock` 立即解锁）")
+        else:
+            print(f"  锁定状态: 正常（当前剩余可尝试次数: {st['remaining_attempts']}）")
+        return 0
+
+    if act == "unlock":
+        st = store.unlock()
+        print(f"[hub115 recycle-pin] 已解除锁定并清零失败计数 {note}")
+        print(f"  已设置: {'是' if st['set'] else '否'}，剩余可尝试次数: {st['remaining_attempts']}")
+        return 0
+
+    if act == "reset":
+        if not getattr(args, "yes", False):
+            if not sys.stdin.isatty():
+                print("[hub115 recycle-pin] 非交互终端请添加 --yes 参数确认重置", file=sys.stderr)
+                return 2
+            ans = input(f"确认重置 hub115 本地 6 位回收站安全密码？{note} [y/N]: ").strip().lower()
+            if ans not in ("y", "yes"):
+                print("[hub115 recycle-pin] 已取消重置")
+                return 0
+        store.reset()
+        print(f"[hub115 recycle-pin] 已清除本地安全密码，下次执行彻底删除/清空回收站时由 Web 界面引导重新设置 {note}")
+        return 0
+
+    return 2
+
+
+_SUBCOMMANDS = frozenset({"sync", "status", "serve", "proxy", "web", "life", "drive-apply", "gd-rapid", "gd", "backup", "tidy", "recycle-pin"})
 
 
 def _configure_stdio_safe() -> None:

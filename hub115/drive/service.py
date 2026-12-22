@@ -38,6 +38,7 @@ from ..sync.remote import _peek_cookie_uid
 from .cache import ItemRegistry, PageCache
 from .emby_index import EmbyLocalIndex
 from .policy import DirCachePolicyStore
+from .recycle import RecycleMixin
 from .subtree import P115SubtreeCache, P115SubtreeSnapshot
 from .scope import (
     check_protected_node,
@@ -159,8 +160,8 @@ class _LaneGate:
                 self._waiters -= 1
 
 
-class DriveService:
-    """主账号 115 云盘文件浏览、搜索与安全写操作服务。"""
+class DriveService(RecycleMixin):
+    """115 云盘文件浏览、搜索、回收站与安全写操作服务。"""
 
     def __init__(
         self,
@@ -219,6 +220,7 @@ class DriveService:
         self._dl_lock = threading.Lock()
         self._dl_tokens: dict[str, dict[str, Any]] = {}
         self._dl_hits: deque[float] = deque()
+        self._init_recycle_state()
 
         # ---------- 缓存根治（波次 1）
         if hasattr(self.policies, "set_logger"):

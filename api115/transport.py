@@ -35,6 +35,7 @@ from typing import Any, Optional
 from .cipher import ecdh_aes_decrypt, make_upload_payload, rsa_decrypt, rsa_encrypt
 from .errors import BatchError, HttpApiError
 from .pickcode import get_stable_point, to_id, to_pickcode
+from .recycle import RB_MAX_LIMIT, TID_JOINED_RE, validate_tids
 from .utils import LOGIN_PAT, RISK_PAT
 
 OPEN_BASE_URL = "https://proapi.115.com"
@@ -810,6 +811,32 @@ class NativeOpenClient:
         params = {"search_value": payload} if isinstance(payload, str) else dict(payload)
         return self.request_open("/open/ufile/search", method="GET", params=params)
 
+    def recycle_list_open(self, offset: int = 0, limit: int = 50) -> dict[str, Any]:
+        """GET https://proapi.115.com/open/rb/list"""
+        lim = max(1, min(int(limit), RB_MAX_LIMIT))
+        off = max(0, int(offset))
+        return self.request_open("/open/rb/list", method="GET", params={"offset": off, "limit": lim})
+
+    def recycle_revert_open(self, tids: Iterable[Any]) -> dict[str, Any]:
+        """POST https://proapi.115.com/open/rb/revert（还原指定回收站条目）"""
+        ids = validate_tids(tids)
+        joined = ",".join(ids)
+        if not TID_JOINED_RE.fullmatch(joined):
+            raise ValueError("回收站还原 tid 参数非法")
+        return self.request_open("/open/rb/revert", method="POST", data={"tid": joined}, timeout=BATCH_HTTP_TIMEOUT)
+
+    def recycle_delete_open(self, tids: Iterable[Any]) -> dict[str, Any]:
+        """POST https://proapi.115.com/open/rb/del（仅定点彻底删除；空或非法 tid 立即抛 ValueError，严防误清空）。"""
+        ids = validate_tids(tids)
+        joined = ",".join(ids)
+        if not TID_JOINED_RE.fullmatch(joined):
+            raise ValueError("回收站删除 tid 参数非法，已拒绝发送（防止误清空）")
+        return self.request_open("/open/rb/del", method="POST", data={"tid": joined}, timeout=BATCH_HTTP_TIMEOUT)
+
+    def recycle_clear_open(self) -> dict[str, Any]:
+        """POST https://proapi.115.com/open/rb/del（清空整个回收站；刻意不接受任何参数）。"""
+        return self.request_open("/open/rb/del", method="POST", data={}, timeout=BATCH_HTTP_TIMEOUT)
+
     def download_url_info_open(
         self,
         payload: str | Mapping[str, Any],
@@ -1296,6 +1323,16 @@ class NativeCookieClient:
         else:
             body = {f"fid[{i}]": fid for i, fid in enumerate(payload)}
         return self._request(_build_url(WEB_BASE_URL, "/rb/delete"), method="POST", data=body, timeout=BATCH_HTTP_TIMEOUT)
+
+    def recycle_list_web(self, offset: int = 0, limit: int = 50) -> dict[str, Any]:
+        """GET https://webapi.115.com/rb（纯 Cookie 模式只读浏览降级；首版不开放 Cookie 写接口防与官方密码混淆）。"""
+        lim = max(1, min(int(limit), RB_MAX_LIMIT))
+        off = max(0, int(offset))
+        return self._request(
+            _build_url(WEB_BASE_URL, "/rb"),
+            method="GET",
+            params={"aid": 7, "cid": 0, "offset": off, "limit": lim, "format": "json"},
+        )
 
     def download_url_app(
         self,

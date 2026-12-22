@@ -695,7 +695,8 @@ def _do_undo_cloud(
                 c_chk.close()
             p_opts = dict((p_rec or {}).get("options") or {})
             p_sum = dict((p_rec or {}).get("summary") or {})
-            if p_opts.get("task_mode") == "merge" and p_sum.get("mode") == "emby" and int(stats.get("restored") or 0) > 0:
+            restored_fid_set = {str(x) for x in (stats.get("restored_fids") or []) if str(x)}
+            if p_opts.get("task_mode") == "merge" and p_sum.get("mode") == "emby" and restored_fid_set:
                 from ..core.db import fs_ops_add
 
                 del_items: list[dict[str, Any]] = []
@@ -711,7 +712,7 @@ def _do_undo_cloud(
                             continue
                         if rec.get("phase") == "move" and rec.get("fid") and rec.get("new_pid"):
                             fid_u = str(rec["fid"])
-                            if fid_u not in seen_df:
+                            if fid_u in restored_fid_set and fid_u not in seen_df:
                                 seen_df.add(fid_u)
                                 del_items.append({
                                     "fid": fid_u,

@@ -241,6 +241,8 @@ class GDriveClient:
         url: str,
         *,
         params: Optional[Mapping[str, Any]] = None,
+        headers: Optional[Mapping[str, str]] = None,
+        body: Optional[bytes] = None,
         retry_max: int = 6,
         timeout: Optional[float] = None,
         fresh_conn: bool = False,
@@ -257,23 +259,29 @@ class GDriveClient:
             tok = self.auth.get_token(force_refresh=False, fresh_conn=(fresh_conn and attempt == 0), timing_sink=timing_sink)
             self._bucket.wait()
             t0 = time.monotonic()
-            resp = self.pool.request(
-                method,
-                full_url,
-                headers={"Authorization": f"Bearer {tok}", "Accept": "application/json"},
-                timeout=timeout or self._timeout,
-                follow_redirects=True,
-            )
+            req_hdrs = {"Authorization": f"Bearer {tok}", "Accept": "application/json"}
+            if headers:
+                req_hdrs.update(headers)
+            req_kwargs: dict[str, Any] = {
+                "headers": req_hdrs,
+                "timeout": timeout or self._timeout,
+                "follow_redirects": True,
+            }
+            if body is not None:
+                req_kwargs["body"] = body
+            resp = self.pool.request(method, full_url, **req_kwargs)
             api_ms = round((time.monotonic() - t0) * 1000.0, 1)
             if timing_sink is not None:
                 timing_sink["api_ms"] = api_ms
 
-            if resp.status == 200:
+            if resp.status in (200, 201, 204):
+                if resp.status == 204 or not resp.body:
+                    return {}
                 try:
                     data = json.loads(resp.body.decode("utf-8"))
                     return data if isinstance(data, dict) else {}
                 except Exception as exc:
-                    raise GDriveApiError("Google Drive API 返回非 JSON 数据", status_code=200) from exc
+                    raise GDriveApiError("Google Drive API 返回非 JSON 数据", status_code=resp.status) from exc
 
             if resp.status == 401 and not refreshed_once:
                 refreshed_once = True

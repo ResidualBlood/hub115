@@ -621,6 +621,18 @@ class TreeIndex:
                     if old_pid != pid:
                         self.mark_dirty_parent(dst_m, old_pid)
                         self.mark_dirty_parent(dst_m, pid)
+                    # 全量拉树窗口内（list_files_flat 后、list_dirs_flat 前）复制/接收进来的目录
+                    # 会以空目录进入快照，收到 14/18 事件时必须补拉其子树以补齐视频文件
+                    if et in SUBTREE_TYPES:
+                        dst_t.pending_cids.add(fid)
+                        reason = "receive_files" if et == 14 else "copy_folder"
+                        return ApplyOutcome(
+                            event_id=ev.id,
+                            state="applied",
+                            action=f"dir_{reason}_pull",
+                            mapping_names=(dst_m,),
+                            pulls=[PullRequest(cid=fid, kind="subtree", reason=reason, event_id=ev.id, mapping_name=dst_m)],
+                        )
                     act = "rename_dir" if et == 20 else "move_dir"
                     return ApplyOutcome(event_id=ev.id, state="applied", action=act, mapping_names=(dst_m,))
 

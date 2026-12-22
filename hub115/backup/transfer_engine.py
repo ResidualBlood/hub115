@@ -158,10 +158,13 @@ class UniversalTransferEngine:
         self._dst_dir_cache: dict[str, str] = {}
         self._dst_dir_locks: dict[str, threading.Lock] = {}
         self._dst_files_index: dict[str, dict[str, dict[str, Any]]] = {}  # rel_dir_cf -> {name_cf: meta}
+        self._dst_dup_dirs: set[str] = set()  # 同目录下存在同名文件的目录及其祖先（禁止整目录删除/复用）
+        self._dst_extra_files: list[tuple[str, str, dict[str, Any]]] = []  # 被同名覆盖的额外目标文件（纳入计数与保留判定）
         self._dst_dirs_existing: dict[str, str] = {}  # rel_dir_cf -> id/path（供 sync 清理空目录）
         self._dst_dirs_orig: dict[str, str] = {}  # rel_dir_cf -> 原始大小写相对目录名
         self._src_expected_keys: set[tuple[str, str]] = set()  # (rel_dir_cf, name_cf)
         self._src_expected_dirs: set[str] = set()
+        self._keep_root_scope: str = ""
         self._scan_incomplete: str = ""
         self._sync_stats: dict[str, Any] = {
             "moved": 0,
@@ -543,6 +546,8 @@ class UniversalTransferEngine:
         """优先 0-API 复用永久/长效磁盘树快照，未命中时用平铺接口 2 次 API 拉出 115 源端完整目录树，失败回退 BFS。"""
         rcid = str(root_cid or "0").strip() or "0"
         base_rel = root_nm.strip("/") if (self._dir_mode == "keep_root" and root_nm and rcid != "0") else ""
+        if base_rel:
+            self._keep_root_scope = base_rel.casefold()
         src_aid = int(self._src_ep.get("account_id") or 0)
         try:
             src_anc: Any = []
@@ -650,6 +655,8 @@ class UniversalTransferEngine:
         root_rel = str(self._src_ep.get("id") or "").strip("/")
         root_name = root_rel.rsplit("/", 1)[-1] if root_rel else str(self._src_ep.get("mount_name") or "")
         base_rel = root_name if (self._dir_mode == "keep_root" and root_name) else ""
+        if base_rel:
+            self._keep_root_scope = base_rel.strip("/").casefold()
         files: list[dict[str, Any]] = []
         q: deque[tuple[str, str, int]] = deque([(root_rel, base_rel, 0)])
         seen: set[str] = {root_rel}
@@ -758,6 +765,8 @@ class UniversalTransferEngine:
         root_abs = lbs.assert_allowed_path(str(self._src_ep["path"]), must_exist=True, role="src")
         root_name = os.path.basename(root_abs.rstrip(os.sep))
         base_rel = root_name if self._dir_mode == "keep_root" else ""
+        if base_rel:
+            self._keep_root_scope = base_rel.strip("/").casefold()
         files: list[dict[str, Any]] = []
         q: deque[tuple[str, str, int]] = deque([(root_abs, base_rel, 0)])
         visited_real: set[str] = {os.path.realpath(root_abs)}
@@ -833,6 +842,8 @@ class UniversalTransferEngine:
         root_id = str(self._src_ep["id"] or "root")
         root_name = os.path.basename(str(self._src_ep.get("path") or "").rstrip("/"))
         start_rel = root_name if (self._dir_mode == "keep_root" and root_name and root_id != "root") else ""
+        if start_rel:
+            self._keep_root_scope = start_rel.strip("/").casefold()
         did = str(self._src_ep.get("shared_drive_id") or "")
         q: deque[tuple[str, str, int, str]] = deque([(root_id, start_rel, 0, did)])
         visited: set[str] = {root_id}
@@ -960,14 +971,17 @@ class UniversalTransferEngine:
                                 try:
                                     st = entry.stat(follow_symlinks=False)
                                     sz, mt = int(st.st_size), int(st.st_mtime)
+                                    stat_failed = False
                                 except OSError:
                                     sz, mt = -1, 0
+                                    stat_failed = True
                                 self._dst_files_index.setdefault(cur_rel.casefold(), {})[entry.name.casefold()] = {
                                     "id": ep,
                                     "name": entry.name,
                                     "size": sz,
                                     "mtime": mt,
                                     "sha1": "",
+                                    "stat_failed": stat_failed,
                                 }
                 except OSError:
                     continue
@@ -1031,7 +1045,7 @@ class UniversalTransferEngine:
                         continue
                     if not nm_f:
                         continue
-                    self._dst_files_index.setdefault(prel.casefold(), {})[nm_f.casefold()] = {
+                    ent_f = {
                         "id": str(f.get("id") or f.get("fid") or ""),
                         "pickcode": str(f.get("pickcode") or f.get("pc") or ""),
                         "name": nm_f,
@@ -1039,6 +1053,14 @@ class UniversalTransferEngine:
                         "sha1": str(f.get("sha1") or "").upper(),
                         "mtime": int(f.get("mtime") or 0),
                     }
+                    d_cf = prel.casefold()
+                    n_cf = nm_f.casefold()
+                    dmap_f = self._dst_files_index.setdefault(d_cf, {})
+                    prev_f = dmap_f.get(n_cf)
+                    if prev_f is not None and str(prev_f.get("id") or "") != ent_f["id"]:
+                        self._dst_extra_files.append((d_cf, n_cf, prev_f))
+                        self._mark_dup_dir_chain(d_cf)
+                    dmap_f[n_cf] = ent_f
                 if orphan_dst_files > 0:
                     raise RuntimeError(f"目标平铺文件存在 {orphan_dst_files} 个文件无法匹配父目录")
                 if cached_d is None and not pending_dirs and orphan_dst_files == 0:
@@ -1047,6 +1069,8 @@ class UniversalTransferEngine:
             except Exception as exc:
                 self._log(f"[hub115-backup] 115 目标平铺快照失败（回退 BFS 逐目录列举）: {exc}")
                 self._dst_files_index.clear()
+                self._dst_dup_dirs.clear()
+                self._dst_extra_files.clear()
                 self._dst_dirs_existing.clear()
                 self._dst_dirs_orig.clear()
                 self._dst_dir_cache = {"": rcid}
@@ -1078,7 +1102,7 @@ class UniversalTransferEngine:
                                         self._dst_dirs_orig[nrel_d.casefold()] = nrel_d
                                         q_115.append((id_it, nrel_d, depth_d + 1))
                                 else:
-                                    self._dst_files_index.setdefault(cur_rel_d.casefold(), {})[nm_it.casefold()] = {
+                                    ent_b = {
                                         "id": id_it,
                                         "pickcode": str(it_d.get("pickcode") or it_d.get("pc") or ""),
                                         "name": nm_it,
@@ -1086,6 +1110,14 @@ class UniversalTransferEngine:
                                         "sha1": str(it_d.get("sha1") or "").upper(),
                                         "mtime": int(it_d.get("mtime") or 0),
                                     }
+                                    d_cf_b = cur_rel_d.casefold()
+                                    n_cf_b = nm_it.casefold()
+                                    dmap_b = self._dst_files_index.setdefault(d_cf_b, {})
+                                    prev_b = dmap_b.get(n_cf_b)
+                                    if prev_b is not None and str(prev_b.get("id") or "") != id_it:
+                                        self._dst_extra_files.append((d_cf_b, n_cf_b, prev_b))
+                                        self._mark_dup_dir_chain(d_cf_b)
+                                    dmap_b[n_cf_b] = ent_b
                             off_d += len(its_d)
                             tot_d = int(pg_d.get("count") or 0)
                             want_d = max(want_d, tot_d)
@@ -2298,8 +2330,13 @@ class UniversalTransferEngine:
         dir_move_groups: dict[str, list[dict[str, Any]]] = {}
 
         # ---------------- Pass 1：纯叶子目录整目录复用（同父桶改名 + 跨父桶批量移动） ----------------
+        prune_scopes = self._collect_prune_scopes()
         for old_rel_cf in sorted(self._dst_files_index.keys()):
             if not old_rel_cf:
+                continue
+            if not self._in_prune_scope(old_rel_cf, prune_scopes):
+                continue
+            if old_rel_cf in self._dst_dup_dirs:
                 continue
             with self._meta_lock:
                 old_cid = self._dst_dirs_existing.get(old_rel_cf)
@@ -2612,8 +2649,10 @@ class UniversalTransferEngine:
         surplus_by_sha1: dict[str, deque[tuple[str, dict[str, Any]]]] = {}
         with self._meta_lock:
             for rdir_cf, fmap in self._dst_files_index.items():
+                if not self._in_prune_scope(rdir_cf, prune_scopes):
+                    continue
                 for nm_cf, ent in fmap.items():
-                    if (rdir_cf, nm_cf) in self._src_expected_keys or self._filter.excludes(rdir_cf, nm_cf, ent.get("size"), ent.get("mtime")):
+                    if (rdir_cf, nm_cf) in self._src_expected_keys or self._filter.excludes(rdir_cf, str(ent.get("name") or nm_cf), ent.get("size"), ent.get("mtime")):
                         continue
                     fid_e = str(ent.get("id") or "")
                     if not fid_e or fid_e in claimed_surplus_fids:
@@ -2847,6 +2886,50 @@ class UniversalTransferEngine:
             )
         return reused_total
 
+    def _mark_dup_dir_chain(self, rel_dir_cf: str) -> None:
+        cur = str(rel_dir_cf or "").strip("/")
+        while cur:
+            self._dst_dup_dirs.add(cur)
+            cur = cur.rsplit("/", 1)[0] if "/" in cur else ""
+
+    def _collect_prune_scopes(self) -> Optional[set[str]]:
+        """计算镜像清理与复用的相对目录边界：contents/flatten 返回 None（全目标根）；keep_root 严格限于外层目录内。"""
+        if self._dir_mode != "keep_root":
+            return None
+        if self._keep_root_scope:
+            return {self._keep_root_scope}
+        scopes: set[str] = set()
+        sk = str(self._src_ep.get("kind") or "")
+        if sk == "local":
+            nm = os.path.basename(str(self._src_ep.get("path") or "").rstrip("/\\"))
+            if nm:
+                scopes.add(nm.casefold())
+        elif _is_mount_ep(self._src_ep):
+            rr = str(self._src_ep.get("id") or "").strip("/")
+            nm = rr.rsplit("/", 1)[-1] if rr else str(self._src_ep.get("mount_name") or "")
+            if nm:
+                scopes.add(nm.casefold())
+        elif sk in ("115", "gdrive"):
+            rid = str(self._src_ep.get("id") or "")
+            if rid not in ("", "0", "root"):
+                nm = str(self._src_ep.get("path") or "").strip("/").rsplit("/", 1)[-1]
+                if nm:
+                    scopes.add(nm.casefold())
+        if not scopes:
+            for d_cf in self._src_expected_dirs:
+                top = d_cf.split("/", 1)[0]
+                if top:
+                    scopes.add(top)
+        return scopes
+
+    @staticmethod
+    def _in_prune_scope(rel_cf: str, scopes: Optional[set[str]]) -> bool:
+        if scopes is None:
+            return True
+        if not scopes or not rel_cf:
+            return False
+        return any(rel_cf == sc or rel_cf.startswith(sc + "/") for sc in scopes)
+
     def _prune_mirror_extras(self) -> None:
         if self._sync_mode != "sync" or self._conn is None:
             return
@@ -2865,28 +2948,55 @@ class UniversalTransferEngine:
             self._sync_stats["prune_held"] = f"安全保护：存在 {pending_bad} 个未完成/延后/失败项，暂缓清理目标多余文件"
             self._log(f"[hub115-backup] {self._sync_stats['prune_held']}")
             return
+        # keep_root 模式下严格将清理边界限定在外层目录内，绝不触碰目标根下其他无关目录/文件（Issue #15）
+        scopes = self._collect_prune_scopes()
+        if scopes is not None and not scopes:
+            return
         # 比例熔断：目标端文件 >= 10 且待删文件比例 > 50% 时暂缓清理（防止源扫描异常清空目标）
-        # 过滤器排除的目标文件不归本规则管辖；凡保留文件的祖先目录都不得删
+        # 过滤器排除、stat 读取失败或范围外的目标文件不归本规则管辖；凡保留文件及存在同名冲突的目录均不得整删（Issue #16）
         excluded: set[tuple[str, str]] = set()
-        kept_dirs: set[str] = set(self._src_expected_dirs)
+        kept_dirs: set[str] = set(self._src_expected_dirs) | set(self._dst_dup_dirs)
+        in_scope_total = 0
+        in_scope_excluded_cnt = 0
+        cand_del_cnt = 0
+
         for rdir_cf, fmap in self._dst_files_index.items():
+            in_sc = self._in_prune_scope(rdir_cf, scopes)
             for nm_cf, ent in fmap.items():
-                if self._filter.excludes(rdir_cf, str(ent.get("name") or nm_cf), ent.get("size"), ent.get("mtime")):
+                if not in_sc:
+                    parts = rdir_cf.split("/") if rdir_cf else []
+                    kept_dirs.update("/".join(parts[: i + 1]) for i in range(len(parts)))
+                    continue
+                in_scope_total += 1
+                is_prot = bool(ent.get("stat_failed")) or self._filter.excludes(
+                    rdir_cf, str(ent.get("name") or nm_cf), ent.get("size"), ent.get("mtime")
+                )
+                if is_prot:
                     excluded.add((rdir_cf, nm_cf))
+                    in_scope_excluded_cnt += 1
                 elif (rdir_cf, nm_cf) not in self._src_expected_keys:
+                    cand_del_cnt += 1
                     continue
                 parts = rdir_cf.split("/") if rdir_cf else []
                 kept_dirs.update("/".join(parts[: i + 1]) for i in range(len(parts)))
+
+        # 115 同目录同名文件被主索引覆盖的额外条目：纳入真实文件总数与熔断统计，防少算触发绕过（Issue #16a）
+        for rdir_cf, nm_cf, ent in self._dst_extra_files:
+            if not self._in_prune_scope(rdir_cf, scopes):
+                continue
+            in_scope_total += 1
+            if bool(ent.get("stat_failed")) or self._filter.excludes(
+                rdir_cf, str(ent.get("name") or nm_cf), ent.get("size"), ent.get("mtime")
+            ):
+                in_scope_excluded_cnt += 1
+                parts = rdir_cf.split("/") if rdir_cf else []
+                kept_dirs.update("/".join(parts[: i + 1]) for i in range(len(parts)))
+            elif (rdir_cf, nm_cf) not in self._src_expected_keys:
+                cand_del_cnt += 1
+
         retained = self._src_expected_keys | excluded
-        total_dst_files = sum(len(fm) for fm in self._dst_files_index.values())
-        cand_del_cnt = sum(
-            1
-            for rdir_cf, fmap in self._dst_files_index.items()
-            for nm_cf in fmap
-            if (rdir_cf, nm_cf) not in retained
-        )
-        managed = total_dst_files - len(excluded)  # 比例按本规则管辖的文件算，范围外文件不得稀释熔断
-        if total_dst_files >= 10 and cand_del_cnt * 2 > managed:
+        managed = max(0, in_scope_total - in_scope_excluded_cnt)  # 比例按本规则管辖的文件算，范围外文件不得稀释熔断
+        if in_scope_total >= 10 and cand_del_cnt * 2 > managed:
             self._sync_stats["prune_held"] = f"安全熔断：待清理目标文件 {cand_del_cnt}/{managed} 超过 50%，已暂缓清理（请人工核对源目录）"
             self._log(f"[hub115-backup] {self._sync_stats['prune_held']}")
             return
@@ -2898,6 +3008,8 @@ class UniversalTransferEngine:
         del_entries_115: list[tuple[str, str]] = []
         failed_del_dirs: set[str] = set()
         for rdir_cf, fmap in self._dst_files_index.items():
+            if not self._in_prune_scope(rdir_cf, scopes):
+                continue
             for nm_cf, ent in fmap.items():
                 if (rdir_cf, nm_cf) in retained:
                     continue
@@ -2934,10 +3046,13 @@ class UniversalTransferEngine:
                     for r_f, _id_f in chunk:
                         failed_del_dirs.add(r_f)
 
-        # 2) 清理多余空目录（115 仅收集最顶层多余空子树，子目录随父目录一次 batch_delete 合并删除！）
+        # 2) 清理多余空目录（严格限于 prune_scopes 内；115 仅收集最顶层多余空子树）
         if self._clean_empty:
             if dk == "115":
-                extra_map = {k: v for k, v in self._dst_dirs_existing.items() if k not in kept_dirs}
+                extra_map = {
+                    k: v for k, v in self._dst_dirs_existing.items()
+                    if k not in kept_dirs and self._in_prune_scope(k, scopes)
+                }
                 top_keys = [
                     k for k in extra_map
                     if (k.rsplit("/", 1)[0] if "/" in k else "") not in extra_map
@@ -2954,7 +3069,10 @@ class UniversalTransferEngine:
                             self._log(f"[hub115-backup] 批量删除多余顶层空目录失败: {exc_dd}")
             else:
                 extra_dirs = sorted(
-                    [(k, v) for k, v in self._dst_dirs_existing.items() if k not in kept_dirs],
+                    [
+                        (k, v) for k, v in self._dst_dirs_existing.items()
+                        if k not in kept_dirs and self._in_prune_scope(k, scopes)
+                    ],
                     key=lambda kv: (-kv[0].count("/"), kv[0]),
                 )
                 for _k, did in extra_dirs:

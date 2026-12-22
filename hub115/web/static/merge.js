@@ -1134,8 +1134,7 @@
         });
         $("#mgOpenSettingsBtn")?.addEventListener("click", () => {
             close();
-            if (typeof go === "function") go("settings");
-            setTimeout(() => $("#setMergeSec")?.scrollIntoView({ behavior: "smooth", block: "start" }), 120);
+            if (typeof go === "function") go("settings/merge");
         });
 
         $$("#mgStepBar .bk-step").forEach((b) => b.addEventListener("click", async () => {

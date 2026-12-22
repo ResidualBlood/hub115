@@ -221,8 +221,8 @@ def atomic_write_bytes(
     try:
         with open(tmp_p, "wb") as fp:
             fp.write(data)
+            fp.flush()
             if fsync:
-                fp.flush()
                 os.fsync(fp.fileno())
             if os.name == "posix":
                 fd = fp.fileno()
