@@ -250,13 +250,17 @@ def scan_115_tree(
                 ids.add(str(it.get("id") or ""))
                 if it.get("is_dir"):
                     cid_sub = str(it.get("id") or "").strip()
-                    if not cid_sub or cid_sub in visited or depth >= 40:
+                    if not cid_sub or cid_sub in visited:
                         continue
                     next_rel = (f"{cur_rel}/{nm}" if cur_rel else nm) if dir_mode != "flatten" else ""
                     if file_filter is not None:
                         skip_d, _ = file_filter.should_skip_dir(nm, next_rel)
                         if skip_d:
                             continue
+                    if depth >= 40:
+                        if on_short is not None:
+                            on_short(f"115 目录 {next_rel or nm} 超过目录层级上限")
+                        continue
                     visited.add(cid_sub)
                     if next_rel:
                         dirs_seen.append(next_rel)

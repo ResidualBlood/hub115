@@ -1133,11 +1133,13 @@ class UniversalTransferEngine:
             root_id = str(self._dst_ep["id"] or "root")
             did = str(self._dst_ep.get("shared_drive_id") or "")
             self._dst_dir_cache[""] = root_id
-            q_gd: deque[tuple[str, str, int]] = deque([(root_id, "", 0)])
+            q_gd: deque[tuple[str, str, int, bool]] = deque([(root_id, "", 0, False)])  # 末项：在名称带 "/" 的目录内
             seen: set[str] = {root_id}
+            here: dict[tuple[str, str], str] = {}  # (相对目录, 文件名) -> ID，不记带 "/" 目录里的
             while q_gd:
-                fid, cur_rel, depth = q_gd.popleft()
-                if depth > 25:
+                fid, cur_rel, depth, slashed = q_gd.popleft()
+                if depth > 25:  # 没列举到里面有什么：本目录及祖先不得整删（带 "/" 的目录内本来就不删）
+                    self._mark_dup_dir_chain("" if slashed else cur_rel.casefold())
                     continue
                 tok = ""
                 while True:
@@ -1161,14 +1163,23 @@ class UniversalTransferEngine:
                                 seen.add(sid)
                                 nrel = f"{cur_rel}/{nm}" if cur_rel else nm
                                 self._dst_dir_cache[nrel.casefold()] = sid
-                                self._dst_dirs_existing[nrel.casefold()] = sid
-                                q_gd.append((sid, nrel, depth + 1))
+                                inside = slashed or "/" in nm  # 拼出的路径会冒充别处的目录（可越出 keep_root）
+                                if not inside:
+                                    self._dst_dirs_existing[nrel.casefold()] = sid  # 只有这里面的目录会被整删
+                                elif not slashed:
+                                    self._mark_dup_dir_chain(cur_rel.casefold())  # 装着它的正常目录链也不得整删
+                                q_gd.append((sid, nrel, depth + 1, inside))
                         else:
-                            self._dst_files_index.setdefault(cur_rel.casefold(), {})[nm.casefold()] = {
+                            d_cf, n_cf = cur_rel.casefold(), nm.casefold()
+                            dmap = self._dst_files_index.setdefault(d_cf, {})
+                            if not slashed and here.setdefault((d_cf, n_cf), str(it["id"])) != str(it["id"]):  # 同目录同名：看不见的那个不能随目录删掉
+                                self._mark_dup_dir_chain(d_cf)
+                            dmap[n_cf] = {
                                 "id": str(it["id"]),
                                 "name": nm,
                                 "size": int(it.get("size") or 0),
                                 "sha1": str(it.get("sha1") or "").upper(),
+                                "keep": slashed,
                             }
                     tok = str(page.get("next_page_token") or "")
                     if not tok:
@@ -2995,6 +3006,7 @@ class UniversalTransferEngine:
                 cand_del_cnt += 1
 
         retained = self._src_expected_keys | excluded
+        retained |= {(d, n) for d, fm in self._dst_files_index.items() for n, e in fm.items() if e.get("keep")}  # 仍计入熔断
         managed = max(0, in_scope_total - in_scope_excluded_cnt)  # 比例按本规则管辖的文件算，范围外文件不得稀释熔断
         if in_scope_total >= 10 and cand_del_cnt * 2 > managed:
             self._sync_stats["prune_held"] = f"安全熔断：待清理目标文件 {cand_del_cnt}/{managed} 超过 50%，已暂缓清理（请人工核对源目录）"
