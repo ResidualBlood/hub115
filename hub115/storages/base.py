@@ -88,18 +88,18 @@ class StorageDriver(Protocol):
 
 
 def normalize_rel_path(raw: str = "") -> str:
-    """将任意相对路径规范为无前导/尾随斜杠的 POSIX 相对路径（根目录返回 ''），严防 '..' 穿越。"""
+    """将任意相对路径规范为无前导/尾随斜杠的 POSIX 相对路径（根目录返回 ''），严防 '..' 与盘符穿越。"""
     s = str(raw or "").replace("\\", "/")
-    if "\x00" in s:
-        raise StorageError("路径包含非法空字节", status=400)
+    if "\x00" in s or "\r" in s or "\n" in s:
+        raise StorageError("路径包含非法控制字符", status=400)
     parts: list[str] = []
     for seg in s.split("/"):
-        seg = seg.strip()
-        if not seg or seg == ".":
+        seg_s = seg.strip()
+        if not seg_s or seg_s == ".":
             continue
-        if seg == "..":
-            raise StorageError("安全拦截：禁止使用 '..' 跨出挂载根目录", status=403)
-        parts.append(seg)
+        if seg_s == ".." or (len(seg_s) >= 2 and seg_s[1] == ":" and seg_s[0].isalpha()):
+            raise StorageError("安全拦截：禁止使用 '..' 或盘符跨出挂载根目录", status=403)
+        parts.append(seg_s)
     return "/".join(parts)
 
 
@@ -109,6 +109,8 @@ def validate_entry_name(raw: str) -> str:
         raise StorageError("名称不能为空或为保留目录名", status=400)
     if any(c in name for c in ("/", "\\", "\x00", "\r", "\n")):
         raise StorageError("名称包含非法字符（不允许 / \\ 或控制字符）", status=400)
+    if len(name) >= 2 and name[1] == ":" and name[0].isalpha():
+        raise StorageError("名称包含非法盘符前缀", status=400)
     return name
 
 

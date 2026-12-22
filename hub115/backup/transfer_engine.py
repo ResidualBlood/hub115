@@ -57,11 +57,63 @@ from .endpoints import LocalBrowseService, extract_job_endpoints
 from .filters import BackupFileFilter
 from .p115_stream import P115DownloadError, P115StreamReader, scan_115_tree
 from ..storages import StorageBrowseService, StorageDriver, StorageMountRegistry
+from ..storages.base import join_rel_path
 
 
 def _is_mount_ep(ep: Mapping[str, Any]) -> bool:
     k = str(ep.get("kind") or "")
     return k in ("smb", "sftp") or (k == "local" and int(ep.get("mount_id") or 0) > 0)
+
+
+def _has_drive_prefix(seg: str) -> bool:
+    return bool(os.path.splitdrive(seg)[0]) or (len(seg) >= 2 and seg[1] == ":" and seg[0].isalpha())
+
+
+def _validate_safe_filename(name: str) -> str:
+    """校验写入本机/挂载目标的单级文件或目录名，严防 '..'、'.'、斜杠、空字节及盘符穿越。"""
+    raw = str(name or "")
+    stripped = raw.strip()
+    if not stripped or stripped in (".", ".."):
+        raise ValueError(f"安全拦截：禁止使用保留或空名称 {name!r} 写入目标目录")
+    if any(ch in raw for ch in ("/", "\\", "\x00", "\r", "\n")):
+        raise ValueError(f"安全拦截：名称 {name!r} 包含路径分隔符或控制字符，已拒绝写入")
+    if os.path.isabs(raw) or _has_drive_prefix(stripped):
+        raise ValueError(f"安全拦截：名称 {name!r} 包含绝对路径或盘符前缀，已拒绝写入")
+    return raw
+
+
+def _validate_safe_rel_dir(rel_dir: str) -> str:
+    """校验本机/挂载目标的相对目录路径，逐段阻断 '..' / '.' / 反斜杠 / 空字节 / 盘符穿越。"""
+    raw = str(rel_dir or "")
+    if not raw:
+        return ""
+    if any(ch in raw for ch in ("\\", "\x00", "\r", "\n")):
+        raise ValueError(f"安全拦截：相对路径 {rel_dir!r} 包含非法字符，已拒绝写入目标目录")
+    parts: list[str] = []
+    for seg in raw.split("/"):
+        if not seg:
+            continue
+        stripped = seg.strip()
+        if not stripped or stripped in (".", "..") or _has_drive_prefix(stripped):
+            raise ValueError(f"安全拦截：相对路径 {rel_dir!r} 包含非法目录段 {seg!r}，禁止跨出目标根目录")
+        parts.append(seg)
+    return "/".join(parts)
+
+
+def _assert_within_local_root(root_real: str, candidate_abs: str, *, allow_root: bool = True) -> str:
+    """通过 os.path.realpath 硬校验目标绝对路径（含符号链接解析）必须位于目标根目录以内。"""
+    root_r = os.path.realpath(root_real)
+    real_t = os.path.realpath(candidate_abs)
+    r_cmp = os.path.normcase(root_r).rstrip(os.sep)
+    t_cmp = os.path.normcase(real_t).rstrip(os.sep)
+    prefix = (r_cmp + os.sep) if r_cmp else os.sep
+    if t_cmp == r_cmp:
+        if not allow_root:
+            raise ValueError("安全拦截：禁止直接写入或覆盖目标根目录本身")
+        return real_t
+    if not t_cmp.startswith(prefix):
+        raise ValueError(f"安全拦截：目标路径已越出目标根目录 ({root_r})")
+    return real_t
 
 LogFn = Callable[[str], None]
 _RAPID_SINGLETON_LOCK = "hub115-gd-rapid"
@@ -157,6 +209,8 @@ class UniversalTransferEngine:
         # 目标目录索引缓存：rel_dir(casefold) -> dir_id / abs_path
         self._dst_dir_cache: dict[str, str] = {}
         self._dst_dir_locks: dict[str, threading.Lock] = {}
+        self._dst_local_root_abs: str = ""
+        self._dst_local_root_real: str = ""
         self._dst_files_index: dict[str, dict[str, dict[str, Any]]] = {}  # rel_dir_cf -> {name_cf: meta}
         self._dst_dup_dirs: set[str] = set()  # 同目录下存在同名文件的目录及其祖先（禁止整目录删除/复用）
         self._dst_extra_files: list[tuple[str, str, dict[str, Any]]] = []  # 被同名覆盖的额外目标文件（纳入计数与保留判定）
@@ -961,6 +1015,8 @@ class UniversalTransferEngine:
             lbs = LocalBrowseService(lambda: self._cfg)
             root_abs = lbs.assert_allowed_path(str(self._dst_ep["path"]), must_exist=False, role="dst")
             os.makedirs(root_abs, exist_ok=True)
+            self._dst_local_root_abs = root_abs
+            self._dst_local_root_real = os.path.realpath(root_abs)
             self._dst_dir_cache[""] = root_abs
             q: deque[tuple[str, str]] = deque([(root_abs, "")])
             while q:
@@ -1188,8 +1244,24 @@ class UniversalTransferEngine:
                     if not tok:
                         break
 
+    def _get_local_dst_root_real(self) -> str:
+        if self._dst_local_root_real:
+            return self._dst_local_root_real
+        raw_root = self._dst_local_root_abs or self._dst_dir_cache.get("") or str(self._dst_ep.get("path") or "")
+        if not raw_root:
+            raise ValueError("安全拦截：本机目标根目录未初始化")
+        lbs = LocalBrowseService(lambda: self._cfg)
+        root_abs = lbs.assert_allowed_path(raw_root, must_exist=False, role="dst")
+        self._dst_local_root_abs = root_abs
+        self._dst_local_root_real = os.path.realpath(root_abs)
+        return self._dst_local_root_real
+
     def _ensure_dest_dir(self, rel_dir: str) -> str:
-        rd = str(rel_dir or "").strip("/")
+        dk = self._dst_ep["kind"]
+        if dk == "local" or _is_mount_ep(self._dst_ep):
+            rd = _validate_safe_rel_dir(rel_dir)
+        else:
+            rd = str(rel_dir or "").strip("/")
         key = rd.casefold()
         with self._meta_lock:
             hit = self._dst_dir_cache.get(key)
@@ -1204,15 +1276,25 @@ class UniversalTransferEngine:
                     return hit2
             parent_rel, leaf = rd.rsplit("/", 1) if "/" in rd else ("", rd)
             parent_id = self._ensure_dest_dir(parent_rel)
-            dk = self._dst_ep["kind"]
             if _is_mount_ep(self._dst_ep):
                 assert self._mount_dst is not None
-                target_rel = f"{parent_id}/{leaf}" if parent_id else leaf
+                _validate_safe_filename(leaf)
+                target_rel = join_rel_path(parent_id, leaf)
                 self._mount_dst.mkdir(target_rel)
                 new_id = target_rel
             elif dk == "local":
+                _validate_safe_filename(leaf)
+                root_real = self._get_local_dst_root_real()
+                _assert_within_local_root(root_real, parent_id, allow_root=True)
                 target = os.path.normpath(os.path.join(parent_id, leaf))
+                if os.path.islink(target):
+                    raise ValueError(f"安全拦截：目标目录 {leaf!r} 为符号链接，已拒绝写入")
+                real_t = _assert_within_local_root(root_real, target, allow_root=False)
+                blk, why = LocalBrowseService(lambda: self._cfg).is_blocked(real_t)
+                if blk:
+                    raise ValueError(why)
                 os.makedirs(target, exist_ok=True)
+                _assert_within_local_root(root_real, target, allow_root=False)
                 new_id = target
             elif dk == "115":
                 assert self._api115 is not None
@@ -1950,7 +2032,9 @@ class UniversalTransferEngine:
     ) -> None:
         assert self._mount_dst is not None
         telem = self._telemetry
-        dst_rel = f"{dst_parent_rel}/{final_name}" if dst_parent_rel else final_name
+        _validate_safe_rel_dir(rel_dir)
+        _validate_safe_filename(final_name)
+        dst_rel = join_rel_path(dst_parent_rel, final_name)
         part_sz = 16 * 1024 * 1024
         dk = self._dst_ep["kind"]
         self._save_item_state(item_id, state="uploading", reason=f"流式写入 {dk.upper()} 挂载存储中", dst_cid=dst_parent_rel, sha1=sha1)
@@ -2051,8 +2135,19 @@ class UniversalTransferEngine:
         existing: Optional[dict[str, Any]],
     ) -> None:
         telem = self._telemetry
+        _validate_safe_rel_dir(rel_dir)
+        _validate_safe_filename(final_name)
+        root_real = self._get_local_dst_root_real()
+        _assert_within_local_root(root_real, dst_dir_abs, allow_root=True)
         dst_final = os.path.normpath(os.path.join(dst_dir_abs, final_name))
         dst_part = dst_final + ".hub115.part"
+        if os.path.islink(dst_final) or os.path.islink(dst_part):
+            raise ValueError(f"安全拦截：目标文件 {final_name!r} 为符号链接，已拒绝覆盖")
+        real_final = _assert_within_local_root(root_real, dst_final, allow_root=False)
+        _assert_within_local_root(root_real, dst_part, allow_root=False)
+        blk, why = LocalBrowseService(lambda: self._cfg).is_blocked(real_final)
+        if blk:
+            raise ValueError(why)
         part_sz = 16 * 1024 * 1024
         self._save_item_state(item_id, state="uploading", reason="流式下载写入本机中", dst_cid=dst_dir_abs, sha1=sha1)
         if telem is not None:
@@ -3036,9 +3131,10 @@ class UniversalTransferEngine:
                         failed_del_dirs.add(rdir_cf)
                 elif dk == "local":
                     try:
+                        _assert_within_local_root(self._get_local_dst_root_real(), str(ent["id"]), allow_root=False)
                         os.remove(str(ent["id"]))
                         pruned_f += 1
-                    except OSError:
+                    except (OSError, ValueError):
                         failed_del_dirs.add(rdir_cf)
                 elif dk == "gdrive" and self._gd_writer is not None:
                     try:
@@ -3099,9 +3195,10 @@ class UniversalTransferEngine:
                             pass
                     elif dk == "local":
                         try:
+                            _assert_within_local_root(self._get_local_dst_root_real(), str(did), allow_root=False)
                             os.rmdir(str(did))
                             pruned_d += 1
-                        except OSError:
+                        except (OSError, ValueError):
                             pass
                     elif dk == "gdrive" and self._gd_writer is not None:
                         try:
