@@ -299,6 +299,17 @@ docker compose up -d && docker logs hub115
   - 告警状态文件恰好在检查瞬间读不出时，可能重复告警一次。
   - 换目标后到面板下一次检查（约 1 秒）之间产生的入库记录会一起丢弃。
 
+### 离线元数据库（MetaDB v2 公开数据集）
+
+115 云端媒体智能整理支持直接下载社区公开的 **Schema v2.0 离线元数据库**（零网盘路径、零私密信息、已通过 `audit_public_db` 全库防泄漏与 `content_sha256` 完整性校验）：
+
+- **发布页**：[`metadb-v2` Release](https://github.com/blu-jeans/hub115/releases/tag/metadb-v2)
+- **核心元数据包（必选，~900 MiB `.sqlite.gz`）**：`ctmdb-2026-12-22.sqlite.gz`（含 47.7 万+ 影视主记录、多语言别名与 FTS5 索引）
+- **文件指纹包（可选，~165 MiB `.sqlite.gz`）**：`ctmdb_fp-2026-12-22.sqlite.gz`（含 69.1 万+ 视频与原盘 SHA-1 指纹，用于 L0 秒级命中）
+- **使用方式**：
+  1. 在面板「系统设置 → 媒体整理」中直接粘贴 GitHub Release 资产直链（支持配置代理开关），一键后台流式下载、解压、审计并自动启用；
+  2. 或手动下载解压 `ctmdb.sqlite`（以及可选的 `ctmdb_fp.sqlite`）到同一目录，在设置页通过「自有本地离线库」指向该目录即可。所有实时沉淀、人工修正与撤销日志均独立写入 `ctmdb_local.sqlite`，后续升级公开包无需合并、永不覆盖本地沉淀。
+
 ---
 
 ## 原生 Python 部署（无 Docker）

@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>hub115</title>
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-    <link rel="stylesheet" href="/static/app.css?v=20261222lk1">
+    <link rel="stylesheet" href="/static/app.css?v=20261222lk2">
     <script>
         (function () {
             var t = localStorage.getItem("hub115_theme") || "dark";
@@ -2541,18 +2541,25 @@
             <div id="tdPaneExec" style="display:none">
                 <div class="td-exec-live" id="tdExecLiveBox" style="display:none">
                     <div class="td-exec-h">
-                        <div>
+                        <div class="td-exec-title-wrap">
                             <div id="tdExecTitle" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"></div>
                             <div class="hint" id="tdExecSub" style="margin-top:3px"></div>
                         </div>
-                        <button class="btn btn-soft-danger btn-xs" id="tdExecCancelBtn" type="button" style="display:none">安全取消</button>
+                        <div class="td-exec-acts">
+                            <button class="btn btn-soft-danger btn-xs" id="tdExecCancelBtn" type="button" style="display:none">安全取消</button>
+                            <button class="btn btn-ghost btn-xs" id="tdExecToggleLogBtn" type="button" title="收起或展开运行日志">收起日志</button>
+                            <button class="btn btn-ghost btn-xs" id="tdExecExpandLogBtn" type="button" title="放大或还原日志窗口">放大日志</button>
+                            <button class="btn btn-ghost btn-xs" id="tdExecCloseBoxBtn" type="button" title="收起当前作业详情">收起详情</button>
+                        </div>
                     </div>
                     <div id="tdExecPhases"></div>
                     <pre class="console-box td-exec-log" id="tdExecLog"></pre>
                 </div>
 
                 <div class="td-hist-head">
+                    <button class="btn btn-ghost btn-xs td-hist-fold-btn" id="tdHistToggleBtn" type="button" title="收起或展开作业历史列表">▾</button>
                     <b>最近整理与离线库作业</b>
+                    <span class="hint mono" id="tdHistCount"></span>
                     <div style="margin-left:auto;display:flex;gap:8px;align-items:center">
                         <select class="input" id="tdHistFilterSel" style="height:30px;padding:2px 8px;font-size:12px;width:auto">
                             <option value="">全部类型</option>
@@ -2886,7 +2893,7 @@
 <script src="/static/clouds.js?v=20261221p115r5"></script>
 <script src="/static/rapid.js?v=20261222tk1"></script>
 <script src="/static/media.js?v=20261216m1"></script>
-<script src="/static/tidy.js?v=20261222v2"></script>
+<script src="/static/tidy.js?v=20261222v3"></script>
 <script src="/static/merge.js?v=20261222rb2"></script>
 <script src="/static/reidentify.js?v=20261218r1"></script>
 <script src="/static/recycle.js?v=20261222rb2"></script>
