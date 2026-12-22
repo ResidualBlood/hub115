@@ -382,15 +382,19 @@
             badge.style.display = R.activeCount > 0 ? "" : "none";
         }
         if (R.drawerOpen) {
-            // 明细已展开时绝不整块 innerHTML 销毁抽屉 DOM，避免吞掉状态标签点击或丢失搜索焦点
+            // 明细已展开且状态未变时就地刷新；若任务状态切换（如 scanning -> running/done）且未在输入框打字，重绘卡片确保徽章/进度条/按钮立即同步
             const hasDetailDom = !!(R.detailJobId && $("#rpDetailBox") && $("#rpDetList"));
-            if (!hasDetailDom) {
+            const openJ = R.detailJobId ? R.jobs.find((x) => Number(x.id) === Number(R.detailJobId)) : null;
+            const stateChanged = !!(openJ && R.detailLastState && openJ.state !== R.detailLastState);
+            const typingInDet = !!(document.activeElement && document.activeElement.id === "rpDetSearch");
+            if (openJ) R.detailLastState = openJ.state;
+            if (!hasDetailDom || (stateChanged && !typingInDet)) {
                 renderDrawerJobs();
             } else {
                 updateDrawerSummaryInPlace();
             }
             if (R.detailJobId && !R.detailUserBusy) {
-                const j = R.jobs.find((x) => Number(x.id) === Number(R.detailJobId));
+                const j = openJ;
                 if (j) {
                     const sig = `${j.state}:${j.n_total}:${j.n_done}`;
                     if (ACTIVE_STATES.has(j.state) || sig !== R.detailLastSig) {

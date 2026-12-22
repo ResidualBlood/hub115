@@ -136,15 +136,34 @@
     }
 
     function updateNavBadge(ov) {
-        const badge = $("#tasksNavBadge");
-        if (!badge || !ov) return;
+        if (!ov) return;
         const c = ov.counts || {};
-        const n = Number(c.up_active || 0) || Number(c.jobs_active || 0);
-        if (n > 0) {
-            badge.textContent = String(n);
-            badge.style.display = "";
-        } else {
-            badge.style.display = "none";
+        const nActive = Number(c.jobs_active || 0);
+        const nTotal = Number(c.jobs_total || 0);
+        const badge = $("#tasksNavBadge");
+        if (badge) {
+            const n = Number(c.up_active || 0) || nActive;
+            if (n > 0) {
+                badge.textContent = String(n);
+                badge.style.display = "";
+            } else {
+                badge.style.display = "none";
+            }
+        }
+        // 在任务中心页时 rapid.js 暂停独立轮询，此处同步刷新右上角「秒传」胶囊，避免任务结束后仍停留在「秒传 1」
+        const pill = $("#rapidPill");
+        const cnt = $("#rapidPillCnt");
+        if (pill && cnt) {
+            if (nActive > 0) {
+                pill.classList.add("show", "running");
+                cnt.textContent = String(nActive);
+            } else if (nTotal > 0) {
+                pill.classList.add("show");
+                pill.classList.remove("running");
+                cnt.textContent = String(nTotal);
+            } else {
+                pill.classList.remove("show", "running");
+            }
         }
     }
 
@@ -336,64 +355,210 @@
         });
     }
 
-    function updateOpenJobHeaderInPlace() {
-        // 静默轮询时若明细已展开，就地刷新计数、进度条、实时速率与明细标签数字，避免整块重绘吞掉点击或重置滚动条
-        const ov = T.overview || {};
-        const jobs = ov.jobs || [];
-        const j = jobs.find((x) => Number(x.id) === Number(T.openJobId));
-        if (!j) return;
-        const nUp = Number(j.n_uploaded || 0);
-        const nRapid = Math.max(0, Number(j.n_ok || 0) - nUp);
+    function jobDurationInfo(j, isActive) {
+        const st = Number(j.started_at || j.created_at || 0);
+        const fi = Number(j.finished_at || 0);
+        if (!st) return { text: "", tip: "" };
+        const end = isActive ? Math.floor(Date.now() / 1000) : fi;
+        if (end < st) return { text: "", tip: "" };
+        const sec = Math.max(0, end - st);
+        const h = Math.floor(sec / 3600);
+        const m = Math.floor((sec % 3600) / 60);
+        const s = sec % 60;
+        const txt = h > 0 ? `${h}h${m}m` : (m > 0 ? `${m}m${s}s` : `${s}s`);
+        const tip = `${fmtShortTs(st)} 开始` + (fi ? ` · ${fmtShortTs(fi)} 结束` : " · 进行中");
+        return { text: `${isActive ? "已运行" : "耗时"} ${txt}`, tip };
+    }
+
+    function jobStateBadge(j) {
+        let sm = JOB_STATE_META[j.state] || { lbl: j.state, cls: "b-gray" };
+        if (j.state === "queued" && j.wait_reason === "quota" && Number(j.cooldown_until || 0) > 0) {
+            sm = { lbl: `等待配额 ${fmtCountdown(j.cooldown_until)}`, cls: "b-amber" };
+        }
+        const ss = j.sync_stats || {};
+        if (j.state === "done" && ss.scan_incomplete) sm = { lbl: "扫描不全", cls: "b-amber" };
+        return sm;
+    }
+
+    function jobSegBarInner(j) {
+        const nUploaded = Number(j.n_uploaded || 0);
+        const nRapidOk = Math.max(0, Number(j.n_ok || 0) - nUploaded);
         const nUploading = Number(j.n_uploading || 0);
         const nNeedUp = Number(j.n_need_upload || 0);
-        const nQdef = Number(j.n_quota_deferred || 0);
+        const nQuotaDef = Number(j.n_quota_deferred || 0);
         const nUncertain = Number(j.n_uncertain || 0);
-        const nDefTotal = nUploading + nNeedUp + nQdef || Number(j.n_deferred || 0);
-        const bytesUp = Number(j.bytes_uploaded || 0) || (nUp > 0 && nRapid === 0 ? Number(j.bytes_ok || 0) : 0);
-        const statEl = $(`[data-tkjstat="${j.id}"]`);
-        if (statEl) {
-            statEl.innerHTML = `<span class="st-ok">秒传 <b>${fmtNum(nRapid)}</b></span>`
-                + (nUp ? `<span class="st-up">实体上传完成 <b>${fmtNum(nUp)}</b> (${(bytesUp / 1e9).toFixed(2)} GB)</span>` : "")
-                + (j.n_exists ? `<span class="st-ex">已存在 <b>${fmtNum(j.n_exists)}</b></span>` : "")
-                + (nUploading ? `<span class="st-up">正在上传 <b>${fmtNum(nUploading)}</b></span>` : "")
-                + (nNeedUp ? `<span style="color:var(--primary-2)">待上传 <b>${fmtNum(nNeedUp)}</b></span>` : "")
-                + (nQdef ? `<span class="st-ms">配额延后 <b>${fmtNum(nQdef)}</b></span>` : "")
-                + (j.n_miss ? `<span class="st-ms">未命中 <b>${fmtNum(j.n_miss)}</b></span>` : "")
-                + (j.n_conflict ? `<span class="st-cf">冲突 <b>${fmtNum(j.n_conflict)}</b></span>` : "")
-                + ((j.n_no_sha1 + j.n_filtered) ? `<span class="st-sk">跳过 <b>${fmtNum(j.n_no_sha1 + j.n_filtered)}</b></span>` : "")
-                + (nUncertain ? `<span class="st-ms">待核对 <b>${fmtNum(nUncertain)}</b></span>` : "")
-                + (j.n_failed ? `<span class="st-er">失败 <b>${fmtNum(j.n_failed)}</b></span>` : "")
-                + `<span class="mono hint" style="margin-left:auto">${fmtNum(j.n_done)}/${fmtNum(j.n_total)}${j.bytes_ok ? ` · ${fmtBytes(j.bytes_ok)}` : ""}</span>`;
-        }
-        const barEl = $(`[data-tkjbar="${j.id}"]`);
-        if (barEl && Number(j.n_total || 0) > 0) {
+        const nRetryableFail = Number(j.n_failed || 0) + nUncertain;
+        const nDefTotal = nUploading + nNeedUp + nQuotaDef || Number(j.n_deferred || 0);
+        if (Number(j.n_total || 0) > 0) {
             const tot = Math.max(1, Number(j.n_total || 0));
-            const pct = (n) => ((Number(n || 0) / tot) * 100).toFixed(2) + "%";
-            const setW = (sel, v) => { const el = $(sel, barEl); if (el) el.style.width = pct(v); };
-            setW(".s-ok", nRapid);
-            setW(".s-up", nUp);
-            setW(".s-ex", j.n_exists);
-            setW(".s-df", nDefTotal);
-            setW(".s-ms", j.n_miss);
-            setW(".s-cf", j.n_conflict);
-            setW(".s-sk", Number(j.n_no_sha1 || 0) + Number(j.n_filtered || 0));
-            setW(".s-er", Number(j.n_failed || 0) + nUncertain);
+            const pct = (n) => ((Number(n || 0) / tot) * 100).toFixed(2);
+            return {
+                title: `秒传 ${nRapidOk} · 实体上传 ${nUploaded} · 已存在 ${j.n_exists} · 上传中/待传 ${nUploading + nNeedUp} · 配额延后 ${nQuotaDef} · 未命中 ${j.n_miss} · 失败 ${nRetryableFail}`,
+                html: `<i class="s-ok" style="width:${pct(nRapidOk)}%"></i>`
+                    + `<i class="s-up" style="width:${pct(nUploaded)}%"></i>`
+                    + `<i class="s-ex" style="width:${pct(j.n_exists)}%"></i>`
+                    + `<i class="s-df" style="width:${pct(nDefTotal)}%"></i>`
+                    + `<i class="s-ms" style="width:${pct(j.n_miss)}%"></i>`
+                    + `<i class="s-cf" style="width:${pct(j.n_conflict)}%"></i>`
+                    + `<i class="s-sk" style="width:${pct(Number(j.n_no_sha1 || 0) + Number(j.n_filtered || 0))}%"></i>`
+                    + `<i class="s-er" style="width:${pct(nRetryableFail)}%"></i>`,
+            };
         }
-        const rateEl = $(`[data-tkjrate="${j.id}"]`);
-        if (rateEl) {
-            let dl = 0, up = 0, cnt = 0;
-            for (const tr of (ov.transfers || [])) {
-                if (Number(tr.job_id || 0) === Number(j.id)) {
-                    dl += Number(tr.dl_bps || 0);
-                    up += Number(tr.up_bps || 0);
-                    cnt += 1;
+        return {
+            title: "",
+            html: `<i class="s-scan" style="width:${j.state === "scanning" ? "35%" : (j.state === "done" ? "100%" : "0%")}"></i>`,
+        };
+    }
+
+    function jobSyncBarInner(j) {
+        const opts = j.options || {};
+        const isSync = opts.sync_mode === "sync";
+        const ss = j.sync_stats || {};
+        const has = isSync && (ss.moved || ss.renamed || ss.pruned_files || ss.pruned_dirs || ss.prune_held);
+        if (!has) return "";
+        return (ss.moved ? `<span>批量移动复用 <b>${fmtNum(ss.moved)}</b></span>` : "")
+            + (ss.renamed ? `<span>批量改名复用 <b>${fmtNum(ss.renamed)}</b></span>` : "")
+            + ((ss.pruned_files || ss.pruned_dirs) ? `<span>镜像清理 <b>${fmtNum(ss.pruned_files || 0)}</b> 文件 / <b>${fmtNum(ss.pruned_dirs || 0)}</b> 目录</span>` : "")
+            + (ss.prune_held ? `<span class="warn-t">⚠ ${esc(ss.prune_held)}</span>` : "");
+    }
+
+    function jobActsHtml(j) {
+        const isActive = ACTIVE_JOB_STATES.has(j.state);
+        const nRetryableFail = Number(j.n_failed || 0) + Number(j.n_uncertain || 0);
+        const isDet = Number(T.openJobId) === Number(j.id);
+        const acts = [];
+        if (isActive && j.state !== "cancelling") {
+            acts.push(`<button class="btn btn-ghost btn-xs" type="button" data-tkact="pause" data-jid="${j.id}">暂停</button>`);
+            acts.push(`<button class="btn btn-soft-danger btn-xs" type="button" data-tkact="cancel" data-jid="${j.id}">终止</button>`);
+        } else if (j.state === "paused" || j.state === "failed") {
+            acts.push(`<button class="btn btn-primary btn-xs" type="button" data-tkact="resume" data-jid="${j.id}">继续</button>`);
+            if (j.state === "paused") acts.push(`<button class="btn btn-soft-danger btn-xs" type="button" data-tkact="cancel" data-jid="${j.id}">终止</button>`);
+        }
+        if (!isActive && nRetryableFail > 0) acts.push(`<button class="btn btn-primary btn-xs" type="button" data-tkact="retry_failed" data-jid="${j.id}">重试失败/待核对 (${nRetryableFail})</button>`);
+        if (!isActive && Number(j.n_miss || 0) > 0) acts.push(`<button class="btn btn-ghost btn-xs" type="button" data-tkact="retry_miss" data-jid="${j.id}">重试未命中 (${j.n_miss})</button>`);
+        acts.push(`<button class="btn ${isDet ? "btn-primary" : "btn-ghost"} btn-xs" type="button" data-tkact="detail" data-jid="${j.id}">${isDet ? "收起明细" : "展开明细"}</button>`);
+        if (Number(j.n_total || 0) > 0) acts.push(`<a class="btn btn-ghost btn-xs" href="/api/rapid/jobs/${j.id}/export.csv" download>导出 CSV</a>`);
+        if (!isActive) acts.push(`<button class="btn btn-ghost btn-xs" type="button" data-tkact="delete" data-jid="${j.id}" title="删除任务记录">${ic("trash")}</button>`);
+        const sig = `${j.state}:${nRetryableFail}:${j.n_miss || 0}:${j.n_total || 0}:${isDet ? 1 : 0}`;
+        return { html: acts.join(""), sig };
+    }
+
+    function updateOpenJobHeaderInPlace() {
+        // 静默轮询且明细已展开时，就地同步所有任务卡的状态徽章、耗时、分段进度条、计数、实时速率、镜像清理栏与按钮，避免整块重绘吞掉点击或丢失焦点
+        const ov = T.overview || {};
+        const jobs = ov.jobs || [];
+        const transfersByJob = new Map();
+        for (const tr of (ov.transfers || [])) {
+            const jid = Number(tr.job_id || 0);
+            const cur = transfersByJob.get(jid) || { dl: 0, up: 0, cnt: 0 };
+            cur.dl += Number(tr.dl_bps || 0);
+            cur.up += Number(tr.up_bps || 0);
+            cur.cnt += 1;
+            transfersByJob.set(jid, cur);
+        }
+
+        for (const j of jobs) {
+            const cardEl = $(`[data-tkjcard="${j.id}"]`);
+            if (!cardEl) continue;
+            const isActive = ACTIVE_JOB_STATES.has(j.state);
+            cardEl.classList.toggle("active", isActive);
+
+            const sm = jobStateBadge(j);
+            const badgeEl = $(`[data-tkjbadge="${j.id}"]`);
+            if (badgeEl) {
+                badgeEl.className = `badge ${sm.cls}`;
+                badgeEl.textContent = sm.lbl;
+            }
+
+            const durEl = $(`[data-tkjdur="${j.id}"]`);
+            if (durEl) {
+                const dInfo = jobDurationInfo(j, isActive);
+                durEl.textContent = dInfo.text;
+                durEl.title = dInfo.tip;
+                durEl.style.display = dInfo.text ? "" : "none";
+            }
+
+            const barEl = $(`[data-tkjbar="${j.id}"]`);
+            if (barEl) {
+                const seg = jobSegBarInner(j);
+                barEl.title = seg.title;
+                if (Number(j.n_total || 0) > 0 && $(".s-ok", barEl)) {
+                    const tot = Math.max(1, Number(j.n_total || 0));
+                    const pct = (n) => ((Number(n || 0) / tot) * 100).toFixed(2) + "%";
+                    const nUp = Number(j.n_uploaded || 0);
+                    const nRapid = Math.max(0, Number(j.n_ok || 0) - nUp);
+                    const nDefTotal = Number(j.n_uploading || 0) + Number(j.n_need_upload || 0) + Number(j.n_quota_deferred || 0) || Number(j.n_deferred || 0);
+                    const setW = (sel, v) => { const el = $(sel, barEl); if (el) el.style.width = pct(v); };
+                    setW(".s-ok", nRapid);
+                    setW(".s-up", nUp);
+                    setW(".s-ex", j.n_exists);
+                    setW(".s-df", nDefTotal);
+                    setW(".s-ms", j.n_miss);
+                    setW(".s-cf", j.n_conflict);
+                    setW(".s-sk", Number(j.n_no_sha1 || 0) + Number(j.n_filtered || 0));
+                    setW(".s-er", Number(j.n_failed || 0) + Number(j.n_uncertain || 0));
+                } else {
+                    // 从 scanning (n_total=0) 切到 running/done (n_total>0) 时重建分段条 DOM
+                    barEl.innerHTML = seg.html;
                 }
             }
-            rateEl.innerHTML = (dl > 0 || up > 0 || cnt > 0)
-                ? `<span class="spd-group">${renderRatePill(j.src_kind || "gdrive", dl, { dir: "dl" })}${renderRatePill(j.dst_kind || "115", up, { dir: "up" })}<span class="hint mono" style="font-size:11px">(${cnt} 文件)</span></span>`
-                : "";
+
+            const nUp = Number(j.n_uploaded || 0);
+            const nRapid = Math.max(0, Number(j.n_ok || 0) - nUp);
+            const nUploading = Number(j.n_uploading || 0);
+            const nNeedUp = Number(j.n_need_upload || 0);
+            const nQdef = Number(j.n_quota_deferred || 0);
+            const nUncertain = Number(j.n_uncertain || 0);
+            const bytesUp = Number(j.bytes_uploaded || 0) || (nUp > 0 && nRapid === 0 ? Number(j.bytes_ok || 0) : 0);
+            const statEl = $(`[data-tkjstat="${j.id}"]`);
+            if (statEl) {
+                statEl.innerHTML = `<span class="st-ok">秒传 <b>${fmtNum(nRapid)}</b></span>`
+                    + (nUp ? `<span class="st-up">实体上传完成 <b>${fmtNum(nUp)}</b> (${(bytesUp / 1e9).toFixed(2)} GB)</span>` : "")
+                    + (j.n_exists ? `<span class="st-ex">已存在 <b>${fmtNum(j.n_exists)}</b></span>` : "")
+                    + (nUploading ? `<span class="st-up">正在上传 <b>${fmtNum(nUploading)}</b></span>` : "")
+                    + (nNeedUp ? `<span style="color:var(--primary-2)">待上传 <b>${fmtNum(nNeedUp)}</b></span>` : "")
+                    + (nQdef ? `<span class="st-ms">配额延后 <b>${fmtNum(nQdef)}</b></span>` : "")
+                    + (j.n_miss ? `<span class="st-ms">未命中 <b>${fmtNum(j.n_miss)}</b></span>` : "")
+                    + (j.n_conflict ? `<span class="st-cf">冲突 <b>${fmtNum(j.n_conflict)}</b></span>` : "")
+                    + ((j.n_no_sha1 + j.n_filtered) ? `<span class="st-sk">跳过 <b>${fmtNum(j.n_no_sha1 + j.n_filtered)}</b></span>` : "")
+                    + (nUncertain ? `<span class="st-ms">待核对 <b>${fmtNum(nUncertain)}</b></span>` : "")
+                    + (j.n_failed ? `<span class="st-er">失败 <b>${fmtNum(j.n_failed)}</b></span>` : "")
+                    + `<span class="mono hint" style="margin-left:auto">${fmtNum(j.n_done)}/${fmtNum(j.n_total)}${j.bytes_ok ? ` · ${fmtBytes(j.bytes_ok)}` : ""}</span>`;
+            }
+
+            const syncEl = $(`[data-tkjsync="${j.id}"]`);
+            if (syncEl) {
+                const sHtml = jobSyncBarInner(j);
+                syncEl.innerHTML = sHtml;
+                syncEl.style.display = sHtml ? "" : "none";
+            }
+
+            const errEl = $(`[data-tkjerr="${j.id}"]`);
+            if (errEl) {
+                errEl.textContent = j.error || "";
+                errEl.style.display = j.error ? "" : "none";
+            }
+
+            const actsEl = $(`[data-tkjacts="${j.id}"]`);
+            if (actsEl) {
+                const aObj = jobActsHtml(j);
+                if (actsEl.dataset.actsig !== aObj.sig) {
+                    actsEl.dataset.actsig = aObj.sig;
+                    actsEl.innerHTML = aObj.html;
+                }
+            }
+
+            const rateEl = $(`[data-tkjrate="${j.id}"]`);
+            if (rateEl) {
+                const lr = transfersByJob.get(Number(j.id));
+                rateEl.innerHTML = (lr && (lr.dl > 0 || lr.up > 0 || lr.cnt > 0))
+                    ? `<span class="spd-group">${renderRatePill(j.src_kind || "gdrive", lr.dl, { dir: "dl" })}${renderRatePill(j.dst_kind || "115", lr.up, { dir: "up" })}<span class="hint mono" style="font-size:11px">(${lr.cnt} 文件)</span></span>`
+                    : "";
+            }
         }
-        updateJobDetailTabsInPlace(j);
+
+        const openJ = jobs.find((x) => Number(x.id) === Number(T.openJobId));
+        if (openJ) updateJobDetailTabsInPlace(openJ);
     }
 
     async function loadCrossItems(opts) {
@@ -819,19 +984,13 @@
     }
 
     function renderOneJobCard(j, liveRate) {
-        let sm = JOB_STATE_META[j.state] || { lbl: j.state, cls: "b-gray" };
-        const isQuotaWait = j.state === "queued" && j.wait_reason === "quota" && Number(j.cooldown_until || 0) > 0;
-        if (isQuotaWait) sm = { lbl: `等待配额 ${fmtCountdown(j.cooldown_until)}`, cls: "b-amber" };
+        const sm = jobStateBadge(j);
         const isActive = ACTIVE_JOB_STATES.has(j.state);
-        const tot = Math.max(1, Number(j.n_total || 0));
-        const pct = (n) => ((Number(n || 0) / tot) * 100).toFixed(2);
         const opts = j.options || {};
         const isSync = opts.sync_mode === "sync";
         const isUploadMode = opts.transfer_mode === "rapid_then_upload";
         const confLbl = opts.conflict === "skip" ? "跳过" : (opts.conflict === "rename" ? "改名" : "覆盖");
         const maps = j.target_mappings_list || [];
-        const ss = j.sync_stats || {};
-        if (j.state === "done" && ss.scan_incomplete) sm = { lbl: "扫描不全", cls: "b-amber" };
         const nUploaded = Number(j.n_uploaded || 0);
         const nRapidOk = Math.max(0, Number(j.n_ok || 0) - nUploaded);
         const bytesUp = Number(j.bytes_uploaded || 0) || (nUploaded > 0 && nRapidOk === 0 ? Number(j.bytes_ok || 0) : 0);
@@ -839,21 +998,9 @@
         const nNeedUp = Number(j.n_need_upload || 0);
         const nQuotaDef = Number(j.n_quota_deferred || 0);
         const nUncertain = Number(j.n_uncertain || 0);
-        const nRetryableFail = Number(j.n_failed || 0) + nUncertain;
-        const nDefTotal = nUploading + nNeedUp + nQuotaDef || Number(j.n_deferred || 0);
 
-        const segBar = j.n_total > 0
-            ? `<div class="rp-segbar" data-tkjbar="${j.id}" title="秒传 ${nRapidOk} · 实体上传 ${nUploaded} · 已存在 ${j.n_exists} · 上传中/待传 ${nUploading + nNeedUp} · 配额延后 ${nQuotaDef} · 未命中 ${j.n_miss} · 失败 ${nRetryableFail}">
-                <i class="s-ok" style="width:${pct(nRapidOk)}%"></i>
-                <i class="s-up" style="width:${pct(nUploaded)}%"></i>
-                <i class="s-ex" style="width:${pct(j.n_exists)}%"></i>
-                <i class="s-df" style="width:${pct(nDefTotal)}%"></i>
-                <i class="s-ms" style="width:${pct(j.n_miss)}%"></i>
-                <i class="s-cf" style="width:${pct(j.n_conflict)}%"></i>
-                <i class="s-sk" style="width:${pct(j.n_no_sha1 + j.n_filtered)}%"></i>
-                <i class="s-er" style="width:${pct(nRetryableFail)}%"></i>
-            </div>`
-            : `<div class="rp-segbar" data-tkjbar="${j.id}"><i class="s-scan" style="width:${j.state === "scanning" ? "35%" : (j.state === "done" ? "100%" : "0%")}"></i></div>`;
+        const seg = jobSegBarInner(j);
+        const segBar = `<div class="rp-segbar" data-tkjbar="${j.id}"${seg.title ? ` title="${esc(seg.title)}"` : ""}>${seg.html}</div>`;
 
         const liveHtml = `<span data-tkjrate="${j.id}">${liveRate && (liveRate.dl > 0 || liveRate.up > 0 || liveRate.cnt > 0)
             ? `<span class="spd-group">
@@ -863,32 +1010,13 @@
                </span>`
             : ""}</span>`;
 
-        const hasSyncBar = isSync && (ss.moved || ss.renamed || ss.pruned_files || ss.pruned_dirs || ss.prune_held);
-        const syncBarHtml = hasSyncBar
-            ? `<div class="rp-sync-bar">
-                ${ss.moved ? `<span>批量移动复用 <b>${fmtNum(ss.moved)}</b></span>` : ""}
-                ${ss.renamed ? `<span>批量改名复用 <b>${fmtNum(ss.renamed)}</b></span>` : ""}
-                ${(ss.pruned_files || ss.pruned_dirs) ? `<span>镜像清理 <b>${fmtNum(ss.pruned_files || 0)}</b> 文件 / <b>${fmtNum(ss.pruned_dirs || 0)}</b> 目录</span>` : ""}
-                ${ss.prune_held ? `<span class="warn-t">⚠ ${esc(ss.prune_held)}</span>` : ""}
-            </div>`
-            : "";
-
-        const acts = [];
-        if (isActive && j.state !== "cancelling") {
-            acts.push(`<button class="btn btn-ghost btn-xs" type="button" data-tkact="pause" data-jid="${j.id}">暂停</button>`);
-            acts.push(`<button class="btn btn-soft-danger btn-xs" type="button" data-tkact="cancel" data-jid="${j.id}">终止</button>`);
-        } else if (j.state === "paused" || j.state === "failed") {
-            acts.push(`<button class="btn btn-primary btn-xs" type="button" data-tkact="resume" data-jid="${j.id}">继续</button>`);
-            if (j.state === "paused") acts.push(`<button class="btn btn-soft-danger btn-xs" type="button" data-tkact="cancel" data-jid="${j.id}">终止</button>`);
-        }
-        if (!isActive && nRetryableFail > 0) acts.push(`<button class="btn btn-primary btn-xs" type="button" data-tkact="retry_failed" data-jid="${j.id}">重试失败/待核对 (${nRetryableFail})</button>`);
-        if (!isActive && j.n_miss > 0) acts.push(`<button class="btn btn-ghost btn-xs" type="button" data-tkact="retry_miss" data-jid="${j.id}">重试未命中 (${j.n_miss})</button>`);
+        const syncInner = jobSyncBarInner(j);
+        const syncBarHtml = `<div class="rp-sync-bar" data-tkjsync="${j.id}"${syncInner ? "" : ' style="display:none"'}>${syncInner}</div>`;
+        const aObj = jobActsHtml(j);
         const isDet = Number(T.openJobId) === Number(j.id);
-        acts.push(`<button class="btn ${isDet ? "btn-primary" : "btn-ghost"} btn-xs" type="button" data-tkact="detail" data-jid="${j.id}">${isDet ? "收起明细" : "展开明细"}</button>`);
-        if (j.n_total > 0) acts.push(`<a class="btn btn-ghost btn-xs" href="/api/rapid/jobs/${j.id}/export.csv" download>导出 CSV</a>`);
-        if (!isActive) acts.push(`<button class="btn btn-ghost btn-xs" type="button" data-tkact="delete" data-jid="${j.id}" title="删除任务记录">${ic("trash")}</button>`);
+        const dInfo = jobDurationInfo(j, isActive);
 
-        return `<div class="card rp-card tk-job-card ${isActive ? "active" : ""}">
+        return `<div class="card rp-card tk-job-card ${isActive ? "active" : ""}" data-tkjcard="${j.id}">
             <div class="rp-card-h">
                 <div class="rp-card-title">
                     <span class="mono hint">#${j.id}</span>
@@ -902,21 +1030,8 @@
                 </div>
                 <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
                     ${liveHtml}
-                    <span class="badge ${sm.cls}">${esc(sm.lbl)}</span>
-                    ${(() => {
-                        const st = Number(j.started_at || j.created_at || 0);
-                        const fi = Number(j.finished_at || 0);
-                        if (!st) return "";
-                        const end = isActive ? Math.floor(Date.now() / 1000) : fi;
-                        if (end < st) return "";
-                        const sec = Math.max(0, end - st);
-                        const h = Math.floor(sec / 3600);
-                        const m = Math.floor((sec % 3600) / 60);
-                        const s = sec % 60;
-                        const txt = h > 0 ? `${h}h${m}m` : (m > 0 ? `${m}m${s}s` : `${s}s`);
-                        const tip = `${fmtShortTs(st)} 开始` + (fi ? ` · ${fmtShortTs(fi)} 结束` : " · 进行中");
-                        return `<span class="mono hint" style="font-size:11.5px" title="${esc(tip)}">${isActive ? "已运行" : "耗时"} ${esc(txt)}</span>`;
-                    })()}
+                    <span class="badge ${sm.cls}" data-tkjbadge="${j.id}">${esc(sm.lbl)}</span>
+                    <span class="mono hint" style="font-size:11.5px${dInfo.text ? "" : ";display:none"}" data-tkjdur="${j.id}" title="${esc(dInfo.tip)}">${esc(dInfo.text)}</span>
                     <span class="mono hint" style="font-size:11.5px">${fmtShortTs(j.started_at || j.created_at)}</span>
                 </div>
             </div>
@@ -936,8 +1051,8 @@
                 <span class="mono hint" style="margin-left:auto">${fmtNum(j.n_done)}/${fmtNum(j.n_total)}${j.bytes_ok ? ` · ${fmtBytes(j.bytes_ok)}` : ""}</span>
             </div>
             ${syncBarHtml}
-            ${j.error ? `<div class="rp-err">${esc(j.error)}</div>` : ""}
-            <div class="rp-acts">${acts.join("")}</div>
+            <div class="rp-err" data-tkjerr="${j.id}"${j.error ? "" : ' style="display:none"'}>${esc(j.error || "")}</div>
+            <div class="rp-acts" data-tkjacts="${j.id}" data-actsig="${esc(aObj.sig)}">${aObj.html}</div>
             ${isDet ? `<div class="rp-detail tk-inline-detail" id="tkJobDetailBox"></div>` : ""}
         </div>`;
     }
