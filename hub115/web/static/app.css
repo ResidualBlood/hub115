@@ -962,6 +962,11 @@ input.input.drv-jump-inp { width: 58px; height: 30px; padding: 0 8px; font-size:
 .drv-mv-row:hover:not(.disabled) { background: var(--panel-2); }
 .drv-mv-row.disabled { opacity: .42; cursor: not-allowed; }
 .drv-mv-pager { display: flex; align-items: center; justify-content: space-between; margin-top: 8px; font-size: 12px; color: var(--text-2); }
+.lk-wrap { min-width: 0; overflow-wrap: anywhere; }
+.lk-wrap[data-lkopen] { cursor: pointer; }
+.lk-share { border-top: 1px solid var(--border); padding: 12px 0; }
+.lk-share .input-group { align-items: center; margin-bottom: 8px; }
+.lk-share .input-group .lk-code { flex: 0 0 90px; }
 .drv-mv-hint { margin-top: 10px; font-size: 12px; color: var(--text-2); min-height: 18px; }
 
 @media (max-width: 960px) {

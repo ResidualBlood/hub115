@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>hub115</title>
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-    <link rel="stylesheet" href="/static/app.css?v=20261222lf1">
+    <link rel="stylesheet" href="/static/app.css?v=20261222lk1">
     <script>
         (function () {
             var t = localStorage.getItem("hub115_theme") || "dark";
@@ -27,6 +27,7 @@
         <li data-page="dashboard" class="active"><i data-ic="grid"></i><span>控制台</span></li>
         <li data-page="sync"><i data-ic="folders"></i><span>STRM 同步</span><span class="nav-dot" id="syncNavDot"></span></li>
         <li data-page="drive"><i data-ic="cloud"></i><span>云盘文件</span></li>
+        <li data-page="links"><i data-ic="link"></i><span>添加链接</span></li>
         <li data-page="backup"><i data-ic="upload"></i><span>备份计划</span></li>
         <li data-page="tasks"><i data-ic="list"></i><span>任务中心</span><span class="nav-badge" id="tasksNavBadge" style="display:none">0</span></li>
         <li data-page="users"><i data-ic="users"></i><span>用户管理</span></li>
@@ -479,6 +480,29 @@
     </section>
 
     <!-- ======== 2.5 备份计划（GD → 115 自动镜像备份 + 24h 非秒传实体上传 800GB 熔断保护） ======== -->
+    <section class="page" id="page-links">
+        <div class="card">
+            <div class="card-h"><h3>目标 115 目录</h3><span class="sub">主账号</span></div>
+            <nav class="drv-crumb drv-mv-crumb" id="lkDirCrumb"></nav>
+            <div class="drv-mv-list" id="lkDirs" style="max-height:200px"></div>
+            <button class="btn btn-ghost btn-xs" type="button" id="lkDirMore" style="display:none">加载更多</button>
+            <button class="btn btn-primary btn-sm mt" type="button" id="lkDirPick" disabled>选定当前目录</button>
+            <p class="mt lk-wrap" id="lkTarget">尚未选择目标目录</p>
+        </div>
+        <div class="card">
+            <div class="card-h"><h3>链接</h3><span class="sub">magnet / ed2k / http(s) 走离线下载，115 分享链接走转存；每行一条</span></div>
+            <textarea class="input" id="lkInput" rows="6" style="width:100%" placeholder="magnet:?xt=urn:btih:…&#10;https://115cdn.com/s/xxxx?password=abcd"></textarea>
+            <button class="btn btn-primary btn-sm mt" type="button" id="lkParse">识别链接</button>
+            <div class="mt" id="lkResult"></div>
+        </div>
+        <div class="card">
+            <div class="card-h"><h3>离线下载任务</h3><span class="sub" id="lkQuota"></span>
+                <span class="right"><button class="btn btn-ghost btn-sm" type="button" id="lkRefresh">刷新</button></span></div>
+            <div class="table-wrap"><table class="tbl"><tbody id="lkTasks"></tbody></table></div>
+            <div class="mt" id="lkPage"></div>
+        </div>
+    </section>
+
     <section class="page" id="page-backup">
         <!-- 1. 滚动 24 小时非秒传实体上传配额仪表盘 -->
         <div class="card bk-quota-card">
@@ -2833,7 +2857,7 @@
 
 <div class="drv-upload-pop" id="drvUploadPop" style="display:none"></div>
 <div class="toasts" id="toasts"></div>
-<script src="/static/app.js?v=20261222ed1"></script>
+<script src="/static/app.js?v=20261222v010"></script>
 <script src="/static/clouds.js?v=20261221p115r5"></script>
 <script src="/static/rapid.js?v=20261222tk1"></script>
 <script src="/static/media.js?v=20261216m1"></script>
@@ -2842,6 +2866,7 @@
 <script src="/static/reidentify.js?v=20261218r1"></script>
 <script src="/static/recycle.js?v=20261222rb2"></script>
 <script src="/static/drive.js?v=20261222rb2"></script>
+<script src="/static/links.js?v=20261222lk1"></script>
 <script src="/static/backup.js?v=20261222bk1"></script>
 <script src="/static/tasks.js?v=20261222tk1"></script>
 <script src="/static/embydelete.js?v=20261222ed1"></script>
