@@ -210,6 +210,13 @@ WantedBy=multi-user.target
 | `metadata.exts` | `.nfo/.jpg/.jpeg/.png/.webp` | 元数据扩展名；与视频/字幕扩展名重叠的部分不按元数据处理，不允许 `.strm` |
 | `metadata.max_size_mb` | `20` | 单文件体积上限（`0` 表示不限） |
 | `metadata.max_downloads_per_run` | `500` | 单次运行最多下载数（`0` 表示不限），独立于字幕配额 |
+| `metadata.upload_enabled` | `false` | 本地元数据回传 115 的总开关（见下方说明），与 `metadata.enabled` 相互独立 |
+| `metadata.upload_existing` | `false` | 是否连同启用前本地已有的文件一起补传；默认只传启用后新增或改动的 |
+| `metadata.upload_exts` | `.nfo/.jpg/.jpeg/.png/.webp` | 回传扩展名白名单；不允许 `.strm`，视频、字幕和临时文件扩展名始终不传 |
+| `metadata.upload_max_size_mb` | `20` | 回传单文件上限（大于 0，不超过 100） |
+| `metadata.upload_max_files_per_run` | `200` | 单轮最多回传文件数（同时限制单轮列目录次数） |
+| `metadata.upload_interval_minutes` | `10` | 面板内置扫描间隔 |
+| `metadata.upload_stable_seconds` | `120` | 文件大小和修改时间保持不变这么久后才上传 |
 | `safety.max_delete_ratio` | `0.10` | 删除熔断比例阈值（受管文件 ≥ 20 且待删占比超限时抑制本 mapping 全部删除） |
 | `safety.max_delete_count` | `500` | 删除熔断数量阈值（待删超限时抑制删除，加 `--force-delete` 放行） |
 | `safety.max_api_calls` | `20000` | 单次运行 115 API 调用预算上限（`0` 表示不限，超限安全停机返回退出码 `5`） |
@@ -223,6 +230,7 @@ WantedBy=multi-user.target
 | `mappings[].emby_root` | `""` | Emby 容器/服务端看到的对应根路径（用于精准局部刷新路径换算） |
 | `mappings[].subtitles` | `null` | 可选单区覆盖是否同步字幕（`null` 继承全局、`false` 关闭） |
 | `mappings[].metadata` | `null` | 可选单区覆盖是否同步元数据（`null` 继承全局、`true` 开启、`false` 关闭） |
+| `mappings[].metadata_upload` | `false` | 该映射是否回传本地元数据；还需 `metadata.upload_enabled=true`，不继承 |
 | `mappings[].adopt_existing_strm` | `null` | 可选单区覆盖是否接管升级已有旧 `.strm`（`null` 继承全局 `safety.adopt_existing_strm`） |
 | `mappings[].files_type_filter` | `0` | 可选 115 接口文件类型过滤（`0` 全量，`4` 仅视频，适合含大量图片/NFO 且无需字幕的目录大幅提速） |
 | `mappings[].label` | `""` | 面板显示名称（如「华语剧」） |
@@ -257,6 +265,31 @@ WantedBy=multi-user.target
   - 删除事件带的父目录 ID 错误时，缓存清单里可能残留旧条目；本地缺这个文件时，缓存模式同步会反复尝试下载并告警，强制拉取云端同步一次即清除。
 
 ---
+
+### 本地元数据回传 115（`metadata.upload_*`）
+
+把 Emby 在 STRM 目录里刮削生成的 `.nfo` 和图片补传到 115 对应目录，与上面的下载方向相反，开关独立，**默认关闭**。
+
+- 开启：`metadata.upload_enabled=true`，并在映射上设 `metadata_upload=true`。面板按 `upload_interval_minutes` 扫描；无面板部署用 cron 执行 `python -m hub115 -c config.json meta-upload`。不引入文件监听。
+- 只补缺：115 上已有同名文件时不覆盖、不删除、不改名；内容不同只记一次日志。本地删除不影响 115。
+- 只传到 115 上**已存在且已同步过**的目录，不会建目录。上传前实时核对目录的祖先链，目录在云端改名或移走时顺延。
+- 默认只传启用之后新增或改动的文件；要补传已有文件请开 `upload_existing`（大库需要多轮逐目录核对）。
+- 前提：该映射用当前账号成功全量同步过一次（本地有目录树缓存）。
+- 先秒传，不中再走 OSS，计入备份的 24h 实体上传配额；遵守全局限速与风控停顿。`cookie_only` 账号按代码路径支持。
+- 上传结果不明时至少 30 分钟后先列目录核对再决定；失败退避重试，连续 5 次后停止，直到本地文件变化。
+- 运行中配置文件有任何改动，本轮立即结束，下轮按新配置重新核对。
+- 状态记录在数据库同目录的 `<数据库文件名>.metadata_upload.db`。
+- 不传：`.strm`、视频、字幕、`-mediainfo.json`、临时与隐藏文件、符号链接、超限文件，以及排除目录和排除正则命中项；文件名经下载命名规则清洗后会变化的也不传。
+- 已知限制：
+  - 保留旧修改时间复制进来的文件，默认视为启用前已有，不传。
+  - `upload_existing=true` 时，以前下载过、后来在 115 上删掉的文件会被补传。
+  - 在 115 上删掉已回传过的文件、本地没改动，不会再传。
+  - 映射的 `local_root` 路径中含符号链接时不回传（下载与 STRM 同步不受影响）。
+  - 115 上没有的本地子目录（如 `extrafanart`）里的文件一直等待。
+  - 秒传命中时提交与本地复核之间有极短窗口；其他工具同时写同名文件时仍可能出现同名。
+  - 115 列表若延迟超过 30 分钟，结果不明的上传可能出现同名文件。
+  - 原地改写且目录时间不变的文件，最长 24 小时后才发现。
+  - 镜像备份以该 115 目录为目标时，回传的文件可能被镜像清理。
 
 ## 五、退出码与定时任务（cron / systemd）约定
 

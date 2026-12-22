@@ -150,7 +150,8 @@ class SyncSession:
     def __enter__(self) -> "SyncSession":
         uid = _peek_cookie_uid(self.cfg.account.cookie_path)
         eff_wait = self.cfg.account.lock_wait_seconds if self.wait_seconds is None else float(self.wait_seconds)
-        if self.wait_seconds is None and self.cfg.life.enabled and eff_wait < 180:
+        background = self.cfg.life.enabled or self.cfg.metadata.upload_enabled  # 有后台任务占锁时多等一会
+        if self.wait_seconds is None and background and eff_wait < 180:
             eff_wait = 180.0
         self._lock = _acquire_lock_with_wait(uid, eff_wait, self.logger)
         call_log = str(self.cfg.log_dir / "api_calls.jsonl") if self.enable_call_log else ""
@@ -170,6 +171,14 @@ class SyncSession:
             self._cleanup()
             raise
         return self
+
+    def yield_lock(self, seconds: float) -> None:
+        """暂时让出账号锁给其他进程；拿不回时抛 AccountLockBusyError。"""
+        if self._lock is not None:
+            self._lock.__exit__(None, None, None)
+            self._lock = None
+        time.sleep(seconds)
+        self._lock = _acquire_lock_with_wait(_peek_cookie_uid(self.cfg.account.cookie_path), 0.0, self.logger)
 
     def _cleanup(self) -> None:
         if self.gate is not None:

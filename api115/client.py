@@ -713,6 +713,7 @@ class P115ApiClient:
         asc: bool = True,
         folders_first: bool = True,
         dirs_only: bool = False,
+        strict_count: bool = False,
     ) -> dict[str, Any]:
         """
         单页按需列举目录直接子项（严格只发 1 次 API 请求，绝不循环翻页，专供大目录前端分页浏览）：
@@ -745,6 +746,8 @@ class P115ApiClient:
         else:
             resp = self._call_cookie("fs_files_app_page", lambda c: c.fs_files_app, payload)
         verify_resp_cid(resp, cid_s, "list_dir_page")
+        if strict_count and parse_int_safe(resp.get("count"), -1) < 0:
+            raise BatchError(f"list_dir_page 响应缺少 count，无法确认列表完整 (cid={cid_s})")
 
         path_out: list[dict[str, str]] = []
         for node in (resp.get("path") or []):
@@ -1691,6 +1694,7 @@ class P115ApiClient:
         read_range_fn=None,
         preid: str = "",
         round_context_fn=None,
+        before_send=None,
     ) -> dict[str, Any]:
         """
         经 P115Gate 分两段控频执行 115 4.0 秒传（纯标准库，不做 OSS 上传、不做分享兜底）：
@@ -1698,12 +1702,21 @@ class P115ApiClient:
           - 若返回 status == 7：完全在目标号 gate.lock 与 round_context_fn 之外调用 read_range_fn(sign_check)
             读取源号/外网云盘校验字节（彻底消除持账号锁跨慢速外部 I/O 导致的阻塞与死锁）；
           - 第二段：gate.call 保护下发 initupload#2；均设 idempotent=False 防止网络异常重发制造重复文件。
+        before_send 在限速与风控等待结束、请求发出前调用，抛异常即放弃本次请求。
         """
         ctx_factory = round_context_fn if callable(round_context_fn) else nullcontext
+
+        def _round_fn(c):
+            def _send(**kwargs):
+                before_send()
+                return c.rapid_upload_round(**kwargs)
+
+            return c.rapid_upload_round if before_send is None else _send
+
         with ctx_factory():
             res = self._call_cookie(
                 "rapid_upload_r1",
-                lambda c: c.rapid_upload_round,
+                _round_fn,
                 filename=filename,
                 sha1=sha1,
                 filesize=int(filesize),
@@ -1723,7 +1736,7 @@ class P115ApiClient:
             with ctx_factory():
                 res = self._call_cookie(
                     "rapid_upload_r2",
-                    lambda c: c.rapid_upload_round,
+                    _round_fn,
                     filename=filename,
                     sha1=sha1,
                     filesize=int(filesize),
@@ -1745,6 +1758,7 @@ class P115ApiClient:
         read_range_fn=None,
         preid: str = "",
         round_context_fn=None,
+        before_send=None,
     ) -> dict[str, Any]:
         """执行 115 4.0 初始化（status=2 秒传命中；status=1 返回完整 bucket/object/callback 供 OSS 实体分片上传）。"""
         return self.rapid_upload(
@@ -1755,6 +1769,7 @@ class P115ApiClient:
             read_range_fn=read_range_fn,
             preid=preid,
             round_context_fn=round_context_fn,
+            before_send=before_send,
         )
 
     def get_upload_token(self, *, force_refresh: bool = False) -> OssToken:

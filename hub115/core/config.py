@@ -106,10 +106,22 @@ class MetadataCfg:
     exts: frozenset[str] = frozenset(DEFAULT_METADATA_EXTS)
     max_size_mb: float = 20.0
     max_downloads_per_run: int = 500
+    # 本地 -> 115 回传（与上面的下载开关相互独立，默认关闭）
+    upload_enabled: bool = False
+    upload_existing: bool = False
+    upload_exts: frozenset[str] = frozenset(DEFAULT_METADATA_EXTS)
+    upload_max_size_mb: float = 20.0
+    upload_max_files_per_run: int = 200
+    upload_interval_minutes: int = 10
+    upload_stable_seconds: int = 120
 
     @property
     def max_size_bytes(self) -> int:
         return max(0, int(self.max_size_mb * 1024 * 1024))
+
+    @property
+    def upload_max_size_bytes(self) -> int:
+        return max(1, int(self.upload_max_size_mb * 1024 * 1024))
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,6 +207,7 @@ class MappingCfg:
     group: str = ""
     enabled: bool = True
     metadata: Optional[bool] = None
+    metadata_upload: bool = False
 
     @property
     def effective_group(self) -> str:
@@ -453,6 +466,13 @@ class HubConfig:
             return frozenset()
         return self.metadata.exts - self.filters.video_exts - self.subtitles.exts
 
+    def metadata_upload_exts(self, mapping: MappingCfg) -> frozenset[str]:
+        """某映射允许回传 115 的扩展名；空集表示关闭（需全局开关与映射开关同时打开）。"""
+        if not (self.metadata.upload_enabled and mapping.enabled and mapping.metadata_upload):
+            return frozenset()
+        never = {".strm", ".part", ".tmp", ".temp", ".crdownload", ".!qb"}
+        return self.metadata.upload_exts - self.filters.video_exts - self.subtitles.exts - never
+
 
 def resolve_config_path(explicit: str = "") -> Path:
     """按 -c -> $HUB115_CONFIG -> hub115/config.json 顺序定位配置文件。"""
@@ -677,11 +697,36 @@ def load_config(config_path: str | Path = "") -> HubConfig:
     meta_max_dl = _as_int(meta_raw.get("max_downloads_per_run"), 500, "metadata.max_downloads_per_run")
     if meta_max_dl < 0:
         raise ConfigError("metadata.max_downloads_per_run 不能为负数")
+    up_flags: dict[str, bool] = {}
+    for key in ("upload_enabled", "upload_existing"):
+        val = meta_raw.get(key, False)
+        if not isinstance(val, bool):
+            raise ConfigError(f"metadata.{key} 必须为布尔值")
+        up_flags[key] = val
+    up_exts = _norm_exts(meta_raw.get("upload_exts"), DEFAULT_METADATA_EXTS, "metadata.upload_exts")
+    if ".strm" in up_exts:
+        raise ConfigError("metadata.upload_exts 不能包含 strm")
+    up_max_mb = _as_float(meta_raw.get("upload_max_size_mb"), 20.0, "metadata.upload_max_size_mb")
+    if not (0 < up_max_mb <= 100):
+        raise ConfigError("metadata.upload_max_size_mb 必须大于 0 且不超过 100")
+    up_ints: dict[str, int] = {}
+    for key, dflt, low in (
+        ("upload_max_files_per_run", 200, 1),
+        ("upload_interval_minutes", 10, 1),
+        ("upload_stable_seconds", 120, 0),
+    ):
+        up_ints[key] = _as_int(meta_raw.get(key), dflt, f"metadata.{key}")
+        if up_ints[key] < low:
+            raise ConfigError(f"metadata.{key} 不能小于 {low}")
     metadata = MetadataCfg(
         enabled=bool(meta_raw.get("enabled", False)),
         exts=meta_exts,
         max_size_mb=meta_max_mb,
         max_downloads_per_run=meta_max_dl,
+        upload_exts=up_exts,
+        upload_max_size_mb=up_max_mb,
+        **up_flags,
+        **up_ints,
     )
 
     # ---- safety
@@ -776,6 +821,10 @@ def load_config(config_path: str | Path = "") -> HubConfig:
         if m_type_filter == 4 and (metadata.enabled if m_meta is None else m_meta):
             warnings.append(f"mapping '{name}' 配置了 files_type_filter=4（115 仅返回视频），元数据文件不会被同步。")
 
+        m_up = item.get("metadata_upload", None)
+        if m_up is not None and not isinstance(m_up, bool):
+            raise ConfigError(f"mappings[{idx}].metadata_upload 必须为布尔值或 null")
+
         m_adopt_raw = item.get("adopt_existing_strm", None)
         if m_adopt_raw is None:
             m_adopt: Optional[bool] = None
@@ -810,6 +859,7 @@ def load_config(config_path: str | Path = "") -> HubConfig:
                 group=m_group,
                 enabled=m_enabled_raw,
                 metadata=m_meta,
+                metadata_upload=bool(m_up),
             )
         )
 

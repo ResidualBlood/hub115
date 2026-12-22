@@ -118,6 +118,7 @@ from .config_store import ConfigStore
 from .health import components as health_components
 from .ipgeo import IpGeoResolver
 from .life_runner import LifeRunner
+from .meta_upload_runner import MetaUploadRunner
 from .logs import clear_logs, read_system_logs
 from .recycle_api import handle_pin_get, handle_pin_post, handle_recycle_get, handle_recycle_post
 from .scheduler import Scheduler, schedule_next_runs
@@ -343,6 +344,12 @@ class WebApp:
             logger=self.log.info,
             on_applied=self._invalidate_summary,
             extra_busy_fn=_is_life_busy,
+        )
+        self.meta_upload = MetaUploadRunner(
+            lambda: self.cfg,
+            REPO_ROOT,
+            busy_fn=lambda: self.tasks.busy or _is_life_busy(),
+            logger=self.log.info,
         )
         self.clouds = CloudRegistry(lambda: self.cfg, self.vault)
         self.gdrive = GDriveBrowseService(self.clouds, logger=self.log.info, policy_store=self.dir_policies)
@@ -1432,6 +1439,7 @@ class WebApp:
                     "emby_root": m.emby_root,
                     "subtitles": m.subtitles,
                     "metadata": m.metadata,
+                    "metadata_upload": m.metadata_upload,
                     "files_type_filter": m.files_type_filter,
                     "adopt_existing_strm": m.adopt_existing_strm,
                     "cache_ts": int(tree_cache_mtime(self.cfg, m.name) or 0),
@@ -2840,6 +2848,13 @@ def effective_settings(app: WebApp) -> dict[str, Any]:
             "exts": sorted(cfg.metadata.exts),
             "max_size_mb": cfg.metadata.max_size_mb,
             "max_downloads_per_run": cfg.metadata.max_downloads_per_run,
+            "upload_enabled": cfg.metadata.upload_enabled,
+            "upload_existing": cfg.metadata.upload_existing,
+            "upload_exts": sorted(cfg.metadata.upload_exts),
+            "upload_max_size_mb": cfg.metadata.upload_max_size_mb,
+            "upload_max_files_per_run": cfg.metadata.upload_max_files_per_run,
+            "upload_interval_minutes": cfg.metadata.upload_interval_minutes,
+            "upload_stable_seconds": cfg.metadata.upload_stable_seconds,
         },
         "filters": {
             "video_exts": sorted(flt.video_exts),
@@ -5341,6 +5356,7 @@ def serve_web(cfg: HubConfig, *, host: Optional[str] = None, port: Optional[int]
     app.scheduler.start()
     app.webhook.sync()
     app.life_runner.start()
+    app.meta_upload.start()
     app.drive_applier.start()
     app.rapid_runner.start()
     app.tidy_runner.start()
@@ -5379,6 +5395,7 @@ def serve_web(cfg: HubConfig, *, host: Optional[str] = None, port: Optional[int]
         app.drive_applier.stop()
         app.drive.close()
         app.life_runner.stop()
+        app.meta_upload.stop()
         app.scheduler.stop()
         app.webhook.stop()
         app.tasks.shutdown()
