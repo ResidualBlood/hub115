@@ -143,6 +143,37 @@ class PacedLimiter:
                 self._next_at = max(self._next_at, time.monotonic() + self.interval)
 
 
+def risk_pause_path() -> Path:
+    """跨进程风控停顿记录：内容为停顿到期的 unix 时间。"""
+    return default_lock_dir() / "p115_risk_pause.ts"
+
+
+def _record_risk_pause(seconds: float) -> None:
+    """供其他进程（如面板 /health）查看；到期自然失效，记录失败不影响 115 调用。"""
+    try:
+        path = risk_pause_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path.with_suffix(".lock"), "a") as lock:
+            try:
+                import fcntl  # type: ignore[import-not-found]
+
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            except ImportError:
+                pass  # Windows 无 fcntl：并发写最坏使记录提前到期
+            until = time.time() + seconds
+            try:
+                old = float(path.read_text(encoding="ascii"))
+                if old <= time.time() + 86400:  # 异常大的旧值直接覆盖
+                    until = max(until, old)
+            except (OSError, ValueError):
+                pass
+            tmp = path.with_suffix(f".{os.getpid()}.tmp")
+            tmp.write_text(f"{until:.3f}", encoding="ascii")
+            os.replace(tmp, path)
+    except OSError:
+        pass
+
+
 class Pause:
     """命中风控后全局暂停，所有线程在发起 115 调用前等待。"""
 
@@ -153,6 +184,7 @@ class Pause:
     def hit(self, seconds: float) -> None:
         with self.lock:
             self.until = max(self.until, time.monotonic() + float(seconds))
+        _record_risk_pause(float(seconds))
 
     def wait(self) -> None:
         while True:

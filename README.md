@@ -186,6 +186,19 @@ docker compose up -d && docker logs hub115
 | `ENABLE_PROXY` / `ENABLE_GATEWAY` | `auto` | `auto`（按需自动热拉起，推荐）/ `true`（强制启用）/ `false`（禁用） |
 | `ENABLE_WEB` / `ENABLE_LIFE` | `true` / `false` | 按需单独启停面板，或无面板时设 `ENABLE_WEB=false` + `ENABLE_LIFE=true` 仅跑生活事件守护 |
 
+### 健康检查 `/health`
+
+`:8115/health` 免登录，HTTP 状态码恒为 `200`（业务告警不会让 Docker 把容器标为不健康）。除 `status` / `version` / `task_running` 外，`components` 给出脱敏状态枚举；只读本地记录，不请求 115，读不到时为 `unknown`。
+
+| 组件 | 取值 |
+|---|---|
+| `life` | `ok` 正常 / `partial` 部分映射冻结 / `stopped` 暂停、熔断、洪峰降级或全部冻结 / `error` 拉取或应用失败 / `disabled` 未启用 / `unknown`（含超过 1 小时（或 10 个轮询间隔）未成功拉取） |
+| `master_cookie` | `ok` 近 24 小时内有成功记录 / `invalid` 记录到登录失效 / `missing` 未配置 / `unknown`（未启用 Life 且近期无任务时常见） |
+| `last_task` | 面板最近一次结束的同步任务：`ok` / `partial` / `tripped` / `failed` / `stopped` / `none` / `unknown`（不含命令行任务、备份与整理作业） |
+| `risk_pause` | `active` 有进程处于 115 风控停顿 / `none` / `unknown` |
+
+风控停顿记录写在限速锁目录（默认 `~/.p115_api`）；面板与其他进程的运行用户不同时，需设置相同的 `P115_LOCK_DIR`。
+
 ---
 
 ## 原生 Python 部署（无 Docker）
