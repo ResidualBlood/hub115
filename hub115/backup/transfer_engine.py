@@ -876,11 +876,14 @@ class UniversalTransferEngine:
                         continue
                     if it.get("is_dir"):
                         sub_id = str(it["id"])
-                        if sub_id in visited or depth >= 40:
+                        if sub_id in visited:
                             continue
                         next_rel = (f"{cur_rel}/{nm}" if cur_rel else nm) if self._dir_mode != "flatten" else ""
                         skip_d, _ = self._filter.should_skip_dir(nm, next_rel)
                         if skip_d:
+                            continue
+                        if depth >= 40:
+                            self._scan_incomplete = f"源端扫描不完整：GD 目录 {next_rel or nm} 超过目录层级上限"
                             continue
                         visited.add(sub_id)
                         q.append((sub_id, next_rel, depth + 1, str(it.get("drive_id") or cur_did or "")))

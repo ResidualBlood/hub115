@@ -49,7 +49,7 @@ from ..core.locks import AccountLockBusyError, acquire_lock_with_wait
 from .budget import ByteRateLimiter, TransferBudget
 from .dao import rapid_job_get, rapid_job_recount
 from .quota import QuotaLedger, resolve_master_uid
-from .scanner import RapidScanner, sanitize_115_name
+from .scanner import MAX_SCAN_DEPTH, RapidScanner, sanitize_115_name
 from .telemetry import TransferTelemetry
 from .transfer import StreamingUploader
 
@@ -1632,6 +1632,12 @@ class RapidEngine:
                 "UPDATE rapid_jobs SET current_name = ?, heartbeat_at = ? WHERE id = ?",
                 ("加载 115 目标目录全量索引并比对…", int(time.time()), self._job_id),
             )
+
+        with self._db_lock:
+            if self._conn.execute(
+                "SELECT 1 FROM rapid_job_dirs WHERE job_id = ? AND depth >= ? LIMIT 1", (self._job_id, MAX_SCAN_DEPTH)
+            ).fetchone():
+                self._scan_incomplete = f"GD 源目录达到 {MAX_SCAN_DEPTH} 层上限，更深的内容没有扫描"
 
         self._sync_snapshot_from_sqlite = False
         flat_dirs: list[dict[str, Any]] = []
