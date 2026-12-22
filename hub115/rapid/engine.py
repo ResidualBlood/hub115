@@ -1397,6 +1397,7 @@ class RapidEngine:
         # 由深到浅逐层核验整棵子树均无文件（绝不只查 limit=1，避免同级或子目录存在外部新文件时误删，Issue #16b）
         candidates.sort(key=lambda d: (d.rel_dir.count("/"), len(d.rel_dir)), reverse=True)
         confirmed_empty_rels: set[str] = set()
+        confirmed_empty_cids: set[str] = set()  # 子项按 ID 核对：115 允许同名子目录，按名称会认错
         confirmed_by_rel: dict[str, _DirMeta] = {}
         for dm in candidates:
             try:
@@ -1404,16 +1405,15 @@ class RapidEngine:
                 cnt = int(page.get("count") or 0)
                 sub_items = list(page.get("items") or [])
                 if cnt == 0 and not sub_items:
+                    confirmed_empty_cids.add(dm.cid)
                     confirmed_empty_rels.add(dm.rel_dir)
                     confirmed_by_rel[dm.rel_dir] = dm
                     continue
                 # 若 count 大于本页返回数（说明有未列出的子项）则不能假定为空，直接保守跳过
                 if cnt > len(sub_items):
                     continue
-                if sub_items and all(
-                    it.get("is_dir") and f"{dm.rel_dir}/{it.get('name')}" in confirmed_empty_rels
-                    for it in sub_items
-                ):
+                if sub_items and all(it.get("is_dir") and str(it.get("id") or "") in confirmed_empty_cids for it in sub_items):
+                    confirmed_empty_cids.add(dm.cid)
                     confirmed_empty_rels.add(dm.rel_dir)
                     confirmed_by_rel[dm.rel_dir] = dm
             except Exception as exc:
