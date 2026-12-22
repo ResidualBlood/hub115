@@ -4,6 +4,33 @@
 
 ---
 
+## [v0.9.0] - 2026-12-22
+
+### 核心亮点：115 `.nfo`/图片元数据单向补缺同步（PR #23）、`/health` 组件状态枚举（PR #25）、Life 已删父目录探测死锁根治、墓碑行与镜像防误删加固（PR #24 / #26）
+
+### 新增功能 (Added)
+
+- **115 `.nfo` 与图片元数据单向补缺同步（PR #23，Closes #12，`hub115/sync/`、`core/`、`web/`、`cli.py`）**：
+  - 默认关闭、按映射独立开关控制；新增独立 `metadata` 配置节（`enabled` / `exts` / `max_size_mb` / `max_downloads_per_run`），不占用字幕额度与配额。
+  - 单向 115 → 本地、**只补缺不覆盖、不删除、不计入删除熔断**，支持剧集根目录 `tvshow.nfo` / 海报等无视频目录；全量同步与 Life 实时增量均支持，失败项跨映射排入队尾（`<db>.metadata_retry.json`），零 SQLite Schema 变更。
+  - 系统设置「STRM 同步」卡片与映射编辑弹窗均同步新增元数据开关与高级参数（首次开启或修改扩展名后勾选「强制拉取云端」建立清单即可）。
+- **`/health` 新增脱敏组件状态枚举（PR #25，Refs #13，`hub115/web/health.py`、`server.py`、`tasks.py`、`api115/ratelimit.py`）**：
+  - 保留原有 `status` / `version` / `task_running` 字段及恒定 HTTP 200（兼容 Docker `HEALTHCHECK`），新增 `components` 枚举：`life`（`ok/partial/stopped/error/disabled/unknown`）、`master_cookie`（`ok/invalid/missing/unknown`）、`last_task`（`ok/partial/tripped/failed/stopped/none/unknown`）与跨进程可见的 `risk_pause`（`none/active/unknown`）；纯本地只读不发 115 请求、不写库、不等锁，绝不暴露账号、路径或错误明细。
+
+### 安全与稳定性修复 (Fixed & Security)
+
+- **根治 Life 未知父目录探测遇已删目录（`code=20018`）永久卡死后续事件的队头死锁，并精简 115 实时增量面板（`hub115/sync/life.py`、`web/static/app.js`、`app.css`、`index.html`）**：
+  - `_probe_unknown_parents` 识别 115 `20018/50038/990002/不存在/已删除` 后立即写入 `outside` 负缓存，不再无限落入 `deferred_pids` 触发全局序号屏障卡死后续事件；状态接口补充 `pending_new` 待应用积压计数。
+  - 115 实时增量卡片移除无意义的 19 位原始游标数字，改为直观展示监控目录数、上次检查、最新云端变动与 24h 同步数；告警条按问题类型分行并各自配对操作按钮与悬浮说明。
+- **修复跨映射移动残留 `__relocated__` 墓碑行引起的误冻结与写库冲突（PR #26，Refs #21，`hub115/sync/executor.py`）**：
+  - 执行器在同事务内按实际磁盘结果精确结算墓碑行（路径已写入新内容、文件确已不存在或新行以相同指纹接管时清除；不可读或失败时保留），消除目标先提交导致的假性删除熔断及同轮同名补入 `UNIQUE constraint failed`。
+- **备份镜像清理三处边界再加固（PR #24，Refs #16，`hub115/backup/`、`rapid/engine.py`）**：
+  - Google Drive 目标端处理同目录同名文件、名称含 `/` 的目录及超过 25 层未列举子树时一律保留目录防误删；GD → 115 空目录清理改为按子目录 ID 核对（避免同名空子目录掩护有文件子目录）；115 源端回退扫描超过 40 层时标记扫描不完整暂缓清理。
+
+> **测试覆盖**：新增 85 项离线单元测试（元数据同步 33 项 + 镜像防护 13 项 + `/health` 21 项 + 墓碑行 17 项 + Life 已删目录探测 1 项），零 SQLite Schema 变更（保持 `v10`）。
+
+---
+
 ## [v0.8.1] - 2026-12-22
 
 ### 核心亮点：修复任务中心展开明细时状态徽章、耗时、分段进度条与右上角胶囊未同步刷新
