@@ -114,6 +114,7 @@ from ..tidy.net import proxy_safe_info
 from ..vault import RecyclePinError, RecyclePinStore, Vault
 from .auth import COOKIE_NAME, AuthStore
 from .config_store import ConfigStore
+from .health import components as health_components
 from .ipgeo import IpGeoResolver
 from .life_runner import LifeRunner
 from .logs import clear_logs, read_system_logs
@@ -3402,7 +3403,10 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
             qs = urllib.parse.parse_qs(u.query)
 
             if path in ("/health", "/healthz"):
-                self._json(200, {"status": "ok", "version": __version__, "task_running": app.tasks.busy})
+                self._json(200, {
+                    "status": "ok", "version": __version__, "task_running": app.tasks.busy_nowait,
+                    "components": health_components(app.cfg, app.tasks.history_path),
+                })
                 return
             if path == "/login":
                 self._serve_static("login.html")

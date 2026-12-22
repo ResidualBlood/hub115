@@ -174,6 +174,11 @@ class TaskManager:
         with self._lock:
             return self._current is not None
 
+    @property
+    def busy_nowait(self) -> bool:
+        """无锁快照，供 /health 使用（不能等历史写盘的锁）。"""
+        return self._current is not None
+
     def current(self) -> Optional[dict[str, Any]]:
         with self._lock:
             return self._current.brief() if self._current is not None else None
