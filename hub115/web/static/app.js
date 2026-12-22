@@ -1600,6 +1600,8 @@
         if (wu) { wu.value = ""; wu.placeholder = st.webhook && st.webhook.url_set ? `已配置 ${st.webhook.url_display || ""}（留空保持不变）` : "例如 https://example.com/hook"; }
         const wv = $('[data-k="webhook.header_value"]', scope);
         if (wv) { wv.value = ""; wv.placeholder = st.webhook && st.webhook.header_value_set ? "已配置（留空保持不变）" : "留空则不发送"; }
+        const et = $('[data-k="emby_delete.token"]', scope);
+        if (et) { et.value = ""; $("#edUrl").value = ""; et.placeholder = st.emby_delete && st.emby_delete.token_set ? "已配置（留空保持不变）" : "点击右侧生成"; }
         const tpx = $('[data-k="tidy.proxy"]', scope);
         if (tpx && st.tidy && st.tidy.proxy_auth_set) {
             tpx.value = "";
@@ -1627,6 +1629,7 @@
         if (window.HubRecycle && typeof window.HubRecycle.loadSettingsCard === "function") {
             window.HubRecycle.loadSettingsCard();
         }
+        if (window.HubEmbyDelete) window.HubEmbyDelete.loadSettingsCard();
         S.schedDraft = JSON.parse(JSON.stringify((st.web && st.web.schedules) || []));
         renderSchedEditor();
     }
@@ -1721,6 +1724,7 @@
         $("#mfAdopt").value = m ? tri(m.adopt_existing_strm) : "";
         $("#mfType").value = m ? String(m.files_type_filter || 0) : "0";
         $("#mfEnabled").checked = m ? m.enabled !== false : true;
+        $("#mfEmbyDelete").checked = !!(m && m.emby_delete);
         $("#mfDeleteBtn").style.display = m ? "" : "none";
         $("#mapModal").classList.add("show");
     }
@@ -1943,6 +1947,7 @@
                 cloud: $("#mfCloud").value.trim(), local_root: $("#mfLocal").value.trim(), emby_root: $("#mfEmby").value.trim(),
                 subtitles: triV($("#mfSubs").value), metadata: triV($("#mfMeta").value), metadata_upload: $("#mfMetaUp").checked, adopt_existing_strm: triV($("#mfAdopt").value),
                 files_type_filter: Number($("#mfType").value || 0), enabled: $("#mfEnabled").checked,
+                emby_delete: $("#mfEmbyDelete").checked,
             };
             if (!m.name || !m.cloud || !m.local_root) { toast("名称、云端目录与本地目录不能为空", "err"); return; }
             try { await api("/api/mappings/save", { body: { original_name: editingName, mapping: m } }); $("#mapModal").classList.remove("show"); toast("映射已保存", "ok"); loadSyncPage(true); }

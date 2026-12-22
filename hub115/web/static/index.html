@@ -853,6 +853,34 @@
                 <div class="set-foot"><button class="btn btn-primary btn-block" data-saveset>保存通知设置</button></div>
             </div>
 
+            <!-- 卡片 4.5b：Emby 删片联动 -->
+            <div class="card" data-stab-pane="sync">
+                <div class="card-h">
+                    <h3><span class="h-ic amber"><i data-ic="trash"></i></span>Emby 删片联动 115</h3>
+                    <div class="right">
+                        <label class="check"><input type="checkbox" data-k="emby_delete.enabled">在 Emby 删片时，把对应 115 文件移入回收站</label>
+                    </div>
+                </div>
+                <div class="hint" style="margin-bottom:10px">还需在映射编辑里勾选「Emby 删片联动」。自动删除依赖神医助手或 MediaInfoKeeper 的 <code>deep.delete</code> 事件；Emby 原生的媒体删除事件只会列为待确认。</div>
+                <div class="set-grid">
+                    <div class="field full"><label>接收令牌（16 位以上）</label>
+                        <div class="input-group"><input class="input mono" type="password" data-k="emby_delete.token" autocomplete="new-password"><button class="btn btn-ghost btn-sm" type="button" id="edGenBtn">生成</button></div>
+                    </div>
+                    <div class="field full"><label>填到 Emby 通知 Webhook 的地址（会出现在 Emby 自己的日志里，请勿复用其他密码）</label>
+                        <div class="input-group"><input class="input mono" id="edUrl" readonly placeholder="生成令牌后显示，保存后不再显示"><button class="btn btn-ghost btn-sm" type="button" id="edCopyBtn">复制</button></div>
+                    </div>
+                    <div class="field"><label>单次删除文件上限（超出待确认）</label><input class="input" type="number" min="1" data-k="emby_delete.max_files_per_event"></div>
+                    <div class="field"><label>24 小时累计文件上限（超出待确认）</label><input class="input" type="number" min="1" data-k="emby_delete.max_files_per_day"></div>
+                </div>
+                <div class="set-foot"><button class="btn btn-primary btn-block" data-saveset>保存删片联动设置</button></div>
+                <div style="display:flex;gap:8px;align-items:center;margin-top:14px">
+                    <span class="hint" id="edSummary" style="flex:1"></span>
+                    <button class="btn btn-ghost btn-sm" type="button" id="edDismissAll" style="display:none">全部忽略</button>
+                    <button class="btn btn-ghost btn-sm" type="button" id="edRefreshBtn">刷新</button>
+                </div>
+                <div id="edList" style="max-height:360px;overflow:auto;margin-top:6px"></div>
+            </div>
+
             <!-- 卡片 4.6：115 媒体智能整理与离线元数据库 -->
             <div class="card" id="setTidyCard" data-stab-pane="tidy">
                 <div class="card-h">
@@ -1159,6 +1187,7 @@
                 <div class="field"><label>接管旧 STRM</label><select class="input" id="mfAdopt"><option value="">继承全局</option><option value="true">接管升级 SHA-1</option><option value="false">仅补缺</option></select></div>
                 <label class="check"><input type="checkbox" id="mfMetaUp">元数据回传 115（需先开启系统设置里的总开关）</label>
                 <label class="check"><input type="checkbox" id="mfEnabled" checked>启用此映射</label>
+                <label class="check" style="grid-column:1/-1"><input type="checkbox" id="mfEmbyDelete">Emby 删片联动（把 115 源文件移入回收站，需先在系统设置开启）</label>
             </div>
         </div>
         <div class="modal-f">
@@ -2804,7 +2833,7 @@
 
 <div class="drv-upload-pop" id="drvUploadPop" style="display:none"></div>
 <div class="toasts" id="toasts"></div>
-<script src="/static/app.js?v=20261222wh1"></script>
+<script src="/static/app.js?v=20261222ed1"></script>
 <script src="/static/clouds.js?v=20261221p115r5"></script>
 <script src="/static/rapid.js?v=20261222tk1"></script>
 <script src="/static/media.js?v=20261216m1"></script>
@@ -2815,5 +2844,6 @@
 <script src="/static/drive.js?v=20261222rb2"></script>
 <script src="/static/backup.js?v=20261222bk1"></script>
 <script src="/static/tasks.js?v=20261222tk1"></script>
+<script src="/static/embydelete.js?v=20261222ed1"></script>
 </body>
 </html>
