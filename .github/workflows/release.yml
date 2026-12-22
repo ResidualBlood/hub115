@@ -15,7 +15,14 @@ permissions:
   contents: write
 
 jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+    with:
+      # 手动补发时测试目标标签，而不是触发所在分支
+      ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || '' }}
+
   release:
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
