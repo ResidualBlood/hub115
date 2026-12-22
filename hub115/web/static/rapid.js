@@ -469,6 +469,7 @@
         const concLbl = `${opts.concurrency || 4} 线程`;
         const maps = j.target_mappings_list || [];
         const ss = j.sync_stats || {};
+        if (j.state === "done" && ss.scan_incomplete) sm = { lbl: "扫描不全", cls: "b-amber" };
         const nUploaded = Number(j.n_uploaded || 0);
         const nUploading = Number(j.n_uploading || 0);
         const nNeedUp = Number(j.n_need_upload || 0);

@@ -355,16 +355,18 @@ class UniversalTransferEngine:
         if already:
             # 续跑：直接还原预期集合（供 sync 清理用）
             with self._db_lock:
+                flag = self._conn.execute("SELECT json_extract(options_json, '$._scan_incomplete') FROM rapid_jobs WHERE id = ?", (self._job_id,)).fetchone()
+                missing = "源端扫描不完整：任务缺少扫描完整性记录（升级前创建）" if self._sync_mode == "sync" else ""
+                self._scan_incomplete = self._sync_stats["scan_incomplete"] = missing if flag[0] is None else str(flag[0])
                 rows = self._conn.execute(
                     "SELECT rel_dir, name, state FROM rapid_job_items WHERE job_id = ?", (self._job_id,)
                 ).fetchall()
             for r in rows:
-                if str(r["state"]) in ("filtered", "skipped"):
-                    continue
                 rd = str(r["rel_dir"] or "").strip("/")
                 nm = str(r["name"] or "")
                 self._src_expected_keys.add((rd.casefold(), nm.casefold()))
-                self._add_expected_dir_chain(rd)
+                if str(r["state"]) not in ("filtered", "skipped"):
+                    self._add_expected_dir_chain(rd)
             return "done"
 
         sk = self._src_ep["kind"]
@@ -386,6 +388,7 @@ class UniversalTransferEngine:
         if st != "done":
             return st
 
+        self._sync_stats["scan_incomplete"] = self._scan_incomplete
         now = int(time.time())
         rows_ins: list[tuple[Any, ...]] = []
         for f in files:
@@ -396,8 +399,8 @@ class UniversalTransferEngine:
             if self._dst_ep["kind"] == "115":
                 nm = sanitize_115_name(nm)
             st_i = str(f.get("state") or "pending")
+            self._src_expected_keys.add((rdir.casefold(), nm.casefold()))
             if st_i not in ("filtered", "skipped"):
-                self._src_expected_keys.add((rdir.casefold(), nm.casefold()))
                 self._add_expected_dir_chain(rdir)
             rows_ins.append(
                 (
@@ -423,6 +426,7 @@ class UniversalTransferEngine:
                     rows_ins[i : i + 2000],
                 )
             self._conn.execute("UPDATE rapid_jobs SET current_name = '', heartbeat_at = ? WHERE id = ?", (now, self._job_id))
+            self._conn.execute("UPDATE rapid_jobs SET options_json = json_set(options_json, '$._scan_incomplete', ?) WHERE id = ?", (self._scan_incomplete, self._job_id))
             rapid_job_recount(self._conn, self._job_id, in_tx=True)
 
         self._log(f"[hub115-backup] 任务 #{self._job_id} 源端扫描完成 ({sk}): 共 {len(rows_ins)} 个文件")
@@ -629,6 +633,7 @@ class UniversalTransferEngine:
                 file_filter=self._filter,
                 check_control=self._read_control,
                 on_progress=self._set_current,
+                on_short=lambda msg: setattr(self, "_scan_incomplete", f"源端扫描不完整：{msg}"),
             )
             return st, fl
 
@@ -659,19 +664,26 @@ class UniversalTransferEngine:
             if scanned_d == 1 or scanned_d % 15 == 0:
                 self._set_current(f"扫描 {self._src_ep['kind'].upper()} 目录 ({scanned_d} 目录 / {len(files)} 文件)…")
             try:
+                n_skip = self._mount_src.skipped_entries
                 entries = self._mount_src.list_dir(m_rel)
+                if self._mount_src.skipped_entries != n_skip:
+                    self._scan_incomplete = f"源端扫描不完整：挂载目录 /{m_rel} 有条目读取失败"
             except Exception as exc:
+                self._scan_incomplete = f"源端扫描不完整：挂载目录 /{m_rel} 读取失败 ({exc})"
                 self._log(f"[hub115-backup] 跳过无法读取的挂载目录 /{m_rel}: {exc}")
                 continue
             for ent in entries:
                 if ent.name.endswith(".hub115.part"):
                     continue
                 if ent.is_dir:
-                    if depth >= 40 or ent.rel_path in seen:
+                    if ent.rel_path in seen:
                         continue
                     next_rel = (f"{cur_rel}/{ent.name}" if cur_rel else ent.name) if self._dir_mode != "flatten" else ""
                     skip_d, _ = self._filter.should_skip_dir(ent.name, next_rel)
                     if skip_d:
+                        continue
+                    if depth >= 40:
+                        self._scan_incomplete = f"源端扫描不完整：/{ent.rel_path} 超过目录层级上限"
                         continue
                     seen.add(ent.rel_path)
                     q.append((ent.rel_path, next_rel, depth + 1))
@@ -763,23 +775,26 @@ class UniversalTransferEngine:
                 with os.scandir(cur_abs) as it:
                     entries = sorted(it, key=lambda e: e.name.casefold())
             except OSError as exc:
+                self._scan_incomplete = f"源端扫描不完整：本机目录读取失败 ({exc})"
                 self._log(f"[hub115-backup] 跳过无权访问的本机目录 {cur_abs}: {exc}")
                 continue
             for entry in entries:
                 try:
                     is_d = entry.is_dir(follow_symlinks=True)
-                except OSError:
+                except OSError as exc:
+                    self._scan_incomplete = f"源端扫描不完整：本机条目读取失败 ({exc})"
                     continue
                 ep = os.path.normpath(entry.path)
                 if is_d:
-                    if depth >= 40:
-                        continue
                     blk, _ = lbs.is_blocked(ep)
                     if blk:
                         continue
                     next_rel = (f"{cur_rel}/{entry.name}" if cur_rel else entry.name) if self._dir_mode != "flatten" else ""
                     skip_d, _ = self._filter.should_skip_dir(entry.name, next_rel)
                     if skip_d:
+                        continue
+                    if depth >= 40:
+                        self._scan_incomplete = f"源端扫描不完整：{ep} 超过目录层级上限"
                         continue
                     rp = os.path.realpath(ep)
                     if rp in visited_real:
@@ -791,7 +806,8 @@ class UniversalTransferEngine:
                         st = entry.stat(follow_symlinks=True)
                         sz = int(st.st_size)
                         mt = int(st.st_mtime)
-                    except OSError:
+                    except OSError as exc:
+                        self._scan_incomplete = f"源端扫描不完整：本机条目读取失败 ({exc})"
                         continue
                     keep, why = self._filter.evaluate_file(entry.name, rel_dir=cur_rel, size=sz, mtime=mt)
                     state = "pending" if keep else "filtered"
@@ -918,6 +934,7 @@ class UniversalTransferEngine:
                             "id": ent.rel_path,
                             "name": ent.name,
                             "size": int(ent.size or 0),
+                            "mtime": int(ent.mtime or 0),
                             "sha1": "",
                         }
         elif dk == "local":
@@ -941,13 +958,15 @@ class UniversalTransferEngine:
                                 q.append((ep, nrel))
                             else:
                                 try:
-                                    sz = int(entry.stat(follow_symlinks=False).st_size)
+                                    st = entry.stat(follow_symlinks=False)
+                                    sz, mt = int(st.st_size), int(st.st_mtime)
                                 except OSError:
-                                    sz = -1
+                                    sz, mt = -1, 0
                                 self._dst_files_index.setdefault(cur_rel.casefold(), {})[entry.name.casefold()] = {
                                     "id": ep,
                                     "name": entry.name,
                                     "size": sz,
+                                    "mtime": mt,
                                     "sha1": "",
                                 }
                 except OSError:
@@ -960,7 +979,7 @@ class UniversalTransferEngine:
             dst_aid = int(self._dst_ep.get("account_id") or 0)
             try:
                 dst_anc: Any = []
-                cached_d = self._try_load_115_disk_snapshot(dst_aid, rcid)
+                cached_d = None if self._sync_mode == "sync" else self._try_load_115_disk_snapshot(dst_aid, rcid)
                 if cached_d is not None:
                     flat_dirs, flat_files, snap_lbl_d = cached_d
                     reported_cnt: Optional[int] = len(flat_files)
@@ -1039,7 +1058,8 @@ class UniversalTransferEngine:
                         if depth_d > 30:
                             self._scan_incomplete = "115 目标目录深度超过 30 层，暂缓镜像清理"
                             continue
-                        off_d = 0
+                        off_d = want_d = 0
+                        ids_d: set[str] = set()
                         while True:
                             pg_d = self._api115.list_dir_page(cur_cid_d, offset=off_d, limit=200)
                             its_d = pg_d.get("items") or []
@@ -1048,6 +1068,7 @@ class UniversalTransferEngine:
                                 id_it = str(it_d.get("id") or it_d.get("fid") or "")
                                 if not nm_it or not id_it:
                                     continue
+                                ids_d.add(id_it)
                                 if it_d.get("is_dir"):
                                     if id_it not in seen_115:
                                         seen_115.add(id_it)
@@ -1067,7 +1088,10 @@ class UniversalTransferEngine:
                                     }
                             off_d += len(its_d)
                             tot_d = int(pg_d.get("count") or 0)
+                            want_d = max(want_d, tot_d)
                             if not its_d or (tot_d > 0 and off_d >= tot_d) or len(its_d) < 200:
+                                if len(ids_d) < want_d:
+                                    self._scan_incomplete = f"115 目标目录列表不完整（{len(ids_d)}/{want_d}）"
                                 break
                 except Exception as exc_bfs:
                     self._scan_incomplete = f"115 目标 BFS 快照失败: {exc_bfs}"
@@ -2290,6 +2314,8 @@ class UniversalTransferEngine:
                 old_rel_orig = self._dst_dirs_orig.get(old_rel_cf, old_rel_cf)
             if not all(len(str(sf.get("sha1") or "").strip()) == 40 and sf.get("id") for sf in old_files):
                 continue
+            if any(self._filter.excludes(old_rel_cf, str(sf.get("name") or ""), sf.get("size"), sf.get("mtime")) for sf in old_files):
+                continue
 
             first_sha = str(old_files[0].get("sha1") or "").strip().upper()
             cand_tdirs = sha1_to_tdirs.get(first_sha)
@@ -2587,7 +2613,7 @@ class UniversalTransferEngine:
         with self._meta_lock:
             for rdir_cf, fmap in self._dst_files_index.items():
                 for nm_cf, ent in fmap.items():
-                    if (rdir_cf, nm_cf) in self._src_expected_keys:
+                    if (rdir_cf, nm_cf) in self._src_expected_keys or self._filter.excludes(rdir_cf, nm_cf, ent.get("size"), ent.get("mtime")):
                         continue
                     fid_e = str(ent.get("id") or "")
                     if not fid_e or fid_e in claimed_surplus_fids:
@@ -2840,15 +2866,28 @@ class UniversalTransferEngine:
             self._log(f"[hub115-backup] {self._sync_stats['prune_held']}")
             return
         # 比例熔断：目标端文件 >= 10 且待删文件比例 > 50% 时暂缓清理（防止源扫描异常清空目标）
+        # 过滤器排除的目标文件不归本规则管辖；凡保留文件的祖先目录都不得删
+        excluded: set[tuple[str, str]] = set()
+        kept_dirs: set[str] = set(self._src_expected_dirs)
+        for rdir_cf, fmap in self._dst_files_index.items():
+            for nm_cf, ent in fmap.items():
+                if self._filter.excludes(rdir_cf, str(ent.get("name") or nm_cf), ent.get("size"), ent.get("mtime")):
+                    excluded.add((rdir_cf, nm_cf))
+                elif (rdir_cf, nm_cf) not in self._src_expected_keys:
+                    continue
+                parts = rdir_cf.split("/") if rdir_cf else []
+                kept_dirs.update("/".join(parts[: i + 1]) for i in range(len(parts)))
+        retained = self._src_expected_keys | excluded
         total_dst_files = sum(len(fm) for fm in self._dst_files_index.values())
         cand_del_cnt = sum(
             1
             for rdir_cf, fmap in self._dst_files_index.items()
             for nm_cf in fmap
-            if (rdir_cf, nm_cf) not in self._src_expected_keys
+            if (rdir_cf, nm_cf) not in retained
         )
-        if total_dst_files >= 10 and (cand_del_cnt / total_dst_files) > 0.5:
-            self._sync_stats["prune_held"] = f"安全熔断：待清理目标文件 {cand_del_cnt}/{total_dst_files} 超过 50%，已暂缓清理（请人工核对源目录）"
+        managed = total_dst_files - len(excluded)  # 比例按本规则管辖的文件算，范围外文件不得稀释熔断
+        if total_dst_files >= 10 and cand_del_cnt * 2 > managed:
+            self._sync_stats["prune_held"] = f"安全熔断：待清理目标文件 {cand_del_cnt}/{managed} 超过 50%，已暂缓清理（请人工核对源目录）"
             self._log(f"[hub115-backup] {self._sync_stats['prune_held']}")
             return
 
@@ -2860,7 +2899,7 @@ class UniversalTransferEngine:
         failed_del_dirs: set[str] = set()
         for rdir_cf, fmap in self._dst_files_index.items():
             for nm_cf, ent in fmap.items():
-                if (rdir_cf, nm_cf) in self._src_expected_keys:
+                if (rdir_cf, nm_cf) in retained:
                     continue
                 if _is_mount_ep(self._dst_ep) and self._mount_dst is not None:
                     try:
@@ -2898,7 +2937,7 @@ class UniversalTransferEngine:
         # 2) 清理多余空目录（115 仅收集最顶层多余空子树，子目录随父目录一次 batch_delete 合并删除！）
         if self._clean_empty:
             if dk == "115":
-                extra_map = {k: v for k, v in self._dst_dirs_existing.items() if k not in self._src_expected_dirs}
+                extra_map = {k: v for k, v in self._dst_dirs_existing.items() if k not in kept_dirs}
                 top_keys = [
                     k for k in extra_map
                     if (k.rsplit("/", 1)[0] if "/" in k else "") not in extra_map
@@ -2915,13 +2954,13 @@ class UniversalTransferEngine:
                             self._log(f"[hub115-backup] 批量删除多余顶层空目录失败: {exc_dd}")
             else:
                 extra_dirs = sorted(
-                    [(k, v) for k, v in self._dst_dirs_existing.items() if k not in self._src_expected_dirs],
+                    [(k, v) for k, v in self._dst_dirs_existing.items() if k not in kept_dirs],
                     key=lambda kv: (-kv[0].count("/"), kv[0]),
                 )
                 for _k, did in extra_dirs:
                     if _is_mount_ep(self._dst_ep) and self._mount_dst is not None:
                         try:
-                            self._mount_dst.delete(str(did))
+                            self._mount_dst.rmdir(str(did))  # delete() 为递归删除，会连带删掉列举不到的文件
                             pruned_d += 1
                         except Exception:
                             pass
@@ -3266,6 +3305,8 @@ class UniversalTransferEngine:
                     o_cur = _json.loads((orow["options_json"] if orow else "{}") or "{}")
                     if not isinstance(o_cur, dict):
                         o_cur = {}
+                    if self._sync_stats.get("scan_incomplete"):
+                        conn.execute("UPDATE rapid_jobs SET error=? WHERE id=?", (self._sync_stats["scan_incomplete"][:400], self._job_id))
                     o_cur["_sync_stats"] = self._sync_stats
                     conn.execute("UPDATE rapid_jobs SET options_json=? WHERE id=?", (_json.dumps(o_cur, ensure_ascii=False), self._job_id))
                 except Exception:
@@ -3306,7 +3347,8 @@ class UniversalTransferEngine:
                 except Exception:
                     pass
 
-            self._log(f"[hub115-backup] 任务 #{self._job_id} 结束: state={final_st}")
+            warn = f"（{self._sync_stats['scan_incomplete']}，结果不完整）" if self._sync_stats.get("scan_incomplete") else ""
+            self._log(f"[hub115-backup] 任务 #{self._job_id} 结束: state={final_st}{warn}")
             return 0
         except Exception as exc:
             self._log(f"[hub115-backup] 任务 #{self._job_id} 运行异常: {type(exc).__name__}: {exc}")

@@ -241,6 +241,13 @@ class BackupFileFilter:
                 return True, f"目录命中排除规则: {pat.raw}"
         return False, ""
 
+    def excludes(self, rel_dir: str, name: str, size: int = 0, mtime: float = 0.0) -> bool:
+        """镜像清理用：目标端文件是否在过滤范围外（含位于被排除目录内），范围外的不归本规则管辖。"""
+        parts = [p for p in str(rel_dir or "").split("/") if p]
+        if any(self.should_skip_dir(seg, "/".join(parts[: i + 1]))[0] for i, seg in enumerate(parts)):
+            return True
+        return not self.evaluate_file(name, rel_dir=rel_dir, size=size, mtime=mtime or 0.0)[0]
+
     def evaluate_file(
         self,
         name: str,

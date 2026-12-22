@@ -338,6 +338,8 @@
                 }
             } else if (lr.state === "failed") {
                 stBadge = `<span class="badge b-red">上次出错</span>`;
+            } else if (lr.state === "done" && lr.sync_stats && lr.sync_stats.scan_incomplete) {
+                stBadge = `<span class="badge b-amber">上次扫描不全</span>`;
             } else if (lr.state === "done" && r.enabled) {
                 stBadge = `<span class="badge b-green">正常</span>`;
             }
@@ -910,7 +912,7 @@
             B.dstEp = { kind: "115", drive_id: 0, drive_name: "115 主账号", id: "0", path: "", corpus: "", shared_drive_id: "" };
             $("#bkRName").value = "";
             setSegVal("#bkRTransMode", "tm", "rapid_then_upload");
-            setSegVal("#bkRSyncMode", "sm", "sync");
+            setSegVal("#bkRSyncMode", "sm", "copy");
             setSegVal("#bkRDirMode", "dm", "contents");
             $("#bkRConflict").value = "replace";
             $("#bkRSchedKind").value = "manual";

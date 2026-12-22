@@ -23,8 +23,8 @@ import signal
 import sqlite3
 import threading
 import time
-from collections import deque
-from collections.abc import Callable, Iterator
+from collections import Counter, deque
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from typing import Any, Optional
@@ -173,7 +173,9 @@ class RapidEngine:
         self._sync_live_files: dict[tuple[str, str], dict[str, Any]] = {}
         self._sync_live_dirs: dict[str, _DirMeta] = {}
         self._sync_snapshot_from_sqlite: bool = False
+        self._sync_tree: tuple[dict[str, list[tuple[str, str]]], Counter[str]] = ({}, Counter())
         self._sync_consumed_fids: set[str] = set()
+        self._scan_incomplete: str = ""
         self._sync_stats: dict[str, Any] = {
             "moved": 0,
             "renamed": 0,
@@ -1518,10 +1520,10 @@ class RapidEngine:
                 (json.dumps(opts, ensure_ascii=False), self._job_id),
             )
 
-    def _is_managed_file(self, name: str) -> bool:
-        if self._file_filter == "media":
-            return extract_file_ext(name).lower() in self._media_exts
-        return True
+    def _is_managed_file(self, rel_dir: str, ent: Mapping[str, Any]) -> bool:
+        if self._file_filter == "media" and extract_file_ext(ent["name"]).lower() not in self._media_exts:
+            return False
+        return not self._filter.excludes(rel_dir, ent["name"], ent["size"], ent.get("mtime"))
 
     def _collect_prune_scopes(self) -> set[str]:
         """计算镜像同步允许操作/清理的相对目录边界：contents/flatten 覆盖整个 dst_cid；keep_root 严格限于所选顶层目录内。"""
@@ -1572,7 +1574,7 @@ class RapidEngine:
                 (mapping_id,),
             ).fetchall()
             file_rows = self._conn.execute(
-                "SELECT fid, parent_cid, pickcode, sha1, size, name FROM master_files "
+                "SELECT fid, parent_cid, pickcode, sha1, size, name, mtime FROM master_files "
                 "WHERE mapping_id = ? AND state IN ('synced','legacy')",
                 (mapping_id,),
             ).fetchall()
@@ -1591,6 +1593,7 @@ class RapidEngine:
                 "sha1": str(r["sha1"] or "").strip().upper(),
                 "size": int(r["size"] or 0),
                 "name": str(r["name"]),
+                "mtime": int(r["mtime"] or 0),
             }
             for r in file_rows
         ]
@@ -1633,7 +1636,9 @@ class RapidEngine:
             fcnt = int(info.get("file_count") or 0)
             dcnt = int(info.get("folder_count") or 0)
             flat_dirs = self._api.list_dirs_flat(self._dst_cid) if dcnt > 0 else []
-            flat_files, _, _ = self._api.list_files_flat(self._dst_cid) if fcnt > 0 else ([], [], 0)
+            flat_files, _, reported = self._api.list_files_flat(self._dst_cid) if fcnt > 0 else ([], [], 0)
+            if reported > len(flat_files):
+                self._scan_incomplete = f"115 目标平铺文件不完整（实得 {len(flat_files)} / 报告 {reported}）"
 
         children_by_p: dict[str, list[tuple[str, str]]] = {}
         for d in flat_dirs:
@@ -1681,6 +1686,8 @@ class RapidEngine:
             pcid = str(f.get("parent_id") or "").strip()
             rdir = cid_to_rel.get(pcid)
             if rdir is None:
+                if not self._sync_snapshot_from_sqlite:  # 本地索引快照可能含目标目录之外的文件
+                    self._scan_incomplete = "115 目标目录列表不完整（有文件找不到父目录）"
                 continue
             nm = str(f.get("name") or "")
             if not nm:
@@ -1693,11 +1700,13 @@ class RapidEngine:
                 "size": int(f.get("size") or 0),
                 "name": nm,
                 "pickcode": str(f.get("pickcode") or ""),
+                "mtime": int(f.get("mtime") or 0),
                 "by_job": False,
             }
             file_idx.setdefault(pcid, {})[nm.casefold()] = ent
             live_files[(rdir.casefold(), nm.casefold())] = ent
 
+        self._sync_tree = (children_by_p, Counter(str(f.get("parent_id") or "").strip() for f in flat_files))
         self._sync_live_files = live_files
         self._sync_live_dirs = live_dirs_cf
         with self._meta_lock:
@@ -1722,8 +1731,7 @@ class RapidEngine:
         pending_items: list[dict[str, Any]] = []
         for r in all_items:
             st_r = str(r["state"])
-            if st_r not in ("filtered", "skipped"):
-                gd_expected_paths.add((str(r["rel_dir"] or "").strip("/").casefold(), str(r["name"]).casefold()))
+            gd_expected_paths.add((str(r["rel_dir"] or "").strip("/").casefold(), str(r["name"]).casefold()))
             if st_r == "pending":
                 pending_items.append(dict(r))
 
@@ -1760,7 +1768,7 @@ class RapidEngine:
                 continue
             if not self._in_prune_scope(r_cf, scopes):
                 continue
-            if not self._is_managed_file(lf["name"]):
+            if not self._is_managed_file(r_cf, lf):
                 continue
             if len(lf["sha1"]) == 40 and lf["fid"]:
                 surplus_by_sha1.setdefault(lf["sha1"], deque()).append(lf)
@@ -1822,6 +1830,7 @@ class RapidEngine:
                 bm_res = self._run_with_sync_wait(_do_bm)
                 moved_set = set(str(x) for x in (bm_res.get("moved_fids") or []))
             except Exception as exc:
+                self._sync_tree[1].subtract(str(e[1]["pid"]) for e in entries)  # 结果不明按已移走计
                 self._log(f"[hub115-rapid] 批量移动复用跳过 (dst={dst_cid_g}): {exc}")
                 continue
             for it, src_f, dst_dm in entries:
@@ -1830,6 +1839,7 @@ class RapidEngine:
                 self._sync_stats["moved"] += 1
                 self._sync_consumed_fids.add(src_f["fid"])
                 old_pid = str(src_f["pid"])
+                self._sync_tree[1][old_pid] -= 1  # 删目录前按移动后的文件数核对
                 with self._meta_lock:
                     old_idx = self._dir_file_index.get(old_pid)
                     if old_idx:
@@ -1957,6 +1967,11 @@ class RapidEngine:
             return
         assert self._conn is not None and self._api is not None
         t0 = time.monotonic()
+        if self._scan_incomplete:
+            self._sync_stats["prune_held"] = f"安全保护：{self._scan_incomplete}，已暂缓镜像清理防误删"
+            self._save_sync_stats()
+            self._log(f"[hub115-rapid] {self._sync_stats['prune_held']}")
+            return
 
         with self._db_lock:
             row_st = self._conn.execute(
@@ -2010,10 +2025,10 @@ class RapidEngine:
         gd_expected_paths: set[tuple[str, str]] = set()
         gd_expected_dirs: set[str] = {""}
         for r in item_rows:
-            if str(r["state"]) in ("filtered", "skipped"):
-                continue
             rdir_cf = str(r["rel_dir"] or "").strip("/").casefold()
             gd_expected_paths.add((rdir_cf, str(r["name"]).casefold()))
+            if str(r["state"]) in ("filtered", "skipped"):
+                continue
             # 记录文件所有祖先目录为期望存在
             cur = rdir_cf
             while cur:
@@ -2041,7 +2056,7 @@ class RapidEngine:
             if not fid or fid in self._sync_consumed_fids:
                 continue
             in_scope = self._in_prune_scope(r_cf, scopes)
-            managed = self._is_managed_file(lf["name"])
+            managed = self._is_managed_file(r_cf, lf)
             if in_scope and managed and (r_cf, n_cf) not in gd_expected_paths:
                 surplus_files.append(lf)
             else:
@@ -2050,6 +2065,38 @@ class RapidEngine:
                 while cur:
                     kept_dirs_cf.add(cur)
                     cur = cur.rsplit("/", 1)[0] if "/" in cur else ""
+
+        # 计算多余空目录（严格在 prune_scopes 内、不在 kept_dirs_cf、非受保护 Emby 根，且最深优先批量删除）
+        surplus_dirs: list[_DirMeta] = []
+        for r_cf, dm in self._sync_live_dirs.items():
+            if not r_cf or r_cf in kept_dirs_cf:
+                continue
+            if not self._in_prune_scope(r_cf, scopes):
+                continue
+            if dm.cid in protected_cids:
+                continue
+            surplus_dirs.append(dm)
+
+        # 仅保留最顶层多余目录删除即可（删除父空目录时 115 自动删除其下已确认全部多余的子空目录），进一步减少 API 次数
+        surplus_dir_cf_set = {d.rel_dir.casefold() for d in surplus_dirs}
+        top_surplus_dirs = [
+            d for d in surplus_dirs
+            if d.parent_rel.casefold() not in surplus_dir_cf_set
+        ]
+        top_surplus_dirs.sort(key=lambda d: d.rel_dir.count("/"), reverse=True)
+
+        if not self._sync_snapshot_from_sqlite:  # 删目录前核对递归总数，防平铺列表漏项
+            children, file_parents = self._sync_tree
+            for dm in top_surplus_dirs:
+                subtree = [dm.cid]
+                for cid in subtree:
+                    subtree.extend(c for c, _ in children.get(cid, ()))
+                info = self._api.get_item_info(dm.cid)
+                if info["file_count"] > sum(file_parents[c] for c in subtree) or info["folder_count"] >= len(subtree):
+                    self._sync_stats["prune_held"] = f"安全保护：115 目标目录 {dm.rel_dir} 列表不完整，已暂缓镜像清理防误删"
+                    self._save_sync_stats()
+                    self._log(f"[hub115-rapid] {self._sync_stats['prune_held']}")
+                    return
 
         deleted_file_items: list[dict[str, Any]] = []
         if surplus_files:
@@ -2087,25 +2134,6 @@ class RapidEngine:
                         }
                     )
             self._sync_stats["pruned_files"] = len(deleted_file_items)
-
-        # 计算多余空目录（严格在 prune_scopes 内、不在 kept_dirs_cf、非受保护 Emby 根，且最深优先批量删除）
-        surplus_dirs: list[_DirMeta] = []
-        for r_cf, dm in self._sync_live_dirs.items():
-            if not r_cf or r_cf in kept_dirs_cf:
-                continue
-            if not self._in_prune_scope(r_cf, scopes):
-                continue
-            if dm.cid in protected_cids:
-                continue
-            surplus_dirs.append(dm)
-
-        # 仅保留最顶层多余目录删除即可（删除父空目录时 115 自动删除其下已确认全部多余的子空目录），进一步减少 API 次数
-        surplus_dir_cf_set = {d.rel_dir.casefold() for d in surplus_dirs}
-        top_surplus_dirs = [
-            d for d in surplus_dirs
-            if d.parent_rel.casefold() not in surplus_dir_cf_set
-        ]
-        top_surplus_dirs.sort(key=lambda d: d.rel_dir.count("/"), reverse=True)
 
         deleted_dir_items: list[dict[str, Any]] = []
         if top_surplus_dirs:
@@ -2532,6 +2560,7 @@ class RapidEngine:
                 check_control=self._read_control,
                 logger=self._logger,
             )
+            self._filter = scanner._filter  # 镜像清理与扫描用同一套过滤规则
             try:
                 scan_res = scanner.run(list(job.get("src") or []))
             except (GDriveAuthError, GDriveApiError, ProxyError) as exc:

@@ -210,6 +210,7 @@ def scan_115_tree(
     file_filter: Optional[BackupFileFilter] = None,
     check_control: Optional[Callable[[], str]] = None,
     on_progress: Optional[Callable[[str], None]] = None,
+    on_short: Optional[Callable[[str], None]] = None,
 ) -> tuple[str, list[dict[str, Any]], list[str]]:
     """
     BFS 扫描 115 指定目录（自动支持排除目录剪枝与 BackupFileFilter），
@@ -233,7 +234,8 @@ def scan_115_tree(
         if on_progress is not None and (scanned_dirs == 1 or scanned_dirs % 10 == 0):
             on_progress(f"扫描 115 目录 ({scanned_dirs} 目录 / {len(files)} 文件)…")
 
-        offset = 0
+        offset = want = 0
+        ids: set[str] = set()
         while True:
             if check_control is not None:
                 ctrl = check_control()
@@ -245,6 +247,7 @@ def scan_115_tree(
                 nm = str(it.get("name") or "").strip()
                 if not nm:
                     continue
+                ids.add(str(it.get("id") or ""))
                 if it.get("is_dir"):
                     cid_sub = str(it.get("id") or "").strip()
                     if not cid_sub or cid_sub in visited or depth >= 40:
@@ -286,7 +289,10 @@ def scan_115_tree(
                     )
             cnt = int(page.get("count") or 0)
             offset += len(items)
+            want = max(want, cnt)
             if not items or offset >= cnt:
+                if len(ids) < want and on_short is not None:
+                    on_short(f"115 目录列表不完整（{len(ids)}/{want}）")
                 break
 
     return "done", files, dirs_seen

@@ -210,11 +210,10 @@ def _validate_rule_fields(payload: Mapping[str, Any], *, existing: Optional[dict
     if dst_ep["kind"] != "115" or transfer_mode not in ("rapid_only", "rapid_then_upload"):
         transfer_mode = "rapid_then_upload"
 
-    sync_mode = str(
-        payload.get("sync_mode") if "sync_mode" in payload else (existing["sync_mode"] if existing else "sync")
-    ).strip().lower()
+    default_mode = str(existing["sync_mode"]) if existing else "copy"
+    sync_mode = str(payload.get("sync_mode") or default_mode).strip().lower()
     if sync_mode not in ("copy", "sync"):
-        sync_mode = "sync"
+        sync_mode = default_mode
     if sync_mode == "sync":
         if dst_ep["kind"] == "115" and dst_cid == "0":
             raise BackupRuleError("安全拦截：镜像同步 (sync) 禁止指向 115 根目录，请选择具体的子目录")
