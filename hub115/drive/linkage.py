@@ -631,7 +631,7 @@ def apply_pending_fs_ops(cfg: HubConfig, *, logger: Optional[LogFn] = None) -> d
                                 continue
                             if can_advance_applied:
                                 tree.life_cursor = max(tree.life_cursor, advance_life_id)
-                            if nm in scopes or nm in rebuilt_from_db or can_advance_applied:
+                            if nm in scopes or nm in rebuilt_from_db or can_advance_applied or tree.meta_stale:
                                 if not save_tree_cache(cfg, tree, logger=logger):
                                     any_err = True
 

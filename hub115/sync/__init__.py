@@ -47,7 +47,7 @@ from ..core.db import (
 )
 from ..core.locks import AccountLockBusyError, WriteLockBusyError, hub_write_lock, life_singleton_lock
 from .emby import EmbyQueue
-from .executor import ExecResult, execute_plan, execute_subtitles
+from .executor import ExecResult, execute_metadata, execute_plan, execute_subtitles
 from .lifeapply import SNAPSHOT_SKEW_SECONDS, PullRequest, TreeIndex, row_to_life_event
 from .planner import PlanScope, RealDiskProbe, SyncPlan, plan_mapping
 from .remote import (
@@ -60,6 +60,7 @@ from .remote import (
     load_tree_cache,
     tree_cache_naming_mismatched,
     peek_tree_cache_meta,
+    prune_cached_meta,
     save_tree_cache,
     tree_cache_uid_mismatched,
     validate_remote_overlaps,
@@ -239,6 +240,42 @@ def load_candidate_trees(
     return loaded_trees, db_snapshots, rebuilt_from_db, catchup_scopes, catchup_pulls
 
 
+def _run_metadata_tasks(
+    conn: sqlite3.Connection,
+    cfg: HubConfig,
+    pending_tasks: Sequence[tuple[MappingCfg, int, SyncPlan, ExecResult, int]],
+    api: Any,
+    emby_q: Optional[EmbyQueue],
+    logger: Optional[LogFn],
+) -> list[tuple[str, str]]:
+    """字幕全部完成后下载元数据（须持 A、W）；返回新增的 Emby 预览路径。"""
+    tasks = [t for t in pending_tasks if t[3].pending_meta_ops]
+    if not tasks:
+        return []
+    marks = [(len(t[3].emby_items), len(t[3].emby_updates)) for t in tasks]
+    updates: list[tuple[str, str]] = []
+    try:
+        execute_metadata(
+            [(mcfg, mapping_id, plan.scan_cid, res) for mcfg, mapping_id, plan, res, _ in tasks],
+            conn=conn,
+            api=api,
+            cfg=cfg,
+            logger=logger,
+        )
+    finally:  # 中途熔断时，已写入的文件也要入队
+        for (mcfg, mapping_id, _, res, _), (n_items, n_updates) in zip(tasks, marks):
+            if emby_q is not None and len(res.emby_items) > n_items:
+                emby_q.enqueue_rel_items(
+                    conn,
+                    res.emby_items[n_items:],
+                    mapping_id=mapping_id,
+                    local_root=mcfg.local_root,
+                    emby_root=mcfg.emby_root,
+                )
+            updates.extend(res.emby_updates[n_updates:])
+    return updates
+
+
 def run_subtitle_stage(
     conn: sqlite3.Connection,
     cfg: HubConfig,
@@ -251,7 +288,7 @@ def run_subtitle_stage(
     logger: Optional[LogFn] = None,
 ) -> int:
     """
-    公共外挂字幕补齐阶段（LifeEngine Stage S 与 drive-apply 共用，严格遵守 A -> W 锁序）：
+    公共外挂字幕与元数据补齐阶段（LifeEngine Stage S 与 drive-apply 共用，严格遵守 A -> W 锁序）：
       - 非阻塞/限时尝试 A -> W，下载字幕并入队 Emby；
       - 锁忙或失败时自动为未完成字幕的父目录登记 relist 延迟重试，绝不丢字幕。
     返回消耗的 API 调用数。
@@ -312,6 +349,10 @@ def run_subtitle_stage(
                             local_root=mcfg.local_root,
                             emby_root=mcfg.emby_root,
                         )
+                _run_metadata_tasks(
+                    conn, cfg, pending_sub_tasks, sess_sub.api, emby_q if cfg.emby.enabled else None, logger
+                )
+                for mcfg, _, _, exec_res, _ in pending_sub_tasks:
                     stats_summary[mcfg.name] = dict(exec_res.stats)
                 api_calls += sess_sub.gate.call_count
                 if run_id > 0:
@@ -333,7 +374,12 @@ def run_subtitle_stage(
         for pid in retry_pids:
             pull_enqueue(conn, pid, kind="relist", reason="subs_retry", delay_sec=60)
         if run_id > 0:
-            finish_sync_run(conn, run_id, status="partial", stats={}, api_calls=api_calls, error=str(exc)[:300])
+            # 仅元数据待办且只是锁忙时 STRM 已完整落盘，不把本次运行记为部分失败
+            busy_only = isinstance(exc, (AccountLockBusyError, WriteLockBusyError)) and not any(
+                t[3].pending_sub_ops for t in pending_sub_tasks
+            )
+            status = "ok" if busy_only else "partial"
+            finish_sync_run(conn, run_id, status=status, stats={}, api_calls=api_calls, error=str(exc)[:300])
     return api_calls
 
 
@@ -507,9 +553,9 @@ def apply_trees_locked(
 
         if exec_res.errors:
             has_partial_err = True
-        if exec_res.pending_sub_ops and not dry_run:
+        if (exec_res.pending_sub_ops or exec_res.pending_meta_ops) and not dry_run:
             pending_sub_tasks.append((mcfg, mapping_id, plan, exec_res, len(exec_res.emby_items)))
-        else:
+        if dry_run or not exec_res.pending_sub_ops:
             if not dry_run and run_id is not None:
                 mark_mapping_synced(
                     conn,
@@ -825,7 +871,7 @@ def run_sync(
                         all_caches_saved = False
                         continue
                     is_fresh = mcfg.name in fresh_trees
-                    need_save = is_fresh or mcfg.name in caught_up_names or mcfg.name in rebuilt_from_db
+                    need_save = is_fresh or mcfg.name in caught_up_names or mcfg.name in rebuilt_from_db or tree.meta_stale
                     mapping_subs_on = _effective_subs(cfg, mcfg, no_subs=False)
                     skip_cache_for_no_subs = bool(no_subs and mapping_subs_on)
                     if skip_cache_for_no_subs:
@@ -845,6 +891,8 @@ def run_sync(
                         if rep.result.errors:
                             cache_ok = False
                         elif skip_cache_for_no_subs and peek_tree_cache_meta(cfg, mcfg.name) is not None:
+                            if tree.meta_stale:
+                                prune_cached_meta(cfg, mcfg, logger=logger)
                             if logger:
                                 logger(f"[hub115-cache] {mcfg.name} 本次使用 --no-subs，保留已有 tree_cache 不覆盖")
                             cache_ok = False
@@ -870,7 +918,7 @@ def run_sync(
         # 3. 全部 STRM 落盘完毕后，按 A -> W 顺序补齐外挂字幕
         if pending_sub_tasks and not dry_run:
             tot_sub_n = sum(len(er.pending_sub_ops) for _, _, _, er, _ in pending_sub_tasks)
-            if logger:
+            if logger and tot_sub_n:
                 logger(f"[hub115-sub] 全部 STRM 已落盘完毕，开始补齐外挂字幕 (共 {tot_sub_n} 个，受 115 限速保护)...")
             emby_q_sub = EmbyQueue(
                 cfg.emby,
@@ -878,43 +926,63 @@ def run_sync(
                 max_items=cfg.life.emby_max_items,
                 logger=logger,
             )
-            with SyncSession(cfg, enable_call_log=True, logger=logger) as sess_sub:
-                assert sess_sub.api is not None and sess_sub.gate is not None
-                gate_ref = sess_sub.gate
-                with hub_write_lock(cfg, wait_seconds=300.0, logger=logger):
-                    for mcfg, mapping_id, plan, exec_res, prev_item_cnt in pending_sub_tasks:
-                        execute_subtitles(
-                            exec_res.pending_sub_ops,
-                            mapping_cfg=mcfg,
-                            mapping_id=mapping_id,
-                            run_id=run_id or 0,
-                            conn=conn,
-                            api=sess_sub.api,
-                            cfg=cfg,
-                            res=exec_res,
-                            logger=logger,
-                        )
-                        exec_res.pending_sub_ops.clear()
-                        if exec_res.errors:
-                            has_partial_err = True
-                        if run_id is not None:
-                            mark_mapping_synced(
-                                conn,
-                                mapping_id,
-                                run_id,
-                                ok=(not plan.tripped and not exec_res.errors),
-                            )
-                        if not no_emby and cfg.emby.enabled and len(exec_res.emby_items) > prev_item_cnt:
-                            emby_q_sub.enqueue_rel_items(
-                                conn,
-                                exec_res.emby_items[prev_item_cnt:],
+            sub_tasks = [t for t in pending_sub_tasks if t[3].pending_sub_ops]
+            tot_meta_n = sum(len(t[3].pending_meta_ops) for t in pending_sub_tasks)
+            if logger and tot_meta_n:
+                logger(f"[hub115-meta] 本地缺少 {tot_meta_n} 个元数据文件，开始下载...")
+            try:
+                with SyncSession(cfg, enable_call_log=True, logger=logger) as sess_sub:
+                    assert sess_sub.api is not None and sess_sub.gate is not None
+                    gate_ref = sess_sub.gate
+                    with hub_write_lock(cfg, wait_seconds=300.0, logger=logger):
+                        for mcfg, mapping_id, plan, exec_res, prev_item_cnt in sub_tasks:
+                            execute_subtitles(
+                                exec_res.pending_sub_ops,
+                                mapping_cfg=mcfg,
                                 mapping_id=mapping_id,
-                                local_root=mcfg.local_root,
-                                emby_root=mcfg.emby_root,
+                                run_id=run_id or 0,
+                                conn=conn,
+                                api=sess_sub.api,
+                                cfg=cfg,
+                                res=exec_res,
+                                logger=logger,
                             )
-                        all_emby_updates.extend(exec_res.emby_updates)
-                api_calls += sess_sub.gate.call_count
-                api_summary = sess_sub.gate.summary_line()
+                            exec_res.pending_sub_ops.clear()
+                            if exec_res.errors:
+                                has_partial_err = True
+                            if run_id is not None:
+                                mark_mapping_synced(
+                                    conn,
+                                    mapping_id,
+                                    run_id,
+                                    ok=(not plan.tripped and not exec_res.errors),
+                                )
+                            if not no_emby and cfg.emby.enabled and len(exec_res.emby_items) > prev_item_cnt:
+                                emby_q_sub.enqueue_rel_items(
+                                    conn,
+                                    exec_res.emby_items[prev_item_cnt:],
+                                    mapping_id=mapping_id,
+                                    local_root=mcfg.local_root,
+                                    emby_root=mcfg.emby_root,
+                                )
+                            all_emby_updates.extend(exec_res.emby_updates)
+                        all_emby_updates.extend(
+                            _run_metadata_tasks(
+                                conn,
+                                cfg,
+                                pending_sub_tasks,
+                                sess_sub.api,
+                                emby_q_sub if not no_emby and cfg.emby.enabled else None,
+                                logger,
+                            )
+                        )
+                    api_calls += sess_sub.gate.call_count
+                    api_summary = sess_sub.gate.summary_line()
+            except (AccountLockBusyError, WriteLockBusyError) as exc:
+                if sub_tasks:
+                    raise
+                if logger:
+                    logger(f"[hub115-meta] 锁忙，元数据留到下次同步: {exc}")
 
         if not api_summary:
             api_summary = "api_calls=0 (local cache)"

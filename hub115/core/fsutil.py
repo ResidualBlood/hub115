@@ -204,22 +204,27 @@ def atomic_write_bytes(
     perms: Optional[FilePerms] = None,
     preserve_times_ns: Optional[tuple[int, int]] = None,
     skip_mkdir: bool = False,
+    replace: bool = True,
 ) -> os.stat_result:
     """
     在目标同目录写入短名临时文件并原子替换，返回落盘后的 stat 结果：
       - POSIX 下直接在 fd 上对齐属主/权限/时间戳并 fstat（零多余路径查找）；
+      - replace=False 时绝不覆盖：目标已存在抛 FileExistsError（POSIX 依赖硬链接，不支持的文件系统抛 OSError）；
       - 若传入 preserve_times_ns=(atime_ns, mtime_ns)，则在 os.replace 前即还原时间戳，
         替换瞬间亦无新 mtime 窗口，避免 Emby 误判文件变更触发全库重扫。
     """
     if not skip_mkdir:
         ensure_dir(path.parent, perms=perms)
-    tmp = path.parent / f".hub115-{_clean_tag(tag)}-{os.getpid()}-{threading.get_ident() % 10000}.tmp"
+    suffix = f"{os.getpid()}-{threading.get_ident() % 10000}" if replace else os.urandom(8).hex()
+    tmp = path.parent / f".hub115-{_clean_tag(tag)}-{suffix}.tmp"
     tmp_p = win_long_path(tmp)
     dst_p = win_long_path(path)
     st_fd: Optional[os.stat_result] = None
     utime_done = False
+    created = replace  # replace=False 时只清理本次独占创建的临时文件
     try:
-        with open(tmp_p, "wb") as fp:
+        with open(tmp_p, "wb" if replace else "xb") as fp:
+            created = True
             fp.write(data)
             fp.flush()
             if fsync:
@@ -243,12 +248,19 @@ def atomic_write_bytes(
                 pass
             if os.name == "posix":
                 st_fd = None
-        _retry_win_perm(lambda: os.replace(tmp_p, dst_p), retries=retries)
-    except Exception:
-        try:
+        if replace:
+            _retry_win_perm(lambda: os.replace(tmp_p, dst_p), retries=retries)
+        elif os.name == "nt":
+            os.rename(tmp_p, dst_p)  # Windows 的 rename 不覆盖已有目标
+        else:
+            os.link(tmp_p, dst_p)
             os.unlink(tmp_p)
-        except OSError:
-            pass
+    except BaseException:
+        if created:
+            try:
+                os.unlink(tmp_p)
+            except OSError:
+                pass
         raise
     return st_fd if st_fd is not None else os.stat(dst_p)
 

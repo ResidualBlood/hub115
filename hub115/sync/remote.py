@@ -59,7 +59,7 @@ class RemoteFile:
     mtime: int
     dir_parts: tuple[str, ...]
     ext: str
-    kind: Literal["video", "subtitle"]
+    kind: Literal["video", "subtitle", "metadata"]
 
     @property
     def rel_path(self) -> str:
@@ -93,6 +93,11 @@ class RemoteTree:
     aux_subs: dict[str, RemoteFile] = field(default_factory=dict)
     # 正在等待子树补拉的目录 cid 集合（规划期冻结其下所有 DB 行防误删）
     pending_cids: set[str] = field(default_factory=set)
+    # 元数据文件清单（fid -> RemoteFile，dir_parts 不维护，本地目录按 pid 解析）；不进 DB、不参与删除
+    meta_files: dict[str, RemoteFile] = field(default_factory=dict)
+    # meta_files 完整覆盖的扩展名（只有完整拉树能扩大）；meta_stale 表示缓存里有需要落盘丢弃的旧覆盖声明
+    meta_exts: frozenset[str] = frozenset()
+    meta_stale: bool = False
 
 
 def _peek_cookie_uid(cookie_path: str) -> str:
@@ -229,6 +234,13 @@ def classify_file(
     if include_subs and int(files_type_filter or 0) != 4 and ext in cfg.subtitles.exts:
         return "subtitle"
     return None
+
+
+def is_metadata_file(name: str, cfg: HubConfig, exts: frozenset[str]) -> bool:
+    """exts 为该映射生效的元数据扩展名（cfg.metadata_exts），空集恒为 False。"""
+    if not exts or not name or _matches_any_regex(name, cfg.filters.exclude_regex):
+        return False
+    return extract_file_ext(name).lower() in exts and not name.casefold().endswith("-mediainfo.json")
 
 
 def _sub_matches_video_stems(sub_stem_cf: str, video_stems_cf: set[str]) -> bool:
@@ -402,6 +414,8 @@ def load_remote_tree(
     subs_on = cfg.subtitles.enabled if include_subtitles is None else bool(include_subtitles)
     sub_exts = cfg.subtitles.exts
 
+    meta_exts = cfg.metadata_exts(mapping_cfg)
+    meta_files: dict[str, RemoteFile] = {}
     unresolved_fids: set[str] = set()
     videos: dict[str, RemoteFile] = {}
     video_stems_by_pid: dict[str, set[str]] = {}
@@ -437,7 +451,9 @@ def load_remote_tree(
         pickcode = str(f.get("pickcode") or "").strip()
         mtime = int(f.get("mtime") or 0)
 
-        if ext in video_exts:
+        if is_metadata_file(fname, cfg, meta_exts):
+            meta_files[fid] = RemoteFile(fid, fpid, fname, size, sha1, pickcode, mtime, (), ext, "metadata")
+        elif ext in video_exts:
             if size < min_video_bytes:
                 continue
             rf = RemoteFile(
@@ -517,6 +533,8 @@ def load_remote_tree(
         excluded_cids=excluded_dir_cids,
         aux_subs=aux_subs,
         pending_cids=set(),
+        meta_files=meta_files,
+        meta_exts=meta_exts,
     )
 
 
@@ -612,6 +630,24 @@ def _uid_matches_cache(cached_uid: str, expected_uid: str) -> bool:
     if not e_uid or e_uid == "default":
         return not c_uid or c_uid == "default"
     return c_uid == e_uid
+
+
+def prune_cached_meta(cfg: HubConfig, mapping_cfg: MappingCfg, *, logger: Optional[LogFn] = None) -> None:
+    """保留旧缓存（--no-subs）时，仍把已不再同步的元数据从清单里去掉，避免重新开启后读回过期条目。"""
+    p = tree_cache_path(cfg, mapping_cfg.name)
+    exts = cfg.metadata_exts(mapping_cfg)
+    try:
+        with gzip.open(p, "rt", encoding="utf-8") as gz:
+            raw = json.load(gz)
+        raw["meta_exts"] = [x for x in raw.get("meta_exts") or [] if x in exts]
+        raw["meta_files"] = [f for f in raw.get("meta_files") or [] if f[7] in exts]
+        tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+        with gzip.open(tmp, "wt", encoding="utf-8", compresslevel=3) as gz:
+            json.dump(raw, gz, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp, p)
+    except Exception as exc:
+        if logger:
+            logger(f"[hub115-cache] 清理元数据清单失败 ({mapping_cfg.name}): {exc}")
 
 
 def peek_tree_cache_meta(
@@ -721,6 +757,12 @@ def save_tree_cache(cfg: HubConfig, tree: RemoteTree, *, logger: Optional[LogFn]
             "pending_cids": list(tree.pending_cids),
             "unresolved_fids": list(tree.unresolved_fids),
         }
+        if tree.meta_exts or tree.meta_files:
+            payload["meta_exts"] = sorted(tree.meta_exts)
+            payload["meta_files"] = [
+                [rf.fid, rf.pid, rf.name, rf.size, rf.sha1, rf.pickcode, rf.mtime, rf.ext]
+                for rf in tree.meta_files.values()
+            ]
         tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
         with gzip.open(tmp, "wt", encoding="utf-8", compresslevel=3) as gz:
             json.dump(payload, gz, ensure_ascii=False, separators=(",", ":"))
@@ -812,6 +854,15 @@ def load_tree_cache(
             if logger:
                 logger(f"[hub115-cache] 缓存未含完整字幕 ({mapping_cfg.name})，忽略该缓存以防误删外挂字幕")
             return None
+        meta_exts = cfg.metadata_exts(mapping_cfg)
+        cached_meta_exts = frozenset(str(x) for x in (raw.get("meta_exts") or []))
+        meta_files = {
+            str(f[0]): RemoteFile(
+                str(f[0]), str(f[1]), str(f[2]), int(f[3]), str(f[4]), str(f[5]), int(f[6]), (), str(f[7]), "metadata"
+            )
+            for f in (raw.get("meta_files") or [])
+            if str(f[7]) in meta_exts
+        }
         tree = RemoteTree(
             mapping=mapping_cfg,
             scan_cid=scan_cid,
@@ -831,6 +882,9 @@ def load_tree_cache(
             excluded_cids=excluded,
             aux_subs=aux_subs,
             pending_cids=pending,
+            meta_files=meta_files,
+            meta_exts=cached_meta_exts & meta_exts,
+            meta_stale=bool(cached_meta_exts - meta_exts) or len(meta_files) < len(raw.get("meta_files") or []),
         )
         return tree, fetched_at
     except Exception as exc:
@@ -990,6 +1044,7 @@ __all__ = [
     "resolve_mapping_cid",
     "dir_parts_excluded",
     "classify_file",
+    "is_metadata_file",
     "rematch_subtitles_in_dir",
     "load_remote_tree",
     "load_subtree_payload",

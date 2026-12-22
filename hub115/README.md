@@ -206,6 +206,10 @@ WantedBy=multi-user.target
 | `subtitles.match` | `"stem_prefix"` | `stem_prefix`（仅拉取与同目录视频主名前缀匹配的字幕，最贴合 Emby）或 `same_dir` |
 | `subtitles.max_size_mb` | `20` | 超过该体积（MB）的字幕标记为 `skipped/too_large`，零请求跳过 |
 | `subtitles.max_downloads_per_run` | `2000` | 单次运行最多拉取字幕数（`0` 表示不限），首次全量可分批平滑拉取 |
+| `metadata.enabled` | `false` | 是否把 115 上的 `.nfo` / 图片单向同步到本地 STRM 目录（见下方说明） |
+| `metadata.exts` | `.nfo/.jpg/.jpeg/.png/.webp` | 元数据扩展名；与视频/字幕扩展名重叠的部分不按元数据处理，不允许 `.strm` |
+| `metadata.max_size_mb` | `20` | 单文件体积上限（`0` 表示不限） |
+| `metadata.max_downloads_per_run` | `500` | 单次运行最多下载数（`0` 表示不限），独立于字幕配额 |
 | `safety.max_delete_ratio` | `0.10` | 删除熔断比例阈值（受管文件 ≥ 20 且待删占比超限时抑制本 mapping 全部删除） |
 | `safety.max_delete_count` | `500` | 删除熔断数量阈值（待删超限时抑制删除，加 `--force-delete` 放行） |
 | `safety.max_api_calls` | `20000` | 单次运行 115 API 调用预算上限（`0` 表示不限，超限安全停机返回退出码 `5`） |
@@ -218,6 +222,7 @@ WantedBy=multi-user.target
 | `mappings[].local_root` | 必填 | 本地 STRM 输出根目录（各 mapping 之间不可重叠或嵌套） |
 | `mappings[].emby_root` | `""` | Emby 容器/服务端看到的对应根路径（用于精准局部刷新路径换算） |
 | `mappings[].subtitles` | `null` | 可选单区覆盖是否同步字幕（`null` 继承全局、`false` 关闭） |
+| `mappings[].metadata` | `null` | 可选单区覆盖是否同步元数据（`null` 继承全局、`true` 开启、`false` 关闭） |
 | `mappings[].adopt_existing_strm` | `null` | 可选单区覆盖是否接管升级已有旧 `.strm`（`null` 继承全局 `safety.adopt_existing_strm`） |
 | `mappings[].files_type_filter` | `0` | 可选 115 接口文件类型过滤（`0` 全量，`4` 仅视频，适合含大量图片/NFO 且无需字幕的目录大幅提速） |
 | `mappings[].label` | `""` | 面板显示名称（如「华语剧」） |
@@ -235,6 +240,19 @@ WantedBy=multi-user.target
 | `life.channel` | `"app"` | 接口通道：`app`（无 1 万条 offset 上限）/ `web`（轻风控，上限 1 万条）/ `auto`（优先 app，风控自动切 web） |
 | `life.auto_full` | `true` | 发生单轮事件洪峰（超 2 万条或截断）且空闲时自动提交一次全量对账任务 |
 | `life.emby_delay` / `life.emby_max_items` | `60` / `1000` | Emby 持久化去抖安静等待秒数与单目录 `.strm` 防全扫上限 |
+
+### 元数据单向同步（`metadata`）
+
+- 方向固定为 115 → 本地，只补本地缺少的文件：同名文件（含手改、Emby 写入、符号链接）一律保留；云端删除、改名、移走元数据后本地文件不动，也不计入删除熔断。
+- 包含没有视频的目录（如剧集根目录的 `tvshow.nfo`、海报）。全量同步与 Life 增量都会处理；dry-run 只统计不下载。
+- 开启后（或修改 `metadata.exts` 后）需勾选「强制拉取云端」（CLI `--force-refresh`）同步一次建立清单；默认缓存模式不会为此联网，只给出提示。
+- 超出单次上限、下载失败或中断的文件，下一次全量同步（缓存模式即可）继续补齐；下载失败过的文件排到队尾（记录在数据库同目录的 `<数据库文件名>.metadata_retry.json`），不会长期占住额度。
+- `files_type_filter=4` 的映射不同步元数据。本地文件系统需支持硬链接（用于“不覆盖”落盘），否则跳过并告警。
+- 已知限制：
+  - 本地保留的元数据文件若与云端后来新建的文件夹同名（如 `tvshow.nfo` 移走后又建了名为 `tvshow.nfo` 的目录放视频），该目录下的 STRM 会写入失败（部分失败）；删除本地这个同名文件后重新同步即可。
+  - 把已在清单里的元数据文件移进关闭了元数据同步的映射时，该映射不会为这条事件登记目录重列（本地文件与 STRM 无差异）。
+  - 缺父目录 ID 的元数据删除事件，若对应映射的缓存或 STRM 写入失败，全局事件游标会停在该事件之前，直到写入成功；其他映射照常处理。
+  - 删除事件带的父目录 ID 错误时，缓存清单里可能残留旧条目；本地缺这个文件时，缓存模式同步会反复尝试下载并告警，强制拉取云端同步一次即清除。
 
 ---
 

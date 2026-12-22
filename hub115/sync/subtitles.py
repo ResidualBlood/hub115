@@ -22,6 +22,32 @@ from ..core.fsutil import FilePerms, atomic_write_bytes
 from .remote import RemoteFile
 
 
+def download_verified(api: P115ApiClient, rf: RemoteFile) -> tuple[Optional[bytes], str]:
+    """经 read_small_file 拉取非空小文件并校验长度与 sha1；返回 (data | None, detail)。"""
+    if not rf.pickcode:
+        return None, "missing_pickcode"
+
+    try:
+        data = api.read_small_file(rf.pickcode, max_bytes=rf.size)
+    except (BudgetExceededError, BatchFatalError):
+        raise
+    except Exception as exc:
+        return None, f"download_error:{type(exc).__name__}:{exc}"
+
+    if not data:
+        return None, "empty_response"
+
+    if len(data) != rf.size:
+        return None, f"size_mismatch:{len(data)}!={rf.size}"
+
+    if rf.sha1:
+        actual_sha1 = hashlib.sha1(data).hexdigest().upper()
+        if actual_sha1 != rf.sha1:
+            return None, f"sha1_mismatch:{actual_sha1}!={rf.sha1}"
+
+    return data, "ok"
+
+
 def fetch_subtitle(
     api: P115ApiClient,
     rf: RemoteFile,
@@ -41,26 +67,9 @@ def fetch_subtitle(
         except OSError as exc:
             return False, None, f"write_empty_failed:{type(exc).__name__}:{exc}"
 
-    if not rf.pickcode:
-        return False, None, "missing_pickcode"
-
-    try:
-        data = api.read_small_file(rf.pickcode, max_bytes=rf.size)
-    except (BudgetExceededError, BatchFatalError):
-        raise
-    except Exception as exc:
-        return False, None, f"download_error:{type(exc).__name__}:{exc}"
-
-    if not data:
-        return False, None, "empty_response"
-
-    if len(data) != rf.size:
-        return False, None, f"size_mismatch:{len(data)}!={rf.size}"
-
-    if rf.sha1:
-        actual_sha1 = hashlib.sha1(data).hexdigest().upper()
-        if actual_sha1 != rf.sha1:
-            return False, None, f"sha1_mismatch:{actual_sha1}!={rf.sha1}"
+    data, detail = download_verified(api, rf)
+    if data is None:
+        return False, None, detail
 
     try:
         st = atomic_write_bytes(dst_path, data, tag=rf.fid, fsync=fsync, perms=perms)
@@ -70,4 +79,4 @@ def fetch_subtitle(
     return True, st, "ok"
 
 
-__all__ = ["fetch_subtitle"]
+__all__ = ["download_verified", "fetch_subtitle"]
