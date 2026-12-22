@@ -217,7 +217,19 @@ class TestPR1LifeCursorFloodSafety(unittest.TestCase):
                 t.uid = "11111"
                 return t
 
-            # Deferred subtitle failure after STRM phase -> must NOT clear flood
+            # STRM phase failure -> must NOT clear flood
+            core_exec = ExecResult(mapping_name="movies", dry_run=False, errors=["strm write failed"])
+            with (
+                patch("hub115.sync.SyncSession", side_effect=lambda *_a, **_k: _DummySession(api)),
+                patch("hub115.sync.load_remote_tree", side_effect=_fake_tree),
+                patch("hub115.sync.execute_plan", return_value=core_exec),
+            ):
+                rep_core = run_sync(cfg, apply=True, force_refresh=True, no_emby=True, no_subs=True)
+            self.assertEqual(rep_core.exit_code, 4)
+            st = _get_st(cfg.db_path)
+            self.assertEqual((st["status"], st["needs_full"], st["poll_id"], st["applied_id"]), ("flood", 1, 50, 50))
+
+            # Deferred subtitle failure after STRM phase is isolated -> partial run, but flood is cleared
             def _fail_subs(*_a: object, **kw: object) -> list[object]:
                 kw["res"].errors.append("sub download failed")
                 return []
@@ -231,7 +243,7 @@ class TestPR1LifeCursorFloodSafety(unittest.TestCase):
                 rep_fail = run_sync(cfg, apply=True, force_refresh=True, no_emby=True, no_subs=True)
             self.assertEqual(rep_fail.exit_code, 4)
             st = _get_st(cfg.db_path)
-            self.assertEqual((st["status"], st["needs_full"], st["poll_id"], st["applied_id"]), ("flood", 1, 50, 50))
+            self.assertEqual((st["status"], st["needs_full"], st["poll_id"], st["applied_id"]), ("idle", 0, 500, 500))
 
             # Auto anchor with snapshot_at=0 & cached life_cursor=500 must anchor by poll_id=500
             with patch("hub115.sync.SyncSession", side_effect=lambda *_a, **_k: _DummySession(api)), patch("hub115.sync.load_remote_tree", side_effect=_fake_tree):
