@@ -2329,6 +2329,32 @@ class DriveService(RecycleMixin):
             out[pid] = self._ensure_dir_path(pid)
         return out
 
+    def _get_items_or_rehydrate(
+        self,
+        fid_list: list[str],
+        from_cid: str,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """从内存注册表读取条目；若因服务重启或 LRU 淘汰缺失，按当前目录（优先磁盘/子树/Emby 索引，0 API）回填一次。"""
+        items, missing = self.registry.get_many(fid_list)
+        if not missing or not from_cid:
+            return items, missing
+        try:
+            pol = self._resolve_cache_policy(from_cid, self.registry.get_dir_path(from_cid) or [])
+            hit_tree = self._find_tree_or_disk(from_cid, pol)
+            if hit_tree is not None:
+                raw_page = hit_tree.list_folder(from_cid, offset=0, limit=10000)
+                pnodes = raw_page.get("path") or []
+                self.registry.remember_dir_path(from_cid, pnodes)
+                self.registry.remember_items(raw_page.get("items") or [], fallback_pid=from_cid, parent_path_nodes=pnodes)
+                items, missing = self.registry.get_many(fid_list)
+                if not missing:
+                    return items, missing
+            self.list_dir(from_cid, offset=0, limit=200)
+            items, missing = self.registry.get_many(fid_list)
+        except Exception:
+            pass
+        return items, missing
+
     # ------------------------------------------------------------ 影响预览与安全写操作
 
     def preview(
@@ -2344,7 +2370,7 @@ class DriveService(RecycleMixin):
             raise DriveError("op 仅支持 delete 或 move", status=400)
         fid_list = _validate_fids(list(fids))
         from_s = _validate_cid(from_cid, field="from_cid", allow_root=True)
-        items, missing = self.registry.get_many(fid_list)
+        items, missing = self._get_items_or_rehydrate(fid_list, from_s)
         if missing:
             raise DriveConflictError("文件列表已过期，请刷新当前目录后再试")
         path_by_pid = self._resolve_item_parent_paths(items, from_s)
@@ -2526,7 +2552,8 @@ class DriveService(RecycleMixin):
         fid_s = _validate_cid(fid, field="fid", allow_root=False)
         from_s = _validate_cid(from_cid, field="from_cid", allow_root=True)
         clean_name = _validate_new_name(new_name)
-        item = self.registry.get(fid_s)
+        items, missing = self._get_items_or_rehydrate([fid_s], from_s)
+        item = items[0] if (items and not missing) else None
         if item is None:
             raise DriveConflictError("文件信息已过期，请刷新当前目录后再重命名")
         if item["name"] == clean_name:
@@ -2632,7 +2659,7 @@ class DriveService(RecycleMixin):
         from_s = _validate_cid(from_cid, field="from_cid", allow_root=True)
         dst_s = _validate_cid(dst_cid, field="dst_cid", allow_root=True)
 
-        items, missing = self.registry.get_many(fid_list)
+        items, missing = self._get_items_or_rehydrate(fid_list, from_s)
         if missing:
             raise DriveConflictError("部分文件信息已过期，请刷新当前目录后再移动")
 
@@ -2968,7 +2995,7 @@ class DriveService(RecycleMixin):
         """precheck 在持有账号锁、即将提交云端前调用；抛出异常即放弃本次删除。"""
         fid_list = _validate_fids(list(fids))
         from_s = _validate_cid(from_cid, field="from_cid", allow_root=True)
-        items, missing = self.registry.get_many(fid_list)
+        items, missing = self._get_items_or_rehydrate(fid_list, from_s)
         if missing:
             raise DriveConflictError("部分文件信息已过期，请刷新当前目录后再删除")
 
@@ -3219,7 +3246,7 @@ class DriveService(RecycleMixin):
         fid_list = _validate_fids(list(fids))
         from_s = _validate_cid(from_cid, field="from_cid", allow_root=True)
         dst_s = _validate_cid(dst_cid, field="dst_cid", allow_root=True)
-        items, missing = self.registry.get_many(fid_list)
+        items, missing = self._get_items_or_rehydrate(fid_list, from_s)
         if missing:
             raise DriveConflictError("部分文件信息已过期，请刷新当前目录后再复制")
 

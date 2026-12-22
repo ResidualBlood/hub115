@@ -1454,6 +1454,30 @@ def plan_mapping(
             plan.metadata_sync_rows.append(meta)
             continue
 
+        if (
+            prev is not None
+            and prev.state == "skipped"
+            and str(prev.state_detail or "").startswith("banned:")
+            and prev.size == rf.size
+            and (not rf.sha1 or not prev.sha1 or prev.sha1 == rf.sha1)
+        ):
+            plan.stats["sub_skip"] += 1
+            meta = _base_meta(rf, prev)
+            keep_rel = cur_rel if cur_rel else None
+            meta.update(
+                {
+                    "local_rel": keep_rel,
+                    "local_key": local_key(keep_rel) if keep_rel else None,
+                    "local_size": prev.local_size if keep_rel else None,
+                    "local_mtime_ns": prev.local_mtime_ns if keep_rel else None,
+                    "state": "skipped",
+                    "state_detail": prev.state_detail,
+                    "attempts": 0,
+                }
+            )
+            plan.metadata_sync_rows.append(meta)
+            continue
+
         replace_old_sub_rel: Optional[str] = None
         cur_st = post_probe.stat(cur_rel) if cur_rel else None
         if prev is not None and prev.state == "synced" and cur_rel and cur_st is not None and stat_mod.S_ISREG(cur_st.st_mode):
