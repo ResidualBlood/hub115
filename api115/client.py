@@ -85,6 +85,15 @@ DEFAULT_FILES_PAGE_SIZE = 1150
 DEFAULT_FOLDERS_PAGE_SIZE = 5000
 
 
+def _business_error(message: str, resp: Mapping[str, Any]) -> BatchError:
+    """接口返回业务失败时附带结构化错误码；transport 给非 2xx 的 JSON 响应打了 _http_status，这类不带。"""
+    err = BatchError(message)
+    if "_http_status" not in resp:
+        codes = (resp.get(k) for k in ("errno", "errNo", "code", "statuscode"))
+        err.errno = next((str(c) for c in codes if c not in (None, "", 0, "0")), "")
+    return err
+
+
 class P115ApiClient:
     """
     115 统一 API 客户端（所有 115 脚本的推荐入口）：
@@ -397,7 +406,7 @@ class P115ApiClient:
                     last_err = RuntimeError(f"OpenAPI {api_name} 触发频控: {err_txt}")
                     attempt += 1
                     continue
-                raise BatchError(f"OpenAPI {api_name} 失败: {err_txt}")
+                raise _business_error(f"OpenAPI {api_name} 失败: {err_txt}", resp)
             except BatchError as exc:
                 err_s = str(exc)
                 if OPEN_TOKEN_EXPIRED_PAT.search(err_s) or "HTTP 401" in err_s or "code=401" in err_s:
@@ -490,7 +499,7 @@ class P115ApiClient:
                     last_err = RuntimeError(f"Cookie {api_name} 触发风控: {err_txt}")
                     attempt += 1
                     continue
-                raise BatchError(f"Cookie {api_name} 失败: {err_txt}")
+                raise _business_error(f"Cookie {api_name} 失败: {err_txt}", resp)
             except (BudgetExceededError, BatchFatalError, FileNotFoundError, IsADirectoryError, TypeError, AttributeError, ValueError):
                 raise
             except BatchError as exc:

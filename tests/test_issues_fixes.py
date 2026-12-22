@@ -451,7 +451,9 @@ class TestIssueFixes(unittest.TestCase):
                     def ensure_open_client(self):
                         return True
                     def get_dir_ancestors(self, pid):
-                        raise BatchError("OpenAPI fs_files_open_anc 失败: code=20018 msg=文件不存在或已删除。")
+                        err = BatchError("OpenAPI fs_files_open_anc 失败: code=20018 msg=文件不存在或已删除。")
+                        err.errno = "20018"  # 客户端对 115 业务响应附带的结构化错误码
+                        raise err
 
                 sess = NS(api=_FakeApi(), gate=NS(call_count=0))
                 probed, pulled, deferred = eng._probe_unknown_parents(conn, sess, list(cfg.mappings))
