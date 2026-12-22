@@ -4,6 +4,36 @@
 
 ---
 
+## [v0.10.0] - 2026-12-22
+
+### 核心亮点：离线元数据源 Schema v2.0（存储彻底解耦、可公开分发与防泄漏审计）、面板离线下载/分享转存（PR #35）、Emby 删片联动 115 回收站（PR #33）、本地 `.nfo`/图片回传 115（PR #31）与原地同 SHA-1 重写免刷 Emby
+
+### 新增功能 (Added)
+
+- **离线元数据源 Schema v2.0：公共只读数据集 + 独立本机叠加层（`hub115/tidy/`、`web/static/tidy.js`、`index.html`）**：
+  - 彻底剥离任何网盘路径、私有来源标记与单机运行日志，拆分为三层结构：公共只读元数据包 `ctmdb.sqlite`、可选公共只读指纹包 `ctmdb_fp.sqlite`（合并视频与原盘 SHA-1，按中性 `n_confirm` 排序并动态推导画质/目录名）、以及永不对外分发的本机可写叠加层 `ctmdb_local.sqlite`（采用 `journal_mode=DELETE` 兼容 SMB 跨机只读）。
+  - 所有查询优先命中本机叠加层（支持人工修正墓碑屏蔽公开包旧指纹），实时沉淀、人工修正、负缓存与撤销日志均只落本机层，升级公共包零合并、彻底移除旧版 `migrate_sink` 链路。
+  - 新增公开库防泄漏审计闸门（`audit_public_db`）：在线 URL 导入与 `inbox/` 识别自动区分元数据包/指纹包并强制扫描禁用表/列、绝对路径、网盘标识、触发器/视图及 `content_sha256` 完整性，未通过即拒绝导入。
+  - 支持目录挂载（如 `/mnt/ctmdb`）、内置 `TidyRunner` 空闲 60 秒自动幂等吸收 `outbox/*.jsonl` 跨机投递，同时对旧版 v1.x 单文件库保留一个版本周期的只读兼容与升级提示。
+- **面板「添加链接」：115 离线下载与分享链接转存（PR #35，Closes #34，`api115/transport.py`、`hub115/web/links_api.py`、`links.js`）**：
+  - 侧边栏新增「添加链接」页，支持磁力 / `ed2k` / `HTTP(S)` 批量添加 115 离线下载（配额与任务列表查看、仅移除记录且 `flag=0` 保留文件）及 115 分享链接内容预览勾选转存，全程走 Cookie 通道（`cookie_only` 可用）。
+  - 写请求新建连接不自动重发（`reuse=False`），内置同链接同目录去重保护、目标目录实时核对、与整理写云盘互斥、风控即停及完整 XSS/CSRF 防护；纯手动按需触发，无后台轮询、零 SQLite Schema 变更。
+- **Emby 删片联动 115 移入回收站（PR #33，Closes #32，`hub115/drive/embydelete.py`、`service.py`、`sync/executor.py`、`web/static/embydelete.js`）**：
+  - 默认关闭，需全局与映射开关同时启用；新增独立令牌鉴权的 `POST /api/emby/webhook`，仅对神医助手 / MediaInfoKeeper 主动删片的 `deep.delete` 事件在逐项核对 `fid` / `pickcode` / `sha1` / 文件名 / 目录 / 本地 STRM 已消失后自动移入 115 回收站；原生 `library.deleted` 一律进人工「待确认」队列。
+  - 含单次事件（100）与 24h 累计（300）熔断保护、疑似掉盘拦截、连续删同季多集防误判（`recreated` 标记）与独立台账 `emby_delete.json`，零 SQLite Schema 变更。
+- **本地刮削 `.nfo` 与图片元数据单向补传回 115（PR #31，Closes #30，`hub115/sync/meta_upload.py`、`web/meta_upload_runner.py`、`cli.py`）**：
+  - 默认关闭，全局与映射开关均启用后按间隔定时扫描本地 STRM 目录（或通过 `hub115 meta-upload` 手动/Cron 执行），文件写稳后优先秒传、未命中走现有 OSS 分片上传补缺回 115 已有目录。
+  - 严格只补缺不覆盖云端、不建新目录、不删除云端文件，自动跳过从 115 下载回来的元数据与 `-mediainfo.json`/字幕/隐藏文件，遵循全局限速、风控与 24h 上传配额熔断。
+
+### 修复与优化 (Fixed)
+
+- **修复同 SHA-1 同大小 STRM 原地重写触发 Emby 重复刷新的问题（`hub115/sync/planner.py`、`hub115/sync/executor.py`）**：
+  - 当秒传/上传后 115 临时 `pickcode` 在后续 Life 增量中被更新为正式 `pickcode`（同一 `fid`、相同 `sha1` 与文件大小且开启 `preserve_mtime_on_rewrite`）时，原地重写 `.strm` URL 不再向 Emby 推送冗余局部目录刷新，避免同季多个画质子目录反复触发 Emby 复扫。
+
+> **测试覆盖**：新增 144 项离线单测（MetaDB v2 全链路与同 SHA-1 守卫 6 项 + 元数据补传 37 项 + Emby 删片联动 64 项 + 添加链接 31 项等），Linux 全量测试套件全部通过，零 SQLite Schema 变更（保持 `v10`）。
+
+---
+
 ## [v0.9.1] - 2026-12-22
 
 ### 核心亮点：通用外发 Webhook 告警（PR #28）、备份路径穿越安全修复、镜像清理与 Life 探测精确化（PR #27 / #29）
