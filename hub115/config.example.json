@@ -52,6 +52,12 @@
     "max_size_mb": 20,
     "max_downloads_per_run": 2000
   },
+  "metadata": {
+    "enabled": false,
+    "exts": [".nfo", ".jpg", ".jpeg", ".png", ".webp"],
+    "max_size_mb": 20,
+    "max_downloads_per_run": 500
+  },
   "safety": {
     "max_delete_ratio": 0.10,
     "max_delete_count": 500,

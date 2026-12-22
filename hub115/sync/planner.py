@@ -29,6 +29,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Optional, Protocol
 
+from api115.utils import extract_file_ext
+
 from ..core.config import HubConfig, MappingCfg
 from ..core.contracts import ParsedStrmPath
 from ..core.db import DirRow, FileRow
@@ -41,6 +43,8 @@ from ..core.naming import (
     is_valid_file_pickcode,
     local_key,
     parse_strm_request_path,
+    safe_segment,
+    split_stem_ext,
 )
 from .remote import RemoteFile, RemoteTree
 
@@ -55,6 +59,7 @@ class OpKind(str, Enum):
     DELETE = "delete"
     SUB_FETCH = "sub_fetch"
     SUB_ADOPT = "sub_adopt"
+    META_FETCH = "meta_fetch"
     DEFER = "defer"
     CONFLICT = "conflict"
     SKIP = "skip"
@@ -114,6 +119,9 @@ class RealDiskProbe:
 
     def read_bytes(self, rel_path: str, max_bytes: int = 8192) -> Optional[bytes]:
         return read_bytes_safe(self._to_path(rel_path), max_bytes=max_bytes)
+
+    def lexists(self, rel_path: str) -> bool:
+        return os.path.lexists(self._to_path(rel_path))
 
     def list_strm_rels(self) -> list[str]:
         strms, _ = self.list_strm_and_empty_dirs()
@@ -202,6 +210,10 @@ class _PostMoveDirProbe:
         if mapped is None:
             return None
         return self.base.read_bytes(mapped, max_bytes=max_bytes)
+
+    def lexists(self, rel_path: str) -> bool:
+        mapped = self._map_back(rel_path)
+        return mapped is not None and self.base.lexists(mapped)
 
 
 @dataclass
@@ -1672,7 +1684,59 @@ def plan_mapping(
             scope=scope, _hold_deletes_reason=step7_trip_reason,
         )
 
+    _plan_metadata(plan, remote_tree, cfg, desired_dir_local, post_probe, scope_cids)
     return plan
+
+
+def _plan_metadata(
+    plan: SyncPlan,
+    tree: RemoteTree,
+    cfg: HubConfig,
+    dir_local: Mapping[str, str],
+    probe: _PostMoveDirProbe,
+    scope_cids: Optional[set[str]],
+) -> None:
+    """元数据只补本地缺少的文件；不产生任何删除/移动操作。下载额度在下载阶段扣减。"""
+    exts = cfg.metadata_exts(plan.mapping)
+    if not exts:
+        return
+    if scope_cids is None and exts - tree.meta_exts:
+        plan.warnings.append(
+            f"[{plan.mapping.name}] 目录树缓存尚未覆盖元数据文件 ({', '.join(sorted(exts - tree.meta_exts))})，"
+            "请勾选「强制拉取云端」（CLI: --force-refresh）同步一次"
+        )
+    posix = cfg.safety.naming_mode == "posix"
+    max_bytes = cfg.metadata.max_size_bytes
+    dir_keys = {local_key(rel) for rel in dir_local.values() if rel}
+    claimed: set[str] = set()
+    for fid, rf in sorted(tree.meta_files.items(), key=lambda kv: (len(kv[0]), kv[0])):
+        if rf.ext not in exts or (scope_cids is not None and rf.pid not in scope_cids):
+            continue
+        parent = dir_local.get(rf.pid)
+        if parent is None:
+            continue
+        stem, _ = split_stem_ext(rf.name, preserve_leading=posix)
+        ext = extract_file_ext(rf.name)  # 保留云端扩展名大小写
+        leaf = safe_segment(
+            stem,
+            max_bytes=235 - len(ext.encode("utf-8")),
+            suffix_on_truncate=f"~{fid[-6:]}",
+            naming_mode=cfg.safety.naming_mode,
+        ) + ext
+        rel = f"{parent}/{leaf}" if parent else leaf
+        key = local_key(rel)
+        if key in claimed or key in dir_keys or leaf.casefold().endswith("-mediainfo.json"):
+            continue
+        claimed.add(key)
+        if probe.lexists(rel):
+            continue
+        if rf.size <= 0 or (max_bytes and rf.size > max_bytes):
+            plan.stats["meta_skip"] += 1
+            continue
+        plan.ops.append(
+            Op(kind=OpKind.META_FETCH, fid=fid, file_type="metadata", dst_rel=rel, reason="fetch_metadata", remote_file=rf)
+        )
+        plan.stats["meta_fetch"] += 1
 
 
 __all__ = [

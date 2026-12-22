@@ -51,6 +51,8 @@ DEFAULT_SUBTITLE_EXTS: tuple[str, ...] = (
     ".sub",
 )
 
+DEFAULT_METADATA_EXTS: tuple[str, ...] = (".nfo", ".jpg", ".jpeg", ".png", ".webp")
+
 DEFAULT_EXCLUDE_DIRS: tuple[str, ...] = ("@eaDir", "#recycle", ".deletedByTMM")
 DEFAULT_EXCLUDE_REGEX: tuple[str, ...] = (r"(?i)(^|[ ._-])sample([ ._-]|$)",)
 
@@ -89,6 +91,20 @@ class SubtitleCfg:
     match: Literal["stem_prefix", "same_dir"] = "stem_prefix"
     max_size_mb: float = 20.0
     max_downloads_per_run: int = 2000
+
+    @property
+    def max_size_bytes(self) -> int:
+        return max(0, int(self.max_size_mb * 1024 * 1024))
+
+
+@dataclass(frozen=True, slots=True)
+class MetadataCfg:
+    """115 → 本地单向补缺的元数据文件（.nfo / 图片），不入库、不覆盖、不删除。"""
+
+    enabled: bool = False
+    exts: frozenset[str] = frozenset(DEFAULT_METADATA_EXTS)
+    max_size_mb: float = 20.0
+    max_downloads_per_run: int = 500
 
     @property
     def max_size_bytes(self) -> int:
@@ -177,6 +193,7 @@ class MappingCfg:
     label: str = ""
     group: str = ""
     enabled: bool = True
+    metadata: Optional[bool] = None
 
     @property
     def effective_group(self) -> str:
@@ -379,6 +396,14 @@ class HubConfig:
     mediainfo: MediaInfoCfg = MediaInfoCfg()
     tidy: TidyCfg = TidyCfg()
     warnings: tuple[str, ...] = ()
+    metadata: MetadataCfg = MetadataCfg()
+
+    def metadata_exts(self, mapping: MappingCfg) -> frozenset[str]:
+        """某映射实际要同步的元数据扩展名；空集表示关闭。"""
+        on = self.metadata.enabled if mapping.metadata is None else mapping.metadata
+        if not on or mapping.files_type_filter == 4:
+            return frozenset()
+        return self.metadata.exts - self.filters.video_exts - self.subtitles.exts
 
 
 def resolve_config_path(explicit: str = "") -> Path:
@@ -588,6 +613,29 @@ def load_config(config_path: str | Path = "") -> HubConfig:
         max_downloads_per_run=sub_max_dl,
     )
 
+    # ---- metadata
+    meta_raw = raw.get("metadata") or {}
+    if not isinstance(meta_raw, dict):
+        raise ConfigError("metadata 字段必须为对象")
+    meta_exts = _norm_exts(meta_raw.get("exts"), DEFAULT_METADATA_EXTS, "metadata.exts")
+    if ".strm" in meta_exts:
+        raise ConfigError("metadata.exts 不能包含 strm（会与 STRM 清理冲突）")
+    meta_overlap = meta_exts & (video_exts | sub_exts)
+    if meta_overlap:
+        warnings.append(f"metadata.exts 与视频/字幕扩展名重叠 {sorted(meta_overlap)}，这些扩展名不按元数据处理。")
+    meta_max_mb = _as_float(meta_raw.get("max_size_mb"), 20.0, "metadata.max_size_mb")
+    if meta_max_mb < 0:
+        raise ConfigError("metadata.max_size_mb 不能为负数")
+    meta_max_dl = _as_int(meta_raw.get("max_downloads_per_run"), 500, "metadata.max_downloads_per_run")
+    if meta_max_dl < 0:
+        raise ConfigError("metadata.max_downloads_per_run 不能为负数")
+    metadata = MetadataCfg(
+        enabled=bool(meta_raw.get("enabled", False)),
+        exts=meta_exts,
+        max_size_mb=meta_max_mb,
+        max_downloads_per_run=meta_max_dl,
+    )
+
     # ---- safety
     saf_raw = raw.get("safety") or {}
     if not isinstance(saf_raw, dict):
@@ -674,6 +722,12 @@ def load_config(config_path: str | Path = "") -> HubConfig:
                 f"mapping '{name}' 配置了 files_type_filter=4（115 仅返回视频），同时开启了字幕同步，外挂字幕将不会被列举。"
             )
 
+        m_meta = item.get("metadata", None)
+        if m_meta is not None and not isinstance(m_meta, bool):
+            raise ConfigError(f"mappings[{idx}].metadata 必须为布尔值或 null")
+        if m_type_filter == 4 and (metadata.enabled if m_meta is None else m_meta):
+            warnings.append(f"mapping '{name}' 配置了 files_type_filter=4（115 仅返回视频），元数据文件不会被同步。")
+
         m_adopt_raw = item.get("adopt_existing_strm", None)
         if m_adopt_raw is None:
             m_adopt: Optional[bool] = None
@@ -707,6 +761,7 @@ def load_config(config_path: str | Path = "") -> HubConfig:
                 label=m_label,
                 group=m_group,
                 enabled=m_enabled_raw,
+                metadata=m_meta,
             )
         )
 
@@ -1088,6 +1143,7 @@ def load_config(config_path: str | Path = "") -> HubConfig:
         backup=backup,
         mediainfo=mediainfo,
         tidy=tidy,
+        metadata=metadata,
         warnings=tuple(warnings),
     )
 
@@ -1095,6 +1151,7 @@ def load_config(config_path: str | Path = "") -> HubConfig:
 __all__ = [
     "DEFAULT_VIDEO_EXTS",
     "DEFAULT_SUBTITLE_EXTS",
+    "DEFAULT_METADATA_EXTS",
     "DEFAULT_EXCLUDE_DIRS",
     "DEFAULT_EXCLUDE_REGEX",
     "DEFAULT_DAILY_UPLOAD_BYTES",
@@ -1103,6 +1160,7 @@ __all__ = [
     "AccountCfg",
     "FilterCfg",
     "SubtitleCfg",
+    "MetadataCfg",
     "SafetyCfg",
     "GatewayCfg",
     "ProxyCfg",

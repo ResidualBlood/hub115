@@ -33,6 +33,7 @@ _SECTION_KEYS: dict[str, tuple[str, ...]] = {
         "naming_mode",
     ),
     "subtitles": ("enabled", "exts", "match", "max_size_mb", "max_downloads_per_run"),
+    "metadata": ("enabled", "exts", "max_size_mb", "max_downloads_per_run"),
     "filters": ("video_exts", "min_video_size_mb", "exclude_dir_names", "exclude_regex"),
     "emby": ("enabled", "url", "api_key", "timeout", "batch_size", "collapse_threshold"),
     "gateway": ("host", "port", "link_cache_ttl", "link_cache_max", "rate", "allow_master_temp_mode"),
@@ -165,6 +166,7 @@ _MAPPING_KEYS: tuple[str, ...] = (
     "local_root",
     "emby_root",
     "subtitles",
+    "metadata",
     "files_type_filter",
     "adopt_existing_strm",
 )
@@ -397,7 +399,7 @@ class ConfigStore:
             for opt in ("label", "group", "emby_root"):
                 if opt in new_item and not str(new_item.get(opt) or "").strip():
                     new_item.pop(opt, None)
-            for tri in ("subtitles", "adopt_existing_strm"):
+            for tri in ("subtitles", "metadata", "adopt_existing_strm"):
                 if tri in new_item and new_item[tri] is None:
                     new_item.pop(tri, None)
             if not new_item.get("files_type_filter"):

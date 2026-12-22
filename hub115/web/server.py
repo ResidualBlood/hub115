@@ -1426,6 +1426,7 @@ class WebApp:
                     "local_root": str(m.local_root),
                     "emby_root": m.emby_root,
                     "subtitles": m.subtitles,
+                    "metadata": m.metadata,
                     "files_type_filter": m.files_type_filter,
                     "adopt_existing_strm": m.adopt_existing_strm,
                     "cache_ts": int(tree_cache_mtime(self.cfg, m.name) or 0),
@@ -2828,6 +2829,12 @@ def effective_settings(app: WebApp) -> dict[str, Any]:
             "match": sub.match,
             "max_size_mb": sub.max_size_mb,
             "max_downloads_per_run": sub.max_downloads_per_run,
+        },
+        "metadata": {
+            "enabled": cfg.metadata.enabled,
+            "exts": sorted(cfg.metadata.exts),
+            "max_size_mb": cfg.metadata.max_size_mb,
+            "max_downloads_per_run": cfg.metadata.max_downloads_per_run,
         },
         "filters": {
             "video_exts": sorted(flt.video_exts),

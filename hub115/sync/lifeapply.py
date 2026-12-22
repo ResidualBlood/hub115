@@ -35,6 +35,7 @@ from .remote import (
     RemoteTree,
     classify_file,
     dir_parts_excluded,
+    is_metadata_file,
     rematch_subtitles_in_dir,
 )
 
@@ -75,6 +76,8 @@ class _StashedSubtree:
     files: dict[str, RemoteFile]
     aux_subs: dict[str, RemoteFile]
     pending_cids: set[str]
+    meta_files: dict[str, RemoteFile]
+    meta_exts: frozenset[str]
     tainted: bool = False
 
 
@@ -112,6 +115,8 @@ class TreeIndex:
             for fid in t.files:
                 self.file_owner[fid] = mname
             for fid in t.aux_subs:
+                self.file_owner[fid] = mname
+            for fid in t.meta_files:
                 self.file_owner[fid] = mname
 
     def mark_dirty_parent(self, mname: str, cid: str) -> None:
@@ -207,6 +212,12 @@ class TreeIndex:
                 if self.file_owner.get(fid) == mname:
                     self.file_owner.pop(fid, None)
 
+        st_meta = {fid: rf for fid, rf in t.meta_files.items() if rf.pid in desc}
+        for fid in st_meta:
+            del t.meta_files[fid]
+            if self.file_owner.get(fid) == mname:
+                self.file_owner.pop(fid, None)
+
         if stash and old_entry is not None:
             self._stashed[root_cid] = _StashedSubtree(
                 cid=root_cid,
@@ -216,6 +227,8 @@ class TreeIndex:
                 files=st_files,
                 aux_subs=st_aux,
                 pending_cids=st_pend,
+                meta_files=st_meta,
+                meta_exts=t.meta_exts,
             )
 
         self.mark_dirty_subtree(mname, root_cid)
@@ -263,6 +276,10 @@ class TreeIndex:
         t = self.trees[mname]
         rf = t.files.pop(fid, None)
         aux = t.aux_subs.pop(fid, None)
+        meta = t.meta_files.pop(fid, None)
+        if meta is not None:
+            self._removed[fid] = meta
+            self.mark_dirty_parent(mname, meta.pid)
         if self.file_owner.get(fid) == mname:
             self.file_owner.pop(fid, None)
         removed = rf or aux
@@ -298,6 +315,25 @@ class TreeIndex:
             files_type_filter=t.mapping.files_type_filter,
         )
         pulls = [] if ev.name else [PullRequest(cid=ev.parent_id, kind="relist", reason="no_name", event_id=ev.id, mapping_name=mname, delay_sec=15)]
+        if is_metadata_file(name, self.cfg, self.cfg.metadata_exts(t.mapping)):
+            if ev.file_id in t.files or ev.file_id in t.aux_subs:
+                self._remove_file(mname, ev.file_id)
+            old = t.meta_files.get(ev.file_id)
+            if old is not None and old.pid != ev.parent_id:
+                self.mark_dirty_parent(mname, old.pid)
+            t.meta_files[ev.file_id] = RemoteFile(
+                ev.file_id, ev.parent_id, name, size, sha1, pc, mtime, (), extract_file_ext(name).lower(), "metadata"
+            )
+            self.file_owner[ev.file_id] = mname
+            self.mark_dirty_parent(mname, ev.parent_id)
+            # 事件缺大小/pickcode 时重列父目录取真实值
+            if size <= 0 or not is_valid_file_pickcode(pc):
+                pulls.append(
+                    PullRequest(cid=ev.parent_id, kind="relist", reason="meta_incomplete", event_id=ev.id, mapping_name=mname, delay_sec=15)
+                )
+            return "upsert_metadata", pulls
+        if (old_meta := t.meta_files.pop(ev.file_id, None)) is not None:
+            self.mark_dirty_parent(mname, old_meta.pid)
         if kind is None:
             # 115 偶发新上传视频事件暂缺 file_size (size==0) 触发最小体积过滤：登记目录重列核实，不静默丢弃
             ext_chk = extract_file_ext(name).lower()
@@ -395,6 +431,11 @@ class TreeIndex:
         ext = extract_file_ext(ev.name).lower()
         if ext and (ext in self.cfg.filters.video_exts or ext in self.cfg.subtitles.exts):
             return False
+        parent_own = self.dir_owner.get(ev.parent_id)
+        if parent_own is not None and is_metadata_file(
+            ev.name, self.cfg, self.cfg.metadata_exts(self.trees[parent_own[0]].mapping)
+        ):
+            return False
         if ev.size > 0:
             return False
         return None
@@ -435,6 +476,13 @@ class TreeIndex:
         for fid, rf in st.aux_subs.items():
             t.aux_subs[fid] = rf
             self.file_owner[fid] = dst_mname
+
+        # 来源清单覆盖不全时，目标清单也不再完整（下次全量会提示强制拉取）
+        t.meta_exts = t.meta_exts & st.meta_exts
+        if self.cfg.metadata_exts(t.mapping):
+            for fid, rf in st.meta_files.items():
+                t.meta_files[fid] = rf
+                self.file_owner[fid] = dst_mname
 
         self._recompute_subtree_parts(dst_mname, st.cid)
         self.mark_dirty_subtree(dst_mname, st.cid)
@@ -696,7 +744,7 @@ class TreeIndex:
         mnames: list[str] = [dst_m]
         if file_own is not None:
             src_t = self.trees[file_own]
-            existing_rf = src_t.files.get(fid) or src_t.aux_subs.get(fid)
+            existing_rf = src_t.files.get(fid) or src_t.aux_subs.get(fid) or src_t.meta_files.get(fid)
             if file_own != dst_m:
                 # 跨 mapping 移动文件
                 if not self._skip_by_snapshot(file_own, ev):
@@ -765,12 +813,39 @@ class TreeIndex:
         kind = str(payload.get("kind") or "subtree")
         base_parts = self._dir_parts(t, root_cid)
         subs_on = self._mapping_subs_on(t)
+        meta_exts = self.cfg.metadata_exts(t.mapping)
         raw_dirs = payload.get("dirs") or []
         raw_files = payload.get("files") or []
         followup_pulls: list[PullRequest] = []
 
+        def _add_meta(f: Mapping[str, Any], fid: str, pid: str, name: str) -> bool:
+            if not is_metadata_file(name, self.cfg, meta_exts):
+                return False
+            t.meta_files[fid] = RemoteFile(
+                fid,
+                pid,
+                name,
+                max(0, int(f.get("size") or 0)),
+                normalize_sha1(str(f.get("sha1") or "")),
+                str(f.get("pickcode") or "").strip(),
+                int(f.get("mtime") or 0),
+                (),
+                extract_file_ext(name).lower(),
+                "metadata",
+            )
+            self.file_owner[fid] = mname
+            return True
+
+        def _drop_meta(pids: set[str]) -> None:
+            for fid, rf in list(t.meta_files.items()):
+                if rf.pid in pids:
+                    del t.meta_files[fid]
+                    if self.file_owner.get(fid) == mname:
+                        self.file_owner.pop(fid, None)
+
         if kind == "relist":
             # 单层重列：先清理该目录直属的旧文件，再用最新列表覆盖；若发现新子目录自动追加 subtree 补拉
+            _drop_meta({root_cid})
             for fid, rf in list(t.files.items()):
                 if rf.pid == root_cid:
                     t.files.pop(fid, None)
@@ -803,7 +878,7 @@ class TreeIndex:
             for f in raw_files:
                 fid = str(f.get("fid") or "").strip()
                 fname = str(f.get("name") or "")
-                if not fid or not fname:
+                if not fid or not fname or _add_meta(f, fid, root_cid, fname):
                     continue
                 fsize = max(0, int(f.get("size") or 0))
                 fkind = classify_file(
@@ -835,6 +910,7 @@ class TreeIndex:
 
         # kind == "subtree"：先摘除 root_cid 下已有后代（保留 root_cid 自身）再整棵重建
         old_desc = self._collect_descendant_cids(t, root_cid)
+        _drop_meta(old_desc)
         for cid in old_desc:
             if cid == root_cid or cid == t.scan_cid:
                 continue
@@ -921,6 +997,9 @@ class TreeIndex:
             fpid = str(f.get("pid") or "").strip()
             fname = str(f.get("name") or "")
             if not fid or not fname or fpid in sub_excluded or fpid not in sub_included:
+                continue
+            if _add_meta(f, fid, fpid, fname):
+                touched_pids.add(fpid)
                 continue
             fsize = max(0, int(f.get("size") or 0))
             fkind = classify_file(

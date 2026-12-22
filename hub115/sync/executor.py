@@ -14,6 +14,8 @@ hub115 同步计划执行器（按物理依赖顺序落地磁盘、单事务提�
 
 from __future__ import annotations
 
+import errno
+import json
 import multiprocessing
 import os
 import sqlite3
@@ -32,6 +34,7 @@ from ..core.config import HubConfig
 from ..core.db import (
     apply_dir_changes,
     apply_file_changes,
+    load_mapping_dirs,
     touch_last_seen_files,
     utc_now_iso,
 )
@@ -52,7 +55,7 @@ from ..core.naming import local_key
 from .emby import collapse_emby_updates, map_rel_dir_to_emby, nearest_existing_rel_dir
 from .planner import Op, OpKind, SyncPlan
 from .remote import RemoteFile
-from .subtitles import fetch_subtitle
+from .subtitles import download_verified, fetch_subtitle
 
 LogFn = Callable[[str], None]
 
@@ -71,6 +74,7 @@ class ExecResult:
     pruned_dirs: int = 0
     deferred_prune_dirs: list[str] = field(default_factory=list)
     pending_sub_ops: list[Op] = field(default_factory=list)
+    pending_meta_ops: list[Op] = field(default_factory=list)
     pending_sub_replace_deletes: dict[str, Op] = field(default_factory=dict)
     failed_vacate_keys: set[str] = field(default_factory=set)
     failed_move_dir_dsts: list[str] = field(default_factory=list)
@@ -416,6 +420,7 @@ def execute_plan(
     move_ops = [op for op in plan.ops if op.kind == OpKind.MOVE]
     write_ops = [op for op in plan.ops if op.kind in (OpKind.REWRITE, OpKind.CREATE)]
     sub_fetch_ops = [op for op in plan.ops if op.kind == OpKind.SUB_FETCH]
+    res.pending_meta_ops = [op for op in plan.ops if op.kind == OpKind.META_FETCH]
 
     prune_candidates: list[Path] = []
     emby_raw_rel: list[tuple[str, str]] = []
@@ -1147,8 +1152,132 @@ def execute_subtitles(
     return emby_raw_rel
 
 
+_NO_HARDLINK_ERRNOS = frozenset((errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS))
+
+
+def execute_metadata(
+    tasks: list[tuple[Any, int, str, ExecResult]],
+    *,
+    conn: sqlite3.Connection,
+    api: P115ApiClient,
+    cfg: HubConfig,
+    logger: Optional[LogFn] = None,
+) -> None:
+    """
+    下载本地缺少的元数据文件，tasks 为 (mapping_cfg, mapping_id, scan_cid, exec_res)。须持 A 与 W。
+    本地是否存在即全部状态：失败与超额项下次规划时自然重来。单文件失败只记告警，不计入 errors。
+    所有映射一起排队：没失败过的在前，失败过的按上次尝试时间排在后面，固定失败项不会长期占住额度。
+    """
+    remaining = cfg.metadata.max_downloads_per_run or None  # 本次运行跨映射共享
+    retry_path = cfg.db_path.with_name(f"{cfg.db_path.name}.metadata_retry.json")
+    try:
+        failed = {str(k): float(v) for k, v in json.loads(retry_path.read_text(encoding="utf-8")).items()}
+    except (OSError, ValueError, TypeError, AttributeError):
+        failed = {}
+    saved = dict(failed)
+
+    queue: list[tuple[float, int, str, str, Op]] = []  # (上次失败时间, 映射序号, dst_rel, 失败记录键, op)
+    for n, (mcfg, _, _, res) in enumerate(tasks):
+        for op in res.pending_meta_ops:
+            key = f"{mcfg.name}/{op.dst_rel}"
+            queue.append((failed.get(key, 0.0), n, op.dst_rel or "", key, op))
+        res.pending_meta_ops = []
+    queue.sort(key=lambda q: q[:3])
+
+    contexts: dict[int, tuple[Any, FilePerms, str]] = {}
+    done_dirs: list[set[str]] = [set() for _ in tasks]
+    skipped: set[int] = set()  # 文件系统不支持硬链接的映射
+    exhausted = False  # API 预算耗尽
+    try:
+        for _, n, _, key, op in queue:
+            mcfg, mapping_id, scan_cid, res = tasks[n]
+            assert op.dst_rel and op.remote_file is not None
+            if n in skipped:
+                failed[key] = time.time()  # 整个映射排到队尾，下次别再先占额度
+            if exhausted or remaining == 0 or n in skipped:
+                res.stats["meta_defer"] += 1
+                continue
+            if n not in contexts:
+                perms = resolve_file_perms(
+                    owner=cfg.safety.owner,
+                    file_mode=cfg.safety.file_mode,
+                    dir_mode=cfg.safety.dir_mode,
+                    inherit_from=mcfg.local_root,
+                )
+                contexts[n] = (load_mapping_dirs(conn, mapping_id), perms, os.path.normcase(os.path.realpath(mcfg.local_root)))
+            dirs, perms, root_real = contexts[n]
+            rf = op.remote_file
+            parent_rel = _parent_rel(op.dst_rel)
+            dir_row = dirs.get(rf.pid)
+            # 规划后目录可能已改名（面板批量操作、锁间隙）或 MOVE_DIR 失败：以当前库内路径为准
+            if parent_rel != ("" if rf.pid == scan_cid else (dir_row.local_rel if dir_row else None)):
+                res.stats["meta_defer"] += 1
+                continue
+            dst = _rel_to_path(mcfg.local_root, op.dst_rel)
+            if os.path.lexists(dst):
+                failed.pop(key, None)
+                continue
+            parent_real = os.path.normcase(os.path.realpath(dst.parent))
+            if parent_real != root_real and not parent_real.startswith(os.path.join(root_real, "")):
+                res.stats["meta_error"] += 1
+                res.warnings.append(f"元数据跳过（目录指向映射根目录之外）: {op.dst_rel}")
+                continue
+            try:
+                data, detail = download_verified(api, rf)
+            except BatchFatalError:
+                failed[key] = time.time()
+                raise
+            except BudgetExceededError as exc:
+                exhausted = True
+                res.stats["meta_defer"] += 1
+                res.warnings.append(f"API 预算用尽，其余元数据留到下次同步: {exc}")
+                continue
+            if remaining is not None:
+                remaining -= 1
+            if data is not None:
+                try:
+                    atomic_write_bytes(dst, data, tag=f"m{rf.fid}", fsync=cfg.safety.fsync, perms=perms, replace=False)
+                except OSError as exc:
+                    if os.path.lexists(dst):
+                        failed.pop(key, None)
+                        continue  # 下载期间本地出现同名文件：保留本地
+                    data, detail = None, f"write_failed:{type(exc).__name__}:{exc}"
+                    if exc.errno in _NO_HARDLINK_ERRNOS:
+                        skipped.add(n)
+                        failed[key] = time.time()
+                        res.stats["meta_error"] += 1
+                        res.warnings.append(f"元数据写入需要支持硬链接的文件系统，本映射本次跳过: {exc}")
+                        continue
+            if data is None:
+                failed[key] = time.time()
+                res.stats["meta_error"] += 1
+                res.warnings.append(f"元数据下载失败 {op.dst_rel}: {detail}")
+                if logger:
+                    logger(f"[hub115-meta] 下载失败（已隔离跳过）{op.dst_rel}: {detail}")
+                continue
+            failed.pop(key, None)
+            res.stats["meta_ok"] += 1
+            done_dirs[n].add(parent_rel)
+    finally:
+        for (mcfg, _, _, res), dirs_n in zip(tasks, done_dirs):
+            for d in sorted(dirs_n):
+                if d not in res.newly_created_dirs:
+                    res.emby_items.append((d, "Modified", False))
+            if dirs_n:
+                res.emby_updates = list(res.emby_updates) + _collapse_rel_emby(
+                    [(d, "Created") for d in sorted(dirs_n)], mcfg, cfg
+                )
+        if failed != saved:
+            try:
+                atomic_write_bytes(retry_path, json.dumps(failed, ensure_ascii=False).encode("utf-8"))
+            except OSError as exc:
+                if logger:
+                    logger(f"[hub115-meta] 写入失败记录出错（不影响同步）: {exc}")
+
+
 __all__ = [
     "ExecResult",
+    "execute_metadata",
     "execute_plan",
     "execute_subtitles",
 ]

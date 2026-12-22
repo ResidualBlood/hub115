@@ -28,7 +28,7 @@ from api115 import (
     BatchFatalError,
     BudgetExceededError,
 )
-from api115.life import DELETE_BEHAVIOR_TYPE
+from api115.life import DELETE_BEHAVIOR_TYPE, MOVE_TYPES
 from api115.utils import RISK_PAT, extract_file_ext
 
 from ..core.config import HubConfig, MappingCfg
@@ -1006,6 +1006,24 @@ class LifeEngine:
         for c in cids:
             if c in root_map:
                 cand_names.add(root_map[c][0].name)
+        # 元数据文件不入库，移出、跨映射移动或缺父目录的删除反查不到来源映射：按缓存清单定位。
+        # 只认能正常加载的缓存，免得多出一个缺树的候选而卡住全局游标
+        gone = {
+            fid
+            for r in new_rows
+            if (int(r["type"]) in MOVE_TYPES or (int(r["type"]) == DELETE_BEHAVIOR_TYPE and str(r["parent_id"] or "") in ("", "0")))
+            and (fid := str(r["file_id"])) not in fid_owners and fid not in cid_owners
+        }
+        for m in enabled if gone else ():
+            if m.name in cand_names or not self.cfg.metadata_exts(m):
+                continue
+            row = load_mapping_row(conn, m.name)
+            if row is not None and row.life_flag in ("held", "cache_stale"):
+                continue
+            subs_on = self.cfg.subtitles.enabled if m.subtitles is None else bool(m.subtitles)
+            hit = load_tree_cache(self.cfg, m, expected_cid=row.cloud_cid if row else "", include_subtitles=subs_on)
+            if hit is not None and not gone.isdisjoint(hit[0].meta_files):
+                cand_names.add(m.name)
         if any(
             cid_owners.get(str(p["cid"])) not in enabled_by_name
             and str(p["cid"]) not in root_map
@@ -1191,7 +1209,7 @@ class LifeEngine:
             if nm in uncommitted_mappings:
                 continue
             tree.life_cursor = max(tree.life_cursor, max_ev_id)
-            if nm in scopes or nm in rebuilt_from_db:
+            if nm in scopes or nm in rebuilt_from_db or tree.meta_stale:
                 if not save_tree_cache(self.cfg, tree, logger=self.logger):
                     has_partial_err = True
                     failed_mappings.add(nm)

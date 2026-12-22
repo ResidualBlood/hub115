@@ -135,6 +135,10 @@ def _render_sync_report(report: SyncRunReport, *, verbose: bool) -> None:
         assert mr.plan is not None and mr.result is not None
         for t in mr.result.tripped:
             print(f"! {mr.name} [熔断]: {t}")
+        st = mr.result.stats
+        if st["meta_fetch"] or st["meta_skip"]:
+            done = "" if report.dry_run else f" 成功={st['meta_ok']} 失败={st['meta_error']} 顺延={st['meta_defer']}"
+            print(f"  {mr.name} [元数据] 本地缺少={st['meta_fetch']}{done} 跳过(超限或空文件)={st['meta_skip']}")
         for w in mr.result.warnings[: (None if verbose else 20)]:
             print(f"! {w}")
         if not verbose and len(mr.result.warnings) > 20:
@@ -185,6 +189,7 @@ def _print_op_samples(mr: MappingReport, *, sample_limit: Optional[int]) -> None
         OpKind.CREATE,
         OpKind.SUB_FETCH,
         OpKind.SUB_ADOPT,
+        OpKind.META_FETCH,
         OpKind.CONFLICT,
         OpKind.DEFER,
         OpKind.SKIP,
