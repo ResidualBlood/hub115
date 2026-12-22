@@ -666,9 +666,12 @@ def _precompute_tv_file_plan(
             raw_s = srec.get("season_num") if srec.get("season_num") is not None else srec.get("season")
             raw_e = srec.get("ep_num") if srec.get("ep_num") is not None else srec.get("episode")
             std_fn_v = srec.get("std_filename") or srec.get("release_name") or ""
+            orig_ext = os.path.splitext(orig_fn)[1].lower()
+            std_ext = os.path.splitext(std_fn_v)[1].lower() if std_fn_v else ""
+            same_ext = (not orig_ext) or (not std_ext) or (orig_ext == std_ext)
             season_num = int(raw_s) if raw_s is not None else 1
             qdir = srec.get("quality_dir") or detect_quality(orig_fn if has_resolution(orig_fn) else rel)[1]
-            if use_std_filename and std_fn_v:
+            if use_std_filename and std_fn_v and same_ext:
                 new_fn = std_fn_v
             else:
                 work_fn = strip_chinese_keep_english(orig_fn) if do_strip_cn else orig_fn
@@ -796,7 +799,7 @@ def _analyze_unit(
             vp, rel, sz = item
             rec = None
             mlayer = ""
-            if sha1_provider is not None and sha1_provider.enabled:
+            if sha1_provider is not None and sha1_provider.enabled and sz > 0:
                 sha = sha1_provider.get_sha1(vp, sz)
                 if sha:
                     rec = resolver.meta.get_by_sha1(sha, file_size=sz)
@@ -1303,7 +1306,9 @@ def run_tidy(
                     srec = smap.get(vp)
                     srec_fn = (srec.get("std_filename") or srec.get("release_name") or "") if srec else ""
                     std_fn_clean = re.sub(r"\.dup\d+(?=\.[^.]+$)", "", srec_fn, flags=re.I) if srec_fn else ""
-                    if srec and cfg.sha1_use_std_filename and std_fn_clean:
+                    orig_ext = os.path.splitext(orig_fn)[1].lower()
+                    std_ext = os.path.splitext(std_fn_clean)[1].lower() if std_fn_clean else ""
+                    if srec and cfg.sha1_use_std_filename and std_fn_clean and (not orig_ext or not std_ext or orig_ext == std_ext):
                         cand_fn = std_fn_clean
                         if cfg.strip_movie_chinese:
                             cand_fn = strip_chinese_keep_english(cand_fn)

@@ -61,6 +61,10 @@
 
         execJobId: 0,
         execDetail: null,
+        execBoxHidden: false,
+        execLogCollapsed: false,
+        execLogTall: false,
+        histCollapsed: false,
         logOffset: 0,
         logLines: [],
         pollTimer: null,
@@ -334,6 +338,8 @@
                 if (j) {
                     TD.execJobId = j.id;
                     TD.execDetail = det;
+                    TD.execBoxHidden = false;
+                    TD.execLogCollapsed = false;
                     TD.logOffset = 0;
                     TD.logLines = [];
                     syncPreviewFromExecJob(j, det);
@@ -717,6 +723,8 @@
                 },
             });
             TD.execJobId = res.job_id;
+            TD.execBoxHidden = false;
+            TD.execLogCollapsed = false;
             TD.logOffset = 0;
             TD.logLines = [];
             setTab("exec");
@@ -729,16 +737,46 @@
     }
 
     // ============================================================ Tab 3: 执行监控与历史
+    function applyExecPaneLayout() {
+        const box = $("#tdExecLiveBox");
+        const con = $("#tdExecLog");
+        const toggleLogBtn = $("#tdExecToggleLogBtn");
+        const expandLogBtn = $("#tdExecExpandLogBtn");
+        const histList = $("#tdHistList");
+        const histToggleBtn = $("#tdHistToggleBtn");
+        const hasJob = !!(TD.execDetail && TD.execDetail.job);
+        const boxVisible = hasJob && !TD.execBoxHidden;
+
+        if (box) box.style.display = boxVisible ? "" : "none";
+        if (con) {
+            con.classList.toggle("collapsed", !!TD.execLogCollapsed);
+            con.classList.toggle("tall", !TD.execLogCollapsed && !!TD.execLogTall);
+        }
+        if (toggleLogBtn) {
+            toggleLogBtn.textContent = TD.execLogCollapsed ? "展开日志" : "收起日志";
+        }
+        if (expandLogBtn) {
+            expandLogBtn.style.display = TD.execLogCollapsed ? "none" : "";
+            expandLogBtn.textContent = TD.execLogTall ? "还原大小" : "放大日志";
+        }
+        if (histToggleBtn) {
+            histToggleBtn.textContent = TD.histCollapsed ? "▸" : "▾";
+        }
+        if (histList) {
+            histList.classList.toggle("collapsed", !!TD.histCollapsed);
+            histList.classList.toggle("expanded", !TD.histCollapsed && (!boxVisible || !!TD.execLogCollapsed));
+        }
+    }
+
     function renderExecDetail() {
         const box = $("#tdExecLiveBox");
         const det = TD.execDetail;
         const job = det && det.job;
         if (!box) return;
         if (!job) {
-            box.style.display = "none";
+            applyExecPaneLayout();
             return;
         }
-        box.style.display = "";
         const isAct = ACTIVE_STATES.has(job.state);
         const ph = job.phase || "";
         const p = job.progress || {};
@@ -789,8 +827,9 @@
         const con = $("#tdExecLog");
         if (con) {
             con.textContent = TD.logLines.length ? TD.logLines.join("\n") : (isAct ? "等待子进程输出日志…" : "（无日志内容）");
-            con.scrollTop = con.scrollHeight;
+            if (!TD.execLogCollapsed) con.scrollTop = con.scrollHeight;
         }
+        applyExecPaneLayout();
     }
 
     async function loadHistory() {
@@ -808,12 +847,17 @@
     function renderHistory() {
         const box = $("#tdHistList");
         if (!box) return;
+        const cntEl = $("#tdHistCount");
+        if (cntEl) cntEl.textContent = TD.histJobs.length ? `(${TD.histJobs.length})` : "";
         if (!TD.histJobs.length) {
             box.innerHTML = `<div class="empty" style="padding:24px 0">暂无媒体整理记录</div>`;
+            applyExecPaneLayout();
             return;
         }
+        const curViewingId = (!TD.execBoxHidden && TD.execDetail && TD.execDetail.job) ? Number(TD.execDetail.job.id) : 0;
         box.innerHTML = TD.histJobs.map((j) => {
             const s = j.summary || {};
+            const isViewing = curViewingId > 0 && Number(j.id) === curViewingId;
             let meta = "";
             if (j.kind === "preview") {
                 meta = `电影 ${s.movies || 0} · 剧集 ${s.series || 0} · 洗版 ${s.wash_count || 0} · 操作 ${s.total_ops || 0}`;
@@ -840,14 +884,14 @@
             if (j.kind === "apply" && j.run_id && j.wb_state !== "wb_undone" && ((s.writebacks || 0) + (s.sink_sha1 || 0) + (s.sink_live_aliases || 0)) > 0) {
                 btns.push(`<button class="btn btn-ghost btn-xs" type="button" data-tdh="undo_wb" data-jid="${j.id}">撤销沉淀</button>`);
             }
-            btns.push(`<button class="btn btn-ghost btn-xs" type="button" data-tdh="log" data-jid="${j.id}">日志</button>`);
+            btns.push(`<button class="btn ${isViewing ? "btn-primary" : "btn-ghost"} btn-xs" type="button" data-tdh="log" data-jid="${j.id}">${isViewing ? "收起日志" : "日志"}</button>`);
             if (j.kind === "preview" || j.kind === "apply") {
                 btns.push(`<a class="btn btn-ghost btn-xs" href="/api/tidy/jobs/${j.id}/report?download=1" target="_blank">报告</a>`);
             }
             if (!ACTIVE_STATES.has(j.state)) {
                 btns.push(`<button class="btn btn-ghost btn-xs" type="button" data-tdh="del" data-jid="${j.id}" title="删除记录">${ic("trash")}</button>`);
             }
-            return `<div class="td-hist-row">
+            return `<div class="td-hist-row${isViewing ? " on" : ""}">
                 <div class="td-hist-main">
                     <div class="td-hist-top">
                         <span class="mono hint">#${j.id}</span>
@@ -861,6 +905,7 @@
                 <div class="td-hist-acts">${btns.join("")}</div>
             </div>`;
         }).join("");
+        applyExecPaneLayout();
     }
 
     async function handleHistoryAction(act, jid) {
@@ -869,8 +914,16 @@
             return;
         }
         if (act === "log") {
+            if (!TD.execBoxHidden && TD.execDetail && TD.execDetail.job && Number(TD.execDetail.job.id) === Number(jid)) {
+                TD.execBoxHidden = true;
+                applyExecPaneLayout();
+                renderHistory();
+                return;
+            }
             TD.execJobId = jid;
             TD.execDetail = null;
+            TD.execBoxHidden = false;
+            TD.execLogCollapsed = false;
             TD.logOffset = 0;
             TD.logLines = [];
             const cachedJob = (TD.histJobs || []).find((x) => Number(x.id) === Number(jid));
@@ -882,12 +935,15 @@
                 updateStepBarState();
             }
             await pollJob(jid, "exec");
+            renderHistory();
             return;
         }
         if (act === "resume") {
             try {
                 const res = await api(`/api/tidy/jobs/${jid}/resume`, { body: {} });
                 TD.execJobId = res.job_id;
+                TD.execBoxHidden = false;
+                TD.execLogCollapsed = false;
                 TD.logOffset = 0;
                 TD.logLines = [];
                 toast("已发起断点续跑", "ok");
@@ -911,6 +967,8 @@
             try {
                 const res = await api(`/api/tidy/jobs/${jid}/undo-cloud`, { body: { confirm_text: "回滚" } });
                 TD.execJobId = res.job_id;
+                TD.execBoxHidden = false;
+                TD.execLogCollapsed = false;
                 TD.logOffset = 0;
                 TD.logLines = [];
                 toast("已发起 115 云端回滚", "ok");
@@ -924,6 +982,8 @@
             try {
                 const res = await api(`/api/tidy/jobs/${jid}/undo-writeback`, { body: {} });
                 TD.execJobId = res.job_id;
+                TD.execBoxHidden = false;
+                TD.execLogCollapsed = false;
                 TD.logOffset = 0;
                 TD.logLines = [];
                 toast("已发起离线库沉淀撤销", "ok");
@@ -1182,10 +1242,33 @@
             loadPreviewUnits();
         });
 
-        // 执行取消 & 历史操作
+        // 执行取消、面板收起展开 & 历史操作
         $("#tdExecCancelBtn")?.addEventListener("click", async () => {
             if (!TD.execJobId) return;
             try { await api(`/api/tidy/jobs/${TD.execJobId}/cancel`, { body: {} }); toast("将在当前批次完成后安全停止", "info"); } catch (e) { toast(e.message, "err"); }
+        });
+        $("#tdExecToggleLogBtn")?.addEventListener("click", () => {
+            TD.execLogCollapsed = !TD.execLogCollapsed;
+            applyExecPaneLayout();
+            if (!TD.execLogCollapsed) {
+                const con = $("#tdExecLog");
+                if (con) con.scrollTop = con.scrollHeight;
+            }
+        });
+        $("#tdExecExpandLogBtn")?.addEventListener("click", () => {
+            TD.execLogCollapsed = false;
+            TD.execLogTall = !TD.execLogTall;
+            applyExecPaneLayout();
+        });
+        $("#tdExecCloseBoxBtn")?.addEventListener("click", () => {
+            TD.execBoxHidden = true;
+            TD.histCollapsed = false;
+            applyExecPaneLayout();
+            renderHistory();
+        });
+        $("#tdHistToggleBtn")?.addEventListener("click", () => {
+            TD.histCollapsed = !TD.histCollapsed;
+            applyExecPaneLayout();
         });
         $("#tdHistFilterSel")?.addEventListener("change", (ev) => {
             TD.histFilter = ev.target.value || "";

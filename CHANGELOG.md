@@ -4,6 +4,25 @@
 
 ---
 
+## [v0.10.1] - 2026-12-22
+
+### 核心亮点：空文件 SHA-1 四层拦截与改名隔离修复、媒体整理「执行与历史」面板收起/展开优化、MetaDB v2 公开离线库 GitHub Release 分发
+
+### 修复与优化 (Fixed & Improved)
+
+- **根治 0 字节空文件通用 SHA-1 误匹配导致 115 整理 P3 批量改名中断（`hub115/tidy/engine/metadb_schema_v2.py`、`meta_store.py`、`organizer.py`、`p115_executor.py`、`metadb.py`）**：
+  - 在 `MetaStore`（L0 查询与沉淀写入）、Outbox 消费端、`organizer.py` 计划生成及 `audit_public_db` 公开库审计四层统一拦截空文件通用 SHA-1（`DA39A3EE5E6B4B0D3255BFEF95601890AFD80709`）与 `file_size <= 0` 指纹。
+  - `organizer.py` 仅当源视频与离线库标准名扩展名一致时才套用 `std_filename`，避免 `.mp4` 被错误改名为 `.mkv`。
+  - `p115_executor.py` 在 P1 前置改名与 P3 后置改名执行前逐条预检扩展名一致性，自动隔离单条异常项，避免单文件异常拖累整批数千项改名。
+- **优化 115 媒体智能整理「执行与历史」面板交互（`hub115/web/static/index.html`、`app.css`、`tidy.js`）**：
+  - 作业详情卡片新增「收起日志 / 展开日志」「放大日志 / 还原大小」「收起详情」按钮，历史作业列表新增折叠按钮、数量计数及当前查看行高亮切换（再点「收起日志」即可隐藏详情），详情收起后历史列表自动扩展可视高度。
+- **公开离线元数据库（MetaDB v2）上架 GitHub Releases（[`metadb-v2`](https://github.com/blu-jeans/hub115/releases/tag/metadb-v2)）**：
+  - 发布已清理 0 字节脏指纹并通过全库防泄漏审计的 `ctmdb-2026-12-22.sqlite.gz`、`ctmdb_fp-2026-12-22.sqlite.gz`、`.sha256` 校验文件及 `manifest.json`，并在 `README.md` 补充直链与一键导入说明。
+
+> **测试覆盖**：新增空文件 SHA-1 四层拦截、审计闸门及跨扩展名保护回归单测，全量测试套件通过，零 SQLite Schema 变更（保持 `v10`）。
+
+---
+
 ## [v0.10.0] - 2026-12-22
 
 ### 核心亮点：离线元数据源 Schema v2.0（存储彻底解耦、可公开分发与防泄漏审计）、面板离线下载/分享转存（PR #35）、Emby 删片联动 115 回收站（PR #33）、本地 `.nfo`/图片回传 115（PR #31）与原地同 SHA-1 重写免刷 Emby

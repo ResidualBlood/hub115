@@ -29,6 +29,9 @@ from typing import Any, Optional
 
 SQLITE_MAGIC = b"SQLite format 3\x00"
 
+# 空文件（0 字节）的固定 SHA-1 哈希：严禁用于内容指纹匹配或入库，防止任意 0 字节文件互相错配
+EMPTY_FILE_SHA1 = "DA39A3EE5E6B4B0D3255BFEF95601890AFD80709"
+
 SCHEMA_VERSION_V2 = "2.0"
 
 ROLE_PUBLIC_META = "public_meta"
@@ -1263,6 +1266,15 @@ def audit_public_db(
                 for rname, rx in _FORBIDDEN_IDENT_PATTERNS:
                     if rx.search(cname):
                         _add_v(rname, tbl, cname, f"{tbl}.{cname}")
+
+        # 指纹包额外检查：禁止出现空文件通用 SHA-1 或 0 字节脏指纹
+        if role == ROLE_PUBLIC_FP and "file_fingerprint" in tset:
+            for bad_r in conn.execute(
+                "SELECT sha1, file_size, release_name FROM file_fingerprint "
+                "WHERE sha1=? OR file_size IS NULL OR file_size <= 0 LIMIT 5",
+                (EMPTY_FILE_SHA1,),
+            ).fetchall():
+                _add_v("empty_file_fingerprint", "file_fingerprint", "sha1", f"{bad_r[0]} size={bad_r[1]} {bad_r[2]}")
 
         # 扫描 TEXT 列与压缩 JSON BLOB
         provenance_cols = {

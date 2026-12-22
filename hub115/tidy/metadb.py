@@ -25,6 +25,7 @@ from typing import Any, Callable, Optional
 from ..core.config import HubConfig
 from .engine.metadb_schema_v2 import (
     DEFAULT_LOCAL_FILENAME,
+    EMPTY_FILE_SHA1,
     LOCAL_OVERLAY_DDL,
     LOCAL_OVERLAY_FTS_DDL,
     PUBLIC_FP_REQUIRED_TABLES,
@@ -972,11 +973,11 @@ def _apply_outbox_event(
         sha = str(payload.get("sha1") or "").strip().upper()
         mt = str(payload.get("media_type") or "").strip()
         tid = int(payload.get("tmdb_id") or 0)
-        if len(sha) != 40 or mt not in ("movie", "tv") or tid <= 0:
+        fsize = int(payload.get("file_size") or 0)
+        if len(sha) != 40 or sha == EMPTY_FILE_SHA1 or fsize <= 0 or mt not in ("movie", "tv") or tid <= 0:
             return False
         rel_name = str(payload.get("release_name") or "").strip()
         qf = extract_quality_fields(rel_name, str(payload.get("quality_dir") or ""))
-        fsize = int(payload.get("file_size") or 0)
         conn.execute(
             "INSERT INTO local_fingerprint ("
             "sha1, file_size, kind, media_type, tmdb_id, title_best, year, series_category, "

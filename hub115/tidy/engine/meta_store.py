@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .metadb_schema_v2 import (
+    EMPTY_FILE_SHA1,
     LOCAL_OVERLAY_DDL,
     LOCAL_OVERLAY_FTS_DDL,
     ROLE_LOCAL_OVERLAY,
@@ -754,7 +755,7 @@ class MetaStore:
         if not self.enabled or not self._has_sha1_table or not sha1:
             return None
         s = str(sha1).strip().upper()
-        if len(s) != 40:
+        if len(s) != 40 or s == EMPTY_FILE_SHA1:
             return None
         conn = self._get_read_conn()
 
@@ -763,7 +764,9 @@ class MetaStore:
             if not row:
                 return None
             rec = dict(row)
-            if file_size > 0 and (rec.get("file_size") or 0) > 0 and int(rec["file_size"]) != int(file_size):
+            if (rec.get("file_size") or 0) <= 0:
+                return None
+            if file_size > 0 and int(rec["file_size"]) != int(file_size):
                 return None
             return self._enrich_fp_row(conn, rec, "v1")
 
@@ -776,7 +779,9 @@ class MetaStore:
                 rec = dict(lrow)
                 if rec.get("media_type") not in ("movie", "tv") or not rec.get("tmdb_id"):
                     return None
-                if file_size > 0 and (rec.get("file_size") or 0) > 0 and int(rec["file_size"]) != int(file_size):
+                if (rec.get("file_size") or 0) <= 0:
+                    return None
+                if file_size > 0 and int(rec["file_size"]) != int(file_size):
                     return None
                 return self._enrich_fp_row(conn, rec, "local")
 
@@ -786,7 +791,9 @@ class MetaStore:
                 rec = dict(prow)
                 if rec.get("media_type") not in ("movie", "tv") or not rec.get("tmdb_id"):
                     return None
-                if file_size > 0 and (rec.get("file_size") or 0) > 0 and int(rec["file_size"]) != int(file_size):
+                if (rec.get("file_size") or 0) <= 0:
+                    return None
+                if file_size > 0 and int(rec["file_size"]) != int(file_size):
                     return None
                 return self._enrich_fp_row(conn, rec, "public")
         return None
@@ -796,7 +803,7 @@ class MetaStore:
         if not self.enabled or not sha1:
             return None
         s = str(sha1).strip().upper()
-        if len(s) != 40:
+        if len(s) != 40 or s == EMPTY_FILE_SHA1:
             return None
         conn = self._get_read_conn()
         if self.schema_version == "v1":
@@ -1471,7 +1478,7 @@ class MetaStore:
                 s_num = v.get("season_num")
                 e_num = v.get("ep_num")
                 qdir = str(v.get("quality_dir") or "").strip() if mtype == "tv" else ""
-                if len(sha) == 40 and final_fn:
+                if len(sha) == 40 and sha != EMPTY_FILE_SHA1 and fsize > 0 and final_fn:
                     if not force_override:
                         existing_fp = self.get_by_sha1(sha)
                         if existing_fp and (existing_fp["media_type"] != mtype or int(existing_fp["tmdb_id"]) != tid):
@@ -1568,7 +1575,7 @@ class MetaStore:
                     s_num = v.get("season_num")
                     e_num = v.get("ep_num")
                     qdir = str(v.get("quality_dir") or "").strip() if mtype == "tv" else ""
-                    if len(sha) == 40 and final_fn:
+                    if len(sha) == 40 and sha != EMPTY_FILE_SHA1 and fsize > 0 and final_fn:
                         prev_loc = conn.execute("SELECT * FROM local_fingerprint WHERE sha1=?", (sha,)).fetchone()
                         if not force_override:
                             # 跨作品冲突检查（本机未删记录 + 公开指纹包）
