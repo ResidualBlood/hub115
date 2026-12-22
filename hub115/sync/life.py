@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import re
 import signal
 import sqlite3
 import time
@@ -216,6 +217,12 @@ def get_life_status_snapshot(cfg: HubConfig, *, recent_limit: int = 50) -> dict[
             )
         except sqlite3.OperationalError:
             today_applied = 0
+        try:
+            pending_new = int(
+                conn.execute("SELECT COUNT(*) FROM life_events WHERE state = 'new'").fetchone()[0]
+            )
+        except sqlite3.OperationalError:
+            pending_new = 0
         flags: dict[str, str] = {}
         try:
             for r in conn.execute("SELECT name, life_flag FROM mappings WHERE life_flag != ''").fetchall():
@@ -232,6 +239,7 @@ def get_life_status_snapshot(cfg: HubConfig, *, recent_limit: int = 50) -> dict[
             "pulls": p_cnt,
             "emby_pending": e_cnt,
             "today_applied": today_applied,
+            "pending_new": pending_new,
             "mapping_flags": flags,
             "recent_events": recent,
             "monitored_mappings": [m.name for m in _enabled_mappings(cfg)],
@@ -843,8 +851,15 @@ class LifeEngine:
                 continue
             except BatchFatalError:
                 raise
-            except Exception:
-                deferred_pids.add(pid)
+            except Exception as exc:
+                err_s = str(exc)
+                if re.search(r"(?:^|\b)(?:20018|50038|990002)(?:\b|$)|不存在|已删除|not\s*found", err_s, re.I):
+                    # 父目录在 115 云端已被删除，记为 outside 缓存，避免触发全局事件屏障永久阻塞后续事件
+                    dir_probe_set(conn, pid, "outside", None)
+                    self._log(f"[hub115-life] 未知父目录 pid={pid} 已不存在，记为 outside 放行后续事件: {err_s}")
+                else:
+                    self._log(f"[hub115-life] 探测未知父目录 pid={pid} 暂失败（留待下轮重试）: {err_s}")
+                    deferred_pids.add(pid)
                 continue
 
             hit_idx = -1

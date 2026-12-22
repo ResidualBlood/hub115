@@ -545,52 +545,69 @@
 
         const pullCnt = Number(pulls.queued || 0) + Number(pulls.ready || 0);
         const deadCnt = Number(pulls.dead || 0);
-        const curId = Number(st.applied_id || st.poll_id || 0);
+        const pendNew = Number(d.pending_new || 0);
+        const embyPend = Number(d.emby_pending || 0);
         const parts = [
-            `<span>仅监控已启用 Emby 目录 <b>${mon.length}</b> 个</span>`,
-            `<span>游标 <b>${curId ? "#" + curId : "待锚定"}</b></span>`,
-            `<span>最新事件 <b>${fmtAgo(st.last_event_time)}</b></span>`,
-            `<span>今日同步 <b>${fmtNum(d.today_applied || 0)}</b></span>`,
-            `<span>待补拉 <b>${pullCnt}</b>${deadCnt ? ` (<span style="color:var(--danger)">失败 ${deadCnt}</span>)` : ""}</span>`,
-            `<span>Emby 队列 <b>${Number(d.emby_pending || 0)}</b></span>`,
+            `<span>监控 <b>${mon.length}</b> 个 Emby 目录</span>`,
+            `<span>上次检查 <b>${fmtAgo(st.last_poll_at)}</b></span>`,
+            `<span>最新云端变动 <b>${fmtAgo(st.last_event_time)}</b></span>`,
+            `<span>24h 同步 <b>${fmtNum(d.today_applied || 0)}</b> 条</span>`,
         ];
+        if (pendNew > 0) parts.push(`<span style="color:var(--warn)">待应用 <b>${fmtNum(pendNew)}</b> 条</span>`);
+        if (pullCnt > 0 || deadCnt > 0) {
+            parts.push(`<span>待补拉 <b>${pullCnt}</b>${deadCnt ? ` (<span style="color:var(--danger)">失败 ${deadCnt}</span>)` : ""}</span>`);
+        }
+        if (embyPend > 0) parts.push(`<span>Emby 待刷新 <b>${embyPend}</b></span>`);
         $("#lifeMetaLine").innerHTML = parts.join('<span class="sep">·</span>');
 
         const warnBar = $("#lifeWarnBar");
         const heldNames = Object.keys(flags).filter((k) => flags[k] === "held");
         const rootNames = Object.keys(flags).filter((k) => flags[k] !== "held");
-        const msgs = [];
-        const acts = [];
+        const rows = [];
         let isDanger = false;
 
         if (st.status === "tripped") {
             isDanger = true;
-            msgs.push(`熔断暂停：${esc(st.last_error || "检测到异常根目录变动，已中止删除保护本地 STRM")}`);
-            acts.push(`<button class="btn btn-warn btn-xs" id="lifeResumeAct" type="button">恢复监听</button>`);
+            rows.push({
+                msg: `<b>监听已熔断暂停</b>：${esc(st.last_error || "检测到异常根目录变动，已中止删除保护本地 STRM")}`,
+                acts: `<button class="btn btn-warn btn-xs" id="lifeResumeAct" type="button">恢复监听</button>`,
+            });
         }
         if (rootNames.length) {
             isDanger = true;
-            msgs.push(`根目录标记：${rootNames.map((n) => `${esc(n)}(${esc(flags[n])})`).join("、")}`);
+            rows.push({
+                msg: `<b>根目录告警</b>：${rootNames.map((n) => `${esc(n)} (${esc(flags[n])})`).join("、")}`,
+                acts: "",
+            });
         }
         if (heldNames.length) {
             const why = d.held_reasons || {};
-            msgs.push(`删除熔断，以下映射已单独冻结（本地 STRM 保留，其余映射照常同步）：<br>${heldNames.map((n) => `<b>${esc(n)}</b>：${esc(why[n] || "")}`).join("<br>")}<br>解冻：调高删除阈值后点「重新对账解冻」，仍超限则继续冻结；对账期间其余映射的增量会延后。`);
-            acts.push(`<button class="btn btn-warn btn-xs" id="lifeRetryHeldAct" type="button">重新对账解冻</button>`);
-            acts.push(`<button class="btn btn-soft-danger btn-xs" id="lifeReleaseHeldAct" type="button">确认放行删除</button>`);
+            const otherCnt = Math.max(0, mon.length - heldNames.length);
+            const detail = heldNames.map((n) => `<b>${esc(n)}</b>（${esc(why[n] || "待删数量超过安全阈值")}）`).join("、");
+            rows.push({
+                msg: `<b>单目录删除保护</b>：${detail} 已暂停同步以保护本地 STRM${otherCnt ? `（其余 ${otherCnt} 个目录照常实时同步）` : ""}`,
+                acts: `<button class="btn btn-warn btn-xs" id="lifeRetryHeldAct" type="button" title="按当前安全阈值重新拉取该目录并尝试解冻（仍超限会继续保护）">重新对账解冻</button>`
+                    + `<button class="btn btn-soft-danger btn-xs" id="lifeReleaseHeldAct" type="button" title="确认云端删除无误，放行该目录的本地 STRM 删除并恢复同步">确认放行删除</button>`,
+            });
         }
         if (Number(st.needs_full || 0) === 1 && cfg.enabled) {
-            msgs.push(st.status === "flood"
-                ? "检测到单轮事件洪峰，需执行一次全量拉取补齐本地缓存。"
-                : "本地缓存与云端可能存在历史缺口，将由下次定时全量自动补齐（或立即手动对账）。");
-            acts.push(`<button class="btn btn-primary btn-xs" id="lifeFullSyncAct" type="button">立即全量对账</button>`);
+            rows.push({
+                msg: st.status === "flood"
+                    ? "<b>单轮事件过多</b>：需执行一次全量拉取补齐本地缓存。"
+                    : "<b>存在待补齐缓存缺口</b>：下次定时全量会自动补齐，也可现在手动执行。",
+                acts: `<button class="btn btn-primary btn-xs" id="lifeFullSyncAct" type="button" title="对全部启用映射执行一次全量同步以补齐缓存与 STRM">立即全量对账</button>`,
+            });
         }
         if ((st.status === "backoff" || st.status === "error") && st.last_error && cfg.enabled) {
-            msgs.push(`最近提示：${esc(st.last_error)}`);
+            rows.push({
+                msg: `<b>最近异常</b>：${esc(st.last_error)}`,
+                acts: "",
+            });
         }
 
-        if (msgs.length) {
-            warnBar.className = "life-warn" + (isDanger ? " danger" : "");
-            warnBar.innerHTML = `<div>${msgs.join("<br>")}</div><div class="lw-acts">${acts.join("")}</div>`;
+        if (rows.length) {
+            warnBar.className = "life-warn life-warn-rows" + (isDanger ? " danger" : "");
+            warnBar.innerHTML = rows.map((r) => `<div class="lw-row"><div class="lw-msg">${r.msg}</div>${r.acts ? `<div class="lw-acts">${r.acts}</div>` : ""}</div>`).join("");
             warnBar.style.display = "flex";
             const rBtn = $("#lifeResumeAct");
             if (rBtn) rBtn.onclick = async () => {

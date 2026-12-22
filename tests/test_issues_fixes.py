@@ -15,7 +15,7 @@ from unittest import mock
 
 import hub115.backup.transfer_engine as te
 import hub115.rapid.engine as rapid
-from api115 import id_to_pickcode
+from api115 import BatchError, id_to_pickcode
 from api115.life import LifeEvent, LifeFetchResult
 from hub115.clouds.gdrive.api import GDriveApiError, GDriveClient
 from hub115.clouds.gdrive.upload import GDriveUploadQuotaError, GDriveWriter
@@ -407,6 +407,60 @@ class TestIssueFixes(unittest.TestCase):
             }), encoding="utf-8")
             cfg = load_config(tmp / "config.json")
             self.assertEqual(cfg.emby.api_key, "shared_key_123")
+
+    # Life unknown-parent probe: deleted parent (20018) must cache as outside and not permanently deadlock barrier
+    def test_life_probe_deleted_parent_does_not_deadlock_barrier(self):
+        from hub115.core.db import dir_probe_get, ensure_mapping_row, life_journal_insert
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            (tmp / "cookie.txt").write_text("UID=11111_A1_1700000000; CID=x; SEID=y\n", encoding="utf-8")
+            (tmp / "out").mkdir()
+            (tmp / "config.json").write_text(json.dumps({
+                "base_url": "http://127.0.0.1:8098", "db_path": "data/hub115.db", "log_dir": "logs",
+                "account": {"cookie_path": str(tmp / "cookie.txt"), "cookie_only": True},
+                "subtitles": {"enabled": False}, "emby": {"enabled": False}, "life": {"enabled": True},
+                "mappings": [{"name": "lib", "cloud": "1000", "local_root": str(tmp / "out"), "enabled": True}],
+            }), encoding="utf-8")
+            cfg = load_config(tmp / "config.json")
+            conn = connect(cfg.db_path, readonly=False)
+            try:
+                ensure_mapping_row(conn, name="lib", cloud_cid="1000", cloud_path="/lib", local_root=str(tmp / "out"), emby_root="")
+                life_journal_insert(
+                    conn,
+                    [
+                        LifeEvent(
+                            id=1001,
+                            type=6,
+                            file_id="2001",
+                            parent_id="999999",
+                            name="GoneDir.mkv",
+                            sha1=SHA,
+                            size=1024,
+                            pickcode="pc1",
+                            update_time=1700000001,
+                            is_dir_hint=False,
+                        )
+                    ],
+                    poll_id=1001,
+                    poll_time=1700000001,
+                )
+                eng = LifeEngine(cfg)
+
+                class _FakeApi:
+                    def ensure_open_client(self):
+                        return True
+                    def get_dir_ancestors(self, pid):
+                        raise BatchError("OpenAPI fs_files_open_anc 失败: code=20018 msg=文件不存在或已删除。")
+
+                sess = NS(api=_FakeApi(), gate=NS(call_count=0))
+                probed, pulled, deferred = eng._probe_unknown_parents(conn, sess, list(cfg.mappings))
+                self.assertEqual(probed, 1)
+                self.assertEqual(pulled, 0)
+                self.assertEqual(deferred, set())
+                self.assertEqual((dir_probe_get(conn, "999999") or {}).get("verdict"), "outside")
+            finally:
+                conn.close()
 
 
 if __name__ == "__main__":
