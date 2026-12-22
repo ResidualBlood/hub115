@@ -45,6 +45,8 @@ UPLB_BASE_URL = "https://uplb.115.com"
 LIFE_BASE_URL = "https://life.115.com"
 DEFAULT_UPLOAD_APP_VERSION = "30.5.1"
 
+LIXIAN_APP_VERSION = "27.0.5.7"  # 云下载加密接口使用的客户端版本号
+
 DEFAULT_HTTP_TIMEOUT = 60.0
 BATCH_HTTP_TIMEOUT = 120.0
 
@@ -191,6 +193,7 @@ class _KeepAlivePool:
         body: Optional[bytes],
         headers: dict[str, str],
         timeout: float,
+        reuse: bool = True,
     ) -> tuple[int, str, Any, bytes]:
         pu = urllib.parse.urlsplit(url)
         scheme = (pu.scheme or "https").lower()
@@ -202,7 +205,8 @@ class _KeepAlivePool:
         key = (scheme, host, port, proxy)
         req_target = (url if (proxy is not None and scheme == "http") else ((pu.path or "/") + ("?" + pu.query if pu.query else "")))
 
-        conn, reused = self._acquire(key, timeout)
+        # reuse=False 用于不可重放的写请求：新建连接，断连时绝不换连接重发
+        conn, reused = self._acquire(key, timeout) if reuse else (self._new_conn(scheme, host, port, proxy, timeout), False)
         try:
             try:
                 conn.request(method, req_target, body=body, headers=headers)
@@ -358,6 +362,7 @@ def _http_json(
     headers: Optional[Mapping[str, str]] = None,
     timeout: float = DEFAULT_HTTP_TIMEOUT,
     return_headers: bool = False,
+    reuse: bool = True,
 ) -> Any:
     """使用纯标准库 urllib.request 执行一次 115 HTTP JSON 请求。"""
     method_u = method.upper()
@@ -393,7 +398,7 @@ def _http_json(
 
     endpoint = url.split("?", 1)[0]
     status, reason, resp_headers, raw_body = _POOL.send(
-        method_u, url, body=body_bytes, headers=req_headers, timeout=timeout
+        method_u, url, body=body_bytes, headers=req_headers, timeout=timeout, reuse=reuse
     )
     encoding = resp_headers.get("Content-Encoding", "") if resp_headers is not None else ""
     if 200 <= status < 300:
@@ -938,6 +943,7 @@ class NativeCookieClient:
         timeout: Optional[float] = None,
         use_cookie: bool = True,
         return_headers: bool = False,
+        reuse: bool = True,
     ) -> Any:
         h: dict[str, str] = {}
         if use_cookie and self.cookies_str:
@@ -952,6 +958,7 @@ class NativeCookieClient:
             headers=h,
             timeout=self.timeout if timeout is None else float(timeout),
             return_headers=return_headers,
+            reuse=reuse,
         )
 
     # ---- 账号元信息与 pickcode 不动点
@@ -1332,6 +1339,66 @@ class NativeCookieClient:
             _build_url(WEB_BASE_URL, "/rb"),
             method="GET",
             params={"aid": 7, "cid": 0, "offset": off, "limit": lim, "format": "json"},
+        )
+
+    # ---- 离线下载（云下载）与分享接收；写请求一律 reuse=False
+
+    def offline_add_urls(self, urls: list[str], cid: str) -> dict[str, Any]:
+        """POST lixian.115.com/lixianssp/?ac=add_task_urls（M115 加密，批量添加链接任务）。"""
+        payload = {"ac": "add_task_urls", "app_ver": LIXIAN_APP_VERSION, "uid": str(self.user_id), "wp_path_id": str(cid)}
+        payload.update({f"url[{i}]": u for i, u in enumerate(urls)})
+        enc = rsa_encrypt(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii")
+        resp = self._request(
+            "https://lixian.115.com/lixianssp/",
+            method="POST",
+            params={"ac": "add_task_urls", "t": int(time.time())},
+            data={"data": enc},
+            headers={"User-Agent": f"Mozilla/5.0 115Browser/{LIXIAN_APP_VERSION}"},
+            reuse=False,
+        )
+        if isinstance(resp.get("data"), str) and resp["data"]:
+            resp["data"] = json.loads(rsa_decrypt(resp["data"]).decode("utf-8"))
+        return resp
+
+    def offline_task_list(self, page: int = 1) -> dict[str, Any]:
+        """GET lixian.115.com 任务列表（同时带剩余配额 quota 与总配额 total）。"""
+        return self._request(
+            "https://lixian.115.com/lixian/", method="GET", params={"ct": "lixian", "ac": "task_lists", "page": int(page)}
+        )
+
+    def offline_task_del(self, info_hash: str) -> dict[str, Any]:
+        """只删除任务记录：flag 恒为 0，绝不删除已下载的文件。"""
+        return self._request(
+            "https://lixian.115.com/lixian/",
+            method="POST",
+            params={"ct": "lixian", "ac": "task_del"},
+            data={"hash[0]": str(info_hash), "flag": "0"},
+            reuse=False,
+        )
+
+    def share_snap(self, share_code: str, receive_code: str, *, cid: str = "0", offset: int = 0, limit: int = 100) -> dict[str, Any]:
+        """GET webapi.115.com/share/snap：分享内某目录的一页条目。"""
+        return self._request(
+            _build_url(WEB_BASE_URL, "/share/snap"),
+            method="GET",
+            params={"share_code": share_code, "receive_code": receive_code, "cid": cid, "offset": offset, "limit": limit},
+            headers={"Referer": f"https://115cdn.com/s/{share_code}?password={receive_code}&"},
+        )
+
+    def share_receive(self, share_code: str, receive_code: str, file_ids: list[str], cid: str) -> dict[str, Any]:
+        """POST webapi.115.com/share/receive：把分享内的条目转存到 cid。"""
+        return self._request(
+            _build_url(WEB_BASE_URL, "/share/receive"),
+            method="POST",
+            data={
+                "user_id": str(self.user_id),
+                "share_code": share_code,
+                "receive_code": receive_code,
+                "file_id": ",".join(file_ids),
+                "cid": str(cid),
+            },
+            headers={"Referer": f"https://115cdn.com/s/{share_code}?password={receive_code}&"},
+            reuse=False,
         )
 
     def download_url_app(

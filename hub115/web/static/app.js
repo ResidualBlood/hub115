@@ -265,6 +265,7 @@
         dashboard: { title: "控制台", load: () => loadDashboard() },
         sync: { title: "STRM 同步", load: () => loadSyncPage() },
         drive: { title: "云盘文件", load: (sub) => (window.HubDrive ? window.HubDrive.load(sub) : Promise.resolve()) },
+        links: { title: "添加链接", load: () => (window.HubLinks ? window.HubLinks.load() : Promise.resolve()) },
         backup: { title: "备份计划", load: () => (window.HubBackup ? window.HubBackup.load() : Promise.resolve()) },
         tasks: { title: "任务中心", load: (sub) => (window.HubTasks ? window.HubTasks.load(sub) : Promise.resolve()) },
         users: { title: "用户管理", load: () => loadUsersPage() },
@@ -286,6 +287,7 @@
         if (S.page === "tasks" && page !== "tasks" && window.HubTasks && typeof window.HubTasks.onLeave === "function") {
             window.HubTasks.onLeave();
         }
+        if (page !== "links" && window.HubLinks) window.HubLinks.onLeave();
         S.page = page;
         if (!fromHash) {
             const targetHash = "#" + (sub.length ? [page, ...sub].join("/") : page);
@@ -298,7 +300,7 @@
         document.body.classList.remove("mobile-open");
 
         // 高频来回切侧栏（<8s 且非 drive/tasks/backup 自管轮询页）直接复用已渲染 DOM，消除跨洲重复等待
-        const selfManaged = page === "drive" || page === "tasks" || page === "backup";
+        const selfManaged = page === "drive" || page === "tasks" || page === "backup" || page === "links";
         const lastTs = pageLoadedAt[page] || 0;
         if (!selfManaged && !sub.length && lastTs > 0 && (Date.now() - lastTs) < 8000) {
             return;

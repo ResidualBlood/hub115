@@ -119,6 +119,7 @@ from .health import components as health_components
 from .ipgeo import IpGeoResolver
 from .life_runner import LifeRunner
 from .logs import clear_logs, read_system_logs
+from .links_api import LinksApi
 from .recycle_api import handle_pin_get, handle_pin_post, handle_recycle_get, handle_recycle_post
 from .scheduler import Scheduler, schedule_next_runs
 from .sysmon import SysMonitor
@@ -307,6 +308,7 @@ class WebApp:
             on_local_op_queued=self.drive_applier.kick,
             policy_store=self.dir_policies,
         )
+        self.links = LinksApi(self.drive, logger=self.log.info)
         self.tidy_runner = TidyRunner(
             lambda: self.cfg,
             REPO_ROOT,
@@ -4559,6 +4561,8 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                     confirm_text=str(body.get("confirm_text") or ""),
                 )
                 self._json(200, res)
+            elif path.startswith("/api/links/"):
+                self._json(200, app.links.handle(path[len("/api/links/") :], body))
             elif path.startswith("/api/drive/recycle/"):
                 sub_rb = path[len("/api/drive/recycle/") :].strip("/")
                 self._json(200, handle_recycle_post(app, app.drive, sub_rb, body, qs=qs_post, p115_aid=0))
