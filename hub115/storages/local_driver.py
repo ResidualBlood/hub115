@@ -58,6 +58,7 @@ class _LocalReadHandle:
 class LocalStorageDriver:
     kind = "local"
     backend = "stdlib"
+    skipped_entries = 0  # list_dir 中读取失败而未返回的条目累计数
 
     def __init__(self, mount: MountRuntimeConfig, local_fs: LocalBrowseService):
         self._mount = mount
@@ -186,6 +187,7 @@ class LocalStorageDriver:
                         is_d = ent.is_dir(follow_symlinks=True)
                         st = ent.stat(follow_symlinks=True)
                     except OSError:
+                        self.skipped_entries += 1
                         continue
                     child_rel = f"{rel}/{ent.name}" if rel else ent.name
                     if is_d:
@@ -308,6 +310,11 @@ class LocalStorageDriver:
             raise StorageError(f"无权限删除: {exc}", status=403) from exc
         except OSError as exc:
             raise StorageError(f"删除失败: {exc}", status=400) from exc
+
+    def rmdir(self, rel_path: str) -> None:
+        """只删空目录，非空时抛错。"""
+        self._assert_writable()
+        os.rmdir(self.resolve_abs(rel_path, allow_root=False))
 
     def open_read(self, rel_path: str, size: int = 0) -> _LocalReadHandle:
         abs_p = self.resolve_abs(rel_path, allow_root=False)

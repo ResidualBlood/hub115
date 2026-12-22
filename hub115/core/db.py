@@ -582,7 +582,7 @@ CREATE TABLE IF NOT EXISTS backup_rules (
   dst_path         TEXT    NOT NULL DEFAULT '',
   transfer_mode    TEXT    NOT NULL DEFAULT 'rapid_then_upload'
                    CHECK (transfer_mode IN ('rapid_only','rapid_then_upload')),
-  sync_mode        TEXT    NOT NULL DEFAULT 'sync' CHECK (sync_mode IN ('copy','sync')),
+  sync_mode        TEXT    NOT NULL DEFAULT 'copy' CHECK (sync_mode IN ('copy','sync')),
   conflict         TEXT    NOT NULL DEFAULT 'replace' CHECK (conflict IN ('replace','skip','rename')),
   dir_mode         TEXT    NOT NULL DEFAULT 'contents' CHECK (dir_mode IN ('contents','keep_root','flatten')),
   filter_json      TEXT    NOT NULL DEFAULT '{}',

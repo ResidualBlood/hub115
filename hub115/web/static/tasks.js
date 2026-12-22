@@ -831,6 +831,7 @@
         const confLbl = opts.conflict === "skip" ? "跳过" : (opts.conflict === "rename" ? "改名" : "覆盖");
         const maps = j.target_mappings_list || [];
         const ss = j.sync_stats || {};
+        if (j.state === "done" && ss.scan_incomplete) sm = { lbl: "扫描不全", cls: "b-amber" };
         const nUploaded = Number(j.n_uploaded || 0);
         const nRapidOk = Math.max(0, Number(j.n_ok || 0) - nUploaded);
         const bytesUp = Number(j.bytes_uploaded || 0) || (nUploaded > 0 && nRapidOk === 0 ? Number(j.bytes_ok || 0) : 0);

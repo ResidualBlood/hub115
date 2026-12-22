@@ -190,6 +190,7 @@ class _CliReadHandle:
 
 class SftpStorageDriver:
     kind = "sftp"
+    skipped_entries = 0
 
     def __init__(
         self,
@@ -589,7 +590,7 @@ class SftpStorageDriver:
                         is_d = stat_mod.S_ISDIR(st_l.st_mode or 0)
                         at = st_l
                     except Exception:
-                        pass
+                        self.skipped_entries += 1
                 child_rel = f"{rel}/{nm}" if rel else nm
                 out.append(
                     StorageEntry(
@@ -610,7 +611,7 @@ class SftpStorageDriver:
                 "p=sys.argv[1];out=[];"
                 "\nfor e in os.scandir(p):"
                 "\n try: d=e.is_dir(follow_symlinks=True); st=e.stat(follow_symlinks=True); out.append([e.name,1 if d else 0,0 if d else st.st_size,int(st.st_mtime)])"
-                "\n except OSError: pass"
+                "\n except OSError: out.append([e.name,-1,0,0])"
                 "\nprint(json.dumps(out,ensure_ascii=False))"
             )
             try:
@@ -623,6 +624,9 @@ class SftpStorageDriver:
                 out = []
                 for nm, is_d_i, sz, mt in arr:
                     if not nm or nm.endswith(".hub115.part"):
+                        continue
+                    if is_d_i < 0:
+                        self.skipped_entries += 1
                         continue
                     is_d = bool(is_d_i)
                     child_rel = f"{rel}/{nm}" if rel else nm
@@ -789,6 +793,17 @@ class SftpStorageDriver:
             self._ssh_exec_bytes(f"rm -rf -- {shlex.quote(rp)}", timeout=30)
         else:
             self._sftp_batch([f"-rm {self._sftp_quote(rp)}"])
+
+    def rmdir(self, rel_path: str) -> None:
+        """只删空目录，非空时抛错。"""
+        self._assert_writable()
+        rp = self._remote_path(normalize_rel_path(rel_path))
+        if self.backend == "paramiko":
+            self._get_sftp()[1].rmdir(rp)
+        elif self._ssh_bin:
+            self._ssh_exec_bytes(f"rmdir -- {shlex.quote(rp)}", timeout=30)
+        else:
+            self._sftp_batch([f"rmdir {self._sftp_quote(rp)}"])
 
     def open_read(self, rel_path: str, size: int = 0) -> Any:
         rel = normalize_rel_path(rel_path)

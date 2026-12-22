@@ -80,6 +80,7 @@ class _SmbReadHandle:
 class SmbStorageDriver:
     kind = "smb"
     backend = "smbprotocol"
+    skipped_entries = 0
 
     def __init__(self, mount: MountRuntimeConfig):
         self._mount = mount
@@ -216,6 +217,7 @@ class SmbStorageDriver:
                     sz = 0 if is_d else int(st.st_size)
                     mt = int(st.st_mtime)
                 except Exception:
+                    self.skipped_entries += 1
                     continue
                 child_rel = f"{rel}/{nm}" if rel else nm
                 out.append(
@@ -337,6 +339,12 @@ class SmbStorageDriver:
             return
         except Exception as exc:
             raise self._map_exc(exc, f"/{rel}") from exc
+
+    def rmdir(self, rel_path: str) -> None:
+        """只删空目录，非空时抛错。"""
+        self._assert_writable()
+        sc = self._ensure_session()
+        sc.rmdir(self._unc(normalize_rel_path(rel_path)), **self._session_kw())
 
     def open_read(self, rel_path: str, size: int = 0) -> _SmbReadHandle:
         sc = self._ensure_session()
