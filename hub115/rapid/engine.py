@@ -1665,6 +1665,7 @@ class RapidEngine:
         sub_cache: dict[str, dict[str, str]] = {self._dst_cid: {}}
         file_idx: dict[str, dict[str, dict[str, Any]]] = {self._dst_cid: {}}
         live_dirs_cf: dict[str, _DirMeta] = {}
+        scopes = self._collect_prune_scopes()
 
         bfs = [self._dst_cid]
         bi = 0
@@ -1688,6 +1689,8 @@ class RapidEngine:
                         fresh_in_proc=False,
                     )
                     rel_to_dm[crel] = dm
+                    if crel.casefold() in live_dirs_cf and crel.casefold() in scopes:
+                        self._scan_incomplete = f"115 目标端有多个同名或只差大小写的「{crel}」，分不清哪个是外层目录"
                     live_dirs_cf[crel.casefold()] = dm
                     sub_cache.setdefault(cc, {})
                     file_idx.setdefault(cc, {})
@@ -1782,7 +1785,6 @@ class RapidEngine:
 
         # Step B: 批量移动 / 批量改名复用 115 多余同 SHA-1 文件（充分利用 batch_move 50,000/批 + batch_rename 1,000/批）
         rem_pending = [it for it in pending_items if int(it["id"]) not in exact_ids]
-        scopes = self._collect_prune_scopes()
         surplus_by_sha1: dict[str, deque[dict[str, Any]]] = {}
         for (r_cf, n_cf), lf in live_files.items():
             if (r_cf, n_cf) in gd_expected_paths:
@@ -1798,7 +1800,7 @@ class RapidEngine:
         pure_renames: list[tuple[dict[str, Any], dict[str, Any], _DirMeta]] = []
         planned_move_names: dict[str, set[str]] = {}
 
-        if rem_pending and surplus_by_sha1 and self._read_control() not in ("pause", "cancel"):
+        if rem_pending and surplus_by_sha1 and not self._scan_incomplete and self._read_control() not in ("pause", "cancel"):
             for it in rem_pending:
                 sha1_u = str(it["sha1"] or "").strip().upper()
                 dq = surplus_by_sha1.get(sha1_u)

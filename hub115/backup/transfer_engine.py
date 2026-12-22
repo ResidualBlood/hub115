@@ -910,6 +910,13 @@ class UniversalTransferEngine:
 
     # ============================================================ 2. 目标端快照预对比与目录确保
 
+    def _index_dst_dir(self, rel: str, did: str) -> None:
+        key = rel.casefold()
+        if self._dst_dirs_existing.get(key, did) != did and key in (self._collect_prune_scopes() or ()):
+            self._scan_incomplete = f"目标端有多个同名或只差大小写的「{rel}」，分不清哪个是外层目录"
+        self._dst_dir_cache[key] = self._dst_dirs_existing[key] = did
+        self._dst_dirs_orig[key] = rel
+
     def _preload_dest_snapshot(self) -> None:
         dk = self._dst_ep["kind"]
         if _is_mount_ep(self._dst_ep):
@@ -937,8 +944,7 @@ class UniversalTransferEngine:
                             continue
                         seen_m.add(ent.rel_path)
                         nrel = f"{cur_rel}/{ent.name}" if cur_rel else ent.name
-                        self._dst_dir_cache[nrel.casefold()] = ent.rel_path
-                        self._dst_dirs_existing[nrel.casefold()] = ent.rel_path
+                        self._index_dst_dir(nrel, ent.rel_path)
                         q_m.append((ent.rel_path, nrel))
                     else:
                         self._dst_files_index.setdefault(cur_rel.casefold(), {})[ent.name.casefold()] = {
@@ -964,8 +970,7 @@ class UniversalTransferEngine:
                             ep = os.path.normpath(entry.path)
                             if entry.is_dir(follow_symlinks=False):
                                 nrel = f"{cur_rel}/{entry.name}" if cur_rel else entry.name
-                                self._dst_dir_cache[nrel.casefold()] = ep
-                                self._dst_dirs_existing[nrel.casefold()] = ep
+                                self._index_dst_dir(nrel, ep)
                                 q.append((ep, nrel))
                             else:
                                 try:
@@ -1022,10 +1027,7 @@ class UniversalTransferEngine:
                             continue
                         rel = f"{prel}/{nm_d}" if prel else nm_d
                         id_to_rel[cid_d] = rel
-                        rel_cf = rel.casefold()
-                        self._dst_dir_cache[rel_cf] = cid_d
-                        self._dst_dirs_existing[rel_cf] = cid_d
-                        self._dst_dirs_orig[rel_cf] = rel
+                        self._index_dst_dir(rel, cid_d)
                         progressed = True
                     if not progressed:
                         break
@@ -1097,9 +1099,7 @@ class UniversalTransferEngine:
                                     if id_it not in seen_115:
                                         seen_115.add(id_it)
                                         nrel_d = f"{cur_rel_d}/{nm_it}" if cur_rel_d else nm_it
-                                        self._dst_dir_cache[nrel_d.casefold()] = id_it
-                                        self._dst_dirs_existing[nrel_d.casefold()] = id_it
-                                        self._dst_dirs_orig[nrel_d.casefold()] = nrel_d
+                                        self._index_dst_dir(nrel_d, id_it)
                                         q_115.append((id_it, nrel_d, depth_d + 1))
                                 else:
                                     ent_b = {
@@ -1165,7 +1165,7 @@ class UniversalTransferEngine:
                                 self._dst_dir_cache[nrel.casefold()] = sid
                                 inside = slashed or "/" in nm  # 拼出的路径会冒充别处的目录（可越出 keep_root）
                                 if not inside:
-                                    self._dst_dirs_existing[nrel.casefold()] = sid  # 只有这里面的目录会被整删
+                                    self._index_dst_dir(nrel, sid)  # 只有这里面的目录会被整删
                                 elif not slashed:
                                     self._mark_dup_dir_chain(cur_rel.casefold())  # 装着它的正常目录链也不得整删
                                 q_gd.append((sid, nrel, depth + 1, inside))
