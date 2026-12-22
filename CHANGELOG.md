@@ -4,6 +4,34 @@
 
 ---
 
+## [v0.8.0] - 2026-12-22
+
+### 核心亮点：115 回收站管理与独立本地 6 位安全密码、系统设置页 Tab 化与按卡片保存、Life 单映射冻结解冻（PR #22）及 8 项稳定性修复
+
+### 新增功能 (Added)
+
+- **115 回收站全栈管理（主账号与全部已添加 115 账号同构复用）**：
+  - **独立入口与官方一致列结构**（`hub115/web/static/recycle.js`、`drive.js`、`index.html`、`app.css`）：在 115 左侧「全部文件」下方新增「回收站」入口（支持 `#drive/rb` 与 `#drive/rb/p/{id}`，Google Drive 及本机/SMB/SFTP 挂载自动隐藏）；表格展示勾选框、文件名、原位置（可点击直达原目录）、大小、类型、删除时间（`YYYY-MM-DD HH:MM`）与行尾快捷操作，支持 50/100/200 服务端分页与当前页过滤（过滤时自动收敛已选项防误删隐藏条目）。
+  - **四层防误清空保护与批量分片**（`api115/recycle.py`、`transport.py`、`client.py`、`hub115/drive/recycle.py`、`web/recycle_api.py`）：定点彻底删除与清空回收站采用物理隔离接口，四层严格 ASCII 纯数字 `tid` 校验杜绝空参数触发清空；200 项/批串行分片并内置 `990019` 异步退避与 `PartialBatchError` 明细；还原操作免密并在完成后自动触发 `notify_cloud_changed` 刷新父目录缓存；纯 Cookie 账号自动降级只读浏览。
+  - **hub115 独立本地 6 位安全密码与离线 CLI 维护**（`hub115/vault/pin.py`、`hub115/cli.py`）：针对 115 OpenAPI 删除/清空不校验官方密码的特性，新增独立本地 6 位防误删安全密码（`HMAC-SHA256(vault.pepper)` + `PBKDF2-HMAC-SHA256(200,000)`，独立存储 `data/recycle_pin.json`，零数据库 Schema 变更），具备一次性 `PinGrant` 能力凭据、先占后验全局持久化防爆破（5 次锁定 5→10→20→40→60 分钟）、文件损坏 fail-closed 保护，以及离线维护命令 `python -m hub115 recycle-pin {status|unlock|reset [--yes]}`。
+- **系统设置页按主题拆分为 5 个 Tab 并改为按卡片独立保存（#20，`index.html`、`app.js`、`tidy.js`、`merge.js`、`core/config.py`）**：
+  - 拆分为「播放与反代」「STRM 同步」「媒体整理」「合并入库」「账号安全」五个顶部 Tab（支持 `#settings/<tab>` 直达）；保存按钮仅收集并刷新当前卡片字段，避免误提或冲掉其他卡片未保存草稿；同步将 `proxy.negative_cache_ttl` 移回播放策略卡、为端口项补充重启生效提示，并使 `emby.api_key` 留空时真实回退复用 `proxy.emby_api_key`。
+
+### 安全与稳定性修复 (Fixed & Security)
+
+- **Life 增量删除熔断改为单映射独立冻结与安全解冻（PR #22，`hub115/sync/`、`core/db.py`、`core/locks.py`、`drive/linkage.py`、`cli.py`、`app.js`）**：
+  - 单个映射触发删除熔断时仅冻结该映射（`life_flag='held'` 并持久化冻结原因），其余映射继续正常增量同步；全量 `--apply` 同步全程持有 Life 锁（锁序 `L -> A -> W`）并支持面板一键「重新对账解冻」；同步修复补拉耗尽重试未置 `needs_full`、批内移出再移回缺名事件丢失及 `fs_ops` 按完成时间清理等一致性问题。
+- **修复默认 `fsync=false` 下新写 STRM 大小记为 0 导致后续无法清理（#17，`hub115/core/fsutil.py`）**：`atomic_write_bytes` 在设置时间戳与 `os.fstat(fd)` 前无条件执行 `fp.flush()`，确保库内记录的 `local_size` 与 `local_mtime_ns` 与磁盘完全一致。
+- **修复跨映射移动视频时用户改过的 STRM 因同步顺序不同被误删（#21，`hub115/core/db.py`、`sync/planner.py`）**：`apply_file_changes` 在跨映射接管 `fid` 前为原映射保留清零 `pickcode/sha1` 的 `__relocated__` 墓碑行（零 Schema 变更），原映射后续同步时完整走 `_verify_managed_for_delete` 校验，两种同步顺序行为完全一致。
+- **修复全量拉树窗口内复制目录导致视频漏拉（#18，`hub115/sync/lifeapply.py`）**：同映射已存在目录收到 `SUBTREE_TYPES`（14 接收 / 18 复制目录）事件时强制登记子树补拉。
+- **修复镜像同步 `keep_root` 越界清理与三处目标信息不全误删（#15 & #16，`hub115/backup/transfer_engine.py`、`rapid/engine.py`）**：`UniversalTransferEngine` 补齐 `keep_root` 清理与复用边界隔离；115 同目录同名文件纳入真实总数计算熔断且禁止整删冲突目录；`RapidEngine._cleanup_empty_dirs` 改为由深到浅校验整棵子树为空后再删；本机目标 `stat()` 失败文件按受保护项保留。
+- **修复合并入库部分回滚误删未回滚文件的本地 STRM（#11，`api115/undo.py`、`hub115/tidy/worker.py`）**：`undo_115_ops_log` 返回实际移回成功的 `restored_fids`，`_do_undo_cloud` 仅对实际恢复成功的条目登记删除联动。
+- **修复备份目标为 Google Drive 时的写接口与错误解析异常（#10，`hub115/clouds/gdrive/api.py`、`upload.py`）**：`_api_json` 补齐 `headers` / `body` 支持与 201/204 处理，`upload.py` 统一改用 `_parse_google_api_error`。
+
+> **测试覆盖**：新增 73 项离线单元测试（回收站与安全密码 28 项 + 8 项 Issue 回归测试 + PR #22 单映射冻结 37 项），全仓累计 **149 项**单元测试在 Linux 下全部通过；无 SQLite Schema 变更（保持 `v10`）。
+
+---
+
 ## [v0.7.3] - 2026-12-22
 
 ### 核心亮点：备份镜像清理过滤范围与扫描完整性防误删加固（PR #19）+ CI 自动化测试发版门禁（PR #14）
