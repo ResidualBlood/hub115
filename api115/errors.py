@@ -9,6 +9,8 @@ from typing import Any, Optional
 class BatchError(RuntimeError):
     """115 API 不可自动重试的业务错误（如参数非法、目标不存在、重试耗尽等）。"""
 
+    errno: str = ""  # 115 以 HTTP 2xx 正常返回的业务错误码；其他来源的错误一律留空
+
 
 class BatchFatalError(BatchError):
     """需要立即停止任务的致命错误（如 Cookie 失效且无法自动续登）。"""

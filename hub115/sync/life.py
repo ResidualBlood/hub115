@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import gzip
 import json
-import re
 import signal
 import sqlite3
 import time
@@ -853,7 +852,7 @@ class LifeEngine:
                 raise
             except Exception as exc:
                 err_s = str(exc)
-                if re.search(r"(?:^|\b)(?:20018|50038|990002)(?:\b|$)|不存在|已删除|not\s*found", err_s, re.I):
+                if isinstance(exc, BatchError) and exc.errno == "20018":  # 只认 115 业务响应的错误码，不匹配错误文本
                     # 父目录在 115 云端已被删除，记为 outside 缓存，避免触发全局事件屏障永久阻塞后续事件
                     dir_probe_set(conn, pid, "outside", None)
                     self._log(f"[hub115-life] 未知父目录 pid={pid} 已不存在，记为 outside 放行后续事件: {err_s}")
