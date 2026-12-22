@@ -1717,6 +1717,7 @@
         $("#mfEmby").value = m ? m.emby_root : (p.emby_root || "");
         $("#mfSubs").value = m ? tri(m.subtitles) : "";
         $("#mfMeta").value = m ? tri(m.metadata) : "";
+        $("#mfMetaUp").checked = !!(m && m.metadata_upload);
         $("#mfAdopt").value = m ? tri(m.adopt_existing_strm) : "";
         $("#mfType").value = m ? String(m.files_type_filter || 0) : "0";
         $("#mfEnabled").checked = m ? m.enabled !== false : true;
@@ -1940,7 +1941,7 @@
             const m = {
                 name: $("#mfName").value.trim(), label: $("#mfLabel").value.trim(), group: $("#mfGroup").value,
                 cloud: $("#mfCloud").value.trim(), local_root: $("#mfLocal").value.trim(), emby_root: $("#mfEmby").value.trim(),
-                subtitles: triV($("#mfSubs").value), metadata: triV($("#mfMeta").value), adopt_existing_strm: triV($("#mfAdopt").value),
+                subtitles: triV($("#mfSubs").value), metadata: triV($("#mfMeta").value), metadata_upload: $("#mfMetaUp").checked, adopt_existing_strm: triV($("#mfAdopt").value),
                 files_type_filter: Number($("#mfType").value || 0), enabled: $("#mfEnabled").checked,
             };
             if (!m.name || !m.cloud || !m.local_root) { toast("名称、云端目录与本地目录不能为空", "err"); return; }

@@ -56,7 +56,14 @@
     "enabled": false,
     "exts": [".nfo", ".jpg", ".jpeg", ".png", ".webp"],
     "max_size_mb": 20,
-    "max_downloads_per_run": 500
+    "max_downloads_per_run": 500,
+    "upload_enabled": false,
+    "upload_existing": false,
+    "upload_exts": [".nfo", ".jpg", ".jpeg", ".png", ".webp"],
+    "upload_max_size_mb": 20,
+    "upload_max_files_per_run": 200,
+    "upload_interval_minutes": 10,
+    "upload_stable_seconds": 120
   },
   "safety": {
     "max_delete_ratio": 0.10,
@@ -79,7 +86,8 @@
       "group": "movies",
       "cloud": "/Media/电影",
       "local_root": "/strm/movies",
-      "emby_root": "/mnt/strm/movies"
+      "emby_root": "/mnt/strm/movies",
+      "metadata_upload": false
     },
     {
       "name": "tv",

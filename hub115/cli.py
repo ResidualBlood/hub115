@@ -570,6 +570,14 @@ def _cmd_gd(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_meta_upload(args: argparse.Namespace) -> int:
+    from .sync.meta_upload import run_meta_upload
+
+    cfg = load_config(args.config)
+    run_meta_upload(cfg, logger=_setup_logger(cfg, enable_file=True, verbose=False).info)
+    return 0
+
+
 def _cmd_backup(args: argparse.Namespace) -> int:
     from .backup import gc_orphan_upload_sessions
     from .rapid.quota import QuotaLedger, resolve_master_uid
@@ -648,6 +656,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("-v", "--verbose", action="store_true", help="打印全部变更明细与调试日志")
     p_sync.add_argument("--json-report", default="", help="同步结束后将精简 JSON 摘要写入指定文件（供管理面板使用）")
     p_sync.set_defaults(func=_cmd_sync)
+
+    p_up = sub.add_parser("meta-upload", help="把 STRM 目录里新生成的 .nfo / 图片补传到 115（需在配置中开启；单轮执行）")
+    p_up.set_defaults(func=_cmd_meta_upload)
 
     p_st = sub.add_parser("status", help="只读查看本地 SQLite 索引统计与最近运行记录（不联网、不加锁）")
     p_st.add_argument("-m", "--mapping", action="append", default=[], help="仅查看指定 mapping 名称（可重复传入）")
@@ -871,7 +882,7 @@ def _cmd_recycle_pin(args: argparse.Namespace) -> int:
     return 2
 
 
-_SUBCOMMANDS = frozenset({"sync", "status", "serve", "proxy", "web", "life", "drive-apply", "gd-rapid", "gd", "backup", "tidy", "recycle-pin"})
+_SUBCOMMANDS = frozenset({"meta-upload", "sync", "status", "serve", "proxy", "web", "life", "drive-apply", "gd-rapid", "gd", "backup", "tidy", "recycle-pin"})
 
 
 def _configure_stdio_safe() -> None:

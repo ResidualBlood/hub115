@@ -779,6 +779,8 @@
                 <div class="set-toggles">
                     <label class="check"><input type="checkbox" data-k="subtitles.enabled">同步外挂字幕</label>
                     <label class="check"><input type="checkbox" data-k="metadata.enabled">同步元数据（.nfo / 图片，只补缺；首次需勾选强制拉取云端）</label>
+                    <label class="check"><input type="checkbox" data-k="metadata.upload_enabled">回传本地新生成的 .nfo / 图片到 115（只补缺；还需在映射中单独开启）</label>
+                    <label class="check"><input type="checkbox" data-k="metadata.upload_existing">回传时连同启用前已有的文件一起补传</label>
                     <label class="check"><input type="checkbox" data-k="safety.preserve_mtime_on_rewrite">改写保留原 mtime（防 Emby 重扫）</label>
                     <label class="check"><input type="checkbox" data-k="safety.prune_orphan_strm">自动清理孤儿 STRM 与空目录</label>
                     <label class="check"><input type="checkbox" data-k="safety.adopt_existing_strm">全局接管旧 STRM 为 SHA-1</label>
@@ -794,6 +796,10 @@
                             <div class="field"><label>单次最多下载字幕数</label><input class="input" type="number" data-k="subtitles.max_downloads_per_run"></div>
                             <div class="field"><label>单元数据文件上限 (MB)</label><input class="input" type="number" data-k="metadata.max_size_mb"></div>
                             <div class="field"><label>单次最多下载元数据数</label><input class="input" type="number" data-k="metadata.max_downloads_per_run"></div>
+                            <div class="field"><label>回传单文件上限 (MB)</label><input class="input" type="number" data-k="metadata.upload_max_size_mb"></div>
+                            <div class="field"><label>单次最多回传文件数</label><input class="input" type="number" data-k="metadata.upload_max_files_per_run"></div>
+                            <div class="field"><label>回传扫描间隔（分钟）</label><input class="input" type="number" data-k="metadata.upload_interval_minutes"></div>
+                            <div class="field"><label>文件稳定等待（秒）</label><input class="input" type="number" data-k="metadata.upload_stable_seconds"></div>
                             <div class="field"><label>Emby 刷新地址</label><input class="input" data-k="emby.url"></div>
                             <div class="field"><label>Emby 刷新 API Key</label><input class="input" type="password" data-k="emby.api_key" placeholder="留空保持不变" autocomplete="new-password"></div>
                             <div class="field"><label>文件属主 (owner)</label><input class="input" data-k="safety.owner" placeholder="如 emby:emby"></div>
@@ -805,6 +811,7 @@
                             </div>
                             <div class="field"><label>本机 MediaInfo 网关端口（修改需重启网关生效）</label><input class="input" type="number" data-k="gateway.port"></div>
                             <div class="field full"><label>元数据扩展名（逗号分隔）</label><input class="input mono" data-k="metadata.exts" data-type="list"></div>
+                            <div class="field full"><label>回传扩展名（逗号分隔）</label><input class="input mono" data-k="metadata.upload_exts" data-type="list"></div>
                             <div class="field full"><label>视频扩展名（逗号分隔）</label><input class="input mono" data-k="filters.video_exts" data-type="list"></div>
                             <div class="field full"><label>排除目录名（逗号分隔）</label><input class="input mono" data-k="filters.exclude_dir_names" data-type="list"></div>
                             <div class="field full"><label>排除正则（每行一条）</label><textarea class="input" rows="2" data-k="filters.exclude_regex" data-type="lines"></textarea></div>
@@ -1150,6 +1157,7 @@
                 <div class="field"><label>字幕同步</label><select class="input" id="mfSubs"><option value="">继承全局</option><option value="true">开启</option><option value="false">关闭</option></select></div>
                 <div class="field"><label>元数据同步（.nfo / 图片）</label><select class="input" id="mfMeta"><option value="">继承全局</option><option value="true">开启</option><option value="false">关闭</option></select></div>
                 <div class="field"><label>接管旧 STRM</label><select class="input" id="mfAdopt"><option value="">继承全局</option><option value="true">接管升级 SHA-1</option><option value="false">仅补缺</option></select></div>
+                <label class="check"><input type="checkbox" id="mfMetaUp">元数据回传 115（需先开启系统设置里的总开关）</label>
                 <label class="check"><input type="checkbox" id="mfEnabled" checked>启用此映射</label>
             </div>
         </div>

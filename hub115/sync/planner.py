@@ -1688,6 +1688,18 @@ def plan_mapping(
     return plan
 
 
+def metadata_leaf(name: str, fid: str, naming_mode: str) -> str:
+    """云端元数据文件名 -> 下载到本地使用的文件名（回传侧用它判断云端是否已有同一文件）。"""
+    stem, _ = split_stem_ext(name, preserve_leading=naming_mode == "posix")
+    ext = extract_file_ext(name)  # 保留云端扩展名大小写
+    return safe_segment(
+        stem,
+        max_bytes=235 - len(ext.encode("utf-8")),
+        suffix_on_truncate=f"~{fid[-6:]}",
+        naming_mode=naming_mode,
+    ) + ext
+
+
 def _plan_metadata(
     plan: SyncPlan,
     tree: RemoteTree,
@@ -1705,7 +1717,6 @@ def _plan_metadata(
             f"[{plan.mapping.name}] 目录树缓存尚未覆盖元数据文件 ({', '.join(sorted(exts - tree.meta_exts))})，"
             "请勾选「强制拉取云端」（CLI: --force-refresh）同步一次"
         )
-    posix = cfg.safety.naming_mode == "posix"
     max_bytes = cfg.metadata.max_size_bytes
     dir_keys = {local_key(rel) for rel in dir_local.values() if rel}
     claimed: set[str] = set()
@@ -1715,14 +1726,7 @@ def _plan_metadata(
         parent = dir_local.get(rf.pid)
         if parent is None:
             continue
-        stem, _ = split_stem_ext(rf.name, preserve_leading=posix)
-        ext = extract_file_ext(rf.name)  # 保留云端扩展名大小写
-        leaf = safe_segment(
-            stem,
-            max_bytes=235 - len(ext.encode("utf-8")),
-            suffix_on_truncate=f"~{fid[-6:]}",
-            naming_mode=cfg.safety.naming_mode,
-        ) + ext
+        leaf = metadata_leaf(rf.name, fid, cfg.safety.naming_mode)
         rel = f"{parent}/{leaf}" if parent else leaf
         key = local_key(rel)
         if key in claimed or key in dir_keys or leaf.casefold().endswith("-mediainfo.json"):

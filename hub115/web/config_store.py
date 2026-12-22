@@ -33,7 +33,11 @@ _SECTION_KEYS: dict[str, tuple[str, ...]] = {
         "naming_mode",
     ),
     "subtitles": ("enabled", "exts", "match", "max_size_mb", "max_downloads_per_run"),
-    "metadata": ("enabled", "exts", "max_size_mb", "max_downloads_per_run"),
+    "metadata": (
+        "enabled", "exts", "max_size_mb", "max_downloads_per_run",
+        "upload_enabled", "upload_existing", "upload_exts", "upload_max_size_mb",
+        "upload_max_files_per_run", "upload_interval_minutes", "upload_stable_seconds",
+    ),
     "filters": ("video_exts", "min_video_size_mb", "exclude_dir_names", "exclude_regex"),
     "emby": ("enabled", "url", "api_key", "timeout", "batch_size", "collapse_threshold"),
     "gateway": ("host", "port", "link_cache_ttl", "link_cache_max", "rate", "allow_master_temp_mode"),
@@ -167,6 +171,7 @@ _MAPPING_KEYS: tuple[str, ...] = (
     "emby_root",
     "subtitles",
     "metadata",
+    "metadata_upload",
     "files_type_filter",
     "adopt_existing_strm",
 )
@@ -421,6 +426,8 @@ class ConfigStore:
             for tri in ("subtitles", "metadata", "adopt_existing_strm"):
                 if tri in new_item and new_item[tri] is None:
                     new_item.pop(tri, None)
+            if not new_item.get("metadata_upload"):
+                new_item.pop("metadata_upload", None)
             if not new_item.get("files_type_filter"):
                 new_item.pop("files_type_filter", None)
             if new_item.get("enabled", True) is True:

@@ -1204,6 +1204,8 @@ def execute_metadata(
     本地是否存在即全部状态：失败与超额项下次规划时自然重来。单文件失败只记告警，不计入 errors。
     所有映射一起排队：没失败过的在前，失败过的按上次尝试时间排在后面，固定失败项不会长期占住额度。
     """
+    from .meta_upload import note_downloaded
+
     remaining = cfg.metadata.max_downloads_per_run or None  # 本次运行跨映射共享
     retry_path = cfg.db_path.with_name(f"{cfg.db_path.name}.metadata_retry.json")
     try:
@@ -1272,6 +1274,7 @@ def execute_metadata(
                 remaining -= 1
             if data is not None:
                 try:
+                    note_downloaded(cfg, mcfg, dst.name, data)  # 回传开启过时记下来源，避免传回 115
                     atomic_write_bytes(dst, data, tag=f"m{rf.fid}", fsync=cfg.safety.fsync, perms=perms, replace=False)
                 except OSError as exc:
                     if os.path.lexists(dst):

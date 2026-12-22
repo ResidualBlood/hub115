@@ -591,6 +591,7 @@ class OssMultipartClient:
         *,
         callback: str = "",
         callback_var: str = "",
+        max_retries: int = 2,
     ) -> dict[str, Any]:
         """合并全部已上传分片并触发 115 回调注册文件；若返回 HTTP 203 CallbackFailed 明确抛出 OssError(203)。"""
         sorted_parts = sorted(((int(pno), str(et)) for pno, et in parts), key=lambda x: x[0])
@@ -619,7 +620,7 @@ class OssMultipartClient:
             headers=hdrs,
             body=xml_body,
             timeout=120.0,
-            max_retries=2,
+            max_retries=max_retries,
             allow_203=True,
         )
         if status == 203:
