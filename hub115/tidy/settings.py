@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 hub115 媒体整理目录布局、路径解析与引擎配置组装（Docker 与裸机统一锚定 cfg.db_path.parent/tidy）。
+支持 MetaDB v2 三文件架构（公共元数据包 + 可选指纹包 + 独立本机叠加层 ctmdb_local.sqlite）及 v1 只读兼容。
 """
 
 from __future__ import annotations
@@ -15,6 +16,8 @@ from typing import Any, Mapping, Optional
 
 from ..core.config import HubConfig
 from .engine.config import TidyConfig
+from .engine.meta_store import MetaStore
+from .engine.metadb_schema_v2 import DEFAULT_LOCAL_FILENAME
 
 _SAFE_MANAGED_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}\.(?:sqlite|db)$")
 
@@ -30,6 +33,7 @@ class TidyPaths:
     overrides_path: Path
     cache_db_path: Path
     manifest_path: Path
+    local_metadb_path: Path
 
 
 def get_tidy_paths(cfg: HubConfig, *, ensure: bool = False) -> TidyPaths:
@@ -44,6 +48,7 @@ def get_tidy_paths(cfg: HubConfig, *, ensure: bool = False) -> TidyPaths:
         overrides_path=root / "overrides.json",
         cache_db_path=root / "cache" / "media_tidy_cache.sqlite",
         manifest_path=root / "metadb" / "manifest.json",
+        local_metadb_path=root / "metadb" / DEFAULT_LOCAL_FILENAME,
     )
     if ensure:
         for d in (paths.root, paths.metadb_dir, paths.inbox_dir, paths.cache_dir, paths.downloads_dir, paths.runs_dir):
@@ -72,25 +77,87 @@ def is_safe_managed_filename(name: str) -> bool:
     return bool(_SAFE_MANAGED_RE.match(s))
 
 
-def resolve_active_metadb_path(cfg: HubConfig) -> tuple[str, str]:
+def resolve_active_metadb_args(cfg: HubConfig) -> dict[str, str]:
     """
-    解析当前生效的离线库绝对路径与模式：返回 (mode, path_str)。
-    mode 为 'off' / 'external' / 'managed'。
+    解析当前生效离线库的完整 v2 构造参数：
+      {"mode", "db_path", "fp_db_path", "local_db_path", "outbox_dir"}
     """
     mdb = cfg.tidy.metadb
     mode = (mdb.mode or "off").strip().lower()
     if mode == "external":
         ext = (mdb.external_path or "").strip()
-        if not ext:
-            return "external", ""
-        return "external", str(Path(ext).expanduser())
+        return {
+            "mode": "external",
+            "db_path": str(Path(ext).expanduser()) if ext else "",
+            "fp_db_path": "",
+            "local_db_path": "",
+            "outbox_dir": "",
+        }
     if mode == "managed":
-        fn = (mdb.managed_file or "").strip()
-        if not is_safe_managed_filename(fn):
-            return "managed", ""
         paths = get_tidy_paths(cfg, ensure=False)
-        return "managed", str(paths.metadb_dir / fn)
+        fn = (mdb.managed_file or "").strip()
+        fp_fn = (mdb.managed_fp_file or "").strip()
+        db_p = str(paths.metadb_dir / fn) if (fn and is_safe_managed_filename(fn)) else ""
+        fp_p = str(paths.metadb_dir / fp_fn) if (fp_fn and is_safe_managed_filename(fp_fn)) else ""
+        return {
+            "mode": "managed",
+            "db_path": db_p,
+            "fp_db_path": fp_p,
+            "local_db_path": str(paths.local_metadb_path),
+            "outbox_dir": "",
+        }
+    return {
+        "mode": "off",
+        "db_path": "",
+        "fp_db_path": "",
+        "local_db_path": "",
+        "outbox_dir": "",
+    }
+
+
+def resolve_active_metadb_path(cfg: HubConfig) -> tuple[str, str]:
+    """
+    解析当前生效离线库主路径与模式：返回 (mode, path_str)。
+    mode 为 'off' / 'external' / 'managed'。
+    在 managed 纯本机层模式下（无公共元数据包），返回 ctmdb_local.sqlite 路径。
+    """
+    args = resolve_active_metadb_args(cfg)
+    mode = args["mode"]
+    if mode == "external":
+        return "external", args["db_path"]
+    if mode == "managed":
+        return "managed", args["db_path"] or args["local_db_path"]
     return "off", ""
+
+
+def open_active_metastore(
+    cfg: HubConfig,
+    *,
+    writeback: bool = False,
+    trust_live_aliases: Optional[bool] = None,
+) -> Optional[MetaStore]:
+    """统一打开当前生效的 MetaStore（支持 v2 目录/三文件、managed 本机层与 v1 只读兼容）。"""
+    args = resolve_active_metadb_args(cfg)
+    if args["mode"] == "off":
+        return None
+    if not (args["db_path"] or args["fp_db_path"] or args["local_db_path"]):
+        return None
+    if args["mode"] == "external":
+        p = args["db_path"]
+        if not p or (not os.path.isfile(p) and not os.path.isdir(p)):
+            return None
+    else:
+        get_tidy_paths(cfg, ensure=True)
+    tl = cfg.tidy.metadb.trust_live_aliases if trust_live_aliases is None else bool(trust_live_aliases)
+    ms = MetaStore(
+        args["db_path"],
+        writeback=writeback,
+        trust_live_aliases=tl,
+        fp_db_path=args["fp_db_path"],
+        local_db_path=args["local_db_path"],
+        outbox_dir=args["outbox_dir"],
+    )
+    return ms if ms.enabled else None
 
 
 def build_engine_config(
@@ -105,9 +172,24 @@ def build_engine_config(
     defs = td.defaults
     mdb = td.metadb
     paths = get_tidy_paths(cfg, ensure=True)
-    mode, db_path = resolve_active_metadb_path(cfg)
-    if mode == "off" or not db_path or not os.path.isfile(db_path):
-        db_path = ""
+    m_args = resolve_active_metadb_args(cfg)
+    mode = m_args["mode"]
+    db_path = m_args["db_path"]
+    fp_path = m_args["fp_db_path"]
+    loc_path = m_args["local_db_path"]
+
+    has_any_db = False
+    if mode == "external":
+        if db_path and (os.path.isfile(db_path) or os.path.isdir(db_path)):
+            has_any_db = True
+        else:
+            db_path = ""
+    elif mode == "managed":
+        if db_path and not os.path.isfile(db_path):
+            db_path = ""
+        if fp_path and not os.path.isfile(fp_path):
+            fp_path = ""
+        has_any_db = bool(db_path or fp_path or (loc_path and (os.path.isfile(loc_path) or paths.metadb_dir.is_dir())))
 
     def _opt_bool(key: str, default: bool) -> bool:
         return bool(opts[key]) if key in opts and opts[key] is not None else default
@@ -124,7 +206,10 @@ def build_engine_config(
         douban_api_key=td.douban_api_key,
         use_douban=bool(td.use_douban),
         meta_db_path=db_path,
-        meta_db_writeback=bool(wb and db_path),
+        meta_fp_db_path=fp_path,
+        meta_local_db_path=loc_path,
+        meta_outbox_dir=m_args["outbox_dir"],
+        meta_db_writeback=bool(wb and has_any_db),
         writeback_min_votes=mdb.writeback_min_votes,
         tidy_cache_db_path=str(paths.cache_db_path),
         trust_live_aliases=mdb.trust_live_aliases,

@@ -1183,7 +1183,14 @@ def plan_mapping(
                                 )
                             )
                             plan.stats["rewrite"] += 1
-                            plan.emby_preview_rel_dirs.append((_parent_rel_dir(desired_rel), "Modified"))
+                            same_media_inplace = (
+                                cfg.safety.preserve_mtime_on_rewrite
+                                and bool(prev.sha1)
+                                and prev.sha1 == rf.sha1
+                                and int(prev.size or 0) == int(rf.size or 0)
+                            )
+                            if not same_media_inplace:
+                                plan.emby_preview_rel_dirs.append((_parent_rel_dir(desired_rel), "Modified"))
                     else:
                         # cur_rel != desired_rel -> 优先 os.rename 迁移
                         is_case_only = local_key(cur_rel) == local_key(desired_rel)

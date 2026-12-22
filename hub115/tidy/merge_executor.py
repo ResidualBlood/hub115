@@ -26,7 +26,6 @@ from typing import Any, Callable, Optional
 from ..core.config import HubConfig
 from ..core.db import connect, fs_ops_add, life_get_state, transaction
 from .engine.parser import human_size
-from .engine.sha1_schema import SRC_MASK_115, SRC_MASK_TIDY
 from .merge_planner import MergeCancelledError
 
 _YEAR_IN_FOLDER_RE = re.compile(r"\((\d{4})\)")
@@ -1260,7 +1259,6 @@ def apply_saved_merge_plan(
                 meta_store.sink_organized_unit(
                     unit_payload,
                     run_id,
-                    source_bit=SRC_MASK_115 | SRC_MASK_TIDY,
                     conflict_log_path=cpath,
                 )
                 _append_op({"phase": "unit_sunk", "unit_idx": idx_i})

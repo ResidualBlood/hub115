@@ -29,17 +29,18 @@ from typing import Any, Callable, Optional
 
 from ..clouds.net.proxy import open_https_connection
 from ..core.config import HubConfig
+from .engine.metadb_schema_v2 import ROLE_PUBLIC_FP, ROLE_PUBLIC_META
 from .guards import TidyError
 from .metadb import (
     SQLITE_MAGIC,
+    ensure_local_overlay_file,
     invalidate_metadb_status_cache,
-    migrate_sink_data,
     prune_old_managed_versions,
     record_manifest_version,
     verify_sqlite_file,
 )
 from .net import mask_url_secrets, parse_proxy_url
-from .settings import get_tidy_paths, resolve_active_metadb_path
+from .settings import get_tidy_paths
 
 _MAX_REDIRECTS = 5
 _MAX_COMPRESS_RATIO = 200.0
@@ -521,14 +522,14 @@ def import_metadb_from_url(
     url: str,
     expected_sha256: str = "",
     use_proxy: bool = False,
-    migrate_sink: bool = True,
     progress_fn: Optional[Callable[[str, int, int, float, str], None]] = None,
     cancel_fn: Optional[Callable[[], bool]] = None,
     log: Callable[[str], None] = print,
 ) -> dict[str, Any]:
     """
-    从远程 URL 流式下载、解压、校验并导入为新的版本化托管离线库（不直接改 config，由调用方原子切指针）。
-    返回 {"managed_file", "format", "download_bytes", "sha256", "stats", "migrated"}。
+    从远程 URL 流式下载、解压、执行完整性与防泄漏审计闸门并导入为版本化托管公共包
+    （自动识别 ctmdb 公共元数据包或 ctmdb_fp 公共指纹包，永不改动 ctmdb_local.sqlite）。
+    返回 {"managed_file", "dataset_role", "format", "download_bytes", "sha256", "stats"}。
     """
     paths = get_tidy_paths(cfg, ensure=True)
     mdb_cfg = cfg.tidy.metadb
@@ -540,24 +541,19 @@ def import_metadb_from_url(
 
     proxy_str = cfg.tidy.proxy if use_proxy else ""
     masked_u = mask_import_url(url)
-    log(f"[在线导入] 开始拉取远程离线库: {masked_u} (代理={'开' if (use_proxy and proxy_str) else '关'})")
+    log(f"[在线导入] 开始拉取远程公开数据集: {masked_u} (代理={'开' if (use_proxy and proxy_str) else '关'})")
     if progress_fn:
         progress_fn("connect", 0, 0, 0.0, "正在校验地址并建立连接…")
 
     raw_part = paths.downloads_dir / f"import_{int(job_id)}.raw.part"
-    sqlite_part = paths.metadb_dir / f"emby_meta.import_{int(job_id)}.sqlite.part"
-    final_name = f"emby_meta.{time.strftime('%Y%m%d_%H%M%S')}.sqlite"
-    final_path = paths.metadb_dir / final_name
-    if final_path.exists():
-        final_name = f"emby_meta.{time.strftime('%Y%m%d_%H%M%S')}_{int(job_id)}.sqlite"
-        final_path = paths.metadb_dir / final_name
-
-    created_final = [False]
+    sqlite_part = paths.metadb_dir / f"ctmdb.import_{int(job_id)}.sqlite.part"
+    final_path_holder: list[Optional[Path]] = [None]
 
     def _cleanup() -> None:
         targets = [raw_part, sqlite_part, Path(str(sqlite_part) + "-wal"), Path(str(sqlite_part) + "-shm")]
-        if created_final[0]:
-            targets.extend([final_path, Path(str(final_path) + "-wal"), Path(str(final_path) + "-shm")])
+        fp_final = final_path_holder[0]
+        if fp_final is not None:
+            targets.extend([fp_final, Path(str(fp_final) + "-wal"), Path(str(fp_final) + "-shm")])
         for p in targets:
             if p.exists():
                 try:
@@ -641,24 +637,23 @@ def import_metadb_from_url(
                 raw_part.unlink()
             except OSError:
                 pass
-        log(f"[在线导入] 格式识别: {fmt}，开始 SQLite 完整性与安全白名单校验 (PRAGMA quick_check)...")
+        log(f"[在线导入] 格式识别: {fmt}，开始 SQLite 完整性与防泄漏审计闸门 (PRAGMA quick_check + audit-public)...")
         if progress_fn:
-            progress_fn("verify", 0, 1, 0.0, "正在执行 SQLite quick_check 与安全校验…")
-        stats = verify_sqlite_file(sqlite_part, run_quick_check=True, require_no_triggers=True)
+            progress_fn("verify", 0, 1, 0.0, "正在执行 SQLite 完整性与防泄漏审计…")
+        stats = verify_sqlite_file(sqlite_part, run_quick_check=True, require_no_triggers=True, run_public_audit=True)
+        role = str(stats.get("role") or ROLE_PUBLIC_META)
+        prefix = "ctmdb_fp" if role == ROLE_PUBLIC_FP else "ctmdb"
+        final_name = f"{prefix}.{time.strftime('%Y%m%d_%H%M%S')}.sqlite"
+        final_path = paths.metadb_dir / final_name
+        if final_path.exists():
+            final_name = f"{prefix}.{time.strftime('%Y%m%d_%H%M%S')}_{int(job_id)}.sqlite"
+            final_path = paths.metadb_dir / final_name
         log(
-            f"[在线导入] 校验通过 ({stats['schema']}): 作品 {stats['counts']['master']:,} | "
-            f"SHA-1 {stats['counts']['sha1']:,} | 活别名 {stats['counts']['live_aliases']:,}"
+            f"[在线导入] 审计通过 ({stats['schema']}): 作品 {stats['counts']['master']:,} | "
+            f"指纹 {stats['counts']['sha1']:,}"
         )
 
-        migrated = {"sha1": 0, "file_names": 0, "live_aliases": 0, "overrides": 0, "journals": 0}
-        if migrate_sink:
-            _, cur_active = resolve_active_metadb_path(cfg)
-            if cur_active and os.path.isfile(cur_active):
-                if progress_fn:
-                    progress_fn("migrate", 0, 1, 0.0, "正在合并旧库本地沉淀数据…")
-                migrated = migrate_sink_data(cur_active, sqlite_part, log=log)
-
-        for suf in ("-wal", "-shm"):
+        for suf in ("-wal", "-shm", "-journal"):
             wp = Path(str(sqlite_part) + suf)
             if wp.exists():
                 try:
@@ -666,30 +661,35 @@ def import_metadb_from_url(
                 except OSError:
                     pass
         if progress_fn:
-            progress_fn("switch", 0, 1, 0.0, "正在原子切换新离线库…")
+            progress_fn("switch", 0, 1, 0.0, "正在原子切换公开数据集…")
         os.replace(sqlite_part, final_path)
-        created_final[0] = True
+        final_path_holder[0] = final_path
+        ensure_local_overlay_file(paths.local_metadb_path)
         final_stats = verify_sqlite_file(final_path, run_quick_check=False, require_no_triggers=False)
         record_manifest_version(
             cfg,
             final_name,
             origin="imported",
+            dataset_role=role,
             source_url_masked=masked_u,
             sha256=actual_sha,
             stats=final_stats,
         )
         keep_set = {final_name}
-        if cfg.tidy.metadb.mode == "managed" and cfg.tidy.metadb.managed_file:
-            keep_set.add(cfg.tidy.metadb.managed_file)
+        if cfg.tidy.metadb.mode == "managed":
+            if cfg.tidy.metadb.managed_file:
+                keep_set.add(cfg.tidy.metadb.managed_file)
+            if cfg.tidy.metadb.managed_fp_file:
+                keep_set.add(cfg.tidy.metadb.managed_fp_file)
         prune_old_managed_versions(cfg, keep_files=keep_set, max_extra_backups=1)
         invalidate_metadb_status_cache()
         return {
             "managed_file": final_name,
+            "dataset_role": role,
             "format": fmt,
             "download_bytes": dl_bytes,
             "sha256": actual_sha,
             "stats": final_stats,
-            "migrated": migrated,
         }
     except Exception:
         _cleanup()

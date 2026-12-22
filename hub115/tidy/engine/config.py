@@ -13,6 +13,9 @@ class TidyConfig:
     douban_api_key: str = ""
     use_douban: bool = False
     meta_db_path: str = ""
+    meta_fp_db_path: str = ""
+    meta_local_db_path: str = ""
+    meta_outbox_dir: str = ""
     meta_db_writeback: bool = True
     writeback_min_votes: int = 20
     tidy_cache_db_path: str = ""

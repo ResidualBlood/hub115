@@ -41,6 +41,7 @@ from .dao import (
     tidy_job_update_parent_undo,
     tidy_preview_has_successful_apply,
 )
+from .engine.metadb_schema_v2 import ROLE_PUBLIC_FP
 from .engine.meta_store import MetaStore
 from .engine.online_api import DoubanClient, TMDBClient
 from .engine.organizer import TidyCancelledError, run_tidy
@@ -48,7 +49,6 @@ from .engine.overrides import UserOverrides
 from .engine.p115_executor import apply_saved_115_plan
 from .engine.p115_fs import P115FS, P115Sha1Provider
 from .engine.resolver import MediaResolver
-from .engine.sha1_schema import SRC_MASK_115, SRC_MASK_TIDY
 from .guards import TidyError, collect_protected_cids, inspect_tidy_scope, make_delete_guard, validate_tidy_cid
 from .importer import ImportCancelledError, import_metadb_from_url
 from .merge_executor import apply_saved_merge_plan
@@ -56,7 +56,7 @@ from .merge_planner import MergeCancelledError, build_merge_preview_plan
 from .merge_router import inspect_merge_scope, resolve_effective_merge_config
 from .metadb import adopt_inbox_file, invalidate_metadb_status_cache, metadb_status, verify_sqlite_file
 from .net import mask_url_secrets
-from .settings import build_engine_config, get_job_dir, get_tidy_paths, resolve_active_metadb_path
+from .settings import build_engine_config, get_job_dir, get_tidy_paths, open_active_metastore, resolve_active_metadb_path
 from .tree_cache import try_load_cached_tree_snapshot
 
 
@@ -271,7 +271,14 @@ def _do_preview(cfg: HubConfig, job: dict[str, Any], job_dir: Path, _hb, _is_can
         raise TidyError("既未启用可用的离线元数据库，也未配置 TMDB API Key，无法执行刮削预览", status=422)
 
     api, gate = _build_api(cfg, call_log=job_dir / "p115_calls.log")
-    meta = MetaStore(eng_cfg.meta_db_path, writeback=False, trust_live_aliases=eng_cfg.trust_live_aliases)
+    meta = MetaStore(
+        eng_cfg.meta_db_path,
+        writeback=False,
+        trust_live_aliases=eng_cfg.trust_live_aliases,
+        fp_db_path=eng_cfg.meta_fp_db_path,
+        local_db_path=eng_cfg.meta_local_db_path,
+        outbox_dir=eng_cfg.meta_outbox_dir,
+    )
     tmdb = TMDBClient(
         eng_cfg.tmdb_api_key,
         language=eng_cfg.tmdb_language,
@@ -532,6 +539,9 @@ def _do_apply(
         eng_cfg.meta_db_path,
         writeback=bool(want_sink and mdb_info["ready"] and mdb_info["writable"]),
         trust_live_aliases=eng_cfg.trust_live_aliases,
+        fp_db_path=eng_cfg.meta_fp_db_path,
+        local_db_path=eng_cfg.meta_local_db_path,
+        outbox_dir=eng_cfg.meta_outbox_dir,
     )
     api, gate = _build_api(cfg, call_log=job_dir / "p115_calls.log")
 
@@ -574,7 +584,6 @@ def _do_apply(
                 meta.sink_organized_unit(
                     unit_payload,
                     rid,
-                    source_bit=SRC_MASK_115 | SRC_MASK_TIDY,
                     conflict_log_path=cpath,
                 )
 
@@ -789,8 +798,10 @@ def _do_undo_writeback(cfg: HubConfig, job: dict[str, Any], _hb, _finish) -> int
     if parent.get("metadb_fp") and mdb_info.get("fingerprint") and parent["metadb_fp"] != mdb_info["fingerprint"]:
         raise TidyError("当前生效的离线库与该次整理写入时的离线库指纹不一致，已拒绝撤销", status=412)
 
-    _hb("undo_wb", 0, 1, f"正在按 run_id={parent['run_id']} 撤销主库回写与四层沉淀…", force=True)
-    meta = MetaStore(db_path, writeback=True)
+    _hb("undo_wb", 0, 1, f"正在按 run_id={parent['run_id']} 撤销本机叠加层回写与沉淀…", force=True)
+    meta = open_active_metastore(cfg, writeback=True)
+    if meta is None:
+        raise TidyError("无法打开当前离线元数据库", status=500)
     try:
         st = meta.undo_writeback(str(parent["run_id"]))
     finally:
@@ -822,24 +833,29 @@ def _do_metadb_import(cfg: HubConfig, job: dict[str, Any], _hb, _is_cancelled, _
         url=url,
         expected_sha256=str(opts.get("sha256") or ""),
         use_proxy=bool(opts.get("use_proxy", False)),
-        migrate_sink=bool(opts.get("migrate_sink", True)),
         progress_fn=lambda ph, c, t, spd, m: _hb(ph, c, t, m, speed=spd),
         cancel_fn=_is_cancelled,
         log=_emit,
     )
     store = ConfigStore(cfg.config_path)
-    store.update_tidy_metadb({"mode": "managed", "managed_file": res["managed_file"]})
-    _emit(f"[在线导入完成] 已原子切换生效离线库 -> {res['managed_file']}")
+    role = str(res.get("dataset_role") or "")
+    patch: dict[str, Any] = {"mode": "managed"}
+    if role == ROLE_PUBLIC_FP:
+        patch["managed_fp_file"] = res["managed_file"]
+    else:
+        patch["managed_file"] = res["managed_file"]
+    store.update_tidy_metadb(patch)
+    _emit(f"[在线导入完成] 已原子切换公开数据集 ({role or 'public_meta'}) -> {res['managed_file']}")
     _finish(
         "done",
         summary={
             "managed_file": res["managed_file"],
+            "dataset_role": role,
             "format": res["format"],
             "download_bytes": res["download_bytes"],
             "sha256": res["sha256"],
             "counts": (res.get("stats") or {}).get("counts") or {},
             "schema": (res.get("stats") or {}).get("schema") or "",
-            "migrated": res.get("migrated") or {},
             "config_switched": True,
         },
         phase="done",
@@ -850,23 +866,27 @@ def _do_metadb_import(cfg: HubConfig, job: dict[str, Any], _hb, _is_cancelled, _
 def _do_metadb_adopt(cfg: HubConfig, job: dict[str, Any], _hb, _finish) -> int:
     opts = dict(job.get("options") or {})
     name = str(opts.get("name") or "").strip()
-    _hb("verify", 0, 1, f"正在校验 inbox/{name} …", force=True)
-    fname, stats, migrated = adopt_inbox_file(
+    _hb("verify", 0, 1, f"正在校验并审计 inbox/{name} …", force=True)
+    fname, role, stats = adopt_inbox_file(
         cfg,
         name,
-        migrate_sink=bool(opts.get("migrate_sink", True)),
         log=_emit,
     )
     store = ConfigStore(cfg.config_path)
-    store.update_tidy_metadb({"mode": "managed", "managed_file": fname})
-    _emit(f"[inbox 识别完成] 已切换生效离线库 -> {fname}")
+    patch: dict[str, Any] = {"mode": "managed"}
+    if role == ROLE_PUBLIC_FP:
+        patch["managed_fp_file"] = fname
+    else:
+        patch["managed_file"] = fname
+    store.update_tidy_metadb(patch)
+    _emit(f"[inbox 识别完成] 已切换公开数据集 ({role}) -> {fname}")
     _finish(
         "done",
         summary={
             "managed_file": fname,
+            "dataset_role": role,
             "counts": stats.get("counts") or {},
             "schema": stats.get("schema") or "",
-            "migrated": migrated,
             "config_switched": True,
         },
         phase="done",
@@ -1059,6 +1079,9 @@ def _do_merge_apply(
         eng_cfg.meta_db_path,
         writeback=bool(want_sink and mdb_info["ready"] and mdb_info["writable"]),
         trust_live_aliases=eng_cfg.trust_live_aliases,
+        fp_db_path=eng_cfg.meta_fp_db_path,
+        local_db_path=eng_cfg.meta_local_db_path,
+        outbox_dir=eng_cfg.meta_outbox_dir,
     )
     api, gate = _build_api(cfg, call_log=job_dir / "p115_calls.log")
 

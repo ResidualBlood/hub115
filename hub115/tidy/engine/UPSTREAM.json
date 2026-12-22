@@ -9,8 +9,8 @@
     },
     "resolver.py": {
       "upstream_rel": "core/resolver.py",
-      "upstream_sha256": "55f570720f4ec4ed1349226927712ab12167f4c3fa75b587ec3312ff8a8c1f4a",
-      "ported_sha256": "55f570720f4ec4ed1349226927712ab12167f4c3fa75b587ec3312ff8a8c1f4a",
+      "upstream_sha256": "3e134d0cf0cf958a7f563d18419144dd66458dc35e31fbadfbd530abcadadbaf",
+      "ported_sha256": "3e134d0cf0cf958a7f563d18419144dd66458dc35e31fbadfbd530abcadadbaf",
       "patches": []
     },
     "wash.py": {
@@ -29,8 +29,8 @@
     },
     "sha1_schema.py": {
       "upstream_rel": "core/sha1_schema.py",
-      "upstream_sha256": "44a397d16acd8d7370b2edcfacf4e9a6c001e86f4a86e6a77c083304c65b2248",
-      "ported_sha256": "44a397d16acd8d7370b2edcfacf4e9a6c001e86f4a86e6a77c083304c65b2248",
+      "upstream_sha256": "d6a401271cf9706f1b5dd73a22f5a2cc4ea0a78d98172fabd0a6edc7164314ea",
+      "ported_sha256": "d6a401271cf9706f1b5dd73a22f5a2cc4ea0a78d98172fabd0a6edc7164314ea",
       "patches": []
     },
     "overrides.py": {
@@ -56,17 +56,14 @@
     },
     "meta_store.py": {
       "upstream_rel": "core/meta_store.py",
-      "upstream_sha256": "b70682646fade3cdf85f9fb4661f5bdf19b4934de7d044c31be63f580e074e3f",
-      "ported_sha256": "86c6be9b7f8f66b29c4d4d6e790da196bf37ce842c312f970ba9f6b10111265a",
-      "patches": [
-        "ro_immutable_fallback",
-        "configurable_cache_size"
-      ]
+      "upstream_sha256": "e072fc620e3054c9a844a152c8578b34bae9d8482075b9545838f92e410f58c7",
+      "ported_sha256": "e072fc620e3054c9a844a152c8578b34bae9d8482075b9545838f92e410f58c7",
+      "patches": []
     },
     "organizer.py": {
       "upstream_rel": "core/organizer.py",
-      "upstream_sha256": "8fdc6760bf4508027be163f8d23f368b003d34ebe9e3e536bf9966af38a5d0ce",
-      "ported_sha256": "831f4d993055cd7a835e1b8b43e5f1f5c875663ea2de4698ed3a986e0aab6acd",
+      "upstream_sha256": "23dfcd25239e8e2bfd441ebb4f9ed1d49ce72c14d9a68a433c8623e15fac418f",
+      "ported_sha256": "291a6690cb5f1560ec3b0cd5bbed9d4570867ec34e69d404cc86f7f8e4399bbe",
       "patches": [
         "p115_mediafs_only",
         "progress_cancel_hooks",
@@ -91,6 +88,12 @@
         "direct_api115_import",
         "phase_cancel_guard_notify_hooks"
       ]
+    },
+    "metadb_schema_v2.py": {
+      "upstream_rel": "core/metadb_schema_v2.py",
+      "upstream_sha256": "7f9cb604130fd8ba2bf54d9be1bc31d71c40814c0c2b94f868471d633c32d6ee",
+      "ported_sha256": "7f9cb604130fd8ba2bf54d9be1bc31d71c40814c0c2b94f868471d633c32d6ee",
+      "patches": []
     }
   }
 }

@@ -737,11 +737,11 @@ def handle_undo_writeback(app: Any, job_id: int) -> dict[str, Any]:
 
 
 def handle_metadb_create(app: Any) -> dict[str, Any]:
-    _ensure_no_active_job(app, msg="有整理或导入作业正在运行，暂不可新建离线库")
+    _ensure_no_active_job(app, msg="有整理或导入作业正在运行，暂不可初始化本机叠加层")
     fname, stats = create_blank_metadb(app.cfg)
-    app.reload_config_with(lambda store: store.update_tidy_metadb({"mode": "managed", "managed_file": fname}))
+    app.reload_config_with(lambda store: store.update_tidy_metadb({"mode": "managed", "managed_file": fname, "managed_fp_file": ""}))
     invalidate_metadb_status_cache()
-    return {"ok": True, "file": fname, "switched": True, "stats": stats, "status": metadb_status(app.cfg, force=True)}
+    return {"ok": True, "file": fname or "ctmdb_local.sqlite", "switched": True, "stats": stats, "status": metadb_status(app.cfg, force=True)}
 
 
 def handle_metadb_import(app: Any, body: dict[str, Any]) -> dict[str, Any]:
@@ -767,7 +767,6 @@ def handle_metadb_import(app: Any, body: dict[str, Any]) -> dict[str, Any]:
                     "url": url,
                     "sha256": sha256,
                     "use_proxy": use_proxy,
-                    "migrate_sink": bool(body.get("migrate_sink", True)),
                 },
             )
     finally:
@@ -791,7 +790,7 @@ def handle_metadb_adopt(app: Any, body: dict[str, Any]) -> dict[str, Any]:
                 conn,
                 kind="metadb_adopt",
                 uid=_master_uid(app),
-                options={"name": name, "migrate_sink": bool(body.get("migrate_sink", True))},
+                options={"name": name},
             )
     finally:
         conn.close()
@@ -813,11 +812,28 @@ def handle_metadb_switch(app: Any, body: dict[str, Any]) -> dict[str, Any]:
         patch["external_path"] = str(ext_p)
     elif mode == "managed":
         fn = str(body.get("managed_file") or "").strip()
-        if not is_safe_managed_filename(fn):
+        fp_fn = str(body.get("managed_fp_file") or "").strip()
+        if fn:
+            if not is_safe_managed_filename(fn):
+                raise TidyError("请选择有效的托管离线库版本文件", status=400)
+            p = get_tidy_paths(app.cfg, ensure=True).metadb_dir / fn
+            info = verify_sqlite_file(p, run_quick_check=False, require_no_triggers=True)
+            if info.get("role") == "public_fp":
+                patch["managed_fp_file"] = fn
+            else:
+                patch["managed_file"] = fn
+        if fp_fn:
+            if not is_safe_managed_filename(fp_fn):
+                raise TidyError("请选择有效的托管指纹包文件", status=400)
+            p_fp = get_tidy_paths(app.cfg, ensure=True).metadb_dir / fp_fn
+            verify_sqlite_file(p_fp, run_quick_check=False, require_no_triggers=True)
+            patch["managed_fp_file"] = fp_fn
+        if not fn and not fp_fn and "managed_fp_file" in body and body.get("managed_fp_file") == "":
+            patch["managed_fp_file"] = ""
+        elif not fn and not fp_fn and "managed_file" in body and body.get("managed_file") == "":
+            patch["managed_file"] = ""
+        elif not fn and not fp_fn:
             raise TidyError("请选择有效的托管离线库版本文件", status=400)
-        p = get_tidy_paths(app.cfg, ensure=True).metadb_dir / fn
-        verify_sqlite_file(p, run_quick_check=False, require_no_triggers=True)
-        patch["managed_file"] = fn
 
     app.reload_config_with(lambda store: store.update_tidy_metadb(patch))
     invalidate_metadb_status_cache()

@@ -541,8 +541,14 @@ def _build_resolved_from_sha1(
     由 L0 SHA-1 或 L0.5 (filename, file_size) 构造权威 ResolvedMedia，并执行合理性自检
     （若文件名年份与 L0 年份差 >=2 且标题完全不符，拦截进 _review 防止历史库错刮传播）。
     """
-    mask = int(rec.get("sources_mask") or 0)
-    src_tag = "GD+115" if mask == 3 else ("GD" if (mask & 1) else "115")
+    fp_layer = str(rec.get("fp_layer") or "")
+    n_conf = max(1, int(rec.get("n_confirm") or 1))
+    if fp_layer == "local":
+        src_tag = "local"
+    elif fp_layer == "v1":
+        src_tag = "v1"
+    else:
+        src_tag = f"fp×{n_conf}" if n_conf > 1 else "fp"
     mtype = rec["media_type"]
     tid = int(rec["tmdb_id"])
     series_cat = (rec.get("series_category") or "").strip().upper()
@@ -606,17 +612,23 @@ def _build_resolved_from_sha1(
         "L0 SHA-1" if match_layer == "L0_sha1"
         else ("L0.5 名+大小" if match_layer == "L0_name_size" else "L0.5 唯一大小")
     )
+    title_best = str(rec.get("title_best") or "").strip() or (
+        str(mrec.get("title_best_zh") or "").strip() if mrec else f"TMDB-{tid}"
+    )
+    folder_name = str(rec.get("folder_name") or "").strip() or build_folder_name(
+        title_best, rec_yr, tid, is_tv=(mtype == "tv")
+    )
     return ResolvedMedia(
         media_type=mtype,
         tmdb_id=tid,
-        title_best=rec["title_best"],
+        title_best=title_best,
         year=rec_yr,
-        folder_name=rec["folder_name"],
+        folder_name=folder_name,
         series_category=series_cat if mtype == "tv" else "",
         is_concert=is_conc,
         original_language=orig_lang,
         countries=tuple(sorted(countries)),
-        title_hints=(rec["title_best"],),
+        title_hints=(title_best,),
         status=status,
         note=f"{layer_tag}精确命中[{src_tag}] ({hit_cnt}/{total_cnt}文件)",
         risks=risks,
@@ -651,13 +663,16 @@ def _precompute_tv_file_plan(
         orig_fn = os.path.basename(vp)
         srec = sha1_map.get(vp)
         if srec:
-            season_num = int(srec["season_num"]) if srec.get("season_num") is not None else 1
+            raw_s = srec.get("season_num") if srec.get("season_num") is not None else srec.get("season")
+            raw_e = srec.get("ep_num") if srec.get("ep_num") is not None else srec.get("episode")
+            std_fn_v = srec.get("std_filename") or srec.get("release_name") or ""
+            season_num = int(raw_s) if raw_s is not None else 1
             qdir = srec.get("quality_dir") or detect_quality(orig_fn if has_resolution(orig_fn) else rel)[1]
-            if use_std_filename and srec.get("std_filename"):
-                new_fn = srec["std_filename"]
+            if use_std_filename and std_fn_v:
+                new_fn = std_fn_v
             else:
                 work_fn = strip_chinese_keep_english(orig_fn) if do_strip_cn else orig_fn
-                new_fn = normalize_series_ep_filename(work_fn, season_num=season_num, ep_num=srec.get("ep_num"))
+                new_fn = normalize_series_ep_filename(work_fn, season_num=season_num, ep_num=raw_e)
             if do_strip_cn:
                 new_fn = strip_chinese_keep_english(new_fn)
             plan[vp] = (season_num, qdir, new_fn)
@@ -1286,7 +1301,8 @@ def run_tidy(
                 for vp, _, _ in r["videos"]:
                     orig_fn = os.path.basename(vp)
                     srec = smap.get(vp)
-                    std_fn_clean = re.sub(r"\.dup\d+(?=\.[^.]+$)", "", srec["std_filename"], flags=re.I) if (srec and srec.get("std_filename")) else ""
+                    srec_fn = (srec.get("std_filename") or srec.get("release_name") or "") if srec else ""
+                    std_fn_clean = re.sub(r"\.dup\d+(?=\.[^.]+$)", "", srec_fn, flags=re.I) if srec_fn else ""
                     if srec and cfg.sha1_use_std_filename and std_fn_clean:
                         cand_fn = std_fn_clean
                         if cfg.strip_movie_chinese:

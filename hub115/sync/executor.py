@@ -751,7 +751,15 @@ def execute_plan(
         for idx, fsize, fmtime_ns, err_msg in raw_results:
             op = runnable_ops[idx]
             preserved_ok = (op.kind == OpKind.REWRITE and preserve_mtime and op.prev_stat is not None)
-            need_emby = not (preserved_ok and op.reason in ("upgrade_legacy_strm", "adopt_existing_strm"))
+            same_media_url = (
+                op.reason in ("url_changed", "sha1_repaired_url")
+                and op.prev_row is not None
+                and op.remote_file is not None
+                and bool(op.prev_row.sha1)
+                and op.prev_row.sha1 == op.remote_file.sha1
+                and int(op.prev_row.size or 0) == int(op.remote_file.size or 0)
+            )
+            need_emby = not (preserved_ok and (op.reason in ("upgrade_legacy_strm", "adopt_existing_strm") or same_media_url))
             write_outcomes.append((op, fsize, fmtime_ns, need_emby, err_msg))
     else:
         def _exec_write_one(op: Op) -> tuple[Op, int, int, bool, Optional[str]]:
@@ -791,9 +799,17 @@ def execute_plan(
                         preserve_times_ns=preserve_ns,
                         skip_mkdir=(op.kind == OpKind.REWRITE and old_st is not None),
                     )
+                same_media_url = (
+                    op.reason in ("url_changed", "sha1_repaired_url")
+                    and op.prev_row is not None
+                    and op.remote_file is not None
+                    and bool(op.prev_row.sha1)
+                    and op.prev_row.sha1 == op.remote_file.sha1
+                    and int(op.prev_row.size or 0) == int(op.remote_file.size or 0)
+                )
                 need_emby = not (
                     preserve_ns is not None
-                    and op.reason in ("upgrade_legacy_strm", "adopt_existing_strm")
+                    and (op.reason in ("upgrade_legacy_strm", "adopt_existing_strm") or same_media_url)
                 )
                 return op, st.st_size, st.st_mtime_ns, need_emby, None
             except OSError as exc:

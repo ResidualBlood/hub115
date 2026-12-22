@@ -29,7 +29,7 @@ from .dao import (
     tidy_job_recover_crashed,
     tidy_job_request_cancel,
 )
-from .metadb import invalidate_metadb_status_cache
+from .metadb import ingest_metadb_outbox, invalidate_metadb_status_cache
 from .settings import get_job_dir
 
 
@@ -325,6 +325,7 @@ class TidyRunner:
 
     def _loop(self) -> None:
         self._recover_on_boot()
+        last_outbox_check = 0.0
         while not self._stop.is_set():
             self._wakeup.wait(timeout=5.0)
             self._wakeup.clear()
@@ -337,6 +338,13 @@ class TidyRunner:
                     break
                 job = self._next_job(cfg)
                 if job is None:
+                    now_m = time.monotonic()
+                    if (now_m - last_outbox_check) >= 60.0:
+                        last_outbox_check = now_m
+                        try:
+                            ingest_metadb_outbox(cfg, log=self._log)
+                        except Exception as exc:
+                            self._log(f"[metadb-outbox] 自动吸收异常: {exc}")
                     break
                 try:
                     self._run_one(cfg, job)

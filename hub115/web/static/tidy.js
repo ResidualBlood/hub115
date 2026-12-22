@@ -989,11 +989,17 @@
             if (mdb.mode === "off") {
                 sumEl.innerHTML = `当前模式：<b>纯在线模式（不使用离线库）</b> · ${ftsTxt} · 繁简：${zhTxt}`;
             } else if (mdb.ready) {
+                const schemaBadge = mdb.schema_family === "v1"
+                    ? '<span class="badge b-amber">v1 旧版只读</span>'
+                    : `<span class="badge b-cyan">${esc(mdb.schema || "v2.0")}</span>`;
+                const locTxt = (c.local_overrides || c.local_sha1)
+                    ? ` · 本机覆盖 <b>${fmtNum(c.local_overrides || 0)}</b> / 本机指纹 <b>${fmtNum(c.local_sha1 || 0)}</b>`
+                    : "";
                 sumEl.innerHTML =
-                    `当前模式：<b>${mdb.mode === "external" ? "自有本地库" : "托管离线库"}</b> · ` +
+                    `当前模式：<b>${mdb.mode === "external" ? "自有本地库" : "托管离线库"}</b> ${schemaBadge} · ` +
                     `<code>${esc(mdb.path_display || "")}</code> (${fmtBytes(mdb.size || 0)}) · ` +
-                    `作品 <b>${fmtNum(c.master || 0)}</b> / SHA-1 <b>${fmtNum(c.sha1 || 0)}</b> / 活别名 <b>${fmtNum(c.live_aliases || 0)}</b> · ` +
-                    `${mdb.writable ? '<span class="badge b-green">可写沉淀</span>' : '<span class="badge b-amber">只读加速</span>'} · ${ftsTxt} · 繁简：${zhTxt}`;
+                    `作品 <b>${fmtNum(c.master || 0)}</b> / 指纹 <b>${fmtNum(c.sha1 || 0)}</b> / 活别名 <b>${fmtNum(c.live_aliases || 0)}</b>${locTxt} · ` +
+                    `${mdb.writable ? '<span class="badge b-green">本机层可写</span>' : '<span class="badge b-amber">只读加速</span>'} · ${ftsTxt} · 繁简：${zhTxt}`;
             } else {
                 sumEl.innerHTML = `<span style="color:#f87171">离线库未就绪：${esc(mdb.error || "请检查路径或重新创建/导入")}</span> · ${ftsTxt}`;
             }
@@ -1027,10 +1033,11 @@
             } else {
                 verBox.innerHTML = mlist.map((v) => {
                     const c = v.counts || {};
-                    const origLbl = v.origin === "created" ? "自建空库" : (v.origin === "inbox" ? "inbox 识别" : "在线导入");
+                    const roleLbl = v.role === "public_fp" ? "指纹包" : "元数据包";
+                    const origLbl = v.origin === "inbox" ? `inbox · ${roleLbl}` : `在线导入 · ${roleLbl}`;
                     return `<div class="td-ver-row ${v.active ? "on" : ""}">
                         <span class="mono">${esc(v.file)}</span>
-                        <span class="badge ${v.active ? "b-green" : "b-gray"}">${v.active ? "当前生效" : origLbl}</span>
+                        <span class="badge ${v.active ? "b-green" : "b-gray"}">${v.active ? "当前生效 · " + roleLbl : origLbl}</span>
                         <span class="hint mono">${fmtBytes(v.size)} · 作品 ${fmtNum(c.master || 0)} · 指纹 ${fmtNum(c.sha1 || 0)}</span>
                         <div style="margin-left:auto;display:flex;gap:6px">
                             ${v.active ? "" : `<button class="btn btn-ghost btn-xs" type="button" data-tdver="switch" data-file="${esc(v.file)}">切换启用</button>`}
@@ -1231,13 +1238,13 @@
         });
 
         $("#setTidyCreateBlankBtn")?.addEventListener("click", async () => {
-            const ok = await confirmDlg("一键新建空白离线库？", "将在数据目录新建完整 Schema v1.4 空白库并自动启用。配好 TMDB Key 后，每次整理成功会自动四层沉淀，越整理越快。");
+            const ok = await confirmDlg("初始化空白本机叠加层？", "将在数据目录初始化独立 ctmdb_local.sqlite（Schema v2.0）并启用纯本机沉淀模式。后续可随时在线导入公开元数据包或指纹包，本机沉淀数据永不受影响。");
             if (!ok) return;
             const btn = $("#setTidyCreateBlankBtn");
             btn.disabled = true;
             try {
                 const r = await api("/api/tidy/metadb/create", { body: {} });
-                toast(`已新建并启用空白离线库：${r.file}`, "ok");
+                toast(`已初始化并启用本机叠加层：${r.file}`, "ok");
                 loadSettingsCard();
             } catch (e) { toast(e.message, "err"); }
             finally { btn.disabled = false; }
@@ -1245,18 +1252,17 @@
 
         $("#setTidyImportBtn")?.addEventListener("click", async () => {
             const url = ($("#setTidyImpUrl") ? $("#setTidyImpUrl").value : "").trim();
-            if (!url) { toast("请填写远程离线库直链 URL（支持 .sqlite / .db / .gz / .zip / .xz）", "err"); return; }
+            if (!url) { toast("请填写远程公开包直链 URL（支持 .sqlite / .db / .gz / .zip / .xz）", "err"); return; }
             const sha = ($("#setTidyImpSha") ? $("#setTidyImpSha").value : "").trim();
             const useProxy = !!($("#setTidyImpProxy") && $("#setTidyImpProxy").checked);
-            const migrateSink = !($("#setTidyImpMigrate") && !$("#setTidyImpMigrate").checked);
             const btn = $("#setTidyImportBtn");
             btn.disabled = true;
             try {
                 const r = await api("/api/tidy/metadb/import", {
-                    body: { url, sha256: sha, use_proxy: useProxy, migrate_sink: migrateSink },
+                    body: { url, sha256: sha, use_proxy: useProxy },
                 });
                 TD.setImportJobId = r.job_id;
-                toast("已开始后台流式导入离线库，请查看进度条", "info");
+                toast("已开始后台流式导入并审计公开数据集，请查看进度条", "info");
                 pollSettingsImportJob(r.job_id);
             } catch (e) { toast(e.message, "err"); }
             finally { btn.disabled = false; }
@@ -1303,9 +1309,9 @@
             if (!b) return;
             const name = b.dataset.tdinbox;
             try {
-                const r = await api("/api/tidy/metadb/adopt", { body: { name, migrate_sink: true } });
+                const r = await api("/api/tidy/metadb/adopt", { body: { name } });
                 TD.setImportJobId = r.job_id;
-                toast(`已发起校验并启用 inbox/${name}`, "info");
+                toast(`已发起审计并启用 inbox/${name}`, "info");
                 pollSettingsImportJob(r.job_id);
             } catch (e) { toast(e.message, "err"); }
         });

@@ -349,8 +349,9 @@ class TidyMetaDbCfg:
     """离线元数据主库配置（支持 off 纯在线 / external 自有本地库 / managed 托管新建或在线导入库）。"""
 
     mode: str = "off"                   # off | external | managed
-    external_path: str = ""             # mode=external 时的本地 emby_meta.sqlite 路径
-    managed_file: str = ""              # mode=managed 时的版本化文件名（位于 <data_dir>/tidy/metadb/）
+    external_path: str = ""             # mode=external 时的本地 v2 目录(/mnt/ctmdb)或 .sqlite 路径
+    managed_file: str = ""              # mode=managed 时的公共元数据包文件名（位于 <data_dir>/tidy/metadb/，留空表示仅用本机叠加层）
+    managed_fp_file: str = ""           # mode=managed 时的可选公共指纹包文件名（位于 <data_dir>/tidy/metadb/）
     writeback: bool = True              # 执行成功后自动回写主表与四层沉淀（只读库自动禁用）
     writeback_min_votes: int = 20       # 无 ID 锚点时允许回写的最低 TMDB 票数门槛
     trust_live_aliases: bool = True     # 允许高置信实时沉淀活别名在 L1 直接定案
@@ -1063,6 +1064,9 @@ def load_config(config_path: str | Path = "") -> HubConfig:
     td_managed = str(td_mdb_raw.get("managed_file") or "").strip()
     if td_managed and ("/" in td_managed or "\\" in td_managed or ".." in td_managed):
         raise ConfigError(f"tidy.metadb.managed_file 不能包含路径分隔符: {td_managed!r}")
+    td_managed_fp = str(td_mdb_raw.get("managed_fp_file") or "").strip()
+    if td_managed_fp and ("/" in td_managed_fp or "\\" in td_managed_fp or ".." in td_managed_fp):
+        raise ConfigError(f"tidy.metadb.managed_fp_file 不能包含路径分隔符: {td_managed_fp!r}")
     td_proxy = str(td_raw.get("proxy") or "").strip()
     if td_proxy:
         p_low = td_proxy.lower()
@@ -1082,6 +1086,7 @@ def load_config(config_path: str | Path = "") -> HubConfig:
         mode=td_mode,
         external_path=str(td_mdb_raw.get("external_path") or "").strip(),
         managed_file=td_managed,
+        managed_fp_file=td_managed_fp,
         writeback=bool(td_mdb_raw.get("writeback", True)),
         writeback_min_votes=max(0, min(10000, _as_int(td_mdb_raw.get("writeback_min_votes"), 20, "tidy.metadb.writeback_min_votes"))),
         trust_live_aliases=bool(td_mdb_raw.get("trust_live_aliases", True)),

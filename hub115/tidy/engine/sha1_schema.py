@@ -1,120 +1,97 @@
 # -*- coding: utf-8 -*-
 """
-视频 SHA-1 指纹表、双文件名侧表、发布别名表与实时沉淀审计表的共享 Schema 与 UPSERT 口径。
+视频/原盘 SHA-1 指纹与本机叠加层共享 Schema 与 UPSERT 口径（Schema v2.0 + v1.x 兼容常量）。
 
-由 sync_sha1_index.py 与 core/meta_store.py 共用，确保：
-  - sources_mask 位语义统一：bit 1 = GD, bit 2 = 115, bit 4 = TIDY(整理实时沉淀)
-  - GD 与 115 同 SHA-1 合并时，始终以 GD 的 std_filename / folder_name 为准
-  - media_release_aliases_live 与 sink_journal 在全量同步和 --rebuild-master 中永不被清空
+v2.0 架构说明：
+  - 公开指纹包 (ctmdb_fp.sqlite): file_fingerprint + file_name_index，零路径、零网盘标记、按 n_confirm 排序
+  - 本机叠加层 (ctmdb_local.sqlite): local_fingerprint + local_file_names + local_release_aliases + sink_journal
+  - 保留旧版 SRC_MASK_* 常量别名以维持调用方签名兼容，v2 写入不再依赖盘位掩码
 """
 
 from __future__ import annotations
 
+from .metadb_schema_v2 import LOCAL_OVERLAY_DDL, PUBLIC_FP_DDL
+
+# 保留旧版常量名仅用于兼容既有调用签名（v2 不再存储或区分来源盘位）
 SRC_MASK_GD = 1
 SRC_MASK_115 = 2
 SRC_MASK_TIDY = 4
 
-DDL_MEDIA_FILE_SHA1 = """
-CREATE TABLE IF NOT EXISTS media_file_sha1 (
-    sha1            TEXT PRIMARY KEY CHECK (LENGTH(sha1) = 40),
-    media_type      TEXT NOT NULL CHECK (media_type IN ('movie', 'tv')),
-    tmdb_id         INTEGER NOT NULL CHECK (tmdb_id > 0),
-    title_best      TEXT NOT NULL,
-    year            INTEGER,
-    folder_name     TEXT NOT NULL,
-    series_category TEXT NOT NULL DEFAULT '',
-    season_num      INTEGER,
-    ep_num          INTEGER,
-    quality_dir     TEXT NOT NULL DEFAULT '',
-    std_filename    TEXT NOT NULL,
-    file_size       INTEGER NOT NULL DEFAULT 0,
-    sources_mask    INTEGER NOT NULL DEFAULT 0,
-    updated_at      TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_file_sha1_tmdb ON media_file_sha1(media_type, tmdb_id);
-CREATE INDEX IF NOT EXISTS idx_file_sha1_size ON media_file_sha1(file_size) WHERE file_size > 0;
+DDL_PUBLIC_FP = PUBLIC_FP_DDL
+DDL_LOCAL_OVERLAY = LOCAL_OVERLAY_DDL
 
-CREATE TABLE IF NOT EXISTS media_file_names (
-    file_size   INTEGER NOT NULL,
-    name_lower  TEXT NOT NULL,
-    sha1        TEXT NOT NULL,
-    PRIMARY KEY (file_size, name_lower, sha1)
-);
-CREATE INDEX IF NOT EXISTS idx_file_names_lookup ON media_file_names(file_size, name_lower);
+# 兼容旧引用名（指向 v2 本机层 DDL）
+DDL_SINK_TABLES = LOCAL_OVERLAY_DDL
+DDL_ALL_SHA1_AND_SINK = LOCAL_OVERLAY_DDL
 
-CREATE TABLE IF NOT EXISTS media_release_aliases (
-    norm_key     TEXT NOT NULL,
-    media_type   TEXT NOT NULL CHECK (media_type IN ('movie', 'tv')),
-    tmdb_id      INTEGER NOT NULL CHECK (tmdb_id > 0),
-    sample_alias TEXT NOT NULL,
-    n_files      INTEGER NOT NULL DEFAULT 1,
-    PRIMARY KEY (norm_key, media_type, tmdb_id)
-);
-CREATE INDEX IF NOT EXISTS idx_rel_aliases_lookup ON media_release_aliases(norm_key, media_type);
-CREATE INDEX IF NOT EXISTS idx_rel_aliases_tmdb ON media_release_aliases(media_type, tmdb_id);
-"""
-
-DDL_SINK_TABLES = """
-CREATE TABLE IF NOT EXISTS media_release_aliases_live (
-    norm_key     TEXT NOT NULL,
-    media_type   TEXT NOT NULL CHECK (media_type IN ('movie', 'tv')),
-    tmdb_id      INTEGER NOT NULL CHECK (tmdb_id > 0),
-    sample_alias TEXT NOT NULL,
-    origin       TEXT NOT NULL CHECK (origin IN ('file', 'dir')),
-    n_confirm    INTEGER NOT NULL DEFAULT 1,
-    trust        INTEGER NOT NULL DEFAULT 0,
-    first_run_id TEXT NOT NULL DEFAULT '',
-    last_run_id  TEXT NOT NULL DEFAULT '',
-    updated_at   TEXT NOT NULL,
-    PRIMARY KEY (norm_key, media_type, tmdb_id)
-);
-CREATE INDEX IF NOT EXISTS idx_rel_aliases_live_lookup
-    ON media_release_aliases_live(norm_key, media_type, trust);
-CREATE INDEX IF NOT EXISTS idx_rel_aliases_live_tmdb
-    ON media_release_aliases_live(media_type, tmdb_id);
-
-CREATE TABLE IF NOT EXISTS sink_journal (
-    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
-    run_id             TEXT NOT NULL,
-    tbl                TEXT NOT NULL,
-    pk_json            TEXT NOT NULL,
-    op                 TEXT NOT NULL CHECK (op IN ('insert', 'update', 'incr')),
-    prev_json          TEXT,
-    delta              INTEGER NOT NULL DEFAULT 0,
-    written_updated_at TEXT NOT NULL DEFAULT '',
-    created_at         TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_sink_journal_run ON sink_journal(run_id);
-"""
-
-DDL_ALL_SHA1_AND_SINK = DDL_MEDIA_FILE_SHA1 + "\n" + DDL_SINK_TABLES
-
-SQL_UPSERT_MEDIA_FILE_SHA1 = """
-INSERT INTO media_file_sha1 (
-    sha1, media_type, tmdb_id, title_best, year,
-    folder_name, series_category, season_num, ep_num,
-    quality_dir, std_filename, file_size, sources_mask, updated_at
-) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+SQL_UPSERT_PUBLIC_FP = """
+INSERT INTO file_fingerprint (
+    sha1, file_size, kind, media_type, tmdb_id, imdb_id, douban_id,
+    title_best, year, series_category, season, episode, iso_role,
+    release_name, resolution, hdr, dv, is_3d, is_diy, release_group,
+    n_confirm, updated_on
+) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(sha1) DO UPDATE SET
-    media_type      = CASE WHEN (media_file_sha1.sources_mask & 1) = 1 AND (excluded.sources_mask & 1) = 0 THEN media_file_sha1.media_type ELSE excluded.media_type END,
-    tmdb_id         = CASE WHEN (media_file_sha1.sources_mask & 1) = 1 AND (excluded.sources_mask & 1) = 0 THEN media_file_sha1.tmdb_id ELSE excluded.tmdb_id END,
-    title_best      = CASE WHEN (media_file_sha1.sources_mask & 1) = 1 AND (excluded.sources_mask & 1) = 0 THEN media_file_sha1.title_best ELSE excluded.title_best END,
-    year            = CASE WHEN (media_file_sha1.sources_mask & 1) = 1 AND (excluded.sources_mask & 1) = 0 THEN COALESCE(media_file_sha1.year, excluded.year) ELSE COALESCE(excluded.year, media_file_sha1.year) END,
-    folder_name     = CASE WHEN (media_file_sha1.sources_mask & 1) = 1 AND (excluded.sources_mask & 1) = 0 THEN media_file_sha1.folder_name ELSE excluded.folder_name END,
+    file_size       = CASE WHEN excluded.file_size > 0 THEN excluded.file_size ELSE file_fingerprint.file_size END,
+    media_type      = CASE WHEN file_fingerprint.tmdb_id IS NULL AND excluded.tmdb_id IS NOT NULL THEN excluded.media_type ELSE file_fingerprint.media_type END,
+    tmdb_id         = COALESCE(file_fingerprint.tmdb_id, excluded.tmdb_id),
+    imdb_id         = COALESCE(file_fingerprint.imdb_id, excluded.imdb_id),
+    douban_id       = COALESCE(file_fingerprint.douban_id, excluded.douban_id),
+    title_best      = CASE WHEN file_fingerprint.title_best != '' THEN file_fingerprint.title_best ELSE excluded.title_best END,
+    year            = COALESCE(file_fingerprint.year, excluded.year),
     series_category = CASE
-        WHEN (media_file_sha1.sources_mask & 1) = 1 AND (excluded.sources_mask & 1) = 0 THEN
-            CASE WHEN media_file_sha1.series_category NOT IN ('', 'OTS') THEN media_file_sha1.series_category
-                 WHEN excluded.series_category != '' THEN excluded.series_category
-                 ELSE media_file_sha1.series_category END
+        WHEN file_fingerprint.series_category NOT IN ('', 'OTS') THEN file_fingerprint.series_category
+        WHEN excluded.series_category != '' THEN excluded.series_category
+        ELSE file_fingerprint.series_category
+    END,
+    season          = COALESCE(file_fingerprint.season, excluded.season),
+    episode         = COALESCE(file_fingerprint.episode, excluded.episode),
+    release_name    = CASE WHEN file_fingerprint.release_name != '' THEN file_fingerprint.release_name ELSE excluded.release_name END,
+    resolution      = CASE WHEN file_fingerprint.resolution != '' THEN file_fingerprint.resolution ELSE excluded.resolution END,
+    hdr             = CASE WHEN file_fingerprint.hdr != '' THEN file_fingerprint.hdr ELSE excluded.hdr END,
+    dv              = MAX(file_fingerprint.dv, excluded.dv),
+    is_3d           = MAX(file_fingerprint.is_3d, excluded.is_3d),
+    is_diy          = MAX(file_fingerprint.is_diy, excluded.is_diy),
+    release_group   = CASE WHEN file_fingerprint.release_group != '' THEN file_fingerprint.release_group ELSE excluded.release_group END,
+    n_confirm       = file_fingerprint.n_confirm + MAX(1, excluded.n_confirm),
+    updated_on      = excluded.updated_on
+"""
+
+SQL_UPSERT_LOCAL_FP = """
+INSERT INTO local_fingerprint (
+    sha1, file_size, kind, media_type, tmdb_id, imdb_id, douban_id,
+    title_best, year, series_category, season, episode, iso_role,
+    release_name, resolution, hdr, dv, is_3d, is_diy, release_group,
+    n_confirm, deleted, origin, run_id, updated_on, updated_at
+) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?)
+ON CONFLICT(sha1) DO UPDATE SET
+    file_size       = CASE WHEN excluded.file_size > 0 THEN excluded.file_size ELSE local_fingerprint.file_size END,
+    kind            = excluded.kind,
+    media_type      = excluded.media_type,
+    tmdb_id         = excluded.tmdb_id,
+    imdb_id         = COALESCE(excluded.imdb_id, local_fingerprint.imdb_id),
+    douban_id       = COALESCE(excluded.douban_id, local_fingerprint.douban_id),
+    title_best      = CASE WHEN excluded.title_best != '' THEN excluded.title_best ELSE local_fingerprint.title_best END,
+    year            = COALESCE(excluded.year, local_fingerprint.year),
+    series_category = CASE
         WHEN excluded.series_category NOT IN ('', 'OTS') THEN excluded.series_category
-        WHEN media_file_sha1.series_category != '' THEN media_file_sha1.series_category
+        WHEN local_fingerprint.series_category != '' THEN local_fingerprint.series_category
         ELSE excluded.series_category
     END,
-    season_num      = CASE WHEN (media_file_sha1.sources_mask & 1) = 1 AND (excluded.sources_mask & 1) = 0 THEN COALESCE(media_file_sha1.season_num, excluded.season_num) ELSE COALESCE(excluded.season_num, media_file_sha1.season_num) END,
-    ep_num          = CASE WHEN (media_file_sha1.sources_mask & 1) = 1 AND (excluded.sources_mask & 1) = 0 THEN COALESCE(media_file_sha1.ep_num, excluded.ep_num) ELSE COALESCE(excluded.ep_num, media_file_sha1.ep_num) END,
-    quality_dir     = CASE WHEN (media_file_sha1.sources_mask & 1) = 1 AND (excluded.sources_mask & 1) = 0 THEN CASE WHEN media_file_sha1.quality_dir != '' THEN media_file_sha1.quality_dir ELSE excluded.quality_dir END ELSE CASE WHEN excluded.quality_dir != '' THEN excluded.quality_dir ELSE media_file_sha1.quality_dir END END,
-    std_filename    = CASE WHEN (media_file_sha1.sources_mask & 1) = 1 AND (excluded.sources_mask & 1) = 0 THEN media_file_sha1.std_filename ELSE excluded.std_filename END,
-    file_size       = CASE WHEN excluded.file_size > 0 THEN excluded.file_size ELSE media_file_sha1.file_size END,
-    sources_mask    = media_file_sha1.sources_mask | excluded.sources_mask,
+    season          = COALESCE(excluded.season, local_fingerprint.season),
+    episode         = COALESCE(excluded.episode, local_fingerprint.episode),
+    iso_role        = CASE WHEN excluded.iso_role != '' THEN excluded.iso_role ELSE local_fingerprint.iso_role END,
+    release_name    = CASE WHEN excluded.release_name != '' THEN excluded.release_name ELSE local_fingerprint.release_name END,
+    resolution      = CASE WHEN excluded.resolution != '' THEN excluded.resolution ELSE local_fingerprint.resolution END,
+    hdr             = CASE WHEN excluded.hdr != '' THEN excluded.hdr ELSE local_fingerprint.hdr END,
+    dv              = MAX(local_fingerprint.dv, excluded.dv),
+    is_3d           = MAX(local_fingerprint.is_3d, excluded.is_3d),
+    is_diy          = MAX(local_fingerprint.is_diy, excluded.is_diy),
+    release_group   = CASE WHEN excluded.release_group != '' THEN excluded.release_group ELSE local_fingerprint.release_group END,
+    n_confirm       = CASE WHEN local_fingerprint.deleted = 1 THEN 1 ELSE local_fingerprint.n_confirm + 1 END,
+    deleted         = 0,
+    origin          = excluded.origin,
+    run_id          = excluded.run_id,
+    updated_on      = excluded.updated_on,
     updated_at      = excluded.updated_at
 """

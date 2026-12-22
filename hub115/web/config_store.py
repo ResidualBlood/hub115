@@ -117,6 +117,7 @@ _TIDY_METADB_KEYS: tuple[str, ...] = (
     "mode",
     "external_path",
     "managed_file",
+    "managed_fp_file",
     "writeback",
     "writeback_min_votes",
     "trust_live_aliases",
@@ -317,7 +318,7 @@ class ConfigStore:
                         # 禁止通过通用 /api/settings 直接覆盖绕过 UNC 与触发器安全检查
                         sub_cur = dict(cur.get("metadb") or {}) if isinstance(cur.get("metadb"), dict) else {}
                         for mk in _TIDY_METADB_KEYS:
-                            if mk in ("mode", "external_path", "managed_file"):
+                            if mk in ("mode", "external_path", "managed_file", "managed_fp_file"):
                                 continue
                             if mk in val:
                                 sub_cur[mk] = val[mk]

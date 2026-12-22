@@ -45,7 +45,7 @@ from .engine.resolver import (
 )
 from .guards import TidyError
 from .metadb import metadb_status
-from .settings import get_tidy_paths, resolve_active_metadb_path
+from .settings import get_tidy_paths, open_active_metastore
 
 _TMDB_URL_RE = re.compile(r"themoviedb\.org/(movie|tv)/(\d+)", re.I)
 _IMDB_ID_RE = re.compile(r"\b(tt\d{6,10})\b", re.I)
@@ -75,11 +75,8 @@ def _make_tmdb_client(app: Any) -> TMDBClient:
 
 
 def _open_metadb(app: Any, *, writeback: bool = False) -> Optional[MetaStore]:
-    mode, mpath = resolve_active_metadb_path(app.cfg)
-    if mode == "off" or not mpath or not os.path.isfile(mpath):
-        return None
     try:
-        return MetaStore(mpath, writeback=writeback)
+        return open_active_metastore(app.cfg, writeback=writeback)
     except Exception:
         return None
 
@@ -1033,24 +1030,14 @@ def apply_reidentify(app: Any, body: dict[str, Any]) -> dict[str, Any]:
                         "quality_dir": "",
                     })
                 if succ_vids:
-                    # 人工明确修正时，先清理这些 SHA-1 原先在离线库中可能错绑到其他作品的脏指纹，避免 sink 判冲突跳过
-                    try:
-                        with meta_w._write_lock:
-                            wconn = meta_w._get_write_conn()
-                            for sv in succ_vids:
-                                sh = str(sv.get("sha1") or "").upper()
-                                if not sh:
-                                    continue
-                                row_old = wconn.execute(
-                                    "SELECT media_type, tmdb_id FROM media_file_sha1 WHERE upper(sha1) = ?",
-                                    (sh,),
-                                ).fetchone()
-                                if row_old and (str(row_old[0]) != ("tv" if is_tv else "movie") or int(row_old[1] or 0) != tmdb_id):
-                                    wconn.execute("DELETE FROM media_file_sha1 WHERE upper(sha1) = ?", (sh,))
-                                    wconn.execute("DELETE FROM media_file_names WHERE upper(sha1) = ?", (sh,))
-                            wconn.commit()
-                    except Exception:
-                        pass
+                    # 人工明确修正时，在本机叠加层对旧错绑 SHA-1 写入覆盖（屏蔽公开指纹包旧值），再沉淀新归属
+                    for sv in succ_vids:
+                        sh = str(sv.get("sha1") or "").upper()
+                        if not sh:
+                            continue
+                        existing_fp = meta_w.get_by_sha1(sh)
+                        if existing_fp and (str(existing_fp.get("media_type")) != ("tv" if is_tv else "movie") or int(existing_fp.get("tmdb_id") or 0) != tmdb_id):
+                            meta_w.delete_fingerprint(sh, run_id=run_id)
                     sc = meta_w.sink_organized_unit(
                         {
                             "sink_meta": {
@@ -1070,6 +1057,7 @@ def apply_reidentify(app: Any, body: dict[str, Any]) -> dict[str, Any]:
                             "succeeded_videos": succ_vids,
                         },
                         run_id=run_id,
+                        force_override=True,
                     )
                     sink_stats["sha1"] = int(sc.get("sha1") or 0)
                     if sink_stats["sha1"] > 0:

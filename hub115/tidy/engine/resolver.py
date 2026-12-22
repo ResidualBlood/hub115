@@ -238,7 +238,7 @@ def classify_series_category_from_local(rec: dict) -> Optional[str]:
     规则：
       1. 类型优先（动画/纪录/真人秀·脱口秀）；
       2. 有 original_language 或 countries 时按语言/地区精确归类；
-      3. 若语言与国家均缺失，优先复用 raw_emby_gd.cat_hint；
+      3. 若语言与国家均缺失，优先复用 media_master.series_category（或兼容旧库 cat_hint）；
       4. 仍缺失依据时返回 None（触发在线 TMDB 补齐，绝不因 genres=["剧情"] 误落 OTS）。
     """
     genres = rec.get("genres") or []
@@ -250,7 +250,7 @@ def classify_series_category_from_local(rec: dict) -> Optional[str]:
     countries = _normalize_countries(rec.get("countries"))
     if lang or countries:
         return _category_by_lang_country(lang, countries)
-    cat_hint = str(rec.get("cat_hint") or "").strip().upper()
+    cat_hint = str(rec.get("series_category") or rec.get("cat_hint") or "").strip().upper()
     if cat_hint in VALID_SERIES_CATS:
         return cat_hint
     return None

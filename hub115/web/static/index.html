@@ -887,44 +887,44 @@
                 </div>
                 <div class="set-foot" style="margin-bottom:16px"><button class="btn btn-primary btn-block" data-saveset>保存整理与 API 配置</button></div>
 
-                <!-- 2. 离线元数据库 4 模式管理器 -->
+                <!-- 2. 离线元数据源 v2 管理器 -->
                 <div class="td-mdb-sec">
                     <div class="td-mdb-head">
-                        <b><i data-ic="database"></i> 离线元数据主库 (emby_meta.sqlite)</b>
+                        <b><i data-ic="database"></i> 离线元数据源 (MetaDB v2 · 公共库 + 本机叠加层)</b>
                         <button class="btn btn-ghost btn-xs" type="button" id="setTidyVerifyBtn">完整性体检 (quick_check)</button>
                     </div>
                     <div class="td-mdb-summary" id="setTidyMdbSummary">正在读取离线库状态…</div>
 
                     <div class="td-mode-grid" id="setTidyMdbModes">
-                        <!-- 模式 1：自有本地库 -->
+                        <!-- 模式 1：自有本地库 / v2 目录 -->
                         <div class="td-mode-card" data-mdbmode="external">
-                            <div class="td-mc-h"><b>① 自有本地离线库</b><span class="hint">适合已有全量库 / Docker 挂载</span></div>
+                            <div class="td-mc-h"><b>① 自有本地目录 / 离线库</b><span class="hint">支持 v2 目录、ctmdb.sqlite 或旧版 v1 只读</span></div>
                             <div class="td-mc-row">
-                                <input class="input mono" id="setTidyExtPath" placeholder="/opt/media_tidy/emby_meta.sqlite 或 /meta/emby_meta.sqlite">
+                                <input class="input mono" id="setTidyExtPath" placeholder="/mnt/ctmdb 或 /mnt/ctmdb/ctmdb.sqlite">
                                 <button class="btn btn-primary btn-sm" type="button" id="setTidyUseExtBtn" style="flex:none">校验并启用</button>
                             </div>
                         </div>
 
-                        <!-- 模式 2：一键新建空白库 -->
+                        <!-- 模式 2：纯本机叠加层冷启动 -->
                         <div class="td-mode-card" data-mdbmode="create">
-                            <div class="td-mc-h"><b>② 一键新建空白离线库</b><span class="hint">全新冷启动，整理自动沉淀成长</span></div>
+                            <div class="td-mc-h"><b>② 一键启用空白本机叠加层</b><span class="hint">无需公共库，整理自动沉淀成长</span></div>
                             <div class="td-mc-row">
-                                <span class="hint" style="flex:1">在数据目录自动初始化完整 Schema v1.4 空白库（含 FTS5 trigram 与四层沉淀表）。</span>
-                                <button class="btn btn-primary btn-sm" type="button" id="setTidyCreateBlankBtn" style="flex:none">一键新建空白库</button>
+                                <span class="hint" style="flex:1">自动初始化独立 <code>ctmdb_local.sqlite</code>（Schema v2.0），后续可随时接入公开元数据包/指纹包，本机沉淀永不丢失。</span>
+                                <button class="btn btn-primary btn-sm" type="button" id="setTidyCreateBlankBtn" style="flex:none">初始化本机层</button>
                             </div>
                         </div>
 
-                        <!-- 模式 3：在线 URL 导入 -->
+                        <!-- 模式 3：在线 URL 导入公开数据集 -->
                         <div class="td-mode-card" data-mdbmode="import">
-                            <div class="td-mc-h"><b>③ 在线 URL 导入离线库</b><span class="hint">支持 .sqlite / .db / .gz / .zip / .xz</span></div>
+                            <div class="td-mc-h"><b>③ 在线 URL 导入公开包</b><span class="hint">自动识别元数据包 / 指纹包，导入前强制防泄漏审计</span></div>
                             <div class="td-mc-col">
-                                <input class="input mono" id="setTidyImpUrl" placeholder="输入远程直链 URL（如 https://.../emby_meta.sqlite.gz）">
+                                <input class="input mono" id="setTidyImpUrl" placeholder="输入远程直链（如 https://.../ctmdb.sqlite.gz 或 ctmdb_fp.sqlite.gz）">
                                 <div class="td-mc-row">
                                     <input class="input mono" id="setTidyImpSha" placeholder="可选：期望 SHA-256 校验值（64 位十六进制）">
                                     <button class="btn btn-primary btn-sm" type="button" id="setTidyImportBtn" style="flex:none">开始在线导入</button>
                                 </div>
                                 <div class="td-mc-opts">
-                                    <label class="check"><input type="checkbox" id="setTidyImpMigrate" checked>保留并合并当前库的本地沉淀数据（推荐）</label>
+                                    <span class="hint">本机沉淀独立保存于 <code>ctmdb_local.sqlite</code>，升级公共包零合并、永不覆盖本机数据</span>
                                     <label class="check"><input type="checkbox" id="setTidyImpProxy">经由上方代理地址下载</label>
                                 </div>
                                 <div class="td-imp-prog" id="setTidyImportProg" style="display:none">
@@ -941,7 +941,7 @@
                         <div class="td-mode-card" data-mdbmode="off">
                             <div class="td-mc-h"><b>④ 纯在线模式（停用离线库）</b><span class="hint">零磁盘占用，仅靠 TMDB + 持久缓存</span></div>
                             <div class="td-mc-row">
-                                <span class="hint" style="flex:1">不加载本地离线主库，直接通过 TMDB API 与独立响应缓存刮削整理。</span>
+                                <span class="hint" style="flex:1">不加载本地离线元数据库，直接通过 TMDB API 与独立响应缓存刮削整理。</span>
                                 <button class="btn btn-ghost btn-sm" type="button" id="setTidyUseOffBtn" style="flex:none">切换为纯在线</button>
                             </div>
                         </div>
@@ -2800,7 +2800,7 @@
 <script src="/static/clouds.js?v=20261221p115r5"></script>
 <script src="/static/rapid.js?v=20261222tk1"></script>
 <script src="/static/media.js?v=20261216m1"></script>
-<script src="/static/tidy.js?v=20261222rb2"></script>
+<script src="/static/tidy.js?v=20261222v2"></script>
 <script src="/static/merge.js?v=20261222rb2"></script>
 <script src="/static/reidentify.js?v=20261218r1"></script>
 <script src="/static/recycle.js?v=20261222rb2"></script>
