@@ -1,0 +1,31 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main] # 仅改文档的推送被镜像构建忽略，这里仍要测
+  workflow_call:
+    inputs:
+      ref:
+        description: "要测试的 Git ref，留空则为触发本次运行的提交"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  unittest:
+    runs-on: ubuntu-latest
+    container: python:3.12-slim # 与 Dockerfile 基础镜像一致
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Run tests
+        run: python -m unittest discover -s tests -v
