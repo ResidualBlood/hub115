@@ -620,6 +620,18 @@ class P115Executor:
                 _check_cancel("P1")
                 p1_todo = [st for st in schedule.pre_renames if st.task.fid not in fid_pre_ok]
                 if p1_todo:
+                    p1_valid: list[ScheduledTask] = []
+                    for st in p1_todo:
+                        ext_old = os.path.splitext(st.task.old_name)[1].lower()
+                        ext_new = os.path.splitext(st.pre_name)[1].lower()
+                        if ext_old and ext_new != ext_old:
+                            errs += 1
+                            fid_failed.add(st.task.fid)
+                            emit(f"   [警告] P1 跳过扩展名不一致条目: fid={st.task.fid} '{st.task.old_name}' -> '{st.pre_name}'")
+                            continue
+                        p1_valid.append(st)
+                    p1_todo = p1_valid
+                if p1_todo:
                     _emit_phase("P1", 0, len(p1_todo), f"前置批量改名 {len(p1_todo)} 项")
                     emit(f" [P1 前置改名] 批量改名 {len(p1_todo)} 项...")
                     p1_by_fid = {st.task.fid: st for st in p1_todo}
@@ -790,6 +802,21 @@ class P115Executor:
                         or (st.mode in ("MR", "TMP") and st.task.fid in fid_moved_to)
                     )
                 ]
+                if p3_todo:
+                    # 逐条预检扩展名一致性，隔离单条异常防止拖累整批改名
+                    p3_valid: list[ScheduledTask] = []
+                    for st in p3_todo:
+                        cur_n = fid_cur_name.get(st.task.fid, st.move_name)
+                        ext_old = os.path.splitext(cur_n)[1].lower()
+                        ext_new = os.path.splitext(st.post_name)[1].lower()
+                        if ext_old and ext_new != ext_old:
+                            errs += 1
+                            fid_failed.add(st.task.fid)
+                            emit(f"   [警告] P3 跳过扩展名不一致条目: fid={st.task.fid} '{cur_n}' -> '{st.post_name}'")
+                            continue
+                        p3_valid.append(st)
+                    p3_todo = p3_valid
+
                 if p3_todo:
                     _emit_phase("P3", 0, len(p3_todo), f"后置批量改名 {len(p3_todo)} 项")
                     emit(f" [P3 后置改名] 批量改名 {len(p3_todo)} 项至最终标准名...")

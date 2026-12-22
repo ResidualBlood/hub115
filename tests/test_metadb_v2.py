@@ -663,6 +663,89 @@ class TestMetaDbV2(unittest.TestCase):
         self.assertIn("bf6fusdk9chwx88jb", strm_path.read_text(encoding="utf-8"))
         self.assertEqual(strm_path.stat().st_mtime_ns, st0.st_mtime_ns)
 
+    def test_empty_file_sha1_rejected_and_audit_gated(self) -> None:
+        """回归验证：空文件通用 SHA-1 / 0 字节指纹在查询、沉淀、Outbox 消费与公开库审计四层均被拦截。"""
+        from hub115.tidy.engine.metadb_schema_v2 import EMPTY_FILE_SHA1
+
+        v2_dir = self.root / "empty_sha1_case"
+        _, fp_p, _ = _build_mini_v2_bundle(v2_dir)
+
+        # 1. 往公开指纹包注入 1 条 0 字节空文件脏记录
+        c = sqlite3.connect(str(fp_p))
+        c.execute(
+            "INSERT INTO file_fingerprint (sha1, file_size, kind, media_type, tmdb_id, title_best, year, series_category, season, episode, release_name, n_confirm, updated_on) "
+            "VALUES (?, 0, 'video', 'tv', 4278, '胜利之光', 2006, 'ENG', 2, 1, 'Friday.Night.Lights.S02E01.720p.mkv', 1, '2026-12-22')",
+            (EMPTY_FILE_SHA1,),
+        )
+        c.commit()
+        c.close()
+
+        # 2. 公开库审计必须直接拦截 empty_file_fingerprint
+        rep = audit_public_db(fp_p, verify_content_hash=False)
+        self.assertFalse(rep["ok"])
+        self.assertTrue(any(v["rule"] == "empty_file_fingerprint" for v in rep["violations"]))
+
+        # 3. 即使旧库中残留该条脏记录，MetaStore 查询与沉淀也必须全部忽略
+        ms = MetaStore(str(v2_dir), writeback=True)
+        try:
+            self.assertIsNone(ms.get_by_sha1(EMPTY_FILE_SHA1))
+            self.assertIsNone(ms.get_by_sha1(EMPTY_FILE_SHA1, file_size=0))
+            self.assertIsNone(ms.get_iso_by_sha1(EMPTY_FILE_SHA1))
+            sc = ms.sink_organized_unit(
+                {
+                    "sink_meta": {
+                        "media_type": "tv", "tmdb_id": 4278, "title_best": "胜利之光",
+                        "year": 2006, "series_category": "ENG", "source_layer": "L3", "score": 0.9,
+                    },
+                    "succeeded_videos": [
+                        {"sha1": EMPTY_FILE_SHA1, "size": 0, "orig_name": "zero.mp4", "final_name": "zero.mp4"},
+                        {"sha1": "F" * 40, "size": 0, "orig_name": "zero2.mp4", "final_name": "zero2.mp4"},
+                    ],
+                },
+                run_id="r_empty",
+            )
+            self.assertEqual(sc["sha1"], 0)
+        finally:
+            ms.close()
+
+    def test_cross_ext_std_filename_preserved(self) -> None:
+        """回归验证：离线库 std_filename 为 .mkv 而源文件为 .mp4 时，保留源扩展名 .mp4 避免触发 115 改名报错。"""
+        from hub115.tidy.engine.organizer import _precompute_tv_file_plan
+        from hub115.tidy.engine.resolver import ResolvedMedia
+
+        res = ResolvedMedia(
+            media_type="tv",
+            tmdb_id=4278,
+            title_best="胜利之光",
+            year=2006,
+            series_category="ENG",
+            folder_name="胜利之光 (2006) {tmdb-4278}",
+            source_layer="L0_sha1",
+            score=1.0,
+        )
+        vp = "/scan/香城浪子.Soldier.of.Fortune.1982.S01E04.1080p.mp4"
+        sha1_map = {
+            vp: {
+                "season_num": 2,
+                "ep_num": 1,
+                "quality_dir": "1080p",
+                "std_filename": "Friday.Night.Lights.S02E01.720p.mkv",
+            }
+        }
+        plan = _precompute_tv_file_plan(
+            resolver=None,  # type: ignore[arg-type]
+            res=res,
+            videos=[(vp, "香城浪子.Soldier.of.Fortune.1982.S01E04.1080p.mp4", 1024)],
+            sha1_map=sha1_map,
+            unit_kind="dir",
+            label="AilMWeb",
+            use_std_filename=True,
+            strip_chinese=True,
+        )
+        _s, _q, new_fn = plan[vp]
+        self.assertTrue(new_fn.lower().endswith(".mp4"), f"unexpected ext change: {new_fn}")
+        self.assertNotIn("Friday.Night.Lights", new_fn)
+
 
 if __name__ == "__main__":
     unittest.main()

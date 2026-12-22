@@ -2111,7 +2111,9 @@ select.input.bk-ep-gd { width: 155px; flex: none; padding: 8px 10px; font-size: 
     background: rgba(245, 158, 11, .11); border: 1px solid rgba(245, 158, 11, .38); font-size: 12.5px;
 }
 
-.td-exec-h { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; margin-bottom: 8px; }
+.td-exec-h { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; margin-bottom: 8px; flex-wrap: wrap; }
+.td-exec-title-wrap { min-width: 0; flex: 1 1 320px; }
+.td-exec-acts { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; flex-shrink: 0; }
 .td-phases { display: flex; gap: 5px; flex-wrap: wrap; margin-bottom: 8px; }
 .td-ph {
     font-size: 11px; padding: 3px 8px; border-radius: 99px;
@@ -2120,14 +2122,21 @@ select.input.bk-ep-gd { width: 155px; flex: none; padding: 8px 10px; font-size: 
 .td-ph.on { border-color: #3b82f6; color: #60a5fa; background: rgba(59, 130, 246, .15); font-weight: 600; }
 .td-ph.done { border-color: rgba(16, 185, 129, .4); color: #34d399; background: rgba(16, 185, 129, .10); }
 .td-res-strip { display: flex; gap: 12px; flex-wrap: wrap; font-size: 12.5px; padding: 6px 0; color: var(--text-2); }
-.td-exec-log { max-height: 220px; font-size: 11.5px; }
+.td-exec-log { max-height: 220px; font-size: 11.5px; transition: max-height .18s ease; }
+.td-exec-log.tall { max-height: 52vh; }
+.td-exec-log.collapsed { display: none; }
 .td-hist-head { display: flex; align-items: center; gap: 8px; margin: 12px 0 8px; font-size: 13px; }
-.td-hist-list { display: flex; flex-direction: column; gap: 6px; max-height: 280px; overflow-y: auto; }
+.td-hist-fold-btn { min-width: 24px; padding: 2px 6px; font-size: 12px; line-height: 1; }
+.td-hist-list { display: flex; flex-direction: column; gap: 6px; max-height: 280px; overflow-y: auto; transition: max-height .18s ease; }
+.td-hist-list.expanded { max-height: 56vh; }
+.td-hist-list.collapsed { display: none; }
 .td-hist-row {
     flex: none;
     display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
     padding: 8px 10px; border-radius: 8px; background: var(--panel-2); border: 1px solid var(--border);
+    transition: border-color .15s, background .15s;
 }
+.td-hist-row.on { border-color: rgba(59, 130, 246, .55); background: rgba(59, 130, 246, .08); }
 .td-hist-main { min-width: 0; flex: 1; }
 .td-hist-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; }
 .td-hist-path { max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
