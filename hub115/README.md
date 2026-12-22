@@ -133,7 +133,7 @@ python3 -m hub115 web --reset-password # 忘记密码时重置为随机密码并
   - 播放中枢：查看 `:8116` Emby 反代状态、实时活跃会话（支持强踢）、30 分钟直链 LRU 缓存、负缓存管理以及 `:8098` MediaInfo 网关统计；
   - 账号池：管理小号池（`pool`）与可选中转护盾号（`relay`），支持 115 扫码登录或粘贴 Cookie 加密封存、扫描已有 `/最近接收` 缓存目录入库与刷新空间；
   - 用户与邀请：同步已有 Emby 用户、分配播放模式（`pool` 池化 / `assigned` 指定小号 / `own` 自备 115 / `master` / `local` / `deny`），生成一次或多次邀请链接 `/hub/invite/{token}`；
-  - 系统设置：base_url / Emby 反代（`:8116`）/ MediaInfo 网关（`:8098`）/ 安全熔断 / 过滤 / 字幕 / Emby / 定时计划 / 管理员密码。
+  - 系统设置：base_url / Emby 反代（`:8116`）/ MediaInfo 网关（`:8098`）/ 安全熔断 / 过滤 / 字幕 / Emby / 定时计划 / 状态通知 Webhook / 管理员密码。
 
 ## 三·六、Emby 302 反代播放与用户自助门户（`hub115 proxy`）
 
@@ -232,6 +232,8 @@ WantedBy=multi-user.target
 | `web.session_hours` | `168` | 登录会话有效期（小时） |
 | `web.gateway_url` | `""` | 面板访问 302 网关 `/health`、`/stats` 的地址；留空按 `gateway.host:port` 推导 |
 | `web.schedules[]` | `[]` | 定时计划：`name` / `cron`（5 段）/ `mappings` / `groups`（均空=全部启用映射）/ `enabled` / `subs` / `emby`；一律以落盘模式执行 |
+| `webhook.enabled` / `url` | `false` / `""` | 组件异常与恢复时向该地址 POST JSON，见根目录 README「状态通知 Webhook」 |
+| `webhook.header_name` / `header_value` | `Authorization` / `""` | 可选密钥请求头 |
 | `emby.enabled` | `false` | Phase 2 网关上线前建议保持 `false`；启用后仅精准刷新变更目录，永不扫全库 |
 | `emby.url` / `api_key` | — | Emby 服务地址（老版本可填 `http://host:8096/emby`）与 API Key |
 | `emby.batch_size` / `collapse_threshold` | `50` / `20` | 单批刷新目录上限与同父目录向上折叠阈值 |
