@@ -66,7 +66,7 @@ def acquire_lock_with_wait(
         except RuntimeError as exc:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise busy_exc_cls(str(exc)) from exc
+                raise busy_exc_cls(f"{label}被占用，等待 {wait_seconds:.0f}s 超时，请稍后重试：{exc}") from exc
             if not warned and logger:
                 logger(f"[hub115] {label} ({lock_id}) 被占用，等待最多 {wait_seconds:.0f}s...")
                 warned = True
@@ -114,16 +114,17 @@ def hub_write_lock(
 
 
 @contextmanager
-def life_singleton_lock(cfg: HubConfig) -> Iterator[None]:
-    """生活事件增量单实例锁 (L)：非阻塞获取，防止 web 后台线程与独立 CLI 守护进程重复运行。"""
+def life_singleton_lock(cfg: HubConfig, *, wait_seconds: float = 0.0, logger: Optional[LogFn] = None) -> Iterator[None]:
+    """生活事件增量单实例锁 (L)：默认非阻塞，防止重复运行 life；落盘同步也持有它（L -> A -> W），与 tick 互斥。"""
     lock_dir = cfg.db_path.parent
     lock_dir.mkdir(parents=True, exist_ok=True)
     proc_lock = acquire_lock_with_wait(
         "hub115-life",
         lock_dir=lock_dir,
-        wait_seconds=0.0,
+        wait_seconds=wait_seconds,
         busy_exc_cls=LifeSingletonBusyError,
         label="生活事件单实例锁",
+        logger=logger,
     )
     try:
         yield

@@ -552,7 +552,9 @@
             msgs.push(`根目录标记：${rootNames.map((n) => `${esc(n)}(${esc(flags[n])})`).join("、")}`);
         }
         if (heldNames.length) {
-            msgs.push(`删除熔断暂缓：<b>${heldNames.map(esc).join("、")}</b>（云端批量删除超过安全阈值，本地 STRM 暂保留）`);
+            const why = d.held_reasons || {};
+            msgs.push(`删除熔断，以下映射已单独冻结（本地 STRM 保留，其余映射照常同步）：<br>${heldNames.map((n) => `<b>${esc(n)}</b>：${esc(why[n] || "")}`).join("<br>")}<br>解冻：调高删除阈值后点「重新对账解冻」，仍超限则继续冻结；对账期间其余映射的增量会延后。`);
+            acts.push(`<button class="btn btn-warn btn-xs" id="lifeRetryHeldAct" type="button">重新对账解冻</button>`);
             acts.push(`<button class="btn btn-soft-danger btn-xs" id="lifeReleaseHeldAct" type="button">确认放行删除</button>`);
         }
         if (Number(st.needs_full || 0) === 1 && cfg.enabled) {
@@ -574,6 +576,11 @@
                 try { await api("/api/life/resume", { body: {} }); toast("已恢复实时增量监听", "ok"); loadLifeStatus(); }
                 catch (e) { toast(e.message, "err"); }
             };
+            const tBtn = $("#lifeRetryHeldAct");
+            if (tBtn) tBtn.onclick = () => startRun(
+                { scope: "mappings", mappings: heldNames, force_delete: false, label: `重新对账解冻 (${heldNames.join(",")})` },
+                { apply: true, force_refresh: true }
+            );
             const hBtn = $("#lifeReleaseHeldAct");
             if (hBtn) hBtn.onclick = () => startRun(
                 { scope: "mappings", mappings: heldNames, force_delete: true, force_refresh: false, label: `放行删除 (${heldNames.join(",")})` },

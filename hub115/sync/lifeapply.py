@@ -95,6 +95,7 @@ class TreeIndex:
         self.root_flags: dict[str, str] = {}
         # 批内移出的目录暂存（cid -> _StashedSubtree）
         self._stashed: dict[str, _StashedSubtree] = {}
+        self._removed: dict[str, RemoteFile] = {}  # 批内移除的文件，移回且事件缺字段时补齐
         self._rebuild_index()
 
     def _rebuild_index(self) -> None:
@@ -266,6 +267,7 @@ class TreeIndex:
             self.file_owner.pop(fid, None)
         removed = rf or aux
         if removed is not None:
+            self._removed[fid] = removed
             self.mark_dirty_parent(mname, removed.pid)
             if removed.kind == "video":
                 rematch_subtitles_in_dir(t, removed.pid, self.cfg)
@@ -295,7 +297,7 @@ class TreeIndex:
             include_subs=subs_on,
             files_type_filter=t.mapping.files_type_filter,
         )
-        pulls: list[PullRequest] = []
+        pulls = [] if ev.name else [PullRequest(cid=ev.parent_id, kind="relist", reason="no_name", event_id=ev.id, mapping_name=mname, delay_sec=15)]
         if kind is None:
             # 115 偶发新上传视频事件暂缺 file_size (size==0) 触发最小体积过滤：登记目录重列核实，不静默丢弃
             ext_chk = extract_file_ext(name).lower()
@@ -388,7 +390,7 @@ class TreeIndex:
             return False
         if ev.file_id in self.dir_owner or ev.file_id in self._stashed:
             return True
-        if ev.file_id in self.file_owner:
+        if ev.file_id in self.file_owner or ev.file_id in self._removed:
             return False
         ext = extract_file_ext(ev.name).lower()
         if ext and (ext in self.cfg.filters.video_exts or ext in self.cfg.subtitles.exts):
@@ -461,6 +463,8 @@ class TreeIndex:
         pid = ev.parent_id
         self._mark_stashed_tainted_if_hit(pid)
         self._mark_stashed_tainted_if_hit(fid)
+        if ev.name and fid in self._stashed:
+            self._stashed[fid].name = ev.name  # 移出期间改名：移回事件缺名时沿用最新名字
 
         # ---- 0. 根目录自身事件保护（绝不删库，仅标记告警）
         dir_own = self.dir_owner.get(fid)
@@ -530,7 +534,7 @@ class TreeIndex:
 
         # ---- 3. 判型：目录 vs 文件 vs 无法判型
         is_dir = self._infer_is_dir(ev)
-        if is_dir is None:
+        if is_dir is None or not (ev.name or dir_own or file_own or fid in self._stashed or fid in self._removed):
             if parent_own is not None and parent_own[1] in ("root", "included"):
                 mname = parent_own[0]
                 if self._skip_by_snapshot(mname, ev):
@@ -567,9 +571,12 @@ class TreeIndex:
             dst_t = self.trees[dst_m]
             if self._skip_by_snapshot(dst_m, ev):
                 return ApplyOutcome(event_id=ev.id, state="ignored", action="skip_snapshot", mapping_names=(dst_m,))
+            if dir_own is not None and self._skip_by_snapshot(dir_own[0], ev):
+                # 源映射快照已含该事件却仍持有此目录：目录后来已移回，事件过期，不得拆走
+                return ApplyOutcome(event_id=ev.id, state="ignored", action="skip_snapshot", mapping_names=(dir_own[0],))
 
             parent_parts = self._dir_parts(dst_t, pid)
-            new_name = ev.name or (dst_t.dirs[fid][1] if fid in dst_t.dirs else "")
+            new_name = ev.name or (dst_t.dirs[fid][1] if fid in dst_t.dirs else self._stashed[fid].name if fid in self._stashed else "")
             new_parts = (*parent_parts, new_name) if new_name else parent_parts
             will_exclude = dir_parts_excluded(new_parts, self.cfg)
 
@@ -673,7 +680,7 @@ class TreeIndex:
         if self._skip_by_snapshot(dst_m, ev):
             return ApplyOutcome(event_id=ev.id, state="ignored", action="skip_snapshot", mapping_names=(dst_m,))
 
-        existing_rf: Optional[RemoteFile] = None
+        existing_rf: Optional[RemoteFile] = self._removed.get(fid)
         mnames: list[str] = [dst_m]
         if file_own is not None:
             src_t = self.trees[file_own]

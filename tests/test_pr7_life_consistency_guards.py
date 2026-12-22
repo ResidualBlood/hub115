@@ -99,7 +99,7 @@ class TestPR7LifeConsistencyGuards(unittest.TestCase):
                 self.assertTrue(tripped)
                 st, row_m = life_get_state(conn), load_mapping_row(conn, "movies")
                 assert row_m is not None
-                self.assertEqual((st["status"], st["applied_id"], row_m.tree_life_id, row_m.life_flag), ("tripped", 100, 100, "held"))
+                self.assertEqual((st["status"], st["applied_id"], row_m.tree_life_id, row_m.life_flag), ("idle", 100, 100, "held"))
                 hit = load_tree_cache(cfg, mcfg); assert hit is not None
                 self.assertEqual((set(hit[0].files), hit[0].life_cursor), ({"f1", "f2"}, 100))
                 fs_ops_add(conn, op="delete", uid="11111", payload={"items": [

@@ -26,6 +26,7 @@ import json
 import logging
 import logging.handlers
 import os
+import shlex
 import sys
 from pathlib import Path
 from typing import Any, Optional
@@ -382,6 +383,11 @@ def _parse_since_ts(raw: str) -> int:
     raise ConfigError(f"无法解析 --since 时间格式: {s!r}（支持 Unix 秒或 YYYY-MM-DD HH:MM）")
 
 
+def _print_held(snap: dict[str, Any]) -> None:
+    for nm, why in snap.get("held_reasons", {}).items():
+        print(f"  已冻结映射: {nm}（{why}）\n    解冻: 调高 safety.max_delete_count / max_delete_ratio 后运行 hub115 sync --apply --force-refresh {shlex.quote(f'--mapping={nm}')}")
+
+
 def _cmd_life(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     action = str(getattr(args, "life_action", "") or "status").strip().lower()
@@ -404,6 +410,7 @@ def _cmd_life(args: argparse.Namespace) -> int:
         print(f"  监控范围（仅已启用 Emby 目录）: {', '.join(snap['monitored_mappings']) or '(无)'}")
         if snap["mapping_flags"]:
             print(f"  目录告警标记: {snap['mapping_flags']}")
+        _print_held(snap)
         if st.get("last_error"):
             print(f"  最近错误: {st['last_error']}")
         if snap["recent_events"]:
@@ -434,6 +441,7 @@ def _cmd_life(args: argparse.Namespace) -> int:
     if action == "resume":
         st = eng.resume()
         print(f"[hub115 life] 已恢复监听 (status={st.get('status')}, paused={st.get('paused')})")
+        _print_held(get_life_status_snapshot(cfg, recent_limit=0))
         return 0
 
     if action == "pause":

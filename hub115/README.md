@@ -108,7 +108,9 @@ python3 -m hub115 life anchor --auto         # 零重拉平滑锚定游标（默
 python3 -m hub115 life once --dry-run -v     # 单轮只读试跑
 python3 -m hub115 life once                  # 执行单轮生活事件增量落盘
 python3 -m hub115 life run                   # 前台常驻监听（适合无 Web 面板部署）
-python3 -m hub115 life pause / resume        # 暂停或恢复（同时清除熔断标记）
+python3 -m hub115 life pause / resume        # 暂停或恢复（同时清除全局熔断）
+# 删除熔断只冻结出事的映射，其余映射照常增量。解冻：调高 safety 删除阈值后对它全量对账；仍超限则继续冻结，对账期间其余映射的增量延后
+python3 -m hub115 sync --apply --force-refresh -m movies
 ```
 
 配置文件查找顺序：`-c / --config` > 环境变量 `$HUB115_CONFIG` > `hub115/config.json`。

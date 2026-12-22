@@ -2,7 +2,7 @@
 """
 hub115 同步子系统编排入口（run_sync / apply_trees_locked / catch_up_single_tree）。
 
-锁与一致性铁律（全局严格顺序 A -> W，绝不死锁）：
+锁与一致性铁律（全局严格顺序 L -> A -> W，绝不死锁；L 见 life_singleton_lock，落盘同步全程持有）：
   - A（账号锁）  : SyncSession（仅在确实需要联网拉树或下载外挂字幕时持有）；
   - W（本地写锁）: hub_write_lock（保护 tree_cache 读取/前滚 -> plan -> STRM 落盘 -> DB 提交 -> tree_cache 写穿）；
   - 缓存加速模式：全本地操作在 W 锁内完成，严格串行于生活事件增量，绝不回滚增量改动；
@@ -15,10 +15,11 @@ hub115 同步子系统编排入口（run_sync / apply_trees_locked / catch_up_si
 from __future__ import annotations
 
 import sqlite3
+import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import ExitStack, closing, nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -37,12 +38,14 @@ from ..core.db import (
     load_mapping_dirs,
     load_mapping_files,
     load_mapping_row,
+    mapping_set_held,
     mapping_set_life_cursor,
     mapping_set_life_flag,
     mark_mapping_synced,
+    pull_drop_held,
     pull_enqueue,
 )
-from ..core.locks import AccountLockBusyError, WriteLockBusyError, hub_write_lock
+from ..core.locks import AccountLockBusyError, WriteLockBusyError, hub_write_lock, life_singleton_lock
 from .emby import EmbyQueue
 from .executor import ExecResult, execute_plan, execute_subtitles
 from .lifeapply import SNAPSHOT_SKEW_SECONDS, PullRequest, TreeIndex, row_to_life_event
@@ -224,7 +227,8 @@ def load_candidate_trees(
                 rebuilt_from_db.add(nm)
         if tree is None:
             continue
-        if cur_applied_id > tree.life_cursor:
+        # 冻结映射不重放：冻结期间的事件并不完整，解冻以全量对账为准
+        if cur_applied_id > tree.life_cursor and not (db_m is not None and db_m.life_flag == "held"):
             cu_sc, pls = catch_up_single_tree(conn, tree, cfg, cur_applied_id)
             if pls:
                 catchup_pulls.extend(pls)
@@ -546,6 +550,35 @@ def _mapping_has_local_baseline(conn: sqlite3.Connection, cfg: HubConfig, mcfg: 
     return False
 
 
+def _settle_held(
+    conn: sqlite3.Connection, cfg: HubConfig, held: dict[str, bool], reports: Sequence[MappingReport],
+    since_ts: int, error: str, logger: Optional[LogFn],
+) -> bool:
+    """冻结映射唯一的解冻出口（须持 L）：逐映射判定，完整对账才解冻，否则保持冻结并写明原因；返回是否仍有冻结。"""
+    names, by_name, left = dict(held), {r.name: r for r in reports}, False
+    held.clear()
+    with hub_write_lock(cfg, wait_seconds=300.0, logger=logger):
+        # drive-apply 不持 L：期间若有面板操作联动过本地（含中断未完成），对账结果可能已过期
+        touched = conn.execute(
+            "SELECT 1 FROM fs_ops WHERE local_state = 'applying' OR (applied_at >= ? AND local_state != 'skipped_outside')",
+            (since_ts,),
+        ).fetchone()
+        for nm, saved in names.items():
+            r = by_name.get(nm)
+            own = [r.abort_reason] if r and r.aborted else [*r.plan.tripped, *r.result.errors[:3]] if r else []
+            done = saved and not own and not r.result.pending_sub_ops
+            if done and not touched:
+                life_set_state(conn, needs_full=1)  # 先标记再解冻：其他映射可能残留已移入本映射的旧 STRM
+                mapping_set_life_flag(conn, nm, "")
+                continue
+            left = True
+            why = "；".join(own) or ("对账期间有面板操作联动，请重新对账" if done else error or "目录树缓存未更新（写入失败或使用了 --no-subs）")
+            mapping_set_held(conn, nm, why)
+            if logger:
+                logger(f"[hub115] 映射 {nm} 仍冻结：{why}")
+    return left
+
+
 def run_sync(
     cfg: HubConfig,
     *,
@@ -586,8 +619,17 @@ def run_sync(
     emby_status = "disabled"
     emby_sent = 0
     gate_ref: Any = None
+    locks = ExitStack()
+    held: dict[str, bool] = {}  # 进入时已冻结的映射 -> STRM 与缓存是否已对账完成
+    held_since = 0
 
     try:
+        if not dry_run:
+            # 落盘同步全程持 L（L -> A -> W），与 Life tick 互斥：对账期间的事件留到结束后再拉取
+            locks.enter_context(life_singleton_lock(cfg, wait_seconds=300.0, logger=logger))
+            held = {m.name: False for m in selected if (r := load_mapping_row(conn, m.name)) and r.life_flag == "held"}
+            for nm in held:  # 收尾会改写；进程被终止或收尾等锁超时则保留
+                mapping_set_held(conn, nm, "上次全量对账未收尾（进行中、被中断或等锁超时），请重新对账")
         # 2A. 预判哪些映射需要联网拉树（在进入 W 锁前完成全部 115 拉树，严格保证 A -> W 锁序）
         need_cloud_fetch: list[tuple[MappingCfg, str]] = []
         for mcfg in selected:
@@ -605,6 +647,9 @@ def run_sync(
             with SyncSession(cfg, enable_call_log=not dry_run, logger=logger) as sess:
                 assert sess.api is not None and sess.gate is not None
                 gate_ref = sess.gate
+                if held:
+                    held_since = int(time.time())
+                    pull_drop_held(conn, requeue_ready=True)
                 life_st_pre = life_get_state(conn)
                 if (
                     cfg.life.enabled
@@ -621,7 +666,12 @@ def run_sync(
                     except Exception as exc:
                         if logger:
                             logger(f"[hub115] 拉树前获取生活事件水位失败（回退 snapshot_at）: {exc}")
+                if pre_life_id < int(life_st_pre.get("poll_id") or 0) and life_st_pre.get("uid") == _peek_cookie_uid(cfg.account.cookie_path):
+                    # 冻结期间的事件已被清除，水位不可靠时不能靠重放补齐
+                    aborted_map.update(dict.fromkeys(held, "未取得最新生活事件水位，请稍后重试"))
                 for mcfg, expected_cid in need_cloud_fetch:
+                    if mcfg.name in aborted_map:
+                        continue
                     try:
                         tree = load_remote_tree(
                             sess.api,
@@ -784,7 +834,7 @@ def run_sync(
                         if logger and is_fresh:
                             logger(f"[hub115-cache] {mcfg.name} 触发删除熔断，保留旧 tree_cache 不覆盖")
                         # 仅写 life_flag='held'，绝不篡改旧 tree_cache 对应的 tree_life_id
-                        mapping_set_life_flag(conn, mcfg.name, "held")
+                        mapping_set_held(conn, mcfg.name, "；".join(rep.plan.tripped))
                         all_caches_saved = False
                         if is_fresh:
                             any_cache_stale = True
@@ -805,11 +855,14 @@ def run_sync(
                                 has_partial_err = True
                     if is_fresh and (skip_cache_for_no_subs or not cache_saved):
                         any_cache_stale = True
-                        mapping_set_life_flag(conn, mcfg.name, "cache_stale")
+                        if mcfg.name not in held:
+                            mapping_set_life_flag(conn, mcfg.name, "cache_stale")
                     if not cache_ok:
                         all_caches_saved = False
                     elif not rep.plan.tripped and not rep.result.errors and not (is_fresh and skip_cache_for_no_subs):
-                        mapping_set_life_cursor(conn, mcfg.name, tree.life_cursor, life_flag="")
+                        if mcfg.name in held:
+                            held[mcfg.name] = True
+                        mapping_set_life_cursor(conn, mcfg.name, tree.life_cursor, life_flag=None if mcfg.name in held else "")
 
                 if any_cache_stale or (rebuilt_from_db and cfg.life.enabled):
                     life_set_state(conn, needs_full=1)
@@ -865,6 +918,9 @@ def run_sync(
 
         if not api_summary:
             api_summary = "api_calls=0 (local cache)"
+
+        if held:
+            has_tripped = _settle_held(conn, cfg, held, reports, held_since, "", logger) or has_tripped
 
         # 全部映射（含延迟字幕阶段）均无熔断/错误且缓存落盘成功时，才清除 needs_full / 解除同账号洪峰
         if not dry_run and force_refresh and not has_tripped and not has_partial_err and all_caches_saved and not any_cache_stale and not uid_switched:
@@ -986,7 +1042,10 @@ def run_sync(
                 pass
         raise
     finally:
-        conn.close()
+        with locks, closing(conn):
+            if held:
+                error = f"全量对账未完成（{fatal_error or repr(sys.exc_info()[1])}）"
+                _settle_held(conn, cfg, held, reports, held_since, error, logger)
 
 
 __all__ = [

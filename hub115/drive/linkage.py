@@ -36,7 +36,7 @@ from ..core.db import (
     life_set_state,
     lookup_master_owners,
     mapping_set_life_cursor,
-    mapping_set_life_flag,
+    mapping_set_held,
     pull_enqueue,
     transaction,
 )
@@ -554,7 +554,7 @@ def apply_pending_fs_ops(cfg: HubConfig, *, logger: Optional[LogFn] = None) -> d
                                     any_held = True
                                     if not eff_force_delete:
                                         held_maps.add(r.name)
-                                        mapping_set_life_flag(conn, r.name, "held")
+                                        mapping_set_held(conn, r.name, "；".join(r.plan.tripped))
                                 if r.aborted or r.result is None or r.result.errors:
                                     failed_maps.add(r.name)
                                     any_err = True
@@ -696,7 +696,7 @@ def apply_pending_fs_ops(cfg: HubConfig, *, logger: Optional[LogFn] = None) -> d
                             if prev is None or (prev.kind == "relist" and pr.kind == "subtree"):
                                 dedup_pulls[pr.cid] = pr
                         for pr in dedup_pulls.values():
-                            pull_enqueue(conn, pr.cid, kind=pr.kind, reason=pr.reason, event_id=0, delay_sec=pr.delay_sec)
+                            pull_enqueue(conn, pr.cid, kind=pr.kind, reason=pr.reason, event_id=0, delay_sec=pr.delay_sec, mapping_name=pr.mapping_name)
                         detail_counts["pulls"] = len(dedup_pulls)
 
                         if rebuilt_from_db and cfg.life.enabled:

@@ -1635,7 +1635,7 @@ def life_commit_applied(
         if drop_pull_cids:
             cids_l = [str(c) for c in drop_pull_cids]
             ph = ",".join("?" for _ in cids_l)
-            conn.execute(f"DELETE FROM life_pending_pull WHERE cid IN ({ph})", cids_l)
+            conn.execute(f"DELETE FROM life_pending_pull WHERE state = 'ready' AND cid IN ({ph})", cids_l)
         conn.execute(
             "UPDATE life_state SET applied_id = MAX(applied_id, ?), last_ok_at = ?, fail_streak = 0, "
             "last_error = '', updated_at = ? WHERE id = 1",
@@ -1670,6 +1670,15 @@ def mapping_set_life_flag(conn: sqlite3.Connection, mapping_name: str, life_flag
             "UPDATE mappings SET life_flag = ?, updated_at = ? WHERE name = ?",
             (str(life_flag or ""), utc_now_iso(), str(mapping_name)),
         )
+
+
+def mapping_set_held(conn: sqlite3.Connection, mapping_name: str, reason: str) -> None:
+    """冻结单个映射并记录原因（供状态输出与面板展示），绝不篡改游标。"""
+    with transaction(conn):
+        conn.execute("UPDATE mappings SET life_flag = 'held', updated_at = ? WHERE name = ?", (utc_now_iso(), mapping_name))
+        stats = json.loads(conn.execute("SELECT stats_json FROM life_state WHERE id = 1").fetchone()[0] or "{}")
+        stats.setdefault("held", {})[mapping_name] = reason
+        conn.execute("UPDATE life_state SET stats_json = ? WHERE id = 1", (json.dumps(stats, ensure_ascii=False),))
 
 
 def life_cleanup(conn: sqlite3.Connection, *, keep_days: int = 14, max_rows: int = 200000) -> dict[str, int]:
@@ -1815,6 +1824,7 @@ def pull_mark_fail(conn: sqlite3.Connection, cid: str, error: str, *, max_attemp
         att = (int(row["attempts"] or 0) if row is not None else 0) + 1
         if att >= max_attempts:
             new_state = "dead"
+            conn.execute("UPDATE life_state SET needs_full = 1 WHERE id = 1")  # 不再重试，改由全量补齐
             nxt = now + 86400
         else:
             new_state = "queued"
@@ -1833,6 +1843,21 @@ def pull_drop(conn: sqlite3.Connection, cids: Sequence[str]) -> int:
     with transaction(conn):
         ph = ",".join("?" for _ in cids_l)
         return conn.execute(f"DELETE FROM life_pending_pull WHERE cid IN ({ph})", cids_l).rowcount
+
+
+def pull_drop_held(conn: sqlite3.Connection, *, requeue_ready: bool = False) -> None:
+    """删除冻结映射名下的补拉（解冻以全新目录树为准）；requeue_ready：其余已拉载荷早于新树，退回重拉并标记需要全量。"""
+    with transaction(conn):
+        conn.execute(
+            "DELETE FROM life_pending_pull WHERE 'held' = COALESCE("
+            "(SELECT life_flag FROM mappings WHERE cloud_cid = life_pending_pull.cid), "
+            "(SELECT m.life_flag FROM master_dirs d JOIN mappings m ON m.id = d.mapping_id WHERE d.cid = life_pending_pull.cid), "
+            "(SELECT life_flag FROM mappings WHERE name = life_pending_pull.mapping_name))"
+        )
+        if requeue_ready and conn.execute(
+            "UPDATE life_pending_pull SET state = 'queued', payload = NULL, attempts = 0 WHERE state = 'ready'"
+        ).rowcount:
+            conn.execute("UPDATE life_state SET needs_full = 1 WHERE id = 1")
 
 
 def pull_counts(conn: sqlite3.Connection) -> dict[str, int]:
@@ -2087,7 +2112,7 @@ def fs_ops_cleanup(conn: sqlite3.Connection, *, keep_days: int = 30) -> int:
     try:
         with transaction(conn):
             return conn.execute(
-                "DELETE FROM fs_ops WHERE local_state NOT IN ('queued', 'applying') AND created_at < ?",
+                "DELETE FROM fs_ops WHERE local_state NOT IN ('queued', 'applying') AND COALESCE(applied_at, created_at) < ?",
                 (cutoff,),
             ).rowcount
     except sqlite3.OperationalError:
@@ -2125,6 +2150,7 @@ __all__ = [
     "life_commit_applied",
     "mapping_set_life_cursor",
     "mapping_set_life_flag",
+    "mapping_set_held",
     "life_cleanup",
     "pull_enqueue",
     "pull_due",
@@ -2132,6 +2158,7 @@ __all__ = [
     "pull_store_payload",
     "pull_mark_fail",
     "pull_drop",
+    "pull_drop_held",
     "pull_counts",
     "dir_probe_get",
     "dir_probe_set",

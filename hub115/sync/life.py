@@ -28,6 +28,7 @@ from api115 import (
     BatchFatalError,
     BudgetExceededError,
 )
+from api115.life import DELETE_BEHAVIOR_TYPE
 from api115.utils import RISK_PAT, extract_file_ext
 
 from ..core.config import HubConfig, MappingCfg
@@ -48,10 +49,12 @@ from ..core.db import (
     load_mapping_files,
     load_mapping_row,
     lookup_master_owners,
+    mapping_set_held,
     mapping_set_life_cursor,
     mark_mapping_synced,
     pull_counts,
     pull_drop,
+    pull_drop_held,
     pull_due,
     pull_enqueue,
     pull_mark_fail,
@@ -160,7 +163,7 @@ def _reset_uid_tables(conn: sqlite3.Connection) -> None:
         conn.execute("DELETE FROM life_events")
         conn.execute("DELETE FROM life_pending_pull")
         conn.execute("DELETE FROM life_dir_probe")
-        conn.execute("UPDATE mappings SET tree_life_id = 0, life_flag = ''")
+        conn.execute("UPDATE mappings SET tree_life_id = 0, life_flag = CASE life_flag WHEN 'held' THEN 'held' ELSE '' END")
 
 
 def get_life_status_snapshot(cfg: HubConfig, *, recent_limit: int = 50) -> dict[str, Any]:
@@ -221,8 +224,10 @@ def get_life_status_snapshot(cfg: HubConfig, *, recent_limit: int = 50) -> dict[
                     flags[nm] = str(r["life_flag"])
         except sqlite3.OperationalError:
             pass
+        reasons = json.loads(st.get("stats_json") or "{}").get("held", {})
         return {
             "enabled": cfg.life.enabled,
+            "held_reasons": {nm: reasons.get(nm) or "删除熔断保护" for nm, f in flags.items() if f == "held"},
             "state": st,
             "pulls": p_cnt,
             "emby_pending": e_cnt,
@@ -645,6 +650,7 @@ class LifeEngine:
 
                     # ---- Stage N2a: 拉取到期 pending_pull（仅实际存在到期补拉时才按需启用 OpenAPI）
                     if not dry_run and not is_flood:
+                        pull_drop_held(conn)
                         due = pull_due(conn, now_ts=now, limit=20)
                         if due and not self.cfg.account.cookie_only:
                             sess.api.ensure_open_client()
@@ -861,6 +867,8 @@ class LifeEngine:
                 continue
 
             dir_probe_set(conn, pid, "inside", hit_mid)
+            if (row_m := load_mapping_row(conn, hit_m.name)) is not None and row_m.life_flag == "held":
+                continue  # 冻结映射解冻时全量对账，不登记也不拉取
             # 找出受控根下最顶层的未知祖先目录做整棵 subtree 补拉（附带祖先链供 L2 挂载）
             anc_cids = [c for c, _ in rel_chain]
             _, anc_known = lookup_master_owners(conn, cids=anc_cids)
@@ -1014,6 +1022,16 @@ class LifeEngine:
                 protected_mappings.add(m.name)
             elif db_m is not None and db_m.tree_life_id < cur_applied_id:
                 cand_names.add(m.name)
+        # 删除熔断只冻结出事映射：不加载、不规划，其事件按监控外剔除，解冻时全量对账；但其受控根被删仍全局熔断
+        frozen = {nm for nm, row in db_row_by_name.items() if row is not None and row.life_flag == "held"}
+        cand_names -= frozen
+        root_tripped = any(
+            int(r["type"]) == DELETE_BEHAVIOR_TYPE and (hit := root_map.get(str(r["file_id"]))) is not None
+            and hit[0].name in frozen and int(r["id"]) > db_row_by_name[hit[0].name].tree_life_id
+            for r in new_rows
+        )
+        if root_tripped:
+            life_set_state(conn, status="tripped")  # 先于事件清除，中断也不丢
 
         untouched_caught_up = {
             m.name: max_ev_id
@@ -1025,7 +1043,7 @@ class LifeEngine:
         }
 
         # 极速通道：所有事件全部属于非 Emby 外部目录且无待合并补拉 -> 0 MB 内存、毫秒级剔除并推进游标
-        if not cand_names and not decoded_pulls:
+        if not cand_names and not decoded_pulls and not root_tripped:
             purge_ids = [int(r["id"]) for r in new_rows]
             life_commit_applied(
                 conn,
@@ -1083,7 +1101,6 @@ class LifeEngine:
         raw_event_marks: list[tuple[int, str, str, tuple[str, ...]]] = []
         purge_outside_ids: list[int] = []
         mapping_flags: dict[str, str] = {}
-        root_tripped = False
 
         for r in new_rows:
             ev = row_to_life_event(r)
@@ -1147,6 +1164,10 @@ class LifeEngine:
                 if r.plan is not None and r.plan.delete_held:
                     mapping_flags[r.name] = "held"
                     held_mappings.add(r.name)
+                    why = "；".join(r.plan.tripped)
+                    mapping_set_held(conn, r.name, why)  # 先于游标提交，中断时旗标与原因也不会缺
+                    rep.error = f"映射 {r.name} 删除熔断，已单独冻结：{why}"
+                    self._log(f"[hub115-life] {rep.error}")
                 if r.aborted or r.result is None or r.result.errors:
                     failed_mappings.add(r.name)
                     has_partial_err = True
@@ -1158,6 +1179,10 @@ class LifeEngine:
                 rep.strm_move += int(st_c.get("move", 0)) + int(st_c.get("move_dir", 0))
                 rep.strm_delete += int(st_c.get("delete", 0))
                 stats_summary[r.name] = dict(st_c)
+
+        # 先登记本批新补拉再推进缓存与游标：中断只会重复登记，不会丢（同 cid 由 pull_enqueue 合并，subtree 优先）
+        for pr in new_pulls:
+            pull_enqueue(conn, pr.cid, kind=pr.kind, reason=pr.reason, event_id=pr.event_id, delay_sec=pr.delay_sec, mapping_name=pr.mapping_name)
 
         # L4a: 仅对成功（未失败、未删除熔断、非已有熔断/陈旧保护且缓存成功落盘）的受触及 mapping 推进游标
         uncommitted_mappings = failed_mappings | held_mappings | (protected_mappings & set(loaded_trees.keys()))
@@ -1216,21 +1241,12 @@ class LifeEngine:
                 for ucid in unknown_pull_cids:
                     conn.execute(
                         "UPDATE life_pending_pull SET state = 'dead', attempts = attempts + 1, "
-                        "next_try_at = ?, last_error = ? WHERE cid = ?",
+                        "next_try_at = ?, last_error = ? WHERE cid = ? AND state = 'ready'",
                         (now_u + 86400, "补拉归属未知，无法挂载到受控目录树", str(ucid)),
                     )
             self._log(
                 f"[hub115-life] 发现 {len(unknown_pull_cids)} 条归属未知的补拉 ({', '.join(unknown_pull_cids[:5])})，已置 needs_full=1"
             )
-
-        # 登记本批新产生的补拉请求（去重，subtree 优先于 relist）
-        dedup_pulls: dict[str, PullRequest] = {}
-        for pr in new_pulls:
-            prev = dedup_pulls.get(pr.cid)
-            if prev is None or (prev.kind == "relist" and pr.kind == "subtree"):
-                dedup_pulls[pr.cid] = pr
-        for pr in dedup_pulls.values():
-            pull_enqueue(conn, pr.cid, kind=pr.kind, reason=pr.reason, event_id=pr.event_id, delay_sec=pr.delay_sec)
 
         if rebuilt_from_db:
             life_set_state(conn, needs_full=1)
@@ -1240,12 +1256,6 @@ class LifeEngine:
                 conn,
                 status="tripped",
                 last_error="检测到受控 Emby 根目录被删除，已自动熔断（未删除本地任何 STRM）",
-            )
-        elif has_tripped:
-            life_set_state(
-                conn,
-                status="tripped",
-                last_error="检测到删除熔断或异常保护，已冻结受影响映射缓存与游标（未删除受保护本地 STRM）",
             )
         elif str(st.get("status") or "") not in ("tripped", "paused"):
             life_set_state(conn, status="idle")
