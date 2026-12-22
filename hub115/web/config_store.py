@@ -15,7 +15,7 @@ import threading
 from pathlib import Path
 from typing import Any, Optional
 
-from ..core.config import ConfigError, HubConfig, load_config
+from ..core.config import ConfigError, HubConfig, load_config, webhook_from_raw, webhook_problem
 
 _SECTION_KEYS: dict[str, tuple[str, ...]] = {
     "safety": (
@@ -172,6 +172,23 @@ _MAPPING_KEYS: tuple[str, ...] = (
 )
 
 SECRET_PLACEHOLDER = "********"
+
+
+def _merge_webhook(cur: Any, patch: dict[str, Any]) -> dict[str, Any]:
+    """地址与密钥留空即保留；换地址须重填或清除密钥，避免旧密钥发给新接收方。"""
+    cur = cur if isinstance(cur, dict) else {}
+    new = {**cur, **{k: patch[k] for k in ("enabled", "header_name") if k in patch}}
+    typed = {k: str(patch.get(k) or "").strip() for k in ("url", "header_value")}
+    typed = {k: v for k, v in typed.items() if v and v != SECRET_PLACEHOLDER}
+    if patch.get("clear_header_value"):
+        new["header_value"] = ""
+    new.update(typed)
+    if new.get("url") != cur.get("url") and new.get("header_value") and "header_value" not in typed:
+        raise ConfigError("更换 webhook 地址时请重新填写密钥，或勾选清除已保存的密钥")
+    problem = webhook_problem(webhook_from_raw(new))
+    if problem:
+        raise ConfigError(problem)
+    return new
 
 
 class ConfigStore:
@@ -337,6 +354,8 @@ class ConfigStore:
                     if sp.get("clear_proxy"):
                         cur["proxy"] = ""
                 raw[sec] = cur
+            if isinstance(patch.get("webhook"), dict):
+                raw["webhook"] = _merge_webhook(raw.get("webhook"), patch["webhook"])
             return self._commit(raw)
 
     def update_tidy_metadb(self, patch: dict[str, Any]) -> HubConfig:

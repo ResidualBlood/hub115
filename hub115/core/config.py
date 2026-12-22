@@ -13,7 +13,8 @@ from __future__ import annotations
 import json
 import os
 import re
-from dataclasses import dataclass
+import urllib.parse
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, Optional
 
@@ -227,6 +228,51 @@ class WebCfg:
 
 
 @dataclass(frozen=True, slots=True)
+class WebhookCfg:
+    """外发状态通知（默认关闭）。url 与 header_value 均按密钥对待。"""
+
+    enabled: bool = False
+    url: str = ""
+    header_name: str = "Authorization"
+    header_value: str = ""
+
+
+def webhook_from_raw(raw: dict[str, Any]) -> WebhookCfg:
+    return WebhookCfg(
+        enabled=raw.get("enabled", False),
+        url=str(raw.get("url") or "").strip(),
+        header_name=str(raw.get("header_name") or "").strip() or "Authorization",
+        header_value=str(raw.get("header_value") or "").strip(),
+    )
+
+
+def webhook_problem(wh: WebhookCfg) -> str:
+    """返回配置问题说明（不带任何取值）；空串表示可用或未配置。"""
+    if not isinstance(wh.enabled, bool):
+        return "webhook.enabled 须为 true 或 false"
+    if wh.url:
+        try:
+            u = urllib.parse.urlsplit(wh.url)
+            u.port  # 端口非法时抛 ValueError
+            ok = (
+                u.scheme in ("http", "https") and bool(u.hostname) and "@" not in u.netloc
+                and all("!" <= c <= "~" for c in wh.url)
+            )
+        except ValueError:
+            ok = False
+        if not ok:
+            return "webhook.url 须为不含账号密码的 http(s) 地址"
+    elif wh.enabled:
+        return "启用 webhook 须填写 webhook.url"
+    reserved = ("host", "content-length", "content-type", "transfer-encoding", "connection")
+    if not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", wh.header_name) or wh.header_name.lower() in reserved:
+        return "webhook.header_name 不是可用的请求头名"
+    if not all(" " <= c <= "~" for c in wh.header_value):
+        return "webhook.header_value 只能是可打印 ASCII 字符"
+    return ""
+
+
+@dataclass(frozen=True, slots=True)
 class EmbyCfg:
     enabled: bool = False
     url: str = "http://127.0.0.1:8096"
@@ -397,6 +443,7 @@ class HubConfig:
     tidy: TidyCfg = TidyCfg()
     warnings: tuple[str, ...] = ()
     metadata: MetadataCfg = MetadataCfg()
+    webhook: WebhookCfg = WebhookCfg()
 
     def metadata_exts(self, mapping: MappingCfg) -> frozenset[str]:
         """某映射实际要同步的元数据扩展名；空集表示关闭。"""
@@ -894,6 +941,14 @@ def load_config(config_path: str | Path = "") -> HubConfig:
         schedules=tuple(schedules),
     )
 
+    # ---- webhook（配置有误只停用通知，不能连累同步与播放启动）
+    wh_raw = raw.get("webhook") or {}
+    webhook = webhook_from_raw(wh_raw if isinstance(wh_raw, dict) else {})
+    wh_problem = webhook_problem(webhook) if isinstance(wh_raw, dict) else "webhook 字段必须为对象"
+    if wh_problem:
+        warnings.append(f"webhook 通知已停用: {wh_problem}")
+        webhook = replace(webhook, enabled=False)
+
     # ---- life (115 生活事件实时增量同步)
     life_raw = raw.get("life") or {}
     if not isinstance(life_raw, dict):
@@ -1144,6 +1199,7 @@ def load_config(config_path: str | Path = "") -> HubConfig:
         mediainfo=mediainfo,
         tidy=tidy,
         metadata=metadata,
+        webhook=webhook,
         warnings=tuple(warnings),
     )
 

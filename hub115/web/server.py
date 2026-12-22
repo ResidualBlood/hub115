@@ -74,6 +74,7 @@ from ..clouds import CloudRegistry, CloudRegistryError, ProxyError, ProxySpec, m
 from ..clouds.gdrive import GDriveApiError, GDriveAuthError, GDriveBrowseService, GDriveServiceError, extract_gd_folder_id
 from ..clouds.p115 import P115ExtraAccountRegistry, P115ExtraBrowseService, P115ExtraError
 from ..core.config import HARD_MAX_DAILY_UPLOAD_BYTES, MAPPING_GROUPS, ConfigError, HubConfig, load_config
+from ..core.config import webhook_problem
 from ..core.cronexpr import CronError, parse_cron
 from ..core.db import connect, fs_ops_has_pending, get_status_summary, life_set_state, transaction, utc_now_iso
 from ..core.locks import AccountLockBusyError, LifeSingletonBusyError, WriteLockBusyError
@@ -122,6 +123,7 @@ from .recycle_api import handle_pin_get, handle_pin_post, handle_recycle_get, ha
 from .scheduler import Scheduler, schedule_next_runs
 from .sysmon import SysMonitor
 from .tasks import TaskBusyError, TaskManager, TaskRecord, TaskSpec
+from .webhook import WebhookNotifier, send_test as send_webhook_test
 
 _LIFE_TYPE_ZH: dict[int, str] = {
     1: "上传图片",
@@ -291,6 +293,7 @@ class WebApp:
             on_finish=self._on_task_finish,
         )
         self.scheduler = Scheduler(lambda: self.cfg, self.tasks, logger=self.log.info)
+        self.webhook = WebhookNotifier(lambda: self.cfg, self.tasks.history_path, logger)
         self.drive_applier = DriveApplier(
             lambda: self.cfg,
             REPO_ROOT,
@@ -1330,6 +1333,7 @@ class WebApp:
             self._summary_cache = (0.0, None)
             invalidate_metadb_status_cache()
             self.notify_proxy_reload()
+            self.webhook.sync()
             if self.cfg.life.enabled:
                 self.life_runner.kick(force=False)
             return self.cfg
@@ -2901,6 +2905,18 @@ def effective_settings(app: WebApp) -> dict[str, Any]:
                 }
                 for sc in web.schedules
             ],
+        },
+        "webhook": {
+            "enabled": cfg.webhook.enabled,
+            "url": "",
+            "url_set": bool(cfg.webhook.url),
+            # 地址的路径和参数常带令牌，只回显协议与主机
+            "url_display": "" if webhook_problem(cfg.webhook) or not cfg.webhook.url else "{0.scheme}://{0.netloc}".format(
+                urllib.parse.urlsplit(cfg.webhook.url)
+            ),
+            "header_name": cfg.webhook.header_name,
+            "header_value": "",
+            "header_value_set": bool(cfg.webhook.header_value),
         },
         "account": {
             "cookie_path": str(raw_acc.get("cookie_path") or ""),
@@ -4711,6 +4727,9 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 cfg = app.store.save_settings(body)
                 app.reload_cfg(cfg)
                 self._json(200, {"ok": True, "warnings": list(cfg.warnings)})
+            elif path == "/api/webhook/test":
+                error = send_webhook_test(app.cfg.webhook)
+                self._json(200, {"ok": not error, "error": error})
             elif path == "/api/schedules":
                 items = body.get("schedules")
                 if not isinstance(items, list):
@@ -5320,6 +5339,7 @@ def serve_web(cfg: HubConfig, *, host: Optional[str] = None, port: Optional[int]
                 pass
 
     app.scheduler.start()
+    app.webhook.sync()
     app.life_runner.start()
     app.drive_applier.start()
     app.rapid_runner.start()
@@ -5360,6 +5380,7 @@ def serve_web(cfg: HubConfig, *, host: Optional[str] = None, port: Optional[int]
         app.drive.close()
         app.life_runner.stop()
         app.scheduler.stop()
+        app.webhook.stop()
         app.tasks.shutdown()
         app.accounts.close_all()
         app.ipgeo.shutdown()

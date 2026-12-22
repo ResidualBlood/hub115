@@ -1596,6 +1596,10 @@
         if (tk) { tk.value = ""; tk.placeholder = st.tidy && st.tidy.tmdb_api_key_set ? "已配置（留空保持不变）" : "填入 TMDB v3 Key 或 v4 Bearer Token"; }
         const dk = $('[data-k="tidy.douban_api_key"]', scope);
         if (dk) { dk.value = ""; dk.placeholder = st.tidy && st.tidy.douban_api_key_set ? "已配置（留空保持不变）" : "可选：豆瓣 IMDb 反查 API Key"; }
+        const wu = $('[data-k="webhook.url"]', scope);
+        if (wu) { wu.value = ""; wu.placeholder = st.webhook && st.webhook.url_set ? `已配置 ${st.webhook.url_display || ""}（留空保持不变）` : "例如 https://example.com/hook"; }
+        const wv = $('[data-k="webhook.header_value"]', scope);
+        if (wv) { wv.value = ""; wv.placeholder = st.webhook && st.webhook.header_value_set ? "已配置（留空保持不变）" : "留空则不发送"; }
         const tpx = $('[data-k="tidy.proxy"]', scope);
         if (tpx && st.tidy && st.tidy.proxy_auth_set) {
             tpx.value = "";
@@ -2296,6 +2300,10 @@
             });
         }
         $("#schedAddBtn").onclick = () => { S.schedDraft.push({ name: `计划${S.schedDraft.length + 1}`, cron: "*/30 * * * *", mappings: [], groups: [], enabled: true, subs: true, emby: true }); renderSchedEditor(); };
+        $("#webhookTestBtn").onclick = async () => {
+            try { await api("/api/webhook/test", { body: {} }); toast("测试通知已发送", "ok"); }
+            catch (e) { toast("发送失败：" + e.message, "err"); }
+        };
         $("#schedSaveBtn").onclick = async () => {
             try { await api("/api/schedules", { body: { schedules: S.schedDraft } }); toast("定时计划已保存", "ok"); loadSettings(); }
             catch (e) { toast(e.message, "err"); }

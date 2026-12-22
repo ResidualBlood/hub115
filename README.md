@@ -199,6 +199,27 @@ docker compose up -d && docker logs hub115
 
 风控停顿记录写在限速锁目录（默认 `~/.p115_api`）；面板与其他进程的运行用户不同时，需设置相同的 `P115_LOCK_DIR`。
 
+### 状态通知 Webhook（默认关闭）
+
+在「系统设置 → STRM 同步 → 状态通知 Webhook」填写接收地址并启用（或改 `config.json` 的 `webhook` 节）。面板每 20 秒检查一次上表组件，同一新状态连续两次出现才算变化，变为异常（`alert`）和恢复正常（`recovery`）时各 POST 一次；`unknown`、`disabled`、`last_task=none`（尚无任务）和手动终止任务（`last_task=stopped`）不算事件。不内置任何通知渠道，需要时由接收端转发。
+
+```json
+{"event": "alert", "component": "life", "old_state": "ok", "new_state": "error",
+ "time": "2026-01-01T12:00:00+08:00", "message": "life: ok -> error"}
+```
+
+| 配置 | 默认 | 说明 |
+|---|---|---|
+| `webhook.enabled` | `false` | 是否发送通知 |
+| `webhook.url` | `""` | `http` / `https` 地址，不支持 `user:password@`；路径常含令牌，面板只回显协议与主机 |
+| `webhook.header_name` | `Authorization` | 密钥请求头名 |
+| `webhook.header_value` | `""` | 密钥请求头值，留空不发送；更换地址时须重填或清除 |
+
+- 2xx 视为成功；否则在 5 秒、30 秒后各重试一次，仍失败只记日志。单次超时 5 秒；不跟随重定向，不使用环境代理。`http` 地址为明文传输。
+- 通知状态记录在数据库同目录的 `webhook_state.json`，面板重启后不重复发送。
+- 配置文件里的 `webhook` 节写错只会停用通知（启动时告警），不影响同步与播放。
+- 限制：只在面板运行时有通知；接收端可能收到重复消息，重试耗尽则收不到；停机期间或发送重试期间出现又消失的短暂状态可能漏掉。
+
 ---
 
 ## 原生 Python 部署（无 Docker）

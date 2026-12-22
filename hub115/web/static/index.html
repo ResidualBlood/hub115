@@ -826,6 +826,26 @@
                 <div class="set-foot"><button class="btn btn-primary btn-block" id="schedSaveBtn">保存定时计划</button></div>
             </div>
 
+            <!-- 卡片 4.5：状态通知 Webhook -->
+            <div class="card" data-stab-pane="sync">
+                <div class="card-h">
+                    <h3><span class="h-ic amber"><i data-ic="shield"></i></span>状态通知 Webhook</h3>
+                    <div class="right">
+                        <label class="check"><input type="checkbox" data-k="webhook.enabled">组件异常与恢复时通知</label>
+                    </div>
+                </div>
+                <div class="set-grid">
+                    <div class="field full"><label>接收地址（http / https，收到 JSON POST）</label><input class="input mono" type="password" data-k="webhook.url" autocomplete="new-password"></div>
+                    <div class="field"><label>密钥请求头名</label><input class="input mono" data-k="webhook.header_name" placeholder="Authorization"></div>
+                    <div class="field"><label>密钥请求头值（可选）</label><input class="input mono" type="password" data-k="webhook.header_value" autocomplete="new-password"></div>
+                </div>
+                <div class="set-toggles">
+                    <label class="check"><input type="checkbox" data-k="webhook.clear_header_value">清除已保存的密钥</label>
+                    <button class="btn btn-ghost btn-sm" type="button" id="webhookTestBtn">发送测试（用已保存的配置）</button>
+                </div>
+                <div class="set-foot"><button class="btn btn-primary btn-block" data-saveset>保存通知设置</button></div>
+            </div>
+
             <!-- 卡片 4.6：115 媒体智能整理与离线元数据库 -->
             <div class="card" id="setTidyCard" data-stab-pane="tidy">
                 <div class="card-h">
@@ -2776,7 +2796,7 @@
 
 <div class="drv-upload-pop" id="drvUploadPop" style="display:none"></div>
 <div class="toasts" id="toasts"></div>
-<script src="/static/app.js?v=20261222lf1"></script>
+<script src="/static/app.js?v=20261222wh1"></script>
 <script src="/static/clouds.js?v=20261221p115r5"></script>
 <script src="/static/rapid.js?v=20261222tk1"></script>
 <script src="/static/media.js?v=20261216m1"></script>

@@ -154,6 +154,12 @@
       }
     ]
   },
+  "webhook": {
+    "enabled": false,
+    "url": "",
+    "header_name": "Authorization",
+    "header_value": ""
+  },
   "life": {
     "enabled": false,
     "interval": 60,
