@@ -65,6 +65,16 @@ def send_test(wh: WebhookCfg) -> str:
 
 
 class WebhookNotifier:
+    """轮询、去抖、记录只此一份；Telegram 通知继承本类，改写下面三项。"""
+
+    _tag = "hub115-webhook"
+
+    def _enabled(self, cfg: HubConfig) -> bool:
+        return cfg.webhook.enabled
+
+    def _on_change(self, cfg: HubConfig, event: str, name: str, old: str, new: str) -> bool:
+        return self._deliver(cfg.webhook, event, name, old, new)
+
     def __init__(self, cfg_getter: Callable[[], HubConfig], history_path: Path, logger: Logger):
         self._cfg_getter = cfg_getter
         self._history_path = history_path
@@ -79,8 +89,8 @@ class WebhookNotifier:
     def sync(self) -> None:
         """启用时确保线程在跑；面板启动与配置热更新时调用。"""
         with self._lock:
-            if self._thread is None and not self._stop.is_set() and self._cfg_getter().webhook.enabled:
-                self._thread = threading.Thread(target=self._loop, name="hub115-webhook", daemon=True)
+            if self._thread is None and not self._stop.is_set() and self._enabled(self._cfg_getter()):
+                self._thread = threading.Thread(target=self._loop, name=self._tag, daemon=True)
                 self._thread.start()
 
     def stop(self) -> None:
@@ -90,18 +100,18 @@ class WebhookNotifier:
         self._load()
         while not self._stop.wait(_POLL_SECONDS):
             with self._lock:
-                if not self._cfg_getter().webhook.enabled:
+                if not self._enabled(self._cfg_getter()):
                     self._thread = None
                     self._pending.clear()
                     return
             try:
                 self._tick()
             except Exception as exc:
-                self._log.warning("[hub115-webhook] 检查异常: %s", type(exc).__name__)
+                self._log.warning("[%s] 检查异常: %s", self._tag, type(exc).__name__)
 
     def _tick(self) -> None:
         cfg = self._cfg_getter()
-        if not cfg.webhook.enabled:  # 可能在本轮开始前刚被关闭
+        if not self._enabled(cfg):  # 可能在本轮开始前刚被关闭
             return
         for name, value in components(cfg, self._history_path).items():
             good, ignored = _RULES[name]
@@ -116,7 +126,7 @@ class WebhookNotifier:
                 del self._pending[name]
                 if value != good or old is not None:
                     event = "recovery" if value == good else "alert"
-                    if not self._deliver(cfg.webhook, event, name, old or "unknown", value):
+                    if not self._on_change(cfg, event, name, old or "unknown", value):
                         return
                 # 投递结束后才记录：途中退出的话，重启后会重发
                 self._state[name] = value
@@ -144,12 +154,17 @@ class WebhookNotifier:
         except FileNotFoundError:
             pass
         except Exception as exc:
-            self._log.warning("[hub115-webhook] 状态记录无法读取，按首次运行处理: %s", type(exc).__name__)
+            self._log.warning("[%s] 状态记录无法读取，按首次运行处理: %s", self._tag, type(exc).__name__)
 
     def _save(self) -> None:
-        tmp = self._state_path.with_name(f".{self._state_path.name}.{os.getpid()}.tmp")
+        self._write_json(self._state_path, self._state)
+
+    def _write_json(self, path: Path, data: dict) -> bool:
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
         try:
-            tmp.write_text(json.dumps(self._state), encoding="utf-8")
-            os.replace(tmp, self._state_path)
+            tmp.write_text(json.dumps(data), encoding="utf-8")
+            os.replace(tmp, path)
+            return True
         except OSError as exc:
-            self._log.warning("[hub115-webhook] 保存状态记录失败: %s", type(exc).__name__)
+            self._log.warning("[%s] 保存状态记录失败: %s", self._tag, type(exc).__name__)
+            return False

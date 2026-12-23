@@ -962,14 +962,27 @@ def execute_plan(
         moved_cids=moved_dir_cids,
     )
 
+    final_deletes = _settle_tombstones(conn, mapping_id, mcfg.local_root, plan.ops, written_rels, list(pending_file_upserts.values()), deleted_fids_ok)
+    ingest_batch = None
+    if cfg.telegram.enabled and cfg.telegram.ingest:  # 入库汇总：须在提交前比对旧记录
+        from . import ingest
+
+        ingest_batch = ingest.collect(
+            conn, mapping_id=mapping_id, mapping_name=mcfg.name, deletes=final_deletes, logger=logger,
+            created=[op for op in runnable_ops if op.kind == OpKind.CREATE and op.file_type == "video" and op.fid not in failed_fids],
+            paired={new_fid: old for new_fid, old in plan.paired_fid_map.items() if new_fid not in failed_fids},
+        )
+
     apply_file_changes(
         conn,
         mapping_id=mapping_id,
-        deletes=_settle_tombstones(conn, mapping_id, mcfg.local_root, plan.ops, written_rels, list(pending_file_upserts.values()), deleted_fids_ok),
+        deletes=final_deletes,
         upserts=list(pending_file_upserts.values()),
         inplace_updates=pending_inplace_updates,
         moved_fids=[fid for fid in moved_file_fids if fid in pending_file_upserts],
     )
+    if ingest_batch:
+        ingest.write(cfg, ingest_batch, logger)
 
     if plan.noop_touch_fids:
         touch_last_seen_files(conn, plan.noop_touch_fids, run_id)

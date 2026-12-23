@@ -1604,6 +1604,17 @@
         if (wv) { wv.value = ""; wv.placeholder = st.webhook && st.webhook.header_value_set ? "已配置（留空保持不变）" : "留空则不发送"; }
         const et = $('[data-k="emby_delete.token"]', scope);
         if (et) { et.value = ""; $("#edUrl").value = ""; et.placeholder = st.emby_delete && st.emby_delete.token_set ? "已配置（留空保持不变）" : "点击右侧生成"; }
+        const tg = st.telegram || {};
+        const tt = $('[data-k="telegram.bot_token"]', scope);
+        if (tt) { tt.value = ""; tt.placeholder = tg.bot_token_set ? "已配置（留空保持不变）" : "123456:ABC..."; }
+        const tgp = $('[data-k="telegram.proxy"]', scope);
+        if (tgp) tgp.placeholder = tg.proxy_auth_set ? "已配置带认证代理（留空保持不变）" : "可选，如 socks5://127.0.0.1:7890";
+        const tgm = $("#tgMigrated", scope);
+        if (tgm) {
+            const moved = Object.entries(tg.migrated || {});
+            tgm.style.display = moved.length ? "" : "none";
+            tgm.textContent = moved.map(([a, b]) => `群 ${a} 已升级为超级群组，当前改投 ${b}，请更新发送目标`).join("；");
+        }
         const tpx = $('[data-k="tidy.proxy"]', scope);
         if (tpx && st.tidy && st.tidy.proxy_auth_set) {
             tpx.value = "";
@@ -1655,6 +1666,7 @@
             else v = el.value.trim();
             if ((k === "emby.api_key" || k === "proxy.emby_api_key" || k === "tidy.tmdb_api_key" || k === "tidy.douban_api_key") && !v) continue;
             if (k === "tidy.proxy" && !v && S.settings && S.settings.tidy && S.settings.tidy.proxy_auth_set) continue;
+            if (k === "telegram.proxy" && !v && S.settings && S.settings.telegram && S.settings.telegram.proxy_auth_set) continue;
             setPath(patch, k, v);
         }
         try {
@@ -2311,6 +2323,16 @@
         $("#webhookTestBtn").onclick = async () => {
             try { await api("/api/webhook/test", { body: {} }); toast("测试通知已发送", "ok"); }
             catch (e) { toast("发送失败：" + e.message, "err"); }
+        };
+        $("#telegramTestBtn").onclick = async () => {
+            const box = $("#tgTestResult");
+            let res;
+            try { res = await api("/api/telegram/test", { body: {} }); toast("测试消息已发送", "ok"); }
+            catch (e) { res = e.data || {}; toast("发送失败：" + e.message, "err"); }
+            const rows = (res.results || []).map((r) => `${r.ok ? "✅" : "❌"} ${r.target}${r.ok ? "" : "：" + r.error}`);
+            for (const [a, b] of Object.entries(res.migrated || {})) rows.push(`群 ${a} 已升级为超级群组 ${b}，请更新发送目标`);
+            box.textContent = rows.join("\n");
+            box.style.display = rows.length ? "" : "none";
         };
         $("#schedSaveBtn").onclick = async () => {
             try { await api("/api/schedules", { body: { schedules: S.schedDraft } }); toast("定时计划已保存", "ok"); loadSettings(); }

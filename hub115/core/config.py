@@ -10,11 +10,12 @@ hub115 配置加载与强校验（100% 纯标准库）。
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
 import urllib.parse
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, Optional
 
@@ -317,6 +318,110 @@ def emby_delete_problem(ed: EmbyDeleteCfg) -> str:
 
 
 @dataclass(frozen=True, slots=True)
+class TelegramCfg:
+    """Telegram 通知（默认关闭）。bot_token 与带账号的 proxy 按密钥对待。"""
+
+    enabled: bool = False
+    bot_token: str = field(default="", repr=False)
+    targets: tuple[str, ...] = ()  # "会话ID[:话题ID]" 或 "@公开群用户名[:话题ID]"，全程字符串
+    alerts: bool = True
+    tasks: bool = True
+    ingest: bool = True
+    proxy: str = field(default="", repr=False)
+    api_base: str = ""
+
+
+_TG_TOKEN_LIKE = re.compile(r"[0-9]+:(?=[0-9_-]*[A-Za-z])[A-Za-z0-9_-]{10,}")
+_TG_TARGET = re.compile(r"(-?[1-9][0-9]{0,19}|@[A-Za-z][A-Za-z0-9_]{3,31})(:[1-9][0-9]{0,9})?")
+
+
+def telegram_from_raw(raw: dict[str, Any]) -> TelegramCfg:
+    targets = raw.get("targets") or []
+    targets = targets if isinstance(targets, list) else ["?"]  # 非数组交给 telegram_problem 报格式错误
+    return TelegramCfg(
+        enabled=raw.get("enabled", False),
+        bot_token=str(raw.get("bot_token") or "").strip(),
+        # General 话题 (1) 不能带 message_thread_id，等同于不带话题
+        targets=tuple(dict.fromkeys(t for t in (re.sub(r":1$", "", str(x).strip()) for x in targets) if t)),
+        **{k: raw.get(k, True) for k in ("alerts", "tasks", "ingest")},
+        proxy=str(raw.get("proxy") or "").strip(),
+        api_base=str(raw.get("api_base") or "").strip().rstrip("/"),
+    )
+
+
+def _url_ok(url: str, schemes: tuple[str, ...]) -> bool:
+    try:
+        u = urllib.parse.urlsplit(url)
+        u.port  # 端口非法时抛 ValueError
+    except ValueError:
+        return False
+    return u.scheme in schemes and bool(u.hostname) and all("!" <= c <= "~" for c in url)
+
+
+def _proxy_ok(url: str) -> bool:
+    from ..tidy.net import parse_proxy_url
+
+    try:  # 与实际连接用同一个解析器；路径、查询串、片段会被解析器忽略，一律拒绝
+        u = urllib.parse.urlsplit(url) if _url_ok(url, ("http", "socks5", "socks5h")) else None
+        return bool(u and u.path in ("", "/") and not (u.query or u.fragment) and parse_proxy_url(url))
+    except Exception:
+        return False
+
+
+def _is_local_host(host: str) -> bool:
+    try:
+        return ipaddress.ip_address(host).is_private
+    except ValueError:
+        return "." not in host or host.endswith((".local", ".lan", ".internal"))
+
+
+def telegram_problem(tg: TelegramCfg) -> str:
+    """返回配置问题说明（不带任何取值）；空串表示可用或未配置。"""
+    if not all(isinstance(v, bool) for v in (tg.enabled, tg.alerts, tg.tasks, tg.ingest)):
+        return "telegram 的开关字段须为 true 或 false"
+    if tg.bot_token and not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]{10,}", tg.bot_token):
+        return "telegram.bot_token 格式不对（应形如 123456:ABC...）"
+    if len(tg.targets) > 20 or not all(_TG_TARGET.fullmatch(t) for t in tg.targets):
+        return "telegram.targets 每项须为 会话ID 或 @公开群用户名，可加 :话题ID，最多 20 项"
+    if tg.proxy and not _proxy_ok(tg.proxy):
+        return "telegram.proxy 须为 http://主机:端口 或 socks5://主机:端口，不带路径和参数（主机名只能用字母、数字、- 和 .）"
+    if tg.api_base:
+        u = urllib.parse.urlsplit(tg.api_base) if _url_ok(tg.api_base, ("http", "https")) else None
+        if u is None or "@" in u.netloc or u.query or u.fragment or re.search(r"(?i)[0-9]:[A-Za-z0-9_-]{10}|%3a", u.path):
+            return "telegram.api_base 须为不含账号密码、参数和 Token 的 http(s) 根地址"
+        if u.scheme == "http" and not _is_local_host(u.hostname or ""):
+            return "telegram.api_base 公网地址须用 https（http 只限本机或内网）"
+    if tg.enabled and not (tg.bot_token and tg.targets):
+        return "启用 Telegram 通知须填写 bot_token 和至少一个目标"
+    return ""
+
+
+def telegram_view(tg: TelegramCfg, migrated: dict[str, str]) -> dict[str, Any]:
+    """设置接口回显用。手改配置时可能把 Token 填错地方，可回显的字段一律经过 clean。"""
+    from ..tidy.net import proxy_safe_info
+
+    secrets = [s.casefold() for s in (tg.bot_token, tg.bot_token.partition(":")[2]) if s]
+
+    def clean(value: str) -> str:
+        text = urllib.parse.unquote(value)
+        leaked = _TG_TOKEN_LIKE.search(text) or any(s in text.casefold() for s in secrets)
+        return "" if leaked else value
+
+    info = proxy_safe_info(tg.proxy)  # 只用解析后重建的地址；带账号的整个不回显，避免原样存回丢掉账号
+    proxy = f"{info['scheme']}://{info['host']}:{info['port']}" if info["enabled"] and "@" not in tg.proxy else ""
+    return {
+        **{k: getattr(tg, k) is True for k in ("enabled", "alerts", "tasks", "ingest")},
+        "api_base": "" if telegram_problem(TelegramCfg(api_base=tg.api_base)) else clean(tg.api_base),
+        "targets": [t for t in tg.targets if clean(t)],
+        "bot_token": "",
+        "bot_token_set": bool(tg.bot_token),
+        "proxy": clean(proxy),
+        "proxy_auth_set": "@" in tg.proxy,
+        "migrated": {k: v for k, v in migrated.items() if clean(k) and clean(v)},
+    }
+
+
+@dataclass(frozen=True, slots=True)
 class EmbyCfg:
     enabled: bool = False
     url: str = "http://127.0.0.1:8096"
@@ -490,6 +595,7 @@ class HubConfig:
     metadata: MetadataCfg = MetadataCfg()
     webhook: WebhookCfg = WebhookCfg()
     emby_delete: EmbyDeleteCfg = EmbyDeleteCfg()
+    telegram: TelegramCfg = TelegramCfg()
 
     def metadata_exts(self, mapping: MappingCfg) -> frozenset[str]:
         """某映射实际要同步的元数据扩展名；空集表示关闭。"""
@@ -1044,6 +1150,14 @@ def load_config(config_path: str | Path = "") -> HubConfig:
         warnings.append(f"Emby 删片联动已停用: {ed_problem}")
         emby_delete = replace(emby_delete, enabled=False)
 
+    # ---- telegram（同 webhook：配置有误只停用通知）
+    tg_raw = raw.get("telegram") or {}
+    telegram = telegram_from_raw(tg_raw if isinstance(tg_raw, dict) else {})
+    tg_problem = telegram_problem(telegram) if isinstance(tg_raw, dict) else "telegram 字段必须为对象"
+    if tg_problem:
+        warnings.append(f"Telegram 通知已停用: {tg_problem}")
+        telegram = replace(telegram, enabled=False)
+
     # ---- life (115 生活事件实时增量同步)
     life_raw = raw.get("life") or {}
     if not isinstance(life_raw, dict):
@@ -1300,6 +1414,7 @@ def load_config(config_path: str | Path = "") -> HubConfig:
         metadata=metadata,
         webhook=webhook,
         emby_delete=emby_delete,
+        telegram=telegram,
         warnings=tuple(warnings),
     )
 
@@ -1325,6 +1440,7 @@ __all__ = [
     "MappingCfg",
     "ScheduleCfg",
     "WebCfg",
+    "TelegramCfg",
     "EmbyCfg",
     "LifeCfg",
     "RapidCfg",

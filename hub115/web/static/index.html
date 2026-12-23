@@ -905,6 +905,31 @@
                 <div id="edList" style="max-height:360px;overflow:auto;margin-top:6px"></div>
             </div>
 
+            <!-- 卡片 4.55：Telegram 通知 -->
+            <div class="card" data-stab-pane="sync">
+                <div class="card-h">
+                    <h3><span class="h-ic amber"><i data-ic="shield"></i></span>Telegram 通知</h3>
+                    <div class="right"><label class="check"><input type="checkbox" data-k="telegram.enabled">启用（只发送，不接收命令）</label></div>
+                </div>
+                <div class="set-grid">
+                    <div class="field full"><label>Bot Token（找 @BotFather 创建机器人后获得）</label><input class="input mono" type="password" data-k="telegram.bot_token" autocomplete="new-password"></div>
+                    <div class="field full"><label>发送目标（每行一个：会话 ID 或 @公开群用户名；发到话题时后面加 :话题ID）</label><textarea class="input mono" rows="3" data-k="telegram.targets" data-type="lines" placeholder="-1001234567890:12"></textarea></div>
+                    <div class="field"><label>代理（http / socks5，留空沿用整理模块的代理）</label><input class="input mono" data-k="telegram.proxy"></div>
+                    <div class="field"><label>Bot API 地址（留空为官方）</label><input class="input mono" data-k="telegram.api_base" placeholder="https://api.telegram.org"></div>
+                </div>
+                <div class="hint" id="tgMigrated" style="display:none;margin-bottom:8px"></div>
+                <div class="set-toggles">
+                    <label class="check"><input type="checkbox" data-k="telegram.alerts">组件异常与恢复</label>
+                    <label class="check"><input type="checkbox" data-k="telegram.tasks">任务完成摘要</label>
+                    <label class="check"><input type="checkbox" data-k="telegram.ingest">入库汇总</label>
+                    <label class="check"><input type="checkbox" data-k="telegram.clear_bot_token">清除已保存的 Token</label>
+                    <label class="check"><input type="checkbox" data-k="telegram.clear_proxy">清除已保存的代理</label>
+                    <button class="btn btn-ghost btn-sm" type="button" id="telegramTestBtn">发送测试（用已保存的配置）</button>
+                </div>
+                <div class="hint" id="tgTestResult" style="display:none;margin-top:8px;white-space:pre-line"></div>
+                <div class="set-foot"><button class="btn btn-primary btn-block" data-saveset>保存 Telegram 设置</button></div>
+            </div>
+
             <!-- 卡片 4.6：115 媒体智能整理与离线元数据库 -->
             <div class="card" id="setTidyCard" data-stab-pane="tidy">
                 <div class="card-h">

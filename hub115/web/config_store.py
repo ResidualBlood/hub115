@@ -24,6 +24,7 @@ from ..core.config import (
     webhook_from_raw,
     webhook_problem,
 )
+from ..core.config import telegram_from_raw, telegram_problem
 
 _SECTION_KEYS: dict[str, tuple[str, ...]] = {
     "safety": (
@@ -219,6 +220,28 @@ def _merge_emby_delete(cur: Any, patch: dict[str, Any]) -> dict[str, Any]:
     return new
 
 
+def _merge_telegram(cur: Any, patch: dict[str, Any]) -> dict[str, Any]:
+    """Token 留空即保留；换 API 地址须重填或清除，避免旧 Token 发给新接收方。"""
+    cur = cur if isinstance(cur, dict) else {}
+    new = {**cur, **{k: patch[k] for k in ("enabled", "targets", "alerts", "tasks", "ingest", "api_base") if k in patch}}
+    token = str(patch.get("bot_token") or "").strip()
+    if patch.get("clear_bot_token"):
+        new["bot_token"] = ""
+    if token and token != SECRET_PLACEHOLDER:
+        new["bot_token"] = token
+    proxy = patch.get("proxy")
+    if patch.get("clear_proxy"):
+        new["proxy"] = ""
+    elif proxy is not None and proxy != SECRET_PLACEHOLDER:
+        new["proxy"] = str(proxy).strip()
+    moved = str(new.get("api_base") or "").strip().rstrip("/") != str(cur.get("api_base") or "").strip().rstrip("/")
+    if moved and new.get("bot_token") and new["bot_token"] != token:
+        raise ConfigError("更换 Telegram API 地址时请重新填写 Bot Token，或勾选清除已保存的 Token")
+    if problem := telegram_problem(telegram_from_raw(new)):
+        raise ConfigError(problem)
+    return new
+
+
 class ConfigStore:
     def __init__(self, config_path: Path):
         self.path = Path(config_path)
@@ -386,6 +409,8 @@ class ConfigStore:
                 raw["webhook"] = _merge_webhook(raw.get("webhook"), patch["webhook"])
             if isinstance(patch.get("emby_delete"), dict):
                 raw["emby_delete"] = _merge_emby_delete(raw.get("emby_delete"), patch["emby_delete"])
+            if isinstance(patch.get("telegram"), dict):
+                raw["telegram"] = _merge_telegram(raw.get("telegram"), patch["telegram"])
             return self._commit(raw)
 
     def update_tidy_metadb(self, patch: dict[str, Any]) -> HubConfig:

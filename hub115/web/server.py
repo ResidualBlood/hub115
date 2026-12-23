@@ -76,7 +76,7 @@ from ..clouds import CloudRegistry, CloudRegistryError, ProxyError, ProxySpec, m
 from ..clouds.gdrive import GDriveApiError, GDriveAuthError, GDriveBrowseService, GDriveServiceError, extract_gd_folder_id
 from ..clouds.p115 import P115ExtraAccountRegistry, P115ExtraBrowseService, P115ExtraError
 from ..core.config import HARD_MAX_DAILY_UPLOAD_BYTES, MAPPING_GROUPS, ConfigError, HubConfig, load_config
-from ..core.config import webhook_problem
+from ..core.config import telegram_view, webhook_problem
 from ..core.cronexpr import CronError, parse_cron
 from ..core.db import connect, fs_ops_has_pending, get_status_summary, life_set_state, transaction, utc_now_iso
 from ..core.locks import AccountLockBusyError, LifeSingletonBusyError, WriteLockBusyError
@@ -128,6 +128,7 @@ from .recycle_api import handle_pin_get, handle_pin_post, handle_recycle_get, ha
 from .scheduler import Scheduler, schedule_next_runs
 from .sysmon import SysMonitor
 from .tasks import TaskBusyError, TaskManager, TaskRecord, TaskSpec
+from .telegram import TelegramNotifier
 from .webhook import WebhookNotifier, send_test as send_webhook_test
 
 _LIFE_TYPE_ZH: dict[int, str] = {
@@ -299,6 +300,7 @@ class WebApp:
         )
         self.scheduler = Scheduler(lambda: self.cfg, self.tasks, logger=self.log.info)
         self.webhook = WebhookNotifier(lambda: self.cfg, self.tasks.history_path, logger)
+        self.telegram = TelegramNotifier(lambda: self.cfg, self.tasks.history_path, logger)
         self.drive_applier = DriveApplier(
             lambda: self.cfg,
             REPO_ROOT,
@@ -1348,6 +1350,7 @@ class WebApp:
             self.notify_proxy_reload()
             self.webhook.sync()
             self.emby_delete.sync()
+            self.telegram.sync()
             if self.cfg.life.enabled:
                 self.life_runner.kick(force=False)
             return self.cfg
@@ -2948,6 +2951,7 @@ def effective_settings(app: WebApp) -> dict[str, Any]:
             "max_files_per_event": cfg.emby_delete.max_files_per_event,
             "max_files_per_day": cfg.emby_delete.max_files_per_day,
         },
+        "telegram": telegram_view(cfg.telegram, app.telegram.migrated()),
         "account": {
             "cookie_path": str(raw_acc.get("cookie_path") or ""),
             "rate": cfg.account.rate,
@@ -4795,6 +4799,8 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
             elif path == "/api/webhook/test":
                 error = send_webhook_test(app.cfg.webhook)
                 self._json(200, {"ok": not error, "error": error})
+            elif path == "/api/telegram/test":
+                self._json(200, app.telegram.test())
             elif path == "/api/schedules":
                 items = body.get("schedules")
                 if not isinstance(items, list):
@@ -5406,6 +5412,7 @@ def serve_web(cfg: HubConfig, *, host: Optional[str] = None, port: Optional[int]
     app.scheduler.start()
     app.webhook.sync()
     app.emby_delete.sync()
+    app.telegram.sync()
     app.life_runner.start()
     app.meta_upload.start()
     app.drive_applier.start()
@@ -5450,6 +5457,7 @@ def serve_web(cfg: HubConfig, *, host: Optional[str] = None, port: Optional[int]
         app.meta_upload.stop()
         app.scheduler.stop()
         app.webhook.stop()
+        app.telegram.stop()
         app.tasks.shutdown()
         app.accounts.close_all()
         app.ipgeo.shutdown()
