@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -24,9 +25,16 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
-from .errors import BatchFatalError, BudgetExceededError
+from .errors import (
+    COOKIE_UNCONFIRMED,
+    BatchFatalError,
+    BudgetExceededError,
+    CookieUnconfirmedError,
+    HttpApiError,
+)
 from .ratelimit import NoopLimiter, NoopPause
 from .transport import NativeCookieClient, NativeOpenClient
+from .utils import LOGIN_PAT, RISK_PAT
 
 P115CLIENT_PIN = "native-stdlib"
 DEFAULT_OPEN_APP_ID = 100195125
@@ -291,6 +299,8 @@ class CookieReloginManager:
                 else:
                     new_client = auth_client.login_another_app(app=target_app, replace=False)
             except Exception as e:  # noqa: BLE001
+                if login_unconfirmed(e):
+                    raise CookieUnconfirmedError(f"{COOKIE_UNCONFIRMED}，未能自动签发 {target_app}：{type(e).__name__}: {e}") from e
                 raise self.fatal_cls(f"母 cookie 自动签发 {target_app} 失败（请检查母 cookie 是否过期）：{type(e).__name__}: {e}") from e
 
             new_cookie_str = extract_cookie_str(new_client)
@@ -305,6 +315,8 @@ class CookieReloginManager:
                 else:
                     _ = new_client.user_id, new_client.user_key
             except Exception as e:  # noqa: BLE001
+                if login_unconfirmed(e):
+                    raise CookieUnconfirmedError(f"{COOKIE_UNCONFIRMED}，新签发的 {target_app} cookie 未完成校验：{type(e).__name__}: {e}") from e
                 raise self.fatal_cls(f"新签发的 {target_app} cookie 校验失败：{type(e).__name__}: {e}") from e
 
             write_cookie_atomic(self.work_cookie_path, new_cookie_str)
@@ -338,6 +350,25 @@ def build_relogin_manager(
     )
 
 
+# 115 明确拒绝登录的文字；须覆盖 hub115/web/health.py 认作登录失败的说法，否则真失效会漏报
+_REJECTED_PAT = re.compile(LOGIN_PAT.pattern + r"|登录已失效|Cookie 可能已失效|(?:HTTP |code=)401\b", re.I)
+
+
+def login_unconfirmed(exc: Exception) -> bool:
+    """异常是否只说明“没问到 115”（断网、SSL、超时、代理、5xx、408、风控、验证页），而非登录被拒。"""
+    if isinstance(exc, (OSError, http.client.HTTPException)):
+        return True
+    msg = str(exc)
+    rejected = bool(_REJECTED_PAT.search(msg))  # 优先于验证页、风控字样
+    if isinstance(exc, HttpApiError):
+        if exc.is_server_error or exc.status_code == 408:
+            return True
+        if rejected:
+            return False
+        return exc.is_rate_limited or (exc.non_json and exc.status_code in (200, 403))
+    return bool(RISK_PAT.search(msg)) and not rejected
+
+
 def load_cookie_client(
     cookie_file: str | Path,
     *,
@@ -366,6 +397,8 @@ def load_cookie_client(
                 pacing_hook()
             client.verify_cookie_live()  # 真实联网验活并预取 userid/userkey（绕过旧缓存）
         except Exception as e:  # noqa: BLE001
+            if login_unconfirmed(e):  # Cookie 好坏未知：不续登、不多打 115
+                raise CookieUnconfirmedError(f"{COOKIE_UNCONFIRMED}：{type(e).__name__}: {e}") from e
             if relogin_mgr is not None:
                 client, _ = relogin_mgr.relogin(client, reason=f"启动校验失败: {type(e).__name__}: {e}")
                 return client

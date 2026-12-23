@@ -38,6 +38,7 @@ from api115 import (
     compute_part_size,
     create_client,
 )
+from api115.errors import CookieUnconfirmedError
 
 from ..clouds import CloudRegistry, ProxyError
 from ..clouds.p115 import P115ExtraAccountRegistry
@@ -1652,7 +1653,7 @@ class UniversalTransferEngine:
                 self._stop_event.set()
         except BatchFatalError as exc:
             acc_lbl = "115 主账号" if int(self._dst_ep.get("account_id") or 0) == 0 else f"115 账号「{self._dst_ep.get('account_name') or self._dst_ep.get('account_id')}」"
-            self._save_item_state(item_id, state="failed", reason=f"{acc_lbl}失效: {exc}")
+            self._save_item_state(item_id, state="failed", reason=f"{acc_lbl}{'暂不可用' if isinstance(exc, CookieUnconfirmedError) else '失效'}: {exc}")
             self._stop_event.set()
         except Exception as exc:
             self._save_item_state(item_id, state="failed", reason=f"传输异常: {type(exc).__name__}: {exc}"[:260])

@@ -29,6 +29,7 @@ from api115 import (
     PartialBatchError,
     create_client,
 )
+from api115.errors import CookieUnconfirmedError
 from api115.utils import RISK_PAT
 
 from ..core.config import HubConfig
@@ -1552,6 +1553,8 @@ class DriveService(RecycleMixin):
             return exc
         if isinstance(exc, FileNotFoundError):
             return DriveNotFoundError(str(exc) or "目标目录在云端已不存在")
+        if isinstance(exc, CookieUnconfirmedError):
+            return DriveError(str(exc), status=503)
         if isinstance(exc, BatchFatalError):
             raw_msg = str(exc)
             if not self._is_master:

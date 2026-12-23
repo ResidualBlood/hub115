@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from api115.auth import default_cookie_path, parse_cookie_meta
+from api115.errors import COOKIE_UNCONFIRMED
 from api115.ratelimit import risk_pause_path
 from api115.utils import LOGIN_PAT
 
@@ -28,6 +29,11 @@ _TASK_STATES = {
     "ok": "ok", "partial": "partial", "tripped": "tripped", "stopped": "stopped",
     "failed": "failed", "lock_busy": "failed", "config_error": "failed",
 }
+
+
+def _auth_failed(error: str) -> bool:
+    # 产生处已标明“没问到 115”的，其后附带的网络报错原文里即使有 99 之类也不算
+    return COOKIE_UNCONFIRMED not in error and bool(_AUTH_FAIL.search(error))
 
 
 def _read_cookie(cfg: HubConfig) -> tuple[str, float] | None:
@@ -95,13 +101,13 @@ def _master_cookie(cookie, db, history) -> str:
         good.append(st["last_poll_at"])
     # yield / paused 会保留上一次的错误
     if st["uid"] in (uid, "") and st["status"] in ("error", "backoff", "yield", "paused"):
-        if _AUTH_FAIL.search(st["last_error"] or ""):
+        if _auth_failed(st["last_error"] or ""):
             bad.append(st["updated_at"])
     for rec in history():
         ts, calls = rec.get("finished_at"), rec.get("api_calls", 0)
         if not isinstance(ts, (int, float)) or not isinstance(calls, int):
             raise ValueError("task record fields have unexpected types")
-        if _AUTH_FAIL.search(str(rec.get("fatal_error") or "")):
+        if _auth_failed(str(rec.get("fatal_error") or "")):
             bad.append(ts)
         elif rec.get("status") == "ok" and calls:
             good.append(ts)
