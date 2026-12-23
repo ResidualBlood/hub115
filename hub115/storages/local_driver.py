@@ -186,6 +186,7 @@ class LocalStorageDriver:
                     try:
                         is_d = ent.is_dir(follow_symlinks=True)
                         st = ent.stat(follow_symlinks=True)
+                        is_l = ent.is_symlink() or getattr(ent, "is_junction", bool)()
                     except OSError:
                         self.skipped_entries += 1
                         continue
@@ -202,6 +203,7 @@ class LocalStorageDriver:
                             size=0 if is_d else int(st.st_size),
                             mtime=int(st.st_mtime),
                             ext="" if is_d else os.path.splitext(ent.name)[1].lower(),
+                            is_link=is_l,
                         )
                     )
         except PermissionError as exc:
@@ -209,6 +211,10 @@ class LocalStorageDriver:
         except OSError as exc:
             raise StorageError(f"读取目录失败 /{rel}: {exc}", status=400) from exc
         return out
+
+    def real_path(self, rel_path: str) -> str:
+        """解析链接后的真实路径（"/" 分隔），供判断链接是否指出范围。"""
+        return os.path.normcase(os.path.realpath(self.resolve_abs(rel_path))).replace(os.sep, "/")
 
     def stat(self, rel_path: str) -> StorageEntry:
         rel = normalize_rel_path(rel_path)

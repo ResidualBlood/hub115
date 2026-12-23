@@ -216,6 +216,7 @@ class SmbStorageDriver:
                     st = ent.stat(follow_symlinks=False)
                     sz = 0 if is_d else int(st.st_size)
                     mt = int(st.st_mtime)
+                    is_l = bool(ent.is_symlink())  # 客户端取不到真实指向，故不提供 real_path
                 except Exception:
                     self.skipped_entries += 1
                     continue
@@ -228,6 +229,7 @@ class SmbStorageDriver:
                         size=sz,
                         mtime=mt,
                         ext="" if is_d else os.path.splitext(nm)[1].lower(),
+                        is_link=is_l,
                     )
                 )
         except StorageError:

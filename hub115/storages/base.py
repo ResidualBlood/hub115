@@ -38,6 +38,7 @@ class StorageEntry:
     size: int = 0
     mtime: int = 0
     ext: str = ""
+    is_link: bool = False  # 条目本身是链接
 
     def to_item_dict(self) -> dict[str, Any]:
         ext = "" if self.is_dir else (self.ext or os.path.splitext(self.name)[1].lower())
