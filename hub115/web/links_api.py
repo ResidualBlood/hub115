@@ -226,8 +226,12 @@ class LinksApi:
 
     def handle(self, sub: str, body: dict[str, Any], guard: Optional[Callable[[], bool]] = None) -> dict[str, Any]:
         """guard 供机器人使用：每个 115 请求真正发出前复核一次，返回 False 就不发。"""
-        fn = {"parse": self.parse, "target": self.target, "share/list": self.share_list, "share/receive": self.share_receive,
-              "offline/add": self.offline_add, "offline/list": self.offline_list, "offline/delete": self.offline_delete}.get(sub)
+        fn = {
+            "parse": self.parse, "target": self.target,
+            "share/list": self.share_list, "share/receive": self.share_receive,
+            "share/my": self.share_my_list, "share/cancel": self.share_cancel,
+            "offline/add": self.offline_add, "offline/list": self.offline_list, "offline/delete": self.offline_delete,
+        }.get(sub)
         if fn is None:
             raise DriveError("未知接口", status=404, extra={"submitted": False})
         self._local.guard = guard
@@ -464,6 +468,17 @@ class LinksApi:
             api.gate.pause.hit(api.gate.risk_pause_seconds)
         return out
 
+    @staticmethod
+    def _safe_task_url(raw_url: Any) -> str:
+        """仅对磁力、ed2k 与不含 query 参数的普通链接返回原始地址，避免回传带凭据 query 的 HTTP(S) 链接。"""
+        u = str(raw_url or "").strip()
+        low = u.lower()
+        if low.startswith(("magnet:", "ed2k:")):
+            return u
+        if low.startswith(("http://", "https://")) and "?" not in u:
+            return u
+        return ""
+
     def offline_list(self, body: dict[str, Any]) -> dict[str, Any]:
         page = max(1, int(body.get("page") or 1))
         with self._session("read") as api:
@@ -472,15 +487,22 @@ class LinksApi:
             {
                 "info_hash": str(t.get("info_hash") or ""),
                 "name": str(t.get("name") or ""),
-                "size": t.get("size") or 0,
+                "size": int(t.get("size") or 0),
                 "percent": t.get("percentDone") or 0,
                 "status": t.get("status"),
+                "status_text": str(t.get("status_text") or ""),
+                "add_time": int(t.get("add_time") or 0),
+                "wp_path_id": str(t.get("wp_path_id") or ""),
+                "file_id": str(t.get("file_id") or ""),
+                "is_dir": str(t.get("file_category")) == "0",
+                "url": self._safe_task_url(t.get("url")),
                 "reason": _scrub(t.get("error_msg") or t.get("err_msg") or ""),
             }
             for t in (resp.get("tasks") or [])
             if isinstance(t, dict)
         ]
-        return {"tasks": tasks, "page": page, "page_count": resp.get("page_count") or 1,
+        return {"tasks": tasks, "count": int(resp.get("count") or len(tasks)),
+                "page": page, "page_count": resp.get("page_count") or 1,
                 "quota": resp.get("quota"), "quota_total": resp.get("total")}
 
     def offline_delete(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -580,3 +602,72 @@ class LinksApi:
         if fresh and old:
             one.update(repeat=True, message=f"{one['message']}；另有 {len(old)} 项此前已提交，没有重发")
         return {"results": [one]}
+
+    # ------------------------------------------------------------ 我的分享列表与取消
+
+    def share_my_list(self, body: dict[str, Any]) -> dict[str, Any]:
+        offset = max(0, int(body.get("offset") or 0))
+        limit = max(1, min(int(body.get("limit") or 50), 200))
+        with self._session("read") as api:
+            resp = self._read(api, "share_my_list", lambda c: c.share_my_list(offset=offset, limit=limit))
+        rows = [r for r in (resp.get("list") or []) if isinstance(r, dict)]
+        items = []
+        for r in rows:
+            sc = str(r.get("share_code") or "").strip()
+            rc = str(r.get("receive_code") or "").strip()
+            base_url = str(r.get("share_url") or (f"https://115cdn.com/s/{sc}" if sc else "")).strip()
+            full_url = f"{base_url}?password={rc}" if (base_url and rc and "password=" not in base_url) else base_url
+            try:
+                state_i = int(r.get("share_state")) if r.get("share_state") is not None else -1
+            except (TypeError, ValueError):
+                state_i = -1
+            try:
+                ex_time = int(r.get("share_ex_time") if r.get("share_ex_time") is not None else -1)
+            except (TypeError, ValueError):
+                ex_time = -1
+            try:
+                recv_lim = int(r.get("receive_user_limit") or 0)
+            except (TypeError, ValueError):
+                recv_lim = 0
+            items.append({
+                "share_code": sc,
+                "receive_code": rc,
+                "title": str(r.get("share_title") or ""),
+                "size": int(r.get("file_size") or 0),
+                "create_time": int(r.get("create_time") or 0),
+                "expire_time": ex_time,
+                "duration": str(r.get("share_duration") if r.get("share_duration") is not None else "-1"),
+                "state": state_i,
+                "state_text": str(r.get("share_state_text") or ""),
+                "receive_count": int(r.get("receive_count") or 0),
+                "receive_limit": recv_lim,
+                "share_url": base_url,
+                "copy_url": full_url,
+                "is_dir": str(r.get("file_category")) == "0" or int(r.get("folder_count") or 0) > 0,
+            })
+        count = int(resp.get("count") or len(rows))
+        return {"items": items, "count": count, "offset": offset, "limit": limit}
+
+    def share_cancel(self, body: dict[str, Any]) -> dict[str, Any]:
+        sc = str(body.get("share_code") or "").strip()
+        if not re.fullmatch(r"[0-9a-zA-Z]{1,40}", sc):
+            raise DriveError("分享码格式错误", status=400)
+        key = _key("share_cancel", sc)
+        with self._lock:
+            if key in self._busy:
+                raise DriveError("正在取消分享中", status=409, extra={"submitted": "pending"})
+            self._busy.add(key)
+        try:
+            with self._session("write") as api:
+                try:
+                    resp = self._call(api, "share_cancel", lambda c: c.share_cancel(sc))
+                except _Rejected as exc:
+                    return {"status": "failed", "message": str(exc)}
+                except _Unknown:
+                    return {"status": "unknown", "message": "取消结果不明，请刷新分享列表确认"}
+            if _ok(resp):
+                return {"status": "cancelled", "message": "已取消分享（原文件保留）"}
+            return {"status": "failed", "message": _explain(resp, (sc,))}
+        finally:
+            with self._lock:
+                self._busy.discard(key)

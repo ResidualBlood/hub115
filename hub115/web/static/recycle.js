@@ -106,6 +106,9 @@
         }
 
         RB.active = true;
+        if (window.HubLinks && typeof window.HubLinks.close === "function") {
+            window.HubLinks.close();
+        }
         RB.kind = nextKind;
         RB.p115Id = nextPid;
         RB.key = nextKey;

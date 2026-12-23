@@ -41,6 +41,15 @@ class Fake115:
     def __init__(self) -> None:
         self.dirs = {"0": ("", "根目录"), _ROOT_MAPPED: ("0", "Media"), _SUB_MAPPED: (_ROOT_MAPPED, "New"), _OUTSIDE: ("0", "Inbox")}
         self.tasks: list[dict] = []
+        self.my_shares: list[dict] = [
+            {
+                "share_code": "swmy001", "receive_code": "ab12", "share_title": "Movie_Pack",
+                "file_size": 1024 * 1024, "create_time": 1796888040, "share_ex_time": -1,
+                "share_duration": "-1", "share_state": 1, "share_state_text": "正常",
+                "receive_count": 3, "receive_user_limit": "5",
+                "share_url": "https://115cdn.com/s/swmy001", "file_category": 0, "folder_count": "1",
+            }
+        ]
         self.quota = 10
         self.writes: list[tuple[str, dict]] = []
         self.requests: list[str] = []
@@ -64,7 +73,7 @@ class Fake115:
             return self._json({"state": True, "user_id": int(_UID), "userkey": "k" * 32})
         ep = self._endpoint(u, q)
         self.requests.append(ep)
-        if ep in ("add", "del", "receive"):
+        if ep in ("add", "del", "receive", "share_cancel"):
             assert method == "POST" and reuse is False, f"写请求必须用新连接: {ep}"
             self.writes.append((ep, form))
         fault = self.faults.pop(ep, None)
@@ -96,7 +105,7 @@ class Fake115:
         if u.path == "/lixian/":
             return {"task_lists": "tasks", "task_del": "del"}[q["ac"]]
         if u.hostname == "webapi.115.com" and u.path.startswith("/share/"):
-            return {"snap": "snap", "receive": "receive"}[u.path.rsplit("/", 1)[1]]
+            return {"snap": "snap", "receive": "receive", "slist": "slist", "updateshare": "share_cancel"}[u.path.rsplit("/", 1)[1]]
         raise AssertionError(f"意外的请求: {u.hostname}{u.path}")
 
     def _dir(self, q, _form):
@@ -156,6 +165,20 @@ class Fake115:
         if getattr(self, "receive_reply", None) is not None:
             return self.receive_reply
         return {"state": True}
+
+    def _slist(self, q, _form):
+        off, lim = int(q["offset"]), int(q["limit"])
+        return {"state": True, "count": len(self.my_shares), "list": self.my_shares[off:off + lim]}
+
+    def _share_cancel(self, _q, form):
+        assert form["action"] == "cancel"
+        sc = form["share_code"]
+        for it in self.my_shares:
+            if it["share_code"] == sc:
+                it["share_state"] = 4
+                it["share_state_text"] = "已取消"
+                return {"state": True}
+        return {"state": False, "errno": 4100026, "error": "分享不存在"}
 
 
 def write_config(tmp: Path) -> Path:
@@ -519,6 +542,21 @@ class ShareTest(_Base):
         self.assertEqual((inside["path"], inside["strm"]["generates"]), ("/Media/New", True))
         self.assertFalse(self.api.handle("target", {"cid": _OUTSIDE})["strm"]["generates"])
 
+    def test_my_shares_list_and_cancel(self) -> None:
+        res = self.api.handle("share/my", {"offset": 0, "limit": 50})
+        self.assertEqual(res["count"], 1)
+        it = res["items"][0]
+        self.assertEqual((it["share_code"], it["state"], it["receive_count"], it["receive_limit"]), ("swmy001", 1, 3, 5))
+        self.assertEqual(it["copy_url"], "https://115cdn.com/s/swmy001?password=ab12")
+        self.assertTrue(it["is_dir"])
+
+        self.refused(self.api.handle, "share/cancel", {"share_code": "../bad"}, contains="格式错误")
+        out = self.api.handle("share/cancel", {"share_code": "swmy001"})
+        self.assertEqual(out["status"], "cancelled")
+        self.assertEqual(self.wrote("share_cancel"), 1)
+        res2 = self.api.handle("share/my", {"offset": 0, "limit": 50})
+        self.assertEqual(res2["items"][0]["state"], 4)
+
 
 class WebGuardTest(_Base):
     def test_login_and_csrf_required(self) -> None:
@@ -544,7 +582,7 @@ class WebGuardTest(_Base):
         from hub115.web.server import COOKIE_NAME
 
         session = {"Cookie": f"{COOKIE_NAME}={app.auth.issue_token(1)}"}
-        for sub in ("parse", "target", "offline/add", "offline/list", "offline/delete", "share/list", "share/receive"):
+        for sub in ("parse", "target", "offline/add", "offline/list", "offline/delete", "share/list", "share/receive", "share/my", "share/cancel"):
             self.assertEqual(post(sub, {"X-Hub115": "1"})[0], 401, sub)
             self.assertEqual(post(sub, session)[0], 403, sub)
         self.assertEqual(self.fake.requests, [])

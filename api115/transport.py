@@ -1401,6 +1401,23 @@ class NativeCookieClient:
             reuse=False,
         )
 
+    def share_my_list(self, *, offset: int = 0, limit: int = 50) -> dict[str, Any]:
+        """GET webapi.115.com/share/slist：我的分享链接列表。"""
+        return self._request(
+            _build_url(WEB_BASE_URL, "/share/slist"),
+            method="GET",
+            params={"offset": max(0, int(offset)), "limit": max(1, min(int(limit), 200))},
+        )
+
+    def share_cancel(self, share_code: str) -> dict[str, Any]:
+        """POST webapi.115.com/share/updateshare：取消指定分享链接（仅取消分享，不动原文件）。"""
+        return self._request(
+            _build_url(WEB_BASE_URL, "/share/updateshare"),
+            method="POST",
+            data={"share_code": str(share_code), "action": "cancel"},
+            reuse=False,
+        )
+
     def download_url_app(
         self,
         payload: int | str | Mapping[str, Any],

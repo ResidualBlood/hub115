@@ -265,7 +265,7 @@
         dashboard: { title: "控制台", load: () => loadDashboard() },
         sync: { title: "STRM 同步", load: () => loadSyncPage() },
         drive: { title: "云盘文件", load: (sub) => (window.HubDrive ? window.HubDrive.load(sub) : Promise.resolve()) },
-        links: { title: "添加链接", load: () => (window.HubLinks ? window.HubLinks.load() : Promise.resolve()) },
+        links: { title: "云盘文件", load: () => go("drive/offline") },
         backup: { title: "备份计划", load: () => (window.HubBackup ? window.HubBackup.load() : Promise.resolve()) },
         tasks: { title: "任务中心", load: (sub) => (window.HubTasks ? window.HubTasks.load(sub) : Promise.resolve()) },
         users: { title: "用户管理", load: () => loadUsersPage() },
@@ -281,13 +281,16 @@
         let page = parts[0] || "dashboard";
         const sub = parts.slice(1);
         if (!PAGES[page]) { page = "dashboard"; }
+        if (page === "links") {
+            return go("drive/offline", fromHash);
+        }
         if (S.page === "backup" && page !== "backup" && window.HubBackup && typeof window.HubBackup.onLeave === "function") {
             window.HubBackup.onLeave();
         }
         if (S.page === "tasks" && page !== "tasks" && window.HubTasks && typeof window.HubTasks.onLeave === "function") {
             window.HubTasks.onLeave();
         }
-        if (page !== "links" && window.HubLinks) window.HubLinks.onLeave();
+        if (page !== "drive" && window.HubLinks && typeof window.HubLinks.onLeave === "function") window.HubLinks.onLeave();
         S.page = page;
         if (!fromHash) {
             const targetHash = "#" + (sub.length ? [page, ...sub].join("/") : page);
@@ -2338,7 +2341,7 @@
         };
         $("#tgUseDirBtn").onclick = async () => {
             const cid = localStorage.getItem("hub115_links_cid");
-            if (!cid) { toast("请先到「添加链接」页选定一个目标目录", "warn"); return; }
+            if (!cid) { toast("请先在云盘「云下载」或「链接分享」中选定一个保存目录", "warn"); return; }
             try {
                 const t = await api("/api/links/target", { body: { cid } });
                 $('[data-k="telegram.link_dir"]').value = t.cid;

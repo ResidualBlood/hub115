@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>hub115</title>
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-    <link rel="stylesheet" href="/static/app.css?v=20261222lk2">
+    <link rel="stylesheet" href="/static/app.css?v=20261223lk2">
     <script>
         (function () {
             var t = localStorage.getItem("hub115_theme") || "dark";
@@ -27,7 +27,6 @@
         <li data-page="dashboard" class="active"><i data-ic="grid"></i><span>控制台</span></li>
         <li data-page="sync"><i data-ic="folders"></i><span>STRM 同步</span><span class="nav-dot" id="syncNavDot"></span></li>
         <li data-page="drive"><i data-ic="cloud"></i><span>云盘文件</span></li>
-        <li data-page="links"><i data-ic="link"></i><span>添加链接</span></li>
         <li data-page="backup"><i data-ic="upload"></i><span>备份计划</span></li>
         <li data-page="tasks"><i data-ic="list"></i><span>任务中心</span><span class="nav-badge" id="tasksNavBadge" style="display:none">0</span></li>
         <li data-page="users"><i data-ic="users"></i><span>用户管理</span></li>
@@ -283,6 +282,12 @@
                         <button class="drv-nav-item" id="drvRecycleShortcut" type="button">
                             <i data-ic="trash"></i><span>回收站</span>
                         </button>
+                        <button class="drv-nav-item" id="drvOfflineShortcut" type="button">
+                            <i data-ic="download"></i><span>云下载</span>
+                        </button>
+                        <button class="drv-nav-item" id="drvShareShortcut" type="button">
+                            <i data-ic="link"></i><span>链接分享</span>
+                        </button>
                     </div>
                     <button class="drv-rail-sec collapsed" id="drvMapsToggle" type="button" aria-expanded="false" title="点击展开或折叠 Emby 映射目录">
                         <span class="drv-sec-l"><i data-ic="chevron" class="drv-chev"></i><span>Emby 映射目录</span></span>
@@ -457,6 +462,111 @@
 
                     <div class="rb-foot-note">提示：彻底删除与清空回收站将从 115 云端永久移除且不可恢复；hub115 本地 6 位安全密码与 115 官方回收站密码无关。</div>
                 </div>
+
+                <!-- 115 云下载视图（仅在 #drvShell.mode-offline 时显示） -->
+                <div class="off-pane" id="drvOfflinePane">
+                    <div class="rb-head">
+                        <div class="rb-head-l">
+                            <button class="btn btn-primary btn-sm" id="offAddBtn" type="button"><i data-ic="plus"></i>添加云下载</button>
+                            <div class="lk-pills" id="offFilterPills" role="tablist">
+                                <button class="lk-pill on" type="button" data-offst="all">全部 <b id="offCntAll">0</b></button>
+                                <button class="lk-pill" type="button" data-offst="downloading">正在下载 <b id="offCntRun">0</b></button>
+                                <button class="lk-pill" type="button" data-offst="failed">下载失败 <b id="offCntFail">0</b></button>
+                                <button class="lk-pill" type="button" data-offst="done">完成记录 <b id="offCntDone">0</b></button>
+                            </div>
+                        </div>
+                        <div class="rb-toolbar">
+                            <span class="lk-quota-pill" id="offQuotaText" style="display:none"></span>
+                            <div class="drv-search-box rb-filter-box">
+                                <i data-ic="search"></i>
+                                <input class="drv-search-inp" id="offFilterInp" placeholder="过滤当前页任务…" autocomplete="off">
+                                <button class="drv-search-clr" id="offFilterClr" type="button" style="display:none" title="清除">✕</button>
+                            </div>
+                            <button class="icon-btn" id="offRefreshBtn" type="button" title="刷新云下载任务"><i data-ic="refresh"></i></button>
+                        </div>
+                    </div>
+
+                    <div id="offBanner"></div>
+
+                    <div class="drv-tbl-wrap rb-tbl-wrap">
+                        <table class="tbl drv-tbl off-tbl">
+                            <thead>
+                                <tr>
+                                    <th class="off-col-name">文件名</th>
+                                    <th class="off-col-time nowrap">添加时间</th>
+                                    <th class="off-col-size num">大小</th>
+                                    <th class="off-col-prog nowrap">进度 / 状态</th>
+                                    <th class="off-col-act nowrap">操作</th>
+                                </tr>
+                            </thead>
+                            <tbody id="offTbody"></tbody>
+                        </table>
+                    </div>
+
+                    <div class="drv-pager" id="offPager">
+                        <div class="drv-pager-l">
+                            <span id="offTotalText">共 0 条记录</span>
+                        </div>
+                        <div class="drv-pager-r">
+                            <div class="drv-pages" id="offPages"></div>
+                        </div>
+                    </div>
+
+                    <div class="rb-foot-note">提示：移除任务记录仅清理离线列表，不会删除已下载到网盘的文件；打开本页时每 60 秒自动刷新进度。</div>
+                </div>
+
+                <!-- 115 链接分享视图（仅在 #drvShell.mode-share 时显示） -->
+                <div class="sh-pane" id="drvSharePane">
+                    <div class="rb-head">
+                        <div class="rb-head-l">
+                            <button class="btn btn-primary btn-sm" id="shRecvBtn" type="button"><i data-ic="download"></i>接收分享链接</button>
+                            <div class="lk-pills" id="shFilterPills" role="tablist">
+                                <button class="lk-pill on" type="button" data-shst="all">全部 <b id="shCntAll">0</b></button>
+                                <button class="lk-pill" type="button" data-shst="ok">正常 <b id="shCntOk">0</b></button>
+                                <button class="lk-pill" type="button" data-shst="expired">已失效 <b id="shCntExp">0</b></button>
+                            </div>
+                        </div>
+                        <div class="rb-toolbar">
+                            <span class="rb-count" id="shCountText">共 0 条分享</span>
+                            <div class="drv-search-box rb-filter-box">
+                                <i data-ic="search"></i>
+                                <input class="drv-search-inp" id="shFilterInp" placeholder="过滤当前页分享…" autocomplete="off">
+                                <button class="drv-search-clr" id="shFilterClr" type="button" style="display:none" title="清除">✕</button>
+                            </div>
+                            <button class="icon-btn" id="shRefreshBtn" type="button" title="刷新我的分享"><i data-ic="refresh"></i></button>
+                        </div>
+                    </div>
+
+                    <div id="shBanner"></div>
+
+                    <div class="drv-tbl-wrap rb-tbl-wrap">
+                        <table class="tbl drv-tbl sh-tbl">
+                            <thead>
+                                <tr>
+                                    <th class="sh-col-name">文件名</th>
+                                    <th class="sh-col-state nowrap">分享状态</th>
+                                    <th class="sh-col-recv nowrap">接收次数</th>
+                                    <th class="sh-col-exp nowrap">到期时间</th>
+                                    <th class="sh-col-time nowrap">分享时间</th>
+                                    <th class="sh-col-size num">大小</th>
+                                    <th class="sh-col-act nowrap">操作</th>
+                                </tr>
+                            </thead>
+                            <tbody id="shTbody"></tbody>
+                        </table>
+                    </div>
+
+                    <div class="drv-pager" id="shPager">
+                        <div class="drv-pager-l">
+                            <span id="shTotalText">共 0 条分享</span>
+                        </div>
+                        <div class="drv-pager-r">
+                            <div class="drv-pages" id="shPages"></div>
+                        </div>
+                    </div>
+
+                    <div class="rb-foot-note">提示：点击「接收分享链接」可解析并转存他人 115 分享；取消分享仅使链接失效，不会删除云盘原文件。</div>
+                </div>
             </div>
 
             <!-- 右侧停靠详情与文件夹统计栏（宽屏三栏并排不遮挡工具栏，窄屏自动回落抽屉） -->
@@ -480,29 +590,6 @@
     </section>
 
     <!-- ======== 2.5 备份计划（GD → 115 自动镜像备份 + 24h 非秒传实体上传 800GB 熔断保护） ======== -->
-    <section class="page" id="page-links">
-        <div class="card">
-            <div class="card-h"><h3>目标 115 目录</h3><span class="sub">主账号</span></div>
-            <nav class="drv-crumb drv-mv-crumb" id="lkDirCrumb"></nav>
-            <div class="drv-mv-list" id="lkDirs" style="max-height:200px"></div>
-            <button class="btn btn-ghost btn-xs" type="button" id="lkDirMore" style="display:none">加载更多</button>
-            <button class="btn btn-primary btn-sm mt" type="button" id="lkDirPick" disabled>选定当前目录</button>
-            <p class="mt lk-wrap" id="lkTarget">尚未选择目标目录</p>
-        </div>
-        <div class="card">
-            <div class="card-h"><h3>链接</h3><span class="sub">magnet / ed2k / http(s) 走离线下载，115 分享链接走转存；每行一条</span></div>
-            <textarea class="input" id="lkInput" rows="6" style="width:100%" placeholder="magnet:?xt=urn:btih:…&#10;https://115cdn.com/s/xxxx?password=abcd"></textarea>
-            <button class="btn btn-primary btn-sm mt" type="button" id="lkParse">识别链接</button>
-            <div class="mt" id="lkResult"></div>
-        </div>
-        <div class="card">
-            <div class="card-h"><h3>离线下载任务</h3><span class="sub" id="lkQuota"></span>
-                <span class="right"><button class="btn btn-ghost btn-sm" type="button" id="lkRefresh">刷新</button></span></div>
-            <div class="table-wrap"><table class="tbl"><tbody id="lkTasks"></tbody></table></div>
-            <div class="mt" id="lkPage"></div>
-        </div>
-    </section>
-
     <section class="page" id="page-backup">
         <!-- 1. 滚动 24 小时非秒传实体上传配额仪表盘 -->
         <div class="card bk-quota-card">
@@ -936,7 +1023,7 @@
                     <div class="field full"><label>链接保存到的 115 目录 ID（留空不接收链接）</label><input class="input mono" data-k="telegram.link_dir" inputmode="numeric"></div>
                 </div>
                 <div class="set-toggles">
-                    <button class="btn btn-ghost btn-sm" type="button" id="tgUseDirBtn">用「添加链接」页上次选的目录</button>
+                    <button class="btn btn-ghost btn-sm" type="button" id="tgUseDirBtn">用「云下载 / 分享」上次选的目录</button>
                     <span class="hint" id="tgDirPath"></span>
                 </div>
                 <div class="set-foot"><button class="btn btn-primary btn-block" data-saveset>保存 Telegram 设置</button></div>
@@ -2890,6 +2977,115 @@
     </div>
 </div>
 
+<!-- ================= 添加云下载弹窗 ================= -->
+<div class="modal" id="offAddModal">
+    <div class="modal-box lk-modal-box">
+        <div class="modal-h">
+            <h3><i data-ic="download"></i>添加云下载</h3>
+            <button class="icon-btn x" type="button" data-close="offAddModal" title="关闭"><i data-ic="x"></i></button>
+        </div>
+        <div class="modal-b">
+            <textarea class="input lk-url-area mono" id="offUrlInput" rows="6" placeholder="输入下载链接，多个链接换行分隔（支持 magnet / ed2k / http / https）"></textarea>
+            <div class="lk-save-bar">
+                <span class="lk-save-lbl">保存到</span>
+                <button class="lk-dir-btn" id="offPickDirBtn" type="button" title="点击选择 115 保存目录">
+                    <i data-ic="folder"></i>
+                    <span id="offTargetName">请选择保存目录</span>
+                    <i data-ic="chevron" class="lk-dir-chev"></i>
+                </button>
+                <span class="lk-recent-wrap" id="offRecentWrap" style="display:none">
+                    <span class="lk-recent-lbl">最近使用</span>
+                    <span class="lk-recent-chips" id="offRecentChips"></span>
+                </span>
+            </div>
+            <div class="lk-strm-line" id="offTargetHint"></div>
+            <div id="offSubmitRes" class="lk-res-box" style="display:none"></div>
+        </div>
+        <div class="modal-f lk-modal-f">
+            <span class="hint" id="offModalQuota"></span>
+            <div class="lk-modal-acts">
+                <button class="btn btn-ghost" type="button" data-close="offAddModal">关闭</button>
+                <button class="btn btn-primary" id="offSubmitBtn" type="button">开始下载</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- ================= 接收 115 分享链接弹窗 ================= -->
+<div class="modal" id="shRecvModal">
+    <div class="modal-box lk-modal-box lk-modal-wide">
+        <div class="modal-h">
+            <h3><i data-ic="link"></i>接收 115 分享链接</h3>
+            <button class="icon-btn x" type="button" data-close="shRecvModal" title="关闭"><i data-ic="x"></i></button>
+        </div>
+        <div class="modal-b">
+            <div class="sh-input-row">
+                <input class="input mono" id="shUrlInput" placeholder="粘贴 115 分享链接（可附带提取码，自动识别）" autocomplete="off">
+                <input class="input mono sh-code-inp" id="shCodeInput" maxlength="4" placeholder="提取码" autocomplete="off">
+                <button class="btn btn-primary btn-sm" id="shLoadBtn" type="button">读取内容</button>
+            </div>
+            <div id="shErrBox" class="rb-banner warn" style="display:none"></div>
+            <div id="shBrowser" style="display:none">
+                <div class="sh-brow-head">
+                    <span class="sh-brow-title" id="shTitleTxt"></span>
+                    <span class="badge b-amber" id="shOwnBadge" style="display:none">自有分享，无需转存</span>
+                    <label class="check sh-sel-all"><input type="checkbox" id="shSelAllChk"><span>全选当前目录</span></label>
+                </div>
+                <nav class="drv-crumb drv-mv-crumb" id="shCrumb"></nav>
+                <div class="drv-mv-list sh-file-list" id="shFileList"></div>
+                <div class="sh-more-wrap" id="shMoreWrap" style="display:none">
+                    <button class="btn btn-ghost btn-xs" id="shMoreBtn" type="button">加载更多</button>
+                </div>
+            </div>
+            <div class="lk-save-bar">
+                <span class="lk-save-lbl">保存到</span>
+                <button class="lk-dir-btn" id="shPickDirBtn" type="button" title="点击选择 115 保存目录">
+                    <i data-ic="folder"></i>
+                    <span id="shTargetName">请选择保存目录</span>
+                    <i data-ic="chevron" class="lk-dir-chev"></i>
+                </button>
+                <span class="lk-recent-wrap" id="shRecentWrap" style="display:none">
+                    <span class="lk-recent-lbl">最近使用</span>
+                    <span class="lk-recent-chips" id="shRecentChips"></span>
+                </span>
+            </div>
+            <div class="lk-strm-line" id="shTargetHint"></div>
+            <div id="shSubmitRes" class="lk-res-box" style="display:none"></div>
+        </div>
+        <div class="modal-f lk-modal-f">
+            <span class="hint" id="shPickedStat">请先读取分享链接并勾选内容</span>
+            <div class="lk-modal-acts">
+                <button class="btn btn-ghost" type="button" data-close="shRecvModal">关闭</button>
+                <button class="btn btn-primary" id="shSubmitBtn" type="button" disabled>确认转存</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- ================= 115 保存目录选择弹窗（云下载 & 接收分享共用） ================= -->
+<div class="modal lk-dir-modal" id="lkDirModal">
+    <div class="modal-box" style="max-width:500px">
+        <div class="modal-h">
+            <h3><i data-ic="folder"></i>选择 115 保存目录</h3>
+            <button class="icon-btn x" type="button" data-close="lkDirModal" title="关闭"><i data-ic="x"></i></button>
+        </div>
+        <div class="modal-b">
+            <nav class="drv-crumb drv-mv-crumb" id="lkDirCrumb"></nav>
+            <div class="drv-mv-list" id="lkDirs" style="max-height:300px"></div>
+            <div style="margin-top:8px;text-align:center">
+                <button class="btn btn-ghost btn-xs" type="button" id="lkDirMore" style="display:none">加载更多</button>
+            </div>
+        </div>
+        <div class="modal-f lk-modal-f">
+            <span class="hint mono" id="lkDirCurHint" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:260px">根目录（需进入子目录）</span>
+            <div class="lk-modal-acts">
+                <button class="btn btn-ghost" type="button" data-close="lkDirModal">取消</button>
+                <button class="btn btn-primary" id="lkDirPick" type="button" disabled>保存到此目录</button>
+            </div>
+        </div>
+    </div>
+</div>
+
 <!-- ================= 通用确认弹窗 ================= -->
 <div class="modal" id="confirmModal">
     <div class="modal-box" style="max-width:440px">
@@ -2901,16 +3097,16 @@
 
 <div class="drv-upload-pop" id="drvUploadPop" style="display:none"></div>
 <div class="toasts" id="toasts"></div>
-<script src="/static/app.js?v=20261223tg1"></script>
+<script src="/static/app.js?v=20261223lk2"></script>
 <script src="/static/clouds.js?v=20261221p115r5"></script>
 <script src="/static/rapid.js?v=20261222tk1"></script>
 <script src="/static/media.js?v=20261216m1"></script>
 <script src="/static/tidy.js?v=20261222v3"></script>
 <script src="/static/merge.js?v=20261222rb2"></script>
 <script src="/static/reidentify.js?v=20261218r1"></script>
-<script src="/static/recycle.js?v=20261222rb2"></script>
-<script src="/static/drive.js?v=20261222rb2"></script>
-<script src="/static/links.js?v=20261222lk1"></script>
+<script src="/static/recycle.js?v=20261223lk2"></script>
+<script src="/static/links.js?v=20261223lk2"></script>
+<script src="/static/drive.js?v=20261223lk2"></script>
 <script src="/static/backup.js?v=20261222bk1"></script>
 <script src="/static/tasks.js?v=20261222tk1"></script>
 <script src="/static/embydelete.js?v=20261222ed1"></script>

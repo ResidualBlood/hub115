@@ -120,6 +120,14 @@
         if (window.HubRecycle && typeof window.HubRecycle.close === "function") {
             window.HubRecycle.close();
         }
+        if (window.HubLinks && typeof window.HubLinks.close === "function") {
+            window.HubLinks.close();
+        }
+    }
+    function isAnySubPaneActive() {
+        const rb = !!(window.HubRecycle && window.HubRecycle.isActive && window.HubRecycle.isActive());
+        const lk = !!(window.HubLinks && window.HubLinks.isActive && window.HubLinks.isActive());
+        return rb || lk;
     }
     function curP115Obj() {
         const C = window.HubClouds;
@@ -324,6 +332,11 @@
         $("#drvShell").classList.toggle("mode-gd", gd);
         $("#drvShell").classList.toggle("mode-mount", mt);
         $("#drv115Nav").style.display = (gd || mt) ? "none" : "";
+        const isMaster115 = !gd && !mt && !isP115();
+        const offSc = $("#drvOfflineShortcut");
+        if (offSc) offSc.style.display = isMaster115 ? "" : "none";
+        const shSc = $("#drvShareShortcut");
+        if (shSc) shSc.style.display = isMaster115 ? "" : "none";
         $("#drvGdNav").style.display = gd ? "" : "none";
         $("#drvCloudSearchBtn").style.display = (gd || mt) ? "none" : "";
         $("#drvGdRapidCurBtn").style.display = gd ? "" : "none";
@@ -728,12 +741,18 @@
 
     function highlightShortcut() {
         const rbOn = !!(window.HubRecycle && window.HubRecycle.isActive && window.HubRecycle.isActive());
+        const lkMode = (window.HubLinks && window.HubLinks.activeMode) ? window.HubLinks.activeMode() : "";
+        const subOn = rbOn || !!lkMode;
         const rootBtn = $("#drvRootShortcut");
-        if (rootBtn) rootBtn.classList.toggle("on", !rbOn && !isGD() && !isMount() && D.cid === "0" && !D.searchMode);
+        if (rootBtn) rootBtn.classList.toggle("on", !subOn && !isGD() && !isMount() && D.cid === "0" && !D.searchMode);
         const rbBtn = $("#drvRecycleShortcut");
         if (rbBtn) rbBtn.classList.toggle("on", rbOn);
+        const offBtn = $("#drvOfflineShortcut");
+        if (offBtn) offBtn.classList.toggle("on", lkMode === "offline");
+        const shBtn = $("#drvShareShortcut");
+        if (shBtn) shBtn.classList.toggle("on", lkMode === "share");
         $$("#drvMapList .drv-nav-item").forEach((b) => {
-            b.classList.toggle("on", !rbOn && !isGD() && !isMount() && !D.searchMode && !!b.dataset.cid && b.dataset.cid === D.cid);
+            b.classList.toggle("on", !subOn && !isGD() && !isMount() && !D.searchMode && !!b.dataset.cid && b.dataset.cid === D.cid);
         });
     }
 
@@ -2773,12 +2792,12 @@
     }
 
     async function switchTab(tabId) {
-        const rbWasActive = !!(window.HubRecycle && window.HubRecycle.isActive && window.HubRecycle.isActive());
-        if (rbWasActive) closeRecycleIfOpen();
+        const subWasActive = isAnySubPaneActive();
+        if (subWasActive) closeRecycleIfOpen();
         const target = D.tabs.find((t) => t.id === Number(tabId));
         if (!target) return;
         if (target.id === D.activeTabId) {
-            if (rbWasActive) {
+            if (subWasActive) {
                 highlightShortcut();
                 updateHash();
             }
@@ -4639,7 +4658,7 @@
     function isDriveShortcutActive(ev) {
         const pg = $("#page-drive");
         if (!pg || !pg.classList.contains("active")) return false;
-        if (window.HubRecycle && window.HubRecycle.isActive && window.HubRecycle.isActive()) return false;
+        if (isAnySubPaneActive()) return false;
         if ($(".modal.show")) return false;
         if (ev.isComposing) return false;
         const t = ev.target;
@@ -5021,6 +5040,21 @@
                 }
             };
         }
+        const openMasterSubPane = (mode) => {
+            if (D.src.kind !== "115") return;
+            $("#drvShell").classList.remove("rail-open");
+            closeCtxMenu();
+            closeMoreMenu();
+            closeTabCtxMenu();
+            closeInspector();
+            if (window.HubLinks && typeof window.HubLinks.open === "function") {
+                window.HubLinks.open(mode);
+            }
+        };
+        const offShortcut = $("#drvOfflineShortcut");
+        if (offShortcut) offShortcut.onclick = () => openMasterSubPane("offline");
+        const shShortcut = $("#drvShareShortcut");
+        if (shShortcut) shShortcut.onclick = () => openMasterSubPane("share");
         const syncMapsOpen = (open) => {
             $("#drvMapsToggle").classList.toggle("collapsed", !open);
             $("#drvMapsToggle").setAttribute("aria-expanded", open ? "true" : "false");
@@ -5410,6 +5444,32 @@
 
     async function load(sub) {
         const hasSub = Array.isArray(sub) && sub.length > 0;
+        if (hasSub && (sub[0] === "offline" || sub[0] === "share")) {
+            if (!D.tabs.length) restoreTabsFromStorage(true);
+            ensureAtLeastOneTab();
+            const wasOther = D.src.kind !== "115";
+            D.src.kind = "115";
+            D.src.driveId = 0;
+            D.src.p115Id = 0;
+            D.src.p115Cid = "0";
+            D.src.mountId = 0;
+            if (wasOther) {
+                const ms = D.masterSnap || { cid: "0", page: 1, path: [] };
+                D.cid = String(ms.cid || "0");
+                D.page = Math.max(1, Number(ms.page || 1));
+                D.path = Array.isArray(ms.path) ? ms.path.slice() : [];
+            }
+            syncSourceChrome();
+            Promise.all([
+                window.HubClouds ? window.HubClouds.loadDrives().catch(() => {}) : Promise.resolve(),
+                loadShortcuts().catch(() => {}),
+                loadPins().catch(() => {}),
+            ]).then(() => renderCloudList());
+            if (window.HubLinks && typeof window.HubLinks.open === "function") {
+                window.HubLinks.open(sub[0], { fromHash: true });
+            }
+            return;
+        }
         if (hasSub && sub[0] === "rb") {
             if (!D.tabs.length) restoreTabsFromStorage(true);
             ensureAtLeastOneTab();
@@ -5558,6 +5618,9 @@
         if (window.HubRecycle && window.HubRecycle.isActive && window.HubRecycle.isActive()) {
             return window.HubRecycle.refresh();
         }
+        if (window.HubLinks && window.HubLinks.isActive && window.HubLinks.isActive()) {
+            return window.HubLinks.refresh();
+        }
         D.insCache.clear();
         dropPermSnap(curProvKey(), isGD() ? (D.src.folderId || "root") : D.cid);
         if (window.HubClouds) await window.HubClouds.loadDrives().catch(() => {});
@@ -5662,12 +5725,12 @@
             ? (isP115() && Number(D.src.p115Id || 0) === targetP115Id)
             : (!isGD() && !isP115() && !isMount());
         if (curMatches) {
-            const rbOn = !!(window.HubRecycle && window.HubRecycle.isActive && window.HubRecycle.isActive());
+            const subOn = isAnySubPaneActive();
             const hitCur = isAll || (!!cidSet && (cidSet.has(String(D.cid)) || (D.path || []).some((n) => cidSet.has(String(n.cid)))));
             if (hitCur && D.tabs.length) {
                 D.expKids.clear();
                 D.cacheRev = "";
-                if (rbOn) {
+                if (subOn) {
                     D.fetchedAt = 0;
                 } else {
                     // 绝不隐式发 force=1 触发后端整树重扫：后端已原地修补或排队局部对账，前端静默回源即可
@@ -5686,7 +5749,7 @@
                         D.expKids.delete(eid);
                     }
                 });
-                if (hitExp && !rbOn) syncExpandAfterFetch(false);
+                if (hitExp && !subOn) syncExpandAfterFetch(false);
             }
         }
     }
