@@ -3,15 +3,15 @@
     "use strict";
     const H = window.Hub;
     if (!H) return;
-    const { $, $$, esc, ic, api, toast, confirmDlg, copyText, fmtBytes, fmtNum, fmtYmdHm, openMasterModal } = H;
+    const { $, $$, esc, ic, api, toast, confirmDlg, copyText, fmtBytes, fmtNum, fmtYmdHm, openMasterModal, syncPageSizeSelect, promptPageSize, renderPager: renderPagerBar, parseGoPage } = H;
 
     const RB_LIMIT_KEY = "hub115_rb_limit";
     const CLI_RESET_CMD = "python -m hub115 recycle-pin reset";
     const CLI_UNLOCK_CMD = "python -m hub115 recycle-pin unlock";
 
     function loadSavedLimit() {
-        const v = Number(localStorage.getItem(RB_LIMIT_KEY) || 50);
-        return [50, 100, 200].includes(v) ? v : 50;
+        const v = Math.floor(Number(localStorage.getItem(RB_LIMIT_KEY) || 50));
+        return (Number.isFinite(v) && v >= 1 && v <= 200) ? v : 50;
     }
 
     const RB = {
@@ -23,6 +23,7 @@
         label: "115 主账号",
         offset: 0,
         limit: loadSavedLimit(),
+        fetchedAt: 0,
         total: 0,
         items: [],
         selected: new Set(),
@@ -93,6 +94,7 @@
             RB.offset = 0;
             RB.total = 0;
             RB.items = [];
+            RB.fetchedAt = 0;
             RB.selected.clear();
             RB.filter = "";
             RB.channel = "open";
@@ -118,7 +120,8 @@
         const shell = $("#drvShell");
         if (shell) shell.classList.add("mode-recycle");
         const ps = $("#rbPageSize");
-        if (ps) ps.value = String(RB.limit);
+        if (ps && syncPageSizeSelect) syncPageSizeSelect(ps, RB.limit, (n) => `每页 ${n} 条`);
+        else if (ps) ps.value = String(RB.limit);
 
         if (window.HubDrive && typeof window.HubDrive.highlightShortcut === "function") {
             window.HubDrive.highlightShortcut();
@@ -130,9 +133,16 @@
         if (!opts.fromHash) {
             const h = nextKind === "p115" ? `#drive/rb/p/${nextPid}` : "#drive/rb";
             if (location.hash !== h) history.replaceState(null, "", h);
+            if (H.saveLastRoute) H.saveLastRoute(h.slice(1));
         }
 
         renderHead();
+        if (RB.fetchedAt > 0 && (Date.now() - RB.fetchedAt) < 60000) {
+            renderBanners();
+            renderTable();
+            renderPager();
+            return;
+        }
         fetchList();
     }
 
@@ -337,29 +347,14 @@
     function renderPager() {
         const box = $("#rbPages");
         if (!box) return;
+        const ps = $("#rbPageSize");
+        if (ps && syncPageSizeSelect) syncPageSizeSelect(ps, RB.limit, (n) => `每页 ${n} 条`);
+        else if (ps) ps.value = String(RB.limit);
         const curPage = Math.floor(RB.offset / RB.limit) + 1;
         const totalPages = Math.max(1, Math.ceil(RB.total / RB.limit));
-        const jumpInp = $("#rbJumpInp");
-        if (jumpInp) {
-            jumpInp.max = String(totalPages);
-            jumpInp.value = "";
+        if (renderPagerBar) {
+            renderPagerBar(box, curPage, totalPages, "data-rbpg", "rbGoInp", { disabled: RB.loading });
         }
-        const pages = [];
-        const addBtn = (p, label, opts) => {
-            opts = opts || {};
-            pages.push(`<button type="button" data-rbpg="${p}" class="${opts.on ? "on" : ""}" ${opts.disabled ? "disabled" : ""}>${label}</button>`);
-        };
-        addBtn(Math.max(1, curPage - 1), "‹", { disabled: curPage <= 1 || RB.loading });
-        const nums = new Set([1, totalPages, curPage - 1, curPage, curPage + 1]);
-        const sorted = Array.from(nums).filter((p) => p >= 1 && p <= totalPages).sort((a, b) => a - b);
-        let prev = 0;
-        for (const p of sorted) {
-            if (prev && p - prev > 1) pages.push('<span class="dots">…</span>');
-            addBtn(p, String(p), { on: p === curPage, disabled: RB.loading });
-            prev = p;
-        }
-        addBtn(Math.min(totalPages, curPage + 1), "›", { disabled: curPage >= totalPages || RB.loading });
-        box.innerHTML = pages.join("");
     }
 
     function renderError(msg, status, errData) {
@@ -426,6 +421,7 @@
 
             RB.items = items;
             RB.total = total;
+            RB.fetchedAt = Date.now();
             RB.channel = String(data.channel || "open");
             RB.canWrite = data.can_write !== false;
             RB.cookieOnly = !!data.cookie_only;
@@ -1220,33 +1216,42 @@
                     fetchList();
                 }
             });
-        }
-
-        const ps = $("#rbPageSize");
-        if (ps) {
-            ps.value = String(RB.limit);
-            ps.addEventListener("change", (ev) => {
-                const lim = Number(ev.target.value || 50);
-                RB.limit = [50, 100, 200].includes(lim) ? lim : 50;
-                localStorage.setItem(RB_LIMIT_KEY, String(RB.limit));
-                RB.offset = 0;
-                RB.selected.clear();
-                fetchList();
-            });
-        }
-
-        const jumpInp = $("#rbJumpInp");
-        if (jumpInp) {
-            jumpInp.addEventListener("keydown", (ev) => {
-                if (ev.key !== "Enter") return;
+            pagesEl.addEventListener("keydown", (ev) => {
+                if (ev.key !== "Enter" || !ev.target || ev.target.id !== "rbGoInp") return;
                 const totalP = Math.max(1, Math.ceil(RB.total / RB.limit));
-                const p = Math.max(1, Math.min(totalP, Number(jumpInp.value || 1)));
+                const p = parseGoPage ? parseGoPage(ev.target.value, totalP) : 0;
+                if (!p) return;
                 const nextOff = (p - 1) * RB.limit;
                 if (nextOff !== RB.offset) {
                     RB.offset = nextOff;
                     RB.selected.clear();
                     fetchList();
                 }
+            });
+        }
+
+        const ps = $("#rbPageSize");
+        if (ps) {
+            if (syncPageSizeSelect) syncPageSizeSelect(ps, RB.limit, (n) => `每页 ${n} 条`);
+            else ps.value = String(RB.limit);
+            ps.addEventListener("change", async (ev) => {
+                const raw = ev.target.value;
+                let lim;
+                if (raw === "custom") {
+                    lim = await promptPageSize({ title: "回收站每页条数", current: RB.limit, min: 1, max: 200, unit: "条" });
+                    if (!lim) {
+                        if (syncPageSizeSelect) syncPageSizeSelect(ps, RB.limit, (n) => `每页 ${n} 条`);
+                        return;
+                    }
+                } else {
+                    lim = Math.floor(Number(raw || 50));
+                }
+                RB.limit = (Number.isFinite(lim) && lim >= 1 && lim <= 200) ? lim : 50;
+                if (syncPageSizeSelect) syncPageSizeSelect(ps, RB.limit, (n) => `每页 ${n} 条`);
+                localStorage.setItem(RB_LIMIT_KEY, String(RB.limit));
+                RB.offset = 0;
+                RB.selected.clear();
+                fetchList();
             });
         }
 

@@ -29,7 +29,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, Optional
 
 from .cipher import ecdh_aes_decrypt, make_upload_payload, rsa_decrypt, rsa_encrypt
@@ -1360,19 +1360,32 @@ class NativeCookieClient:
             resp["data"] = json.loads(rsa_decrypt(resp["data"]).decode("utf-8"))
         return resp
 
-    def offline_task_list(self, page: int = 1) -> dict[str, Any]:
-        """GET lixian.115.com 任务列表（同时带剩余配额 quota 与总配额 total）。"""
+    def offline_task_list(self, page: int = 1, *, stat: int = 0, page_size: int = 0) -> dict[str, Any]:
+        """GET lixian.115.com 任务列表（同时带剩余配额 quota 与总配额 total；stat: 0=全部 1=失败 10=已完成 12=进行中）。"""
+        params: dict[str, Any] = {"ct": "lixian", "ac": "task_lists", "page": int(page)}
+        if stat:
+            params["stat"] = int(stat)
+        if page_size:
+            params["page_size"] = max(1, min(int(page_size), 200))
+        return self._request("https://lixian.115.com/lixian/", method="GET", params=params)
+
+    def offline_task_count(self) -> dict[str, Any]:
+        """GET lixian.115.com/?ct=lixian&ac=task_count：获取全量各状态离线任务精确计数。"""
         return self._request(
-            "https://lixian.115.com/lixian/", method="GET", params={"ct": "lixian", "ac": "task_lists", "page": int(page)}
+            "https://lixian.115.com/lixian/", method="GET", params={"ct": "lixian", "ac": "task_count"}
         )
 
-    def offline_task_del(self, info_hash: str) -> dict[str, Any]:
-        """只删除任务记录：flag 恒为 0，绝不删除已下载的文件。"""
+    def offline_task_del(self, info_hash: str | Sequence[str]) -> dict[str, Any]:
+        """只删除任务记录：flag 恒为 0，绝不删除已下载的文件；支持单条或多条批量删除。"""
+        hashes = [str(info_hash)] if isinstance(info_hash, str) else [str(h) for h in info_hash]
+        data: dict[str, Any] = {"flag": "0"}
+        for idx, h in enumerate(hashes):
+            data[f"hash[{idx}]"] = h
         return self._request(
             "https://lixian.115.com/lixian/",
             method="POST",
             params={"ct": "lixian", "ac": "task_del"},
-            data={"hash[0]": str(info_hash), "flag": "0"},
+            data=data,
             reuse=False,
         )
 
@@ -1401,20 +1414,60 @@ class NativeCookieClient:
             reuse=False,
         )
 
-    def share_my_list(self, *, offset: int = 0, limit: int = 50) -> dict[str, Any]:
-        """GET webapi.115.com/share/slist：我的分享链接列表。"""
+    def share_my_list(self, *, offset: int = 0, limit: int = 50, share_state: int = 0) -> dict[str, Any]:
+        """GET webapi.115.com/share/slist：我的分享链接列表（share_state: 0=全部, 1=仅正常）。"""
+        params: dict[str, Any] = {"offset": max(0, int(offset)), "limit": max(1, min(int(limit), 200))}
+        if share_state:
+            params["share_state"] = int(share_state)
         return self._request(
             _build_url(WEB_BASE_URL, "/share/slist"),
+            method="GET",
+            params=params,
+        )
+
+    def share_update(self, share_codes: str | Sequence[str], **fields: Any) -> dict[str, Any]:
+        """POST webapi.115.com/share/updateshare：更新/取消分享配置（支持逗号批量 share_code）。"""
+        sc = str(share_codes) if isinstance(share_codes, str) else ",".join(str(x) for x in share_codes)
+        data: dict[str, Any] = {"share_code": sc}
+        for k, v in fields.items():
+            if v is not None:
+                data[k] = v
+        return self._request(
+            _build_url(WEB_BASE_URL, "/share/updateshare"),
+            method="POST",
+            data=data,
+            reuse=False,
+        )
+
+    def share_cancel(self, share_code: str | Sequence[str]) -> dict[str, Any]:
+        """POST webapi.115.com/share/updateshare：取消指定分享链接（仅取消分享，不动原文件）。"""
+        return self.share_update(share_code, action="cancel")
+
+    def history_receive_list(self, *, offset: int = 0, limit: int = 30) -> dict[str, Any]:
+        """GET webapi.115.com/history/receive_list：最近接收历史记录列表。"""
+        return self._request(
+            _build_url(WEB_BASE_URL, "/history/receive_list"),
             method="GET",
             params={"offset": max(0, int(offset)), "limit": max(1, min(int(limit), 200))},
         )
 
-    def share_cancel(self, share_code: str) -> dict[str, Any]:
-        """POST webapi.115.com/share/updateshare：取消指定分享链接（仅取消分享，不动原文件）。"""
+    def history_delete(self, ids: str | Sequence[str]) -> dict[str, Any]:
+        """POST webapi.115.com/history/delete：删除最近接收等历史记录（with_file 恒为 0，绝不删除云盘文件）。"""
+        id_s = str(ids) if isinstance(ids, str) else ",".join(str(x) for x in ids)
         return self._request(
-            _build_url(WEB_BASE_URL, "/share/updateshare"),
+            _build_url(WEB_BASE_URL, "/history/delete"),
             method="POST",
-            data={"share_code": str(share_code), "action": "cancel"},
+            data={"id": id_s, "with_file": "0"},
+            reuse=False,
+        )
+
+    def fs_top(self, file_ids: str | Sequence[str], *, top: bool = True) -> dict[str, Any]:
+        """POST webapi.115.com/files/top：设置或取消文件/文件夹置顶（支持逗号分隔批量 file_id）。"""
+        fid_s = str(file_ids) if isinstance(file_ids, str) else ",".join(str(x) for x in file_ids)
+        return self._request(
+            _build_url(WEB_BASE_URL, "/files/top"),
+            method="POST",
+            data={"file_id": fid_s, "top": "1" if top else "0"},
             reuse=False,
         )
 

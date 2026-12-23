@@ -84,7 +84,9 @@
         R.srcDriveId = Number(opts.driveId);
         R.srcDriveName = String(opts.driveName || "Google Drive");
         R.srcItems = items;
-        R.dstCid = localStorage.getItem("hub115_rapid_last_dst") || "0";
+        R.dstCid = (opts.dstCid !== undefined && opts.dstCid !== null && String(opts.dstCid) !== "")
+            ? String(opts.dstCid)
+            : (localStorage.getItem("hub115_rapid_last_dst") || "0");
         R.dstPage = 1;
 
         const dirsN = items.filter((x) => x.is_dir).length;

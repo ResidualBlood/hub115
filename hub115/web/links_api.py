@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-「添加链接」：115 离线下载与分享转存（仅主账号，Cookie 通道）。
+115 云下载、链接分享管理与最近接收（主账号与全部已添加 115 账号同构，Cookie 通道）。
 
 每个 115 请求只发一次（不重试，写请求结果不明绝不自动重发）；写之前实时核对目标目录，只新增、不改动已有文件；
 日志与错误文字不带链接、分享码、提取码、Cookie；Hub115 自己从不请求用户粘贴的地址。
@@ -26,7 +26,8 @@ from ..drive.scope import load_mapping_scopes, resolve_dir_scope
 from ..drive.service import DriveBusyError, DriveError, DriveNotFoundError, DriveService
 from ..sync.remote import dir_parts_excluded
 
-MAX_LINES, MAX_URL_LEN, MAX_OFFLINE, MAX_RECEIVE, SHARE_PAGE, MAX_SEEN = 200, 4096, 50, 500, 100, 2000
+MAX_LINES, MAX_URL_LEN, MAX_OFFLINE, MAX_BATCH_OPS, MAX_RECEIVE, SHARE_PAGE, MAX_SEEN = 200, 4096, 50, 200, 500, 100, 2000
+_LINKS_CACHE_TTL = 120.0
 _OFFLINE_SCHEMES = ("magnet:?", "ed2k://", "http://", "https://")
 _DOMAINS_115 = ("115.com", "115cdn.com", "anxia.com")
 _SHARE_HOSTS = frozenset(p + d for d in _DOMAINS_115 for p in ("", "www.")) | {"share.115.com"}
@@ -223,6 +224,25 @@ class LinksApi:
         self._local = threading.local()
         self._seen: OrderedDict[str, dict[str, str]] = OrderedDict()  # 指纹 -> 已收下 / 已存在 / 结果不明
         self._busy: set[str] = set()
+        self._cache_lock = threading.Lock()
+        self._share_cache_gen = 0
+        self._recv_cache_gen = 0
+        self._expired_cache: Optional[tuple[float, int, int, list[dict[str, Any]]]] = None
+        self._share_my_cache: OrderedDict[tuple[str, int, int, bool], tuple[float, dict[str, Any]]] = OrderedDict()
+        self._share_counts_cache: Optional[tuple[float, dict[str, int]]] = None
+        self._recv_cache: OrderedDict[tuple[int, int], tuple[float, dict[str, Any]]] = OrderedDict()
+
+    def _clear_share_caches(self) -> None:
+        with self._cache_lock:
+            self._share_cache_gen += 1
+            self._expired_cache = None
+            self._share_my_cache.clear()
+            self._share_counts_cache = None
+
+    def _clear_recv_cache(self) -> None:
+        with self._cache_lock:
+            self._recv_cache_gen += 1
+            self._recv_cache.clear()
 
     def handle(self, sub: str, body: dict[str, Any], guard: Optional[Callable[[], bool]] = None) -> dict[str, Any]:
         """guard 供机器人使用：每个 115 请求真正发出前复核一次，返回 False 就不发。"""
@@ -230,6 +250,8 @@ class LinksApi:
             "parse": self.parse, "target": self.target,
             "share/list": self.share_list, "share/receive": self.share_receive,
             "share/my": self.share_my_list, "share/cancel": self.share_cancel,
+            "share/update": self.share_update,
+            "received/list": self.received_list, "received/delete": self.received_delete,
             "offline/add": self.offline_add, "offline/list": self.offline_list, "offline/delete": self.offline_delete,
         }.get(sub)
         if fn is None:
@@ -252,12 +274,31 @@ class LinksApi:
 
     def _check_cooldown(self) -> None:
         self.drive._raise_if_cooldown()
+        if not getattr(self.drive, "_is_master", True):
+            return
         try:
             left = float(risk_pause_path().read_text(encoding="ascii")) - time.time()
         except (OSError, ValueError):
             return
         if 1 <= left <= 86400:
             raise DriveBusyError(f"115 风控冷却中，请 {int(left)} 秒后再试", cooldown=int(left))
+
+    def _invalidate_dir_cache(self, cid: str) -> None:
+        """写后刷新目标目录缓存：若该目录归属磁盘永久子树但尚未载入内存，先预载再标脏对账。"""
+        cid_s = str(cid or "").strip()
+        if not cid_s or cid_s == "0":
+            return
+        try:
+            if hasattr(self.drive, "policies") and hasattr(self.drive, "subtree_cache"):
+                rec = self.drive.policies.find_covering_disk_tree(getattr(self.drive, "_provider", "115"), cid_s)
+                if rec:
+                    root_c = str(rec.get("root_cid") or "")
+                    if root_c and self.drive.subtree_cache.find_tree(cid_s) is None:
+                        pol = self.drive._resolve_cache_policy(root_c, rec.get("root_path") or [])
+                        self.drive._find_tree_or_disk(root_c, pol)
+            self.drive.invalidate_target_dir(cid_s)
+        except Exception:
+            pass
 
     @contextmanager
     def _session(self, kind: str) -> Iterator[Any]:
@@ -347,6 +388,8 @@ class LinksApi:
             raise DriveError("目标目录已被移动或改名，请重新选择后再提交", status=409)
 
     def _strm_target(self, cid: str, nodes: list[dict[str, str]], path: str) -> dict[str, Any]:
+        if not getattr(self.drive, "_is_master", True):
+            return {"generates": False, "mapping": ""}
         cfg = self.drive._cfg_getter()
         conn = connect(cfg.db_path, readonly=True) if cfg.db_path.is_file() else None
         try:
@@ -436,6 +479,8 @@ class LinksApi:
                 return self._offline_results(api, batch, resp)
 
         done = dict(zip(uniq, self._submit(uniq, body.get("resubmit") is True, send)))
+        if any(r.get("status") == "added" and not r.get("repeat") for r in done.values()):
+            self._invalidate_dir_cache(cid)
         return {"results": [{**done[k], "url_index": i} for i, k in enumerate(keys)]}
 
     def _offline_results(self, api: Any, urls: list[str], resp: dict[str, Any]) -> list[dict[str, Any]]:
@@ -470,10 +515,14 @@ class LinksApi:
 
     @staticmethod
     def _safe_task_url(raw_url: Any) -> str:
-        """仅对磁力、ed2k 与不含 query 参数的普通链接返回原始地址，避免回传带凭据 query 的 HTTP(S) 链接。"""
+        """返回可供复制的脱敏任务链接：磁力链接自动剥离 tr= tracker（防泄露私有站 passkey），HTTP(S) 仅保留无 query 链接。"""
         u = str(raw_url or "").strip()
         low = u.lower()
-        if low.startswith(("magnet:", "ed2k:")):
+        if low.startswith("magnet:?"):
+            pairs = urllib.parse.parse_qsl(u[8:], keep_blank_values=False)
+            safe_pairs = [(k, v) for k, v in pairs if k.lower() != "tr"]
+            return "magnet:?" + urllib.parse.urlencode(safe_pairs, safe=":") if safe_pairs else ""
+        if low.startswith("ed2k://"):
             return u
         if low.startswith(("http://", "https://")) and "?" not in u:
             return u
@@ -481,8 +530,34 @@ class LinksApi:
 
     def offline_list(self, body: dict[str, Any]) -> dict[str, Any]:
         page = max(1, int(body.get("page") or 1))
+        page_size = int(body.get("page_size") or 0)
+        if page_size > 0:
+            page_size = max(1, min(page_size, 200))
+        stat_map = {"all": 0, "": 0, "downloading": 12, "failed": 1, "done": 10}
+        filt = str(body.get("filter") or "all").strip().lower()
+        stat = stat_map.get(filt, 0)
+        with_counts = bool(body.get("with_counts"))
         with self._session("read") as api:
-            resp = self._read(api, "offline_list", lambda c: c.offline_task_list(page))
+            def _fetch_list(c: Any) -> dict[str, Any]:
+                kw: dict[str, Any] = {}
+                if stat:
+                    kw["stat"] = stat
+                if page_size:
+                    kw["page_size"] = page_size
+                return c.offline_task_list(page, **kw) if kw else c.offline_task_list(page)
+            resp = self._read(api, "offline_list", _fetch_list)
+            counts_obj: Optional[dict[str, int]] = None
+            if with_counts:
+                try:
+                    c_resp = self._read(api, "offline_count", lambda c: c.offline_task_count())
+                    counts_obj = {
+                        "all": int(c_resp.get("total_count") or 0),
+                        "downloading": int(c_resp.get("downloading_count") or 0),
+                        "failed": int(c_resp.get("failed_count") or 0),
+                        "done": int(c_resp.get("finished_count") or 0),
+                    }
+                except Exception:
+                    counts_obj = None
         tasks = [
             {
                 "info_hash": str(t.get("info_hash") or ""),
@@ -501,33 +576,50 @@ class LinksApi:
             for t in (resp.get("tasks") or [])
             if isinstance(t, dict)
         ]
-        return {"tasks": tasks, "count": int(resp.get("count") or len(tasks)),
-                "page": page, "page_count": resp.get("page_count") or 1,
-                "quota": resp.get("quota"), "quota_total": resp.get("total")}
+        out: dict[str, Any] = {
+            "tasks": tasks, "count": int(resp.get("count") if resp.get("count") is not None else len(tasks)),
+            "page": page, "page_count": max(1, int(resp.get("page_count") or 1)),
+            "quota": resp.get("quota"), "quota_total": resp.get("total"),
+        }
+        if counts_obj is not None:
+            out["counts"] = counts_obj
+        return out
 
     def offline_delete(self, body: dict[str, Any]) -> dict[str, Any]:
-        info_hash = str(body.get("info_hash") or "")
-        if not re.fullmatch(r"[0-9a-zA-Z]{8,80}", info_hash):
+        raw_list = body.get("info_hashes")
+        if isinstance(raw_list, list):
+            hashes = list(dict.fromkeys(str(x or "").strip() for x in raw_list if str(x or "").strip()))
+        else:
+            one = str(body.get("info_hash") or "").strip()
+            hashes = [one] if one else []
+        if not hashes:
+            raise DriveError("请选择要移除的任务记录", status=400)
+        if len(hashes) > MAX_BATCH_OPS:
+            raise DriveError(f"单次最多移除 {MAX_BATCH_OPS} 条任务记录，请分批操作", status=400)
+        if any(not re.fullmatch(r"[0-9a-zA-Z]{8,80}", h) for h in hashes):
             raise DriveError("任务标识格式错误", status=400)
-        key = _key("delete", info_hash)
+        keys = [_key("delete", h) for h in hashes]
         with self._lock:
-            if key in self._busy:
+            if self._busy.intersection(keys):
                 raise DriveError("正在移除中", status=409, extra={"submitted": "pending"})
-            self._busy.add(key)
+            self._busy.update(keys)
         try:
             with self._session("write") as api:
                 try:
-                    resp = self._call(api, "offline_del", lambda c: c.offline_task_del(info_hash))
+                    arg: Any = hashes[0] if len(hashes) == 1 else hashes
+                    resp = self._call(api, "offline_del", lambda c: c.offline_task_del(arg))
                 except _Rejected as exc:
                     return {"status": "failed", "message": str(exc)}
                 except _Unknown:
                     return {"status": "unknown", "message": "移除结果不明，请刷新任务列表查看"}
             if _ok(resp):
-                return {"status": "removed", "message": "任务记录已移除（已下载的文件保留）"}
+                n = len(hashes)
+                msg = "任务记录已移除（已下载的文件保留）" if n == 1 else f"已移除 {n} 条任务记录（已下载的文件保留）"
+                return {"status": "removed", "count": n, "message": msg}
             return {"status": "failed", "message": _explain(resp)}
         finally:
             with self._lock:
-                self._busy.discard(key)
+                self._busy.difference_update(keys)
 
     # ------------------------------------------------------------ 分享转存
 
@@ -587,7 +679,8 @@ class LinksApi:
                 else:
                     if _ok(resp):
                         status, msg = "added", f"已转存 {len(batch)} 项"
-                        self.drive.invalidate_target_dir(cid)
+                        self._invalidate_dir_cache(cid)
+                        self._clear_recv_cache()
                     elif _code(resp) == _EXISTS_SHARE or "无需重复接收" in _raw_msg(resp):
                         status, msg = "exists", _ERRORS[_EXISTS_SHARE]
                     elif resp.get("state") is not None or _code(resp):
@@ -607,9 +700,93 @@ class LinksApi:
 
     def share_my_list(self, body: dict[str, Any]) -> dict[str, Any]:
         offset = max(0, int(body.get("offset") or 0))
-        limit = max(1, min(int(body.get("limit") or 50), 200))
+        limit = max(1, min(int(body.get("limit") or 30), 200))
+        filt = str(body.get("filter") or "all").strip().lower()
+        st_arg = 1 if filt == "ok" else 0
+        with_counts = bool(body.get("with_counts"))
+        force = bool(body.get("force"))
+        self._check_cooldown()
+        cache_key = (filt, offset, limit, with_counts)
+        now_m = time.monotonic()
+        if force:
+            self._clear_share_caches()
+        with self._cache_lock:
+            start_gen = self._share_cache_gen
+            if not force:
+                hit = self._share_my_cache.get(cache_key)
+                if hit is not None and (now_m - hit[0]) < _LINKS_CACHE_TTL:
+                    self._share_my_cache.move_to_end(cache_key)
+                    return dict(hit[1])
+            cached_exp = None if force else self._expired_cache
+            cnt_hit = None if force else self._share_counts_cache
+
         with self._session("read") as api:
-            resp = self._read(api, "share_my_list", lambda c: c.share_my_list(offset=offset, limit=limit))
+            counts_obj: Optional[dict[str, int]] = None
+            if filt == "expired":
+                # 115 share/slist 无单独 expired 过滤参数，带短 TTL 缓存全量分页并精确切片，避免翻页反复刷接口
+                if cached_exp is not None and (now_m - cached_exp[0]) < _LINKS_CACHE_TTL:
+                    _, all_total, ok_n, exp_rows = cached_exp
+                else:
+                    all_rows: list[dict[str, Any]] = []
+                    all_total = 0
+                    cur_off = 0
+                    while True:
+                        r_pg = self._read(api, "share_my_list", lambda c, o=cur_off: c.share_my_list(offset=o, limit=200))
+                        if cur_off == 0 and r_pg.get("count") is not None:
+                            all_total = int(r_pg.get("count") or 0)
+                        batch = [x for x in (r_pg.get("list") or []) if isinstance(x, dict)]
+                        all_rows.extend(batch)
+                        cur_off += len(batch)
+                        if not batch or len(batch) < 200 or (all_total > 0 and cur_off >= all_total) or len(all_rows) >= 2000:
+                            break
+                    ok_n = sum(1 for x in all_rows if str(x.get("share_state")) == "1")
+                    exp_rows = [x for x in all_rows if str(x.get("share_state")) != "1"]
+                    all_total = all_total or len(all_rows)
+                    with self._cache_lock:
+                        if self._share_cache_gen == start_gen:
+                            self._expired_cache = (time.monotonic(), all_total, ok_n, exp_rows)
+                rows = exp_rows[offset : offset + limit]
+                count = len(exp_rows)
+                if with_counts:
+                    counts_obj = {"all": all_total, "ok": ok_n, "expired": count}
+                    with self._cache_lock:
+                        if self._share_cache_gen == start_gen:
+                            self._share_counts_cache = (time.monotonic(), dict(counts_obj))
+                resp: dict[str, Any] = {"list": rows, "count": count}
+            else:
+                resp = self._read(
+                    api,
+                    "share_my_list",
+                    lambda c: c.share_my_list(offset=offset, limit=limit, share_state=st_arg) if st_arg else c.share_my_list(offset=offset, limit=limit),
+                )
+                raw_rows = [r for r in (resp.get("list") or []) if isinstance(r, dict)]
+                if with_counts:
+                    if st_arg == 0 and offset == 0 and int(resp.get("count") or 0) <= len(raw_rows):
+                        # 首页已涵盖全部记录：直接内存统计正常/已失效数量，省掉第 2 次 115 API 请求
+                        all_n = len(raw_rows)
+                        ok_n = sum(1 for x in raw_rows if str(x.get("share_state")) == "1")
+                        counts_obj = {"all": all_n, "ok": ok_n, "expired": max(0, all_n - ok_n)}
+                        with self._cache_lock:
+                            if self._share_cache_gen == start_gen:
+                                self._share_counts_cache = (time.monotonic(), dict(counts_obj))
+                    elif cnt_hit is not None and (now_m - cnt_hit[0]) < _LINKS_CACHE_TTL:
+                        counts_obj = dict(cnt_hit[1])
+                    else:
+                        try:
+                            if st_arg == 1:
+                                ok_n = int(resp.get("count") or 0)
+                                all_r = self._read(api, "share_my_all_cnt", lambda c: c.share_my_list(offset=0, limit=1))
+                                all_n = int(all_r.get("count") or 0)
+                            else:
+                                all_n = int(resp.get("count") or 0)
+                                ok_r = self._read(api, "share_my_ok_cnt", lambda c: c.share_my_list(offset=0, limit=1, share_state=1))
+                                ok_n = int(ok_r.get("count") or 0)
+                            counts_obj = {"all": all_n, "ok": ok_n, "expired": max(0, all_n - ok_n)}
+                            with self._cache_lock:
+                                if self._share_cache_gen == start_gen:
+                                    self._share_counts_cache = (time.monotonic(), dict(counts_obj))
+                        except DriveError:
+                            counts_obj = None
         rows = [r for r in (resp.get("list") or []) if isinstance(r, dict)]
         items = []
         for r in rows:
@@ -617,6 +794,15 @@ class LinksApi:
             rc = str(r.get("receive_code") or "").strip()
             base_url = str(r.get("share_url") or (f"https://115cdn.com/s/{sc}" if sc else "")).strip()
             full_url = f"{base_url}?password={rc}" if (base_url and rc and "password=" not in base_url) else base_url
+            title = str(r.get("share_title") or "").strip()
+            lines_cp: list[str] = []
+            if full_url:
+                lines_cp.append(f"{full_url}&#" if rc else full_url)
+            if title:
+                lines_cp.append(title)
+            if rc:
+                lines_cp.append(f"访问码：{rc}")
+            copy_text = "\n".join(lines_cp)
             try:
                 state_i = int(r.get("share_state")) if r.get("share_state") is not None else -1
             except (TypeError, ValueError):
@@ -632,7 +818,7 @@ class LinksApi:
             items.append({
                 "share_code": sc,
                 "receive_code": rc,
-                "title": str(r.get("share_title") or ""),
+                "title": title,
                 "size": int(r.get("file_size") or 0),
                 "create_time": int(r.get("create_time") or 0),
                 "expire_time": ex_time,
@@ -641,33 +827,210 @@ class LinksApi:
                 "state_text": str(r.get("share_state_text") or ""),
                 "receive_count": int(r.get("receive_count") or 0),
                 "receive_limit": recv_lim,
+                "receive_user_nums": int(r.get("receive_user_nums") or 0),
+                "auto_renewal": int(r.get("auto_renewal") or 0),
+                "auto_fill_recvcode": int(r.get("auto_fill_recvcode") or 0),
+                "skip_login_state": int(r.get("skip_login_state") or 0),
                 "share_url": base_url,
                 "copy_url": full_url,
+                "copy_text": copy_text,
                 "is_dir": str(r.get("file_category")) == "0" or int(r.get("folder_count") or 0) > 0,
             })
-        count = int(resp.get("count") or len(rows))
-        return {"items": items, "count": count, "offset": offset, "limit": limit}
+        count = int(resp.get("count") if resp.get("count") is not None else len(rows))
+        out: dict[str, Any] = {"items": items, "count": count, "offset": offset, "limit": limit}
+        if counts_obj is not None:
+            out["counts"] = counts_obj
+        with self._cache_lock:
+            if self._share_cache_gen == start_gen:
+                self._share_my_cache[cache_key] = (time.monotonic(), dict(out))
+                self._share_my_cache.move_to_end(cache_key)
+                while len(self._share_my_cache) > 24:
+                    self._share_my_cache.popitem(last=False)
+        return out
 
-    def share_cancel(self, body: dict[str, Any]) -> dict[str, Any]:
-        sc = str(body.get("share_code") or "").strip()
-        if not re.fullmatch(r"[0-9a-zA-Z]{1,40}", sc):
+    @staticmethod
+    def _parse_share_codes(body: dict[str, Any]) -> list[str]:
+        raw_list = body.get("share_codes")
+        if isinstance(raw_list, list):
+            codes = list(dict.fromkeys(str(x or "").strip() for x in raw_list if str(x or "").strip()))
+        else:
+            one = str(body.get("share_code") or "").strip()
+            codes = [one] if one else []
+        if not codes:
+            raise DriveError("请选择要操作的分享链接", status=400)
+        if len(codes) > MAX_BATCH_OPS:
+            raise DriveError(f"单次最多批量操作 {MAX_BATCH_OPS} 条分享链接，请分批操作", status=400)
+        if any(not re.fullmatch(r"[0-9a-zA-Z]{1,40}", sc) for sc in codes):
             raise DriveError("分享码格式错误", status=400)
-        key = _key("share_cancel", sc)
+        return codes
+
+    def share_update(self, body: dict[str, Any]) -> dict[str, Any]:
+        codes = self._parse_share_codes(body)
+        fields: dict[str, Any] = {}
+        if "action" in body and body["action"] is not None:
+            act = str(body["action"]).strip()
+            if act != "cancel":
+                raise DriveError("不支持的分享操作", status=400)
+            fields["action"] = act
+        if "receive_code" in body and body["receive_code"] is not None:
+            rc = str(body["receive_code"]).strip()
+            if rc not in ("", "1") and not re.fullmatch(r"[0-9a-zA-Z]{4}", rc):
+                raise DriveError("访问码须为 4 位字母或数字（留空为取消，1 为随机生成）", status=400)
+            fields["receive_code"] = rc
+        if "share_duration" in body and body["share_duration"] is not None:
+            try:
+                dur = int(body["share_duration"])
+            except (TypeError, ValueError):
+                raise DriveError("分享时长格式错误", status=400) from None
+            if dur != -1 and not (1 <= dur <= 3650):
+                raise DriveError("分享时长须为 -1（长期）或 1～3650 天", status=400)
+            fields["share_duration"] = dur
+        for flag_k in ("auto_renewal", "auto_fill_recvcode", "skip_login"):
+            if flag_k in body and body[flag_k] is not None:
+                v = 1 if str(body[flag_k]).lower() in ("1", "true") else 0
+                fields[flag_k] = v
+        if "receive_user_limit" in body and body["receive_user_limit"] is not None:
+            try:
+                lim = int(body["receive_user_limit"])
+            except (TypeError, ValueError):
+                raise DriveError("接收次数上限格式错误", status=400) from None
+            if not (0 <= lim <= 100000):
+                raise DriveError("接收次数上限超出范围", status=400)
+            fields["receive_user_limit"] = lim
+        if body.get("reset_receive_user"):
+            fields["reset_receive_user"] = 1
+        if not fields:
+            raise DriveError("未指定要修改的分享配置", status=400)
+
+        keys = [_key("share_upd", sc) for sc in codes]
         with self._lock:
-            if key in self._busy:
-                raise DriveError("正在取消分享中", status=409, extra={"submitted": "pending"})
-            self._busy.add(key)
+            if self._busy.intersection(keys):
+                raise DriveError("分享设置正在更新中，请稍候", status=409, extra={"submitted": "pending"})
+            self._busy.update(keys)
         try:
             with self._session("write") as api:
                 try:
-                    resp = self._call(api, "share_cancel", lambda c: c.share_cancel(sc))
+                    resp = self._call(api, "share_update", lambda c: c.share_update(codes, **fields))
                 except _Rejected as exc:
                     return {"status": "failed", "message": str(exc)}
                 except _Unknown:
-                    return {"status": "unknown", "message": "取消结果不明，请刷新分享列表确认"}
+                    return {"status": "unknown", "message": "操作结果不明，请刷新分享列表确认"}
             if _ok(resp):
-                return {"status": "cancelled", "message": "已取消分享（原文件保留）"}
-            return {"status": "failed", "message": _explain(resp, (sc,))}
+                self._clear_share_caches()
+                act = fields.get("action")
+                if act == "cancel":
+                    msg = f"已取消 {len(codes)} 条分享（原文件保留）" if len(codes) > 1 else "已取消分享（原文件保留）"
+                    return {"status": "cancelled", "count": len(codes), "message": msg}
+                if fields.get("reset_receive_user"):
+                    msg = f"已重置 {len(codes)} 条分享的接收次数" if len(codes) > 1 else "已重置接收次数"
+                elif "skip_login" in fields and len(fields) == 1:
+                    msg = "已开启免登录下载" if fields["skip_login"] == 1 else "已关闭免登录下载"
+                elif "receive_code" in fields and len(fields) == 1:
+                    msg = "已更新访问码"
+                else:
+                    msg = "分享设置已保存"
+                data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+                out: dict[str, Any] = {"status": "updated", "count": len(codes), "message": msg}
+                if data.get("receive_code") is not None:
+                    out["receive_code"] = str(data.get("receive_code") or "")
+                return out
+            return {"status": "failed", "message": _explain(resp, tuple(codes))}
         finally:
             with self._lock:
-                self._busy.discard(key)
+                self._busy.difference_update(keys)
+
+    def share_cancel(self, body: dict[str, Any]) -> dict[str, Any]:
+        return self.share_update({**body, "action": "cancel"})
+
+    # ------------------------------------------------------------ 最近接收历史
+
+    def received_list(self, body: dict[str, Any]) -> dict[str, Any]:
+        offset = max(0, int(body.get("offset") or 0))
+        limit = max(1, min(int(body.get("limit") or 20), 200))
+        force = bool(body.get("force"))
+        self._check_cooldown()
+        ck = (offset, limit)
+        now_m = time.monotonic()
+        if force:
+            self._clear_recv_cache()
+        with self._cache_lock:
+            start_gen = self._recv_cache_gen
+            if not force:
+                hit = self._recv_cache.get(ck)
+                if hit is not None and (now_m - hit[0]) < _LINKS_CACHE_TTL:
+                    self._recv_cache.move_to_end(ck)
+                    return dict(hit[1])
+        with self._session("read") as api:
+            resp = self._read(api, "received_list", lambda c: c.history_receive_list(offset=offset, limit=limit))
+        data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+        rows = [r for r in (data.get("list") or []) if isinstance(r, dict)]
+
+        def _safe_int(val: Any, default: int = 0) -> int:
+            try:
+                return int(val) if val is not None and str(val).strip() != "" else default
+            except (TypeError, ValueError):
+                return default
+
+        items = []
+        for r in rows:
+            cat = _safe_int(r.get("file_category"), 1)
+            fid = str(r.get("file_id") or "").strip()
+            pid = str(r.get("parent_id") or "").strip()
+            items.append({
+                "id": str(r.get("id") or "").strip(),
+                "file_id": fid,
+                "parent_id": pid,
+                "parent_name": str(r.get("parent_name") or "").strip(),
+                "name": str(r.get("file_name") or "").strip(),
+                "file_category": cat,  # 0=文件夹, 1=单文件, 2=多文件组合
+                "is_dir": cat == 0,
+                "size": _safe_int(r.get("file_size"), 0),
+                "create_time": _safe_int(r.get("create_time") or r.get("update_time"), 0),
+                "state": _safe_int(r.get("share_state"), 1),
+                "state_text": str(r.get("share_state_text") or "正常"),
+            })
+        total = _safe_int(data.get("total"), len(rows))
+        out = {"items": items, "count": total, "offset": offset, "limit": limit}
+        with self._cache_lock:
+            if self._recv_cache_gen == start_gen:
+                self._recv_cache[ck] = (time.monotonic(), dict(out))
+                self._recv_cache.move_to_end(ck)
+                while len(self._recv_cache) > 24:
+                    self._recv_cache.popitem(last=False)
+        return out
+
+    def received_delete(self, body: dict[str, Any]) -> dict[str, Any]:
+        raw_list = body.get("ids")
+        if isinstance(raw_list, list):
+            ids = list(dict.fromkeys(str(x or "").strip() for x in raw_list if str(x or "").strip()))
+        else:
+            one = str(body.get("id") or "").strip()
+            ids = [one] if one else []
+        if not ids:
+            raise DriveError("请选择要删除的接收记录", status=400)
+        if len(ids) > MAX_BATCH_OPS:
+            raise DriveError(f"单次最多删除 {MAX_BATCH_OPS} 条接收记录，请分批操作", status=400)
+        if any(not re.fullmatch(r"\d{1,30}", x) for x in ids):
+            raise DriveError("接收记录标识格式错误", status=400)
+        keys = [_key("recv_del", x) for x in ids]
+        with self._lock:
+            if self._busy.intersection(keys):
+                raise DriveError("正在删除记录中", status=409, extra={"submitted": "pending"})
+            self._busy.update(keys)
+        try:
+            with self._session("write") as api:
+                try:
+                    resp = self._call(api, "received_del", lambda c: c.history_delete(ids))
+                except _Rejected as exc:
+                    return {"status": "failed", "message": str(exc)}
+                except _Unknown:
+                    return {"status": "unknown", "message": "删除结果不明，请刷新列表确认"}
+            if _ok(resp):
+                self._clear_recv_cache()
+                n = len(ids)
+                msg = "已删除该条接收记录（原文件保留）" if n == 1 else f"已删除 {n} 条接收记录（原文件保留）"
+                return {"status": "removed", "count": n, "message": msg}
+            return {"status": "failed", "message": _explain(resp)}
+        finally:
+            with self._lock:
+                self._busy.difference_update(keys)

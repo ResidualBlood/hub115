@@ -316,6 +316,7 @@ class WebApp:
             policy_store=self.dir_policies,
         )
         self.links = LinksApi(self.drive, logger=self.log.info)
+        self._p115_links: dict[int, LinksApi] = {}
         self.telegram_bot = TelegramBot(self, logger)
         self.tidy_runner = TidyRunner(
             lambda: self.cfg,
@@ -817,10 +818,24 @@ class WebApp:
             self._p115_drives[aid] = drv
             return drv
 
+    def get_p115_links(self, account_id: int) -> LinksApi:
+        """为每个已添加的 115 账号提供与主账号完全同构的云下载与链接分享服务。"""
+        aid = int(account_id)
+        if aid <= 0:
+            return self.links
+        drv = self.get_p115_drive(aid)
+        with self._p115_drives_lock:
+            lk = self._p115_links.get(aid)
+            if lk is None or lk.drive is not drv:
+                lk = LinksApi(drv, logger=self.log.info)
+                self._p115_links[aid] = lk
+            return lk
+
     def invalidate_p115_drive(self, account_id: int, *, clear_policies: bool = False) -> None:
         aid = int(account_id)
         with self._p115_drives_lock:
             drv = self._p115_drives.pop(aid, None)
+            self._p115_links.pop(aid, None)
         if drv is not None:
             try:
                 drv.close()
@@ -4390,6 +4405,10 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                         ),
                     )
                     return
+                if len(parts_px) >= 3 and parts_px[0].isdigit() and parts_px[1] == "links":
+                    aid_lk = int(parts_px[0])
+                    self._json(200, app.get_p115_links(aid_lk).handle("/".join(parts_px[2:]), body))
+                    return
                 if len(parts_px) == 2 and parts_px[0].isdigit():
                     aid_px = int(parts_px[0])
                     act_px = parts_px[1]
@@ -4407,6 +4426,17 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                             from_cid=str(body.get("from_cid") or "0"),
                             new_name=str(body.get("new_name") or body.get("name") or ""),
                             allow_ext_change=bool(body.get("allow_ext_change", False)),
+                        )
+                        self._json(200, res)
+                        return
+                    if act_px == "top":
+                        raw_top = body.get("top", True)
+                        if not isinstance(raw_top, bool):
+                            raise DriveError("top 参数必须为布尔值 (true / false)", status=400)
+                        res = drv_px.set_top(
+                            fids=[str(x) for x in (body.get("fids") or [])],
+                            from_cid=str(body.get("from_cid") or "0"),
+                            top=raw_top,
                         )
                         self._json(200, res)
                         return
@@ -4603,6 +4633,16 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                     from_cid=str(body.get("from_cid") or "0"),
                     new_name=str(body.get("name") or ""),
                     allow_ext_change=bool(body.get("allow_ext_change", False)),
+                )
+                self._json(200, res)
+            elif path == "/api/drive/top":
+                raw_top = body.get("top", True)
+                if not isinstance(raw_top, bool):
+                    raise DriveError("top 参数必须为布尔值 (true / false)", status=400)
+                res = app.drive.set_top(
+                    fids=[str(x) for x in (body.get("fids") or [])],
+                    from_cid=str(body.get("from_cid") or "0"),
+                    top=raw_top,
                 )
                 self._json(200, res)
             elif path == "/api/drive/move":

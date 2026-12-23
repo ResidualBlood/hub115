@@ -78,6 +78,7 @@
         // 多目录标签页（最多 10 个，支持跨 115/GD 秒切对照洗版）
         tabs: [],
         activeTabId: 0,
+        dualTabId: 0,
         nextTabId: 1,
         // 内部剪贴板（115 跨标签 Ctrl+C / Ctrl+X -> Ctrl+V）
         clip: null,
@@ -108,7 +109,8 @@
         delExpectText: "",
     };
 
-    if (![50, 100, 200].includes(D.limit)) D.limit = 100;
+    if (!Number.isFinite(D.limit) || D.limit < 1 || D.limit > 200) D.limit = 100;
+    else D.limit = Math.floor(D.limit);
 
     function isGD() { return D.src.kind === "gd"; }
     function isP115() { return D.src.kind === "p115"; }
@@ -142,15 +144,25 @@
         const m = curMountObj();
         return !!(D.src.mountReadOnly || (m && m.options && m.options.read_only));
     }
-    function curProvKey() {
-        if (isGD()) return `gd:${D.src.driveId}`;
-        if (isP115()) return `p115:${D.src.p115Id}`;
-        if (isMount()) {
-            const m = curMountObj();
-            return `${(m && m.kind) || D.src.mountKind || "local"}:${D.src.mountId}`;
+    function provKeyOf(src) {
+        const s = src || { kind: "115" };
+        if (s.kind === "gd") return `gd:${s.driveId}`;
+        if (s.kind === "p115") return `p115:${s.p115Id}`;
+        if (s.kind === "mount") {
+            const C = window.HubClouds;
+            const m = C ? C.getMount(s.mountId) : null;
+            return `${(m && m.kind) || s.mountKind || "local"}:${s.mountId}`;
         }
         return "115";
     }
+    function folderIdOfView(view) {
+        const s = (view && view.src) || { kind: "115" };
+        if (s.kind === "gd") return String(s.folderId || "root");
+        if (s.kind === "p115") return String(s.p115Cid || (view && view.cid) || "0");
+        if (s.kind === "mount") return String(s.mountPath || "");
+        return String((view && view.cid) || "0");
+    }
+    function curProvKey() { return provKeyOf(D.src); }
     function dirSizeKey(id) { return `${curProvKey()}:${id}`; }
     function isMediaProbeable(it) {
         if (!it || it.is_dir || it.is_native_doc || it.is_shortcut) return false;
@@ -179,8 +191,28 @@
         return idx > 0 ? nm.slice(idx).toLowerCase() : "";
     }
 
-    function itemIcon(it) {
-        if (it.is_dir) return `<span class="drv-ic dir">${ic("folder")}</span>`;
+    const SYS_ROOT_FOLDER_ICONS = {
+        "手机相册": "folder_photo",
+        "云下载": "folder_cloud",
+        "最近接收": "folder_recv",
+    };
+
+    function isSysRootFolder(it, view) {
+        if (!it || !it.is_dir) return false;
+        const s = (view && view.src) || D.src;
+        if (s.kind === "gd" || s.kind === "mount") return false;
+        const fallbackCid = view ? folderIdOfView(view) : (D.cid || "0");
+        const pid = String(it.parent_id !== undefined && it.parent_id !== "" ? it.parent_id : fallbackCid);
+        return pid === "0" && Object.prototype.hasOwnProperty.call(SYS_ROOT_FOLDER_ICONS, String(it.name || ""));
+    }
+
+    function itemIcon(it, view) {
+        if (it.is_dir) {
+            if (isSysRootFolder(it, view)) {
+                return `<span class="drv-ic dir">${ic(SYS_ROOT_FOLDER_ICONS[it.name])}</span>`;
+            }
+            return `<span class="drv-ic dir">${ic("folder")}</span>`;
+        }
         const e = extOf(it);
         if (VID_EXTS.has(e)) return `<span class="drv-ic vid">${ic("film")}</span>`;
         if (SUB_EXTS.has(e)) return `<span class="drv-ic sub">${ic("subtitles")}</span>`;
@@ -251,6 +283,7 @@
             h = D.page > 1 ? `#drive/${D.cid}/${D.page}` : (D.cid !== "0" ? `#drive/${D.cid}` : "#drive");
         }
         if (location.hash !== h) history.replaceState(null, "", h);
+        if (H.saveLastRoute) H.saveLastRoute(h.slice(1));
     }
 
     // ============================================================ 多云切换栏
@@ -332,15 +365,16 @@
         $("#drvShell").classList.toggle("mode-gd", gd);
         $("#drvShell").classList.toggle("mode-mount", mt);
         $("#drv115Nav").style.display = (gd || mt) ? "none" : "";
-        const isMaster115 = !gd && !mt && !isP115();
+        const isAny115Now = !gd && !mt;
         const offSc = $("#drvOfflineShortcut");
-        if (offSc) offSc.style.display = isMaster115 ? "" : "none";
+        if (offSc) offSc.style.display = isAny115Now ? "" : "none";
         const shSc = $("#drvShareShortcut");
-        if (shSc) shSc.style.display = isMaster115 ? "" : "none";
+        if (shSc) shSc.style.display = isAny115Now ? "" : "none";
+        const rcSc = $("#drvRecvShortcut");
+        if (rcSc) rcSc.style.display = isAny115Now ? "" : "none";
         $("#drvGdNav").style.display = gd ? "" : "none";
         $("#drvCloudSearchBtn").style.display = (gd || mt) ? "none" : "";
         $("#drvGdRapidCurBtn").style.display = gd ? "" : "none";
-        $("#drvJumpBox").style.display = gd ? "none" : "";
         $("#drvSearchInp").placeholder = mt ? "过滤当前目录文件名…" : (gd ? "过滤当前页文件名…" : "过滤当前页 · 回车云端搜索…");
         renderCloudList();
         renderTabs();
@@ -751,6 +785,8 @@
         if (offBtn) offBtn.classList.toggle("on", lkMode === "offline");
         const shBtn = $("#drvShareShortcut");
         if (shBtn) shBtn.classList.toggle("on", lkMode === "share");
+        const rcBtn = $("#drvRecvShortcut");
+        if (rcBtn) rcBtn.classList.toggle("on", lkMode === "received");
         $$("#drvMapList .drv-nav-item").forEach((b) => {
             b.classList.toggle("on", !subOn && !isGD() && !isMount() && !D.searchMode && !!b.dataset.cid && b.dataset.cid === D.cid);
         });
@@ -1223,6 +1259,15 @@
         return `${prov}:${folderId || "0"}:${D.order}:${D.asc ? 1 : 0}:${D.page}:${D.limit}`;
     }
 
+    function pageMemKeyFor(view, limitOverride) {
+        const v = view || D;
+        const s = v.src || { kind: "115" };
+        if (s.kind === "mount" || v.searchMode || v.localFilter || (s.kind === "gd" && s.pageToken)) return "";
+        const lim = Number(limitOverride || v.limit || D.limit || 100);
+        const pg = s.kind === "gd" ? 1 : Math.max(1, Number(v.page || 1));
+        return `${provKeyOf(s)}:${folderIdOfView(v) || "0"}:${v.order || "file_name"}:${v.asc !== false ? 1 : 0}:${pg}:${lim}`;
+    }
+
     function putPageMem(k, val) {
         PAGE_MEM.delete(k);
         PAGE_MEM.set(k, val);
@@ -1230,17 +1275,22 @@
     }
 
     function dropPageMem(prov, folderId) {
-        if (folderId === "*") {
-            const pfx = `${prov || "115"}:`;
+        const p = prov || curProvKey();
+        const f = folderId === undefined ? (isGD() ? D.src.folderId : D.cid) : folderId;
+        if (f === "*") {
+            const pfx = `${p || "115"}:`;
             for (const k of Array.from(PAGE_MEM.keys())) {
                 if (k.startsWith(pfx)) PAGE_MEM.delete(k);
             }
-            return;
+        } else {
+            const pfx = `${p}:${f}:`;
+            for (const k of Array.from(PAGE_MEM.keys())) {
+                if (k.startsWith(pfx)) PAGE_MEM.delete(k);
+            }
         }
-        const pfx = `${prov || curProvKey()}:${folderId || (isGD() ? D.src.folderId : D.cid)}:`;
-        for (const k of Array.from(PAGE_MEM.keys())) {
-            if (k.startsWith(pfx)) PAGE_MEM.delete(k);
-        }
+        try {
+            document.dispatchEvent(new CustomEvent("hubdrive:drop", { detail: { prov: p, folderId: String(f) } }));
+        } catch (_) {}
     }
 
     function permSnapKeyFor(prov, folderId) {
@@ -1301,15 +1351,61 @@
         } catch (_) {}
     }
 
-    function gdOrderKey() {
-        if (D.order === "file_size") return "size";
-        if (D.order === "user_utime") return "time";
+    function gdOrderKey(ord) {
+        const o = ord || D.order;
+        if (o === "file_size") return "size";
+        if (o === "user_utime") return "time";
         return "name";
+    }
+
+    function buildListUrl(view, opts) {
+        opts = opts || {};
+        const v = view || D;
+        const s = v.src || { kind: "115" };
+        const force = !!opts.force;
+        const lim = Number(opts.limit || v.limit || D.limit || 100);
+        const ord = v.order || "file_name";
+        const asc = v.asc !== false;
+        const page = Math.max(1, Number(v.page || 1));
+        if (s.kind === "gd") {
+            const p = new URLSearchParams({
+                folder: s.folderId || "root",
+                corpus: s.corpus || "my_drive",
+                drive_id: s.sharedDriveId || "",
+                page_token: s.pageToken || "",
+                limit: String(lim),
+                order: gdOrderKey(ord),
+                asc: asc ? "1" : "0",
+            });
+            if (force) p.set("refresh", "1");
+            return `/api/gd/${s.driveId}/list?${p.toString()}`;
+        }
+        if (s.kind === "mount") {
+            const off = (page - 1) * lim;
+            const p = new URLSearchParams({
+                path: s.mountPath || "",
+                offset: String(off),
+                limit: String(lim),
+                o: ord,
+                asc: asc ? "1" : "0",
+            });
+            if (v.localFilter) p.set("q", v.localFilter);
+            if (force) p.set("refresh", "1");
+            return `/api/mounts/${s.mountId}/list?${p.toString()}`;
+        }
+        const off = (page - 1) * lim;
+        const base = s.kind === "p115" ? `/api/p115/${s.p115Id}` : "/api/drive";
+        const c = s.kind === "p115" ? (s.p115Cid || v.cid || "0") : (v.cid || "0");
+        if (v.searchMode && v.searchQ) {
+            return `${base}/search?cid=${encodeURIComponent(c)}&q=${encodeURIComponent(v.searchQ)}&offset=${off}&limit=${lim}${force ? "&force=1" : ""}`;
+        }
+        return `${base}/list?cid=${encodeURIComponent(c)}&offset=${off}&limit=${lim}&o=${encodeURIComponent(ord)}&asc=${asc ? 1 : 0}${force ? "&force=1" : ""}`;
     }
 
     async function fetchPage(opts) {
         opts = opts || {};
         const force = !!opts.force;
+        const keepSel = !!opts.keepSel;
         const seq = ++D.reqSeq;
         if (D.abortCtrl) { try { D.abortCtrl.abort(); } catch (_) {} }
         const ctrl = new AbortController();
@@ -1347,9 +1443,11 @@
                 D.cacheRev = m.cacheRev || "";
                 D.cachePolicy = m.cachePolicy || null;
                 D.cacheExpiresAt = Number(m.cacheExpiresAt || 0);
-                D.selected.clear();
-                D.focusFid = "";
-                D.lastAnchorFid = "";
+                if (!keepSel) {
+                    D.selected.clear();
+                    D.focusFid = "";
+                    D.lastAnchorFid = "";
+                }
                 hydratedFromSnap = true;
                 // 非根目录若仅命中半成品单页缓存（无 treeCached / sqliteIndex 且未超限），仍静默回源一次以拉起/获取完整子树与文件夹大小
                 const hasCompleteTree = !!(m.treeCached || m.sqliteIndex || m.treeOversized || (!isGD() && D.cid === "0") || (isGD() && (!D.src.folderId || D.src.folderId === "root")));
@@ -1378,15 +1476,17 @@
                 D.cacheRev = snap.cacheRev || "";
                 D.cachePolicy = snap.cachePolicy || null;
                 D.cacheExpiresAt = snap.expiresAt ? Math.floor(snap.expiresAt / 1000) : 0;
-                D.selected.clear();
-                D.focusFid = "";
-                D.lastAnchorFid = "";
+                if (!keepSel) {
+                    D.selected.clear();
+                    D.focusFid = "";
+                    D.lastAnchorFid = "";
+                }
                 hydratedFromSnap = true;
                 renderAll();
             }
         }
 
-        if (!hydratedFromSnap && !opts.silent) {
+        if (!hydratedFromSnap && !opts.silent && !keepSel) {
             D.selected.clear();
             D.focusFid = "";
             D.lastAnchorFid = "";
@@ -1394,7 +1494,7 @@
         }
         closeCtxMenu();
         closeMoreMenu();
-        if (!hydratedFromSnap && !opts.silent) closeInspector();
+        if (!hydratedFromSnap && !opts.silent && !keepSel) closeInspector();
 
         if (!isGD() && !isP115() && !isMount() && D.shortcuts && D.shortcuts.configured === false && !force) {
             renderUnconfigured115();
@@ -1409,41 +1509,7 @@
                 if (ct) { ct.textContent = "加载中…"; ct.className = "drv-cache-tag"; }
             }, 220);
 
-        let url;
-        if (isGD()) {
-            const p = new URLSearchParams({
-                folder: D.src.folderId || "root",
-                corpus: D.src.corpus || "my_drive",
-                drive_id: D.src.sharedDriveId || "",
-                page_token: D.src.pageToken || "",
-                limit: String(D.limit),
-                order: gdOrderKey(),
-                asc: D.asc ? "1" : "0",
-            });
-            if (force) p.set("refresh", "1");
-            url = `/api/gd/${D.src.driveId}/list?${p.toString()}`;
-        } else if (isMount()) {
-            const off = (Math.max(1, D.page) - 1) * D.limit;
-            const p = new URLSearchParams({
-                path: D.src.mountPath || "",
-                offset: String(off),
-                limit: String(D.limit),
-                o: D.order,
-                asc: D.asc ? "1" : "0",
-            });
-            if (D.localFilter) p.set("q", D.localFilter);
-            if (force) p.set("refresh", "1");
-            url = `/api/mounts/${D.src.mountId}/list?${p.toString()}`;
-        } else {
-            const off = (Math.max(1, D.page) - 1) * D.limit;
-            const base = p115Base();
-            const c = isP115() ? (D.src.p115Cid || "0") : D.cid;
-            if (D.searchMode && D.searchQ) {
-                url = `${base}/search?cid=${encodeURIComponent(c)}&q=${encodeURIComponent(D.searchQ)}&offset=${off}&limit=${D.limit}${force ? "&force=1" : ""}`;
-            } else {
-                url = `${base}/list?cid=${encodeURIComponent(c)}&offset=${off}&limit=${D.limit}&o=${encodeURIComponent(D.order)}&asc=${D.asc ? 1 : 0}${force ? "&force=1" : ""}`;
-            }
-        }
+        const url = buildListUrl(D, { force });
 
         try {
             const r = await fetch(url, { credentials: "same-origin", signal: ctrl.signal });
@@ -2234,6 +2300,13 @@
         D.flatBusy = false;
         if (D.flatTimer) { clearTimeout(D.flatTimer); D.flatTimer = null; }
         pruneHiddenSelection();
+        const curTab = D.tabs.find((t) => t.id === D.activeTabId);
+        if (curTab && curTab.view) {
+            curTab.view.expanded = new Set(D.expanded);
+            curTab.view.expKids = new Map(D.expKids);
+            curTab.view.expKey = D.expKey;
+            curTab.view.flatMode = D.flatMode;
+        }
         renderTable();
         renderHeadStat();
         renderActionState();
@@ -2333,6 +2406,13 @@
         D.expanded = exp;
         if (d.truncated) toast(`内容较多，平面显示仅展开前 ${fmtNum(d.total || 0)} 项，其余文件夹可点 ▸ 手动展开`, "info");
         pruneHiddenSelection();
+        const curTab = D.tabs.find((t) => t.id === D.activeTabId);
+        if (curTab && curTab.view) {
+            curTab.view.expanded = new Set(D.expanded);
+            curTab.view.expKids = new Map(D.expKids);
+            curTab.view.expKey = D.expKey;
+            curTab.view.flatMode = D.flatMode;
+        }
         renderTable();
         renderHeadStat();
         renderActionState();
@@ -2398,6 +2478,7 @@
                 ? (D.localFilter ? "当前页无匹配项" : "此文件夹为空")
                 : (D.searchMode ? "未搜索到匹配的文件或文件夹" : (D.localFilter ? "当前页无匹配项，按回车可发起 115 云端搜索" : "当前目录为空"));
             tbody.innerHTML = `<tr><td colspan="7" class="empty" style="padding:44px 16px">${esc(emptyTxt)}</td></tr>`;
+            try { document.dispatchEvent(new CustomEvent("hubdrive:rows", { detail: { count: 0 } })); } catch (_) {}
             return;
         }
         tbody.innerHTML = tRows.map((r) => {
@@ -2406,6 +2487,8 @@
             const depth = r.depth || 0;
             const sel = D.selected.has(it.id);
             const foc = D.focusFid === it.id;
+            const isTop = (!isGD() && !isMount() && Number(it.is_top || 0) === 1);
+            const topTag = isTop ? '<span class="drv-tag top" title="已在 115 云端置顶">↑ 置顶</span>' : "";
             const embyTag = (!isGD() && !isMount() && it.ctrl === "root") ? '<span class="drv-tag emby">EMBY 根</span>' : "";
             const lockTag = (!isGD() && !isMount() && it.locked) ? `<span class="drv-tag lock" title="${esc(it.lock_reason)}">${ic("lock")}</span>` : "";
             let rapidHtml = "";
@@ -2430,13 +2513,13 @@
             const expHtml = it.is_dir
                 ? `<button type="button" class="drv-exp ${r.open ? "open" : ""}" data-drvexp tabindex="-1" title="${r.open ? "收起" : "展开"}子项（→ / ←）">${ic("chevron")}</button>`
                 : `<span class="drv-exp sp"></span>`;
-            return `<tr class="${sel ? "sel" : ""} ${foc ? "focus" : ""} ${depth ? "drv-sub" : ""}" data-fid="${esc(it.id)}" data-depth="${depth}">
+            return `<tr class="${sel ? "sel" : ""} ${foc ? "focus" : ""} ${isTop ? "drv-top-row" : ""} ${depth ? "drv-sub" : ""}" data-fid="${esc(it.id)}" data-depth="${depth}">
                 <td class="drv-col-chk"><input type="checkbox" data-drvchk ${sel ? "checked" : ""}></td>
                 <td class="drv-col-name">
                     <div class="drv-name-cell"${depth ? ` style="--d:${depth};padding-left:${depth * EXP_INDENT}px"` : ""}>
                         ${expHtml}${itemIcon(it)}
                         <span class="drv-name-txt ${it.is_dir ? "is-dir" : ""}" data-drvopen title="${esc(it.name)}">${esc(it.name)}</span>
-                        ${embyTag}${lockTag}
+                        ${topTag}${embyTag}${lockTag}
                     </div>
                 </td>
                 <td class="drv-col-rapid">${rapidHtml}</td>
@@ -2446,6 +2529,7 @@
                 <td class="drv-col-act"><button class="drv-row-btn" type="button" data-drvmore title="操作菜单">${ic("more")}</button></td>
             </tr>`;
         }).join("");
+        try { document.dispatchEvent(new CustomEvent("hubdrive:rows", { detail: { count: rows.length } })); } catch (_) {}
     }
 
     function fmtRemTtl(remSec) {
@@ -2549,7 +2633,9 @@
     }
 
     function renderPager() {
-        $("#drvPageSize").value = String(D.limit);
+        const drvPs = $("#drvPageSize");
+        if (drvPs && H.syncPageSizeSelect) H.syncPageSizeSelect(drvPs, D.limit, (n) => `每页 ${n} 条`);
+        else if (drvPs) drvPs.value = String(D.limit);
         renderCacheTagEl();
         if (isGD()) {
             const pNum = D.src.tokenStack.length + 1;
@@ -2559,36 +2645,25 @@
             const hasPrev = D.src.tokenStack.length > 0;
             const hasNext = !!D.src.nextPageToken;
             $("#drvPages").innerHTML = `
-                <button type="button" data-gdpg="prev" ${hasPrev ? "" : "disabled"}>‹ 上一页</button>
-                <button type="button" class="on" disabled>第 ${pNum} 页</button>
-                <button type="button" data-gdpg="next" ${hasNext ? "" : "disabled"}>下一页 ›</button>`;
+                <button class="lk-pg-btn nav" type="button" data-gdpg="prev" ${hasPrev ? "" : "disabled"}>上一页</button>
+                <button class="lk-pg-btn on" type="button" disabled>${pNum}</button>
+                <button class="lk-pg-btn nav" type="button" data-gdpg="next" ${hasNext ? "" : "disabled"}>下一页</button>`;
             return;
         }
         const totalPages = Math.max(1, Math.ceil(D.total / D.limit));
         $("#drvTotalText").textContent = `共 ${fmtNum(D.total)} 项`;
-        $("#drvJumpInp").max = String(totalPages);
-        $("#drvJumpInp").value = "";
-
-        const btns = [];
-        const addBtn = (p, lbl, disabled, on) => {
-            btns.push(`<button type="button" data-pg="${p}" ${disabled ? "disabled" : ""} class="${on ? "on" : ""}">${lbl}</button>`);
-        };
-        addBtn(D.page - 1, "‹", D.page <= 1, false);
-        const pageSet = new Set([1, totalPages, D.page - 1, D.page, D.page + 1]);
-        const sorted = Array.from(pageSet).filter((p) => p >= 1 && p <= totalPages).sort((a, b) => a - b);
-        let prev = 0;
-        for (const p of sorted) {
-            if (prev && p - prev > 1) btns.push('<span class="dots">…</span>');
-            addBtn(p, String(p), false, p === D.page);
-            prev = p;
+        if (H.renderPager) {
+            H.renderPager($("#drvPages"), D.page, totalPages, "data-pg", "drvGoInp");
         }
-        addBtn(D.page + 1, "›", D.page >= totalPages, false);
-        $("#drvPages").innerHTML = btns.join("");
     }
 
-    // ============================================================ 多目录标签页（最多 10 个，支持跨 115/GD 秒切对比）
+    // ============================================================ 多目录标签页（支持双栏独立标签组，最多 20 个）
     const TABS_KEY = "hub115_drv_tabs_v1";
-    const MAX_TABS = 10;
+    const MAX_TABS = 20;
+
+    function curMainSlot() {
+        return (window.HubDual && typeof window.HubDual.mainSlot === "function") ? window.HubDual.mainSlot() : "a";
+    }
 
     function cloneSrc(src) {
         return {
@@ -2651,7 +2726,7 @@
     }
 
     function snapshotCurrentView() {
-        const wrap = $(".drv-tbl-wrap");
+        const wrap = $("#drvTblWrap");
         return {
             src: cloneSrc(D.src),
             cid: D.cid,
@@ -2731,8 +2806,10 @@
         try {
             const payload = {
                 active: D.activeTabId,
+                dual: D.dualTabId || 0,
                 tabs: D.tabs.map((t) => ({
                     id: t.id,
+                    pane: t.pane === "b" ? "b" : "a",
                     src: {
                         kind: t.view.src.kind,
                         driveId: t.view.src.driveId,
@@ -2759,7 +2836,7 @@
     function ensureAtLeastOneTab() {
         if (!D.tabs.length) {
             const id = D.nextTabId++;
-            D.tabs.push({ id, view: snapshotCurrentView() });
+            D.tabs.push({ id, pane: curMainSlot(), view: snapshotCurrentView() });
             D.activeTabId = id;
         }
     }
@@ -2770,28 +2847,47 @@
         if (tab) tab.view = snapshotCurrentView();
         persistTabs();
         renderTabs();
+        try {
+            document.dispatchEvent(new CustomEvent("hubdrive:view", {
+                detail: {
+                    tabId: D.activeTabId,
+                    prov: curProvKey(),
+                    cid: folderIdOfView(D),
+                    pathLen: (D.path || []).length,
+                },
+            }));
+        } catch (_) {}
     }
 
     function renderTabs() {
         const box = $("#drvTabs");
         if (!box) return;
         ensureAtLeastOneTab();
+        const dualTag = (window.HubDual && typeof window.HubDual.dualBadge === "function") ? window.HubDual.dualBadge() : "";
         box.innerHTML = D.tabs.map((t) => {
             const view = t.id === D.activeTabId ? D : t.view;
             const meta = tabDisplayMeta(view);
             const active = t.id === D.activeTabId;
+            const isDual = !!(dualTag && D.dualTabId && t.id === D.dualTabId && !active);
             const tabProvCls = meta.isGd ? "gd" : (meta.isP115Ex ? "p115-ex" : (meta.isMt ? `mt-${esc(meta.mtKind || "local")}` : ""));
-            return `<div class="drv-tab ${active ? "on" : ""}" data-tabid="${t.id}" title="${esc(meta.tooltip)}" role="tab" aria-selected="${active ? "true" : "false"}">
+            return `<div class="drv-tab ${active ? "on" : ""} ${isDual ? "dual" : ""}" data-tabid="${t.id}" title="${esc(meta.tooltip)}${isDual ? "（对侧栏）" : ""}" role="tab" aria-selected="${active ? "true" : "false"}">
                 <span class="drv-tab-prov ${tabProvCls}">${esc(meta.provTag)}</span>
                 <span class="drv-tab-lbl">${esc(meta.title)}</span>
+                ${isDual ? `<span class="dp-tab-mark">${esc(dualTag)}</span>` : ""}
                 <button class="drv-tab-x" type="button" data-tabclose="${t.id}" title="关闭标签 (Alt+W)">${ic("x")}</button>
             </div>`;
         }).join("");
         const addBtn = $("#drvTabAddBtn");
         if (addBtn) addBtn.disabled = D.tabs.length >= MAX_TABS;
+        try {
+            document.dispatchEvent(new CustomEvent("hubdrive:tabs", {
+                detail: { count: D.tabs.length, activeTabId: D.activeTabId, dualTabId: D.dualTabId },
+            }));
+        } catch (_) {}
     }
 
-    async function switchTab(tabId) {
+    async function switchTab(tabId, opts) {
+        opts = opts || {};
         const subWasActive = isAnySubPaneActive();
         if (subWasActive) closeRecycleIfOpen();
         const target = D.tabs.find((t) => t.id === Number(tabId));
@@ -2803,6 +2899,7 @@
             }
             return;
         }
+        const prevActiveId = D.activeTabId;
         D.reqSeq++;
         if (D.abortCtrl) { try { D.abortCtrl.abort(); } catch (_) {} }
         stopExpTimer();
@@ -2810,7 +2907,7 @@
         closeCtxMenu();
         closeMoreMenu();
         closeTabCtxMenu();
-        closeInspector();
+        if (!opts.keepInspector) closeInspector();
 
         if (D.src.kind === "115") {
             D.masterSnap = {
@@ -2821,6 +2918,12 @@
         }
         const cur = D.tabs.find((t) => t.id === D.activeTabId);
         if (cur) cur.view = snapshotCurrentView();
+        const prevPane = cur ? (cur.pane === "b" ? "b" : "a") : curMainSlot();
+        const nextPane = target.pane === "b" ? "b" : "a";
+        const crossedPane = !!(window.HubDual && window.HubDual.isDual && window.HubDual.isDual() && nextPane !== prevPane);
+        if ((target.id === D.dualTabId || crossedPane) && prevActiveId > 0) {
+            D.dualTabId = prevActiveId;
+        }
         D.activeTabId = target.id;
         applyViewSnapshot(target.view);
 
@@ -2841,18 +2944,19 @@
         renderAll();
         persistTabs();
 
-        const wrap = $(".drv-tbl-wrap");
+        const wrap = $("#drvTblWrap");
         if (wrap) wrap.scrollTop = Number(target.view.scrollTop || 0);
 
         // 超过 30 秒或尚未拉取数据时，静默校验最新目录（优先命中服务端缓存，几乎 0 API）
         if (!D.items.length || !D.fetchedAt || (Date.now() - D.fetchedAt) > 30000) {
-            fetchPage();
+            fetchPage({ silent: !!opts.silent, keepSel: !!opts.keepSel });
         } else if (D.expanded.size > 0 && Array.from(D.expanded).some((id) => !D.expKids.has(id))) {
             syncExpandAfterFetch(false);
         }
     }
 
-    async function openNewTab(targetSpec) {
+    async function openNewTab(targetSpec, opts) {
+        opts = opts || {};
         closeRecycleIfOpen();
         ensureAtLeastOneTab();
         if (D.tabs.length >= MAX_TABS) {
@@ -2923,7 +3027,8 @@
             }
         }
         const id = D.nextTabId++;
-        D.tabs.push({ id, view: base });
+        const pane = (opts && (opts.pane === "a" || opts.pane === "b")) ? opts.pane : curMainSlot();
+        D.tabs.push({ id, pane, view: base });
         D.activeTabId = id;
         applyViewSnapshot(base);
         if (isGD()) {
@@ -2943,12 +3048,26 @@
     function closeTab(tabId) {
         const idx = D.tabs.findIndex((t) => t.id === Number(tabId));
         if (idx < 0) return;
+        const dualOn = !!(window.HubDual && window.HubDual.isDual && window.HubDual.isDual());
+        const closing = D.tabs[idx];
+        const myPane = closing.pane === "b" ? "b" : "a";
+        if (dualOn && closing.id === D.activeTabId) {
+            const samePaneSibs = D.tabs.filter((t) => t.id !== closing.id && (t.pane === "b" ? "b" : "a") === myPane);
+            if (!samePaneSibs.length) {
+                enterDir(isGD() ? "root" : "0");
+                return;
+            }
+            D.tabs.splice(idx, 1);
+            D.activeTabId = -1;
+            switchTab(samePaneSibs[samePaneSibs.length - 1].id);
+            return;
+        }
         if (D.tabs.length <= 1) {
             // 最后一个标签页关闭时回到当前盘根目录
             enterDir(isGD() ? "root" : "0");
             return;
         }
-        const wasActive = D.tabs[idx].id === D.activeTabId;
+        const wasActive = closing.id === D.activeTabId;
         D.tabs.splice(idx, 1);
         if (wasActive) {
             const nextTab = D.tabs[Math.min(idx, D.tabs.length - 1)];
@@ -2963,12 +3082,17 @@
     function closeOtherTabs(keepId) {
         const target = D.tabs.find((t) => t.id === Number(keepId));
         if (!target) return;
-        if (target.id !== D.activeTabId) {
-            D.tabs = [target];
+        const dualPref = !!(window.HubDual && ((window.HubDual.isDualPref && window.HubDual.isDualPref()) || (window.HubDual.isDual && window.HubDual.isDual())));
+        const myPane = target.pane === "b" ? "b" : "a";
+        const kept = dualPref
+            ? D.tabs.filter((t) => t.id === target.id || (t.pane === "b" ? "b" : "a") !== myPane)
+            : [target];
+        const stillHasActive = kept.some((t) => t.id === D.activeTabId);
+        D.tabs = kept;
+        if (!stillHasActive) {
             D.activeTabId = -1;
             switchTab(target.id);
         } else {
-            D.tabs = [target];
             persistTabs();
             renderTabs();
         }
@@ -3015,12 +3139,14 @@
                 v.items = [];
                 v.fetchedAt = 0;
                 const tid = D.nextTabId++;
-                valid.push({ id: tid, origId: t.id, view: v });
+                valid.push({ id: tid, origId: t.id, pane: t.pane === "b" ? "b" : "a", view: v });
             }
             if (!valid.length) return false;
-            D.tabs = valid.map(({ id, view }) => ({ id, view }));
+            D.tabs = valid.map(({ id, pane, view }) => ({ id, pane, view }));
             const act = valid.find((x) => x.origId === parsed.active) || valid[0];
             D.activeTabId = act.id;
+            const dualMatch = parsed.dual ? valid.find((x) => x.origId === parsed.dual && x.id !== act.id) : null;
+            D.dualTabId = dualMatch ? dualMatch.id : 0;
             applyViewSnapshot(act.view);
             return true;
         } catch (_) {
@@ -3072,9 +3198,21 @@
         if (!m) return;
         closeCtxMenu();
         closeMoreMenu();
+        const dualOn = !!(window.HubDual && window.HubDual.isDual && window.HubDual.isDual());
+        const tab = D.tabs.find((t) => t.id === Number(tabId));
+        const myPane = tab && tab.pane === "b" ? "b" : "a";
+        const paneSibCnt = dualOn ? D.tabs.filter((t) => (t.pane === "b" ? "b" : "a") === myPane).length : D.tabs.length;
         m.dataset.tabid = String(tabId);
-        m.innerHTML = `
-            <button type="button" data-tabact="dup">${ic("copy")}<span class="ctx-lbl">复制标签页</span></button>
+        m.innerHTML = dualOn
+            ? `
+            <button type="button" data-tabact="move_other_pane" ${paneSibCnt <= 1 && Number(tabId) === D.activeTabId ? "disabled" : ""}>${ic("swap")}<span class="ctx-lbl">移动到对侧面板</span></button>
+            <button type="button" data-tabact="dup_other_pane" ${D.tabs.length >= MAX_TABS ? "disabled" : ""}>${ic("pane_v")}<span class="ctx-lbl">在对侧面板复制打开</span></button>
+            <button type="button" data-tabact="dup" ${D.tabs.length >= MAX_TABS ? "disabled" : ""}>${ic("copy")}<span class="ctx-lbl">复制标签页</span></button>
+            <button type="button" data-tabact="close_other" ${paneSibCnt <= 1 ? "disabled" : ""}>${ic("x")}<span class="ctx-lbl">关闭本栏其他标签</span></button>
+            <button type="button" data-tabact="close" class="danger">${ic("trash")}<span class="ctx-lbl">关闭此标签</span><kbd>Alt+W</kbd></button>`
+            : `
+            <button type="button" data-tabact="show_dual">${ic("pane_v")}<span class="ctx-lbl">在对侧栏显示</span></button>
+            <button type="button" data-tabact="dup" ${D.tabs.length >= MAX_TABS ? "disabled" : ""}>${ic("copy")}<span class="ctx-lbl">复制标签页</span></button>
             <button type="button" data-tabact="close_other" ${D.tabs.length <= 1 ? "disabled" : ""}>${ic("x")}<span class="ctx-lbl">关闭其他标签</span></button>
             <button type="button" data-tabact="close" class="danger">${ic("trash")}<span class="ctx-lbl">关闭此标签</span><kbd>Alt+W</kbd></button>`;
         m.classList.add("show");
@@ -3682,8 +3820,16 @@
         },
         {
             id: "rename", label: "重命名", icon: "edit", key: "F2", group: "org", bar: true, provs: ["115", "p115", "mount"],
-            enabled: (c) => c.n === 1 && !c.anyLocked && !c.cooldown,
+            enabled: (c) => c.n === 1 && !c.anyLocked && !c.cooldown && !isSysRootFolder(c.items[0]),
+            tip: (c) => (c.n === 1 && isSysRootFolder(c.items[0]) ? "系统内置目录（手机相册 / 云下载 / 最近接收）禁止重命名" : ""),
             run: (c) => openRenameModal(c.items[0].id),
+        },
+        {
+            id: "top",
+            label: (c) => (c.n >= 1 && c.items.every((x) => Number(x.is_top || 0) === 1) ? "取消置顶" : "置顶"),
+            icon: "up", key: "", group: "org", bar: true, provs: ["115", "p115"],
+            enabled: (c) => c.n >= 1 && !c.cooldown,
+            run: (c) => toggleTopItems(c.items),
         },
         {
             id: "delete", label: "删除", icon: "trash", key: "Delete", group: "org", bar: true, danger: true, provs: ["115", "p115", "mount"],
@@ -3815,7 +3961,7 @@
         closeCtxMenu();
         closeTabCtxMenu();
         const ctx = buildActionCtx();
-        const list = ACTIONS.filter((a) => a.more && a.provs.includes(ctx.prov));
+        const list = ACTIONS.filter((a) => a.more && a.provs.includes(ctx.prov) && (typeof a.visible !== "function" || a.visible(ctx)));
         let html = list.map((a) => {
             const en = a.enabled(ctx);
             return `<button type="button" data-mact="${a.id}" ${en ? "" : "disabled"}>${ic(a.icon)}<span class="ctx-lbl">${esc(labelOf(a, ctx))}</span>${a.key ? `<kbd>${esc(a.key)}</kbd>` : ""}</button>`;
@@ -3946,6 +4092,7 @@
         const btnHtml = (id) => {
             const a = actionById(id);
             if (!a || !a.provs.includes(ctx.prov)) return "";
+            if (typeof a.visible === "function" && !a.visible(ctx)) return "";
             const en = a.enabled(ctx);
             const tip = (typeof a.tip === "function" && a.tip(ctx)) || "";
             return `<button type="button" data-act="${a.id}" class="${a.danger ? "danger" : ""}" ${en ? "" : "disabled"}${tip ? ` title="${esc(tip)}"` : ""}>${ic(a.icon)}<span class="ctx-lbl">${esc(labelOf(a, ctx))}</span>${a.key ? `<kbd>${esc(a.key)}</kbd>` : ""}</button>`;
@@ -3962,13 +4109,14 @@
             if (!isMountRO()) groups.push([btnHtml("move"), btnHtml("rename"), btnHtml("delete")].filter(Boolean));
         } else {
             groups.push([btnHtml("download")].filter(Boolean));
-            groups.push([btnHtml("move"), btnHtml("move_mkdir"), btnHtml("copy"), btnHtml("rename"), btnHtml("delete")].filter(Boolean));
+            groups.push([btnHtml("move"), btnHtml("move_mkdir"), btnHtml("copy"), btnHtml("rename"), btnHtml("top"), btnHtml("delete")].filter(Boolean));
             if (ctx.n === 1 && ctx.dirs.length === 1) {
                 groups.push([btnHtml("tidy"), btnHtml("reidentify"), btnHtml("merge")].filter(Boolean));
             } else if (ctx.n === 1 && ctx.files.length === 1 && VID_EXTS.has(String(ctx.files[0].ext || "").toLowerCase())) {
                 groups.push([btnHtml("reidentify")].filter(Boolean));
             }
         }
+        groups.push([btnHtml("xfer_copy"), btnHtml("xfer_move"), btnHtml("xfer_rapid"), btnHtml("open_other")].filter(Boolean));
         groups.push([btnHtml("info"), btnHtml("mediainfo"), btnHtml("compare")].filter(Boolean));
         groups.push([btnHtml("pin"), btnHtml("cache_policy")].filter(Boolean));
 
@@ -4165,9 +4313,43 @@
         finally { D.mkdirBusy = false; btn.disabled = false; }
     }
 
+    async function toggleTopItems(items) {
+        if (!Array.isArray(items) || !items.length || !isAny115()) return;
+        const allTop = items.every((x) => Number(x.is_top || 0) === 1);
+        const wantTop = !allTop;
+        const byPid = new Map();
+        for (const it of items) {
+            const fid = String(it && it.id || "").trim();
+            if (!fid) continue;
+            const pid = String(it.parent_id !== undefined && it.parent_id !== "" ? it.parent_id : (D.cid || "0"));
+            if (!byPid.has(pid)) byPid.set(pid, []);
+            byPid.get(pid).push(fid);
+        }
+        if (!byPid.size) return;
+        try {
+            let totalDone = 0;
+            for (const [pid, fids] of byPid.entries()) {
+                await api(`${p115Base()}/top`, {
+                    body: { fids, from_cid: pid, top: wantTop },
+                });
+                dropPermSnap(curProvKey(), pid);
+                totalDone += fids.length;
+            }
+            toast(wantTop ? `已置顶 ${totalDone} 项` : `已取消置顶 ${totalDone} 项`, "ok");
+            D.selected.clear();
+            await fetchPage({ force: D.cid === "0", silent: false });
+        } catch (e) {
+            toast(e.message, "err");
+        }
+    }
+
     function openRenameModal(fid) {
         const it = findItem(fid);
         if (!it || it.locked) return;
+        if (isSysRootFolder(it)) {
+            toast(`系统内置目录「${it.name}」禁止重命名`, "warn");
+            return;
+        }
         D.renItem = it;
         const inp = $("#drvRenInput");
         inp.value = it.name;
@@ -4254,7 +4436,8 @@
         finally { D.renBusy = false; btn.disabled = false; }
     }
 
-    function openMoveModal(fids, mode) {
+    function openMoveModal(fids, mode, opts) {
+        opts = opts || {};
         const items = allKnownItems().filter((it) => fids.includes(it.id));
         if (!items.length) return;
         D.mvMode = mode === "copy" ? "copy" : "move";
@@ -4264,7 +4447,9 @@
         }
         D.mvFids = items.map((it) => it.id);
         D.mvBlockedSet = new Set(items.filter((it) => it.is_dir).map((it) => it.id));
-        D.mvCid = isMount() ? (D.src.mountPath || "") : (isP115() ? (D.src.p115Cid || "0") : D.cid);
+        D.mvCid = (opts.dstCid !== undefined && opts.dstCid !== null)
+            ? String(opts.dstCid)
+            : (isMount() ? (D.src.mountPath || "") : (isP115() ? (D.src.p115Cid || "0") : D.cid));
         D.mvPage = 1;
         const verb = D.mvMode === "copy" ? "复制" : "移动";
         $("#drvMoveTitle").textContent = items.length === 1 ? `${verb}「${items[0].name}」到…` : `${verb}已选 ${items.length} 项到…`;
@@ -4479,6 +4664,8 @@
             $("#drvMoveSubmit").disabled = true;
             try {
                 const r = await api(`/api/mounts/${D.src.mountId}/move`, { body: { paths: D.mvFids, dst_dir: D.mvCid || "" } });
+                dropPermSnap(curProvKey(), D.src.mountPath || "");
+                dropPermSnap(curProvKey(), D.mvCid || "");
                 clearSelectionForFids(D.mvFids);
                 $("#drvMoveModal").classList.remove("show");
                 D.insCache.clear();
@@ -4822,17 +5009,38 @@
             if (!b || b.disabled) return;
             const tid = Number($("#drvTabCtxMenu").dataset.tabid || 0);
             closeTabCtxMenu();
-            if (b.dataset.tabact === "close") closeTab(tid);
+            if (b.dataset.tabact === "show_dual") {
+                if (window.HubDual && typeof window.HubDual.showTabInDual === "function") {
+                    window.HubDual.showTabInDual(tid);
+                }
+            }
+            else if (b.dataset.tabact === "move_other_pane") {
+                if (window.HubDual && typeof window.HubDual.moveTabToOtherPane === "function") {
+                    window.HubDual.moveTabToOtherPane(tid);
+                }
+            }
+            else if (b.dataset.tabact === "dup_other_pane") {
+                if (window.HubDual && typeof window.HubDual.dupTabToOtherPane === "function") {
+                    window.HubDual.dupTabToOtherPane(tid);
+                }
+            }
+            else if (b.dataset.tabact === "close") closeTab(tid);
             else if (b.dataset.tabact === "close_other") closeOtherTabs(tid);
             else if (b.dataset.tabact === "dup") {
                 const tab = D.tabs.find((x) => x.id === tid);
                 if (tab) {
+                    const dualOn = !!(window.HubDual && window.HubDual.isDual && window.HubDual.isDual());
+                    if (dualOn && (tab.pane === "b" ? "b" : "a") !== curMainSlot() && window.HubDual.dupTabInDual) {
+                        window.HubDual.dupTabInDual(tid);
+                        return;
+                    }
                     const v = tab.id === D.activeTabId ? snapshotCurrentView() : tab.view;
                     const vk = (v.src && v.src.kind) || "115";
-                    if (vk === "gd") openNewTab({ kind: "gd", driveId: v.src.driveId, corpus: v.src.corpus, sharedDriveId: v.src.sharedDriveId, folderId: v.src.folderId, path: v.path });
-                    else if (vk === "p115") openNewTab({ kind: "p115", p115Id: v.src.p115Id, p115Cid: v.src.p115Cid || v.cid || "0", path: v.path });
-                    else if (vk === "mount") openNewTab({ kind: "mount", mountId: v.src.mountId, mountKind: v.src.mountKind, mountPath: v.src.mountPath || "", mountReadOnly: !!v.src.mountReadOnly, path: v.path });
-                    else openNewTab({ kind: "115", cid: v.cid, path: v.path });
+                    const pOpt = { pane: tab.pane === "b" ? "b" : "a" };
+                    if (vk === "gd") openNewTab({ kind: "gd", driveId: v.src.driveId, corpus: v.src.corpus, sharedDriveId: v.src.sharedDriveId, folderId: v.src.folderId, path: v.path }, pOpt);
+                    else if (vk === "p115") openNewTab({ kind: "p115", p115Id: v.src.p115Id, p115Cid: v.src.p115Cid || v.cid || "0", path: v.path }, pOpt);
+                    else if (vk === "mount") openNewTab({ kind: "mount", mountId: v.src.mountId, mountKind: v.src.mountKind, mountPath: v.src.mountPath || "", mountReadOnly: !!v.src.mountReadOnly, path: v.path }, pOpt);
+                    else openNewTab({ kind: "115", cid: v.cid, path: v.path }, pOpt);
                 }
             }
         });
@@ -4906,7 +5114,7 @@
         });
 
         // 拖拽文件直接上传到当前 115 / 挂载目录
-        const tblWrap = $(".drv-tbl-wrap");
+        const tblWrap = $("#drvTblWrap");
         if (tblWrap) {
             tblWrap.addEventListener("dragover", (ev) => {
                 if (isGD() || isP115() || isMountRO()) return;
@@ -5040,21 +5248,29 @@
                 }
             };
         }
-        const openMasterSubPane = (mode) => {
-            if (D.src.kind !== "115") return;
+        const open115SubPane = (mode) => {
+            if (!isAny115()) return;
             $("#drvShell").classList.remove("rail-open");
             closeCtxMenu();
             closeMoreMenu();
             closeTabCtxMenu();
             closeInspector();
+            const pa = isP115() ? curP115Obj() : null;
+            const lbl = isP115() ? (pa ? pa.name : `115 #${D.src.p115Id}`) : "115 主账号";
             if (window.HubLinks && typeof window.HubLinks.open === "function") {
-                window.HubLinks.open(mode);
+                window.HubLinks.open(mode, {
+                    kind: isP115() ? "p115" : "115",
+                    p115Id: isP115() ? D.src.p115Id : 0,
+                    label: lbl,
+                });
             }
         };
         const offShortcut = $("#drvOfflineShortcut");
-        if (offShortcut) offShortcut.onclick = () => openMasterSubPane("offline");
+        if (offShortcut) offShortcut.onclick = () => open115SubPane("offline");
         const shShortcut = $("#drvShareShortcut");
-        if (shShortcut) shShortcut.onclick = () => openMasterSubPane("share");
+        if (shShortcut) shShortcut.onclick = () => open115SubPane("share");
+        const rcShortcut = $("#drvRecvShortcut");
+        if (rcShortcut) rcShortcut.onclick = () => open115SubPane("received");
         const syncMapsOpen = (open) => {
             $("#drvMapsToggle").classList.toggle("collapsed", !open);
             $("#drvMapsToggle").setAttribute("aria-expanded", open ? "true" : "false");
@@ -5180,8 +5396,9 @@
             visibleItems().forEach((it) => { if (on) D.selected.add(it.id); else D.selected.delete(it.id); });
             syncRowSelectionUI();
             renderActionState();
+            const isDualNow = !!(window.HubDual && window.HubDual.isDual && window.HubDual.isDual());
             if (D.selected.size > 1 && D.insOpen) renderMultiInspector();
-            else if (D.selected.size === 1) scheduleInspect(Array.from(D.selected)[0], { open: true });
+            else if (D.selected.size === 1 && (!isDualNow || D.insOpen)) scheduleInspect(Array.from(D.selected)[0], { open: true });
             else if (D.selected.size === 0 && !D.focusFid) closeInspector();
         });
 
@@ -5207,11 +5424,12 @@
                 D.lastAnchorFid = fid;
                 tr.classList.toggle("sel", ev.target.checked);
                 renderActionState();
+                const isDualNow = !!(window.HubDual && window.HubDual.isDual && window.HubDual.isDual());
                 if (D.selected.size === 1) {
                     const onlyId = Array.from(D.selected)[0];
                     D.focusFid = onlyId;
                     $$("#drvTbody tr.focus").forEach((x) => x.classList.toggle("focus", x.dataset.fid === onlyId));
-                    scheduleInspect(onlyId, { open: true });
+                    if (!isDualNow || D.insOpen) scheduleInspect(onlyId, { open: true });
                 } else if (D.selected.size > 1) {
                     if (D.insOpen) renderMultiInspector();
                 } else { closeInspector(); }
@@ -5270,7 +5488,8 @@
             D.lastAnchorFid = fid;
             syncRowSelectionUI();
             renderActionState();
-            scheduleInspect(fid, { open: true });
+            const isDualNow = !!(window.HubDual && window.HubDual.isDual && window.HubDual.isDual());
+            if (!isDualNow || D.insOpen) scheduleInspect(fid, { open: true });
         });
         tbody.addEventListener("auxclick", (ev) => {
             if (ev.button !== 1) return;
@@ -5290,7 +5509,7 @@
             const it = findItem(tr.dataset.fid);
             if (it && it.is_dir) enterDir(it.id);
         });
-        $(".drv-tbl-wrap").addEventListener("contextmenu", (ev) => {
+        $("#drvTblWrap").addEventListener("contextmenu", (ev) => {
             const tr = ev.target.closest("tr[data-fid]");
             ev.preventDefault();
             if (tr) openCtxMenu(tr.dataset.fid, ev.clientX, ev.clientY);
@@ -5369,18 +5588,34 @@
             const p = Number(b.dataset.pg || 1);
             if (p !== D.page) { D.page = p; fetchPage(); }
         });
-        $("#drvPageSize").addEventListener("change", (ev) => {
-            D.limit = Number(ev.target.value || 100);
+        $("#drvPages").addEventListener("keydown", (ev) => {
+            if (ev.key !== "Enter" || isGD() || !ev.target || ev.target.id !== "drvGoInp") return;
+            const totalP = Math.max(1, Math.ceil(D.total / D.limit));
+            const p = H.parseGoPage ? H.parseGoPage(ev.target.value, totalP) : 0;
+            if (!p) return;
+            if (p !== D.page) { D.page = p; fetchPage(); }
+        });
+        const drvPs = $("#drvPageSize");
+        if (drvPs && H.syncPageSizeSelect) H.syncPageSizeSelect(drvPs, D.limit, (n) => `每页 ${n} 条`);
+        drvPs?.addEventListener("change", async (ev) => {
+            const raw = ev.target.value;
+            let lim;
+            if (raw === "custom") {
+                lim = await H.promptPageSize({ title: "云盘文件每页条数", current: D.limit, min: 1, max: 200, unit: "条" });
+                if (!lim) {
+                    if (H.syncPageSizeSelect) H.syncPageSizeSelect(drvPs, D.limit, (n) => `每页 ${n} 条`);
+                    return;
+                }
+            } else {
+                lim = Math.floor(Number(raw || 100));
+            }
+            D.limit = (Number.isFinite(lim) && lim >= 1 && lim <= 200) ? lim : 100;
+            if (H.syncPageSizeSelect) H.syncPageSizeSelect(drvPs, D.limit, (n) => `每页 ${n} 条`);
             localStorage.setItem("hub115_drv_limit", String(D.limit));
             if (isGD()) { D.src.pageToken = ""; D.src.tokenStack = []; }
             else { D.page = 1; }
             fetchPage();
-        });
-        $("#drvJumpInp").addEventListener("keydown", (ev) => {
-            if (ev.key !== "Enter" || isGD()) return;
-            const totalP = Math.max(1, Math.ceil(D.total / D.limit));
-            const p = Math.max(1, Math.min(totalP, Number(ev.target.value || 1)));
-            if (p !== D.page) { D.page = p; fetchPage(); }
+            try { document.dispatchEvent(new CustomEvent("hubdrive:limit", { detail: { limit: D.limit } })); } catch (_) {}
         });
 
         // 新建文件夹 / 重命名 / 移动与复制 / 删除模态框
@@ -5444,29 +5679,63 @@
 
     async function load(sub) {
         const hasSub = Array.isArray(sub) && sub.length > 0;
-        if (hasSub && (sub[0] === "offline" || sub[0] === "share")) {
+        if (hasSub && (sub[0] === "offline" || sub[0] === "share" || sub[0] === "received")) {
+            const lkMode = sub[0];
             if (!D.tabs.length) restoreTabsFromStorage(true);
             ensureAtLeastOneTab();
-            const wasOther = D.src.kind !== "115";
-            D.src.kind = "115";
-            D.src.driveId = 0;
-            D.src.p115Id = 0;
-            D.src.p115Cid = "0";
-            D.src.mountId = 0;
-            if (wasOther) {
-                const ms = D.masterSnap || { cid: "0", page: 1, path: [] };
-                D.cid = String(ms.cid || "0");
-                D.page = Math.max(1, Number(ms.page || 1));
-                D.path = Array.isArray(ms.path) ? ms.path.slice() : [];
+            if (window.HubClouds && (!window.HubClouds.isLoaded || !window.HubClouds.isLoaded("p115"))) {
+                await window.HubClouds.loadDrives().catch(() => {});
             }
-            syncSourceChrome();
-            Promise.all([
-                window.HubClouds ? window.HubClouds.loadDrives().catch(() => {}) : Promise.resolve(),
-                loadShortcuts().catch(() => {}),
-                loadPins().catch(() => {}),
-            ]).then(() => renderCloudList());
-            if (window.HubLinks && typeof window.HubLinks.open === "function") {
-                window.HubLinks.open(sub[0], { fromHash: true });
+            if (sub[1] === "p" && sub[2] && /^\d+$/.test(sub[2])) {
+                const pid = Number(sub[2]);
+                const pa = window.HubClouds && window.HubClouds.getP115Account ? window.HubClouds.getP115Account(pid) : null;
+                if (!pa) {
+                    toast("未找到该 115 账号配置", "err");
+                    await switchSource({ kind: "115" });
+                    return;
+                }
+                if (D.src.kind === "115") {
+                    D.masterSnap = {
+                        cid: String(D.cid || "0"),
+                        page: Math.max(1, Number(D.page || 1)),
+                        path: Array.isArray(D.path) ? D.path.slice() : [],
+                    };
+                }
+                D.src.kind = "p115";
+                D.src.driveId = 0;
+                D.src.p115Id = pid;
+                D.src.p115Cid = "0";
+                D.src.mountId = 0;
+                D.cid = "0";
+                D.page = 1;
+                D.path = [];
+                syncSourceChrome();
+                loadShortcuts().catch(() => {});
+                loadPins().catch(() => {});
+                if (window.HubLinks && typeof window.HubLinks.open === "function") {
+                    window.HubLinks.open(lkMode, { kind: "p115", p115Id: pid, label: pa.name, fromHash: true });
+                }
+            } else {
+                const wasOther = D.src.kind !== "115";
+                D.src.kind = "115";
+                D.src.driveId = 0;
+                D.src.p115Id = 0;
+                D.src.p115Cid = "0";
+                D.src.mountId = 0;
+                if (wasOther) {
+                    const ms = D.masterSnap || { cid: "0", page: 1, path: [] };
+                    D.cid = String(ms.cid || "0");
+                    D.page = Math.max(1, Number(ms.page || 1));
+                    D.path = Array.isArray(ms.path) ? ms.path.slice() : [];
+                }
+                syncSourceChrome();
+                Promise.all([
+                    loadShortcuts().catch(() => {}),
+                    loadPins().catch(() => {}),
+                ]).then(() => renderCloudList());
+                if (window.HubLinks && typeof window.HubLinks.open === "function") {
+                    window.HubLinks.open(lkMode, { kind: "115", p115Id: 0, label: "115 主账号", fromHash: true });
+                }
             }
             return;
         }
@@ -5754,8 +6023,113 @@
         }
     }
 
+    function registerAction(def) {
+        if (!def || !def.id) return;
+        const idx = ACTIONS.findIndex((a) => a.id === def.id);
+        if (idx >= 0) ACTIONS[idx] = def;
+        else ACTIONS.push(def);
+    }
+
+    function addBackgroundTab(view, pane) {
+        ensureAtLeastOneTab();
+        if (D.tabs.length >= MAX_TABS) return 0;
+        const id = D.nextTabId++;
+        const p = (pane === "a" || pane === "b") ? pane : (curMainSlot() === "a" ? "b" : "a");
+        D.tabs.push({ id, pane: p, view });
+        persistTabs();
+        renderTabs();
+        return id;
+    }
+
+    const dualBridge = {
+        state: () => {
+            const cs = curShortcuts();
+            return {
+                activeTabId: D.activeTabId,
+                dualTabId: D.dualTabId,
+                limit: D.limit,
+                cooldownUntil: D.cooldownUntil,
+                openReady: !!(cs && cs.profile && cs.profile.open_ready),
+                src: cloneSrc(D.src),
+                cid: D.cid,
+                path: (D.path || []).map((n) => ({ cid: n.cid, name: n.name })),
+                page: D.page,
+                order: D.order,
+                asc: D.asc,
+                total: D.total,
+                items: D.items.slice(),
+                searchMode: D.searchMode,
+                localFilter: D.localFilter,
+                flatMode: D.flatMode,
+                fetchedAt: D.fetchedAt,
+            };
+        },
+        getTabs: () => D.tabs.map((t) => ({ id: t.id, pane: t.pane === "b" ? "b" : "a", view: t.id === D.activeTabId ? snapshotCurrentView() : t.view })),
+        getTabView: (id) => {
+            const t = D.tabs.find((x) => x.id === Number(id));
+            if (!t) return null;
+            return t.id === D.activeTabId ? snapshotCurrentView() : t.view;
+        },
+        setTabPane: (id, pane) => {
+            const t = D.tabs.find((x) => x.id === Number(id));
+            if (!t) return false;
+            t.pane = pane === "b" ? "b" : "a";
+            persistTabs();
+            return true;
+        },
+        setDualTab: (id) => {
+            D.dualTabId = Number(id || 0);
+            persistTabs();
+            renderTabs();
+        },
+        addBackgroundTab,
+        openNewTab,
+        closeTab,
+        openTabCtxMenu,
+        maxTabs: MAX_TABS,
+        cloneView: () => snapshotCurrentView(),
+        cloneSrc,
+        tabDisplayMeta,
+        persistTabs,
+        renderTabs,
+        activate: (tabId, opts) => switchTab(tabId, opts),
+        enterDir: (cid, page) => enterDir(cid, page),
+        goParentDir: () => goParentDir(),
+        provKeyOf,
+        folderIdOfView,
+        buildListUrl,
+        memGet: (view, lim) => {
+            const k = pageMemKeyFor(view, lim);
+            return k ? (PAGE_MEM.get(k) || null) : null;
+        },
+        memPut: (view, payload, lim) => {
+            const k = pageMemKeyFor(view, lim);
+            if (k) putPageMem(k, payload);
+        },
+        readPermSnap: (prov, fid) => readPermSnapMap()[permSnapKeyFor(prov, fid)] || null,
+        setCooldown,
+        isShortcutActive: isDriveShortcutActive,
+        openMoveModal,
+        openRapidModal: (items, extra) => openRapidForItems(items, extra),
+        effectiveItems,
+        visibleItems: () => visibleItems(),
+        selectFids: (fids) => {
+            D.selected = new Set((fids || []).map(String));
+            D.focusFid = fids && fids.length ? String(fids[0]) : "";
+            D.lastAnchorFid = D.focusFid;
+            syncRowSelectionUI();
+            renderActionState();
+        },
+        registerAction,
+        renderActionState,
+        itemIcon,
+        itemTypeLabel,
+        newTabSpecFor,
+        isAnySubPaneActive,
+    };
+
     bindDrive();
-    window.HubDrive = { load, refresh, switchSource, onMasterSaved, prewarm, invalidate, openLocation, itemIcon, highlightShortcut };
+    window.HubDrive = { load, refresh, switchSource, onMasterSaved, prewarm, invalidate, openLocation, itemIcon, highlightShortcut, closeInspector, dual: dualBridge };
     if (location.hash.startsWith("#drive")) {
         load(location.hash.slice(1).split("/").slice(1)).catch((e) => toast(e.message, "err"));
     }

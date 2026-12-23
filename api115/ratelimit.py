@@ -175,16 +175,18 @@ def _record_risk_pause(seconds: float) -> None:
 
 
 class Pause:
-    """命中风控后全局暂停，所有线程在发起 115 调用前等待。"""
+    """命中风控后暂停，所有线程在发起 115 调用前等待；仅 record_global=True（主账号）写入跨进程冷却文件。"""
 
-    def __init__(self):
+    def __init__(self, *, record_global: bool = True):
         self.until = 0.0
         self.lock = threading.Lock()
+        self._record_global = bool(record_global)
 
     def hit(self, seconds: float) -> None:
         with self.lock:
             self.until = max(self.until, time.monotonic() + float(seconds))
-        _record_risk_pause(float(seconds))
+        if self._record_global:
+            _record_risk_pause(float(seconds))
 
     def wait(self) -> None:
         while True:

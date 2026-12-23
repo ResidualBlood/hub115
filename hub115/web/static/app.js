@@ -56,6 +56,9 @@
         grid: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/>',
         folders: '<path d="M20 17a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3.9a2 2 0 0 1-1.69-.9l-.81-1.2a2 2 0 0 0-1.67-.9H8a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2Z"/><path d="M2 8v11a2 2 0 0 0 2 2h14"/>',
         folder: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
+        folder_photo: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/><circle cx="9.2" cy="11.2" r="1.1"/><path d="m7.2 17 3-3 2.1 2.1 1.7-1.7 2.8 2.6"/>',
+        folder_cloud: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/><path d="M12 10.2v5.8"/><path d="m9.5 13.8 2.5 2.4 2.5-2.4"/>',
+        folder_recv: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/><path d="M7.5 13.8h2.5l1 1.7h2l1-1.7h2.5"/>',
         terminal: '<polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/>',
         file: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M16 13H8"/><path d="M16 17H8"/>',
         users: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
@@ -85,7 +88,12 @@
         server: '<rect width="20" height="8" x="2" y="2" rx="2"/><rect width="20" height="8" x="2" y="14" rx="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/>',
         x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
         edit: '<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
+        pane_single: '<rect x="3" y="4" width="18" height="16" rx="2"/>',
+        pane_v: '<rect x="3" y="4" width="18" height="16" rx="2"/><line x1="12" x2="12" y1="4" y2="20"/>',
+        pane_h: '<rect x="3" y="4" width="18" height="16" rx="2"/><line x1="3" x2="21" y1="12" y2="12"/>',
+        swap: '<path d="m16 3 4 4-4 4"/><path d="M20 7H4"/><path d="m8 21-4-4 4-4"/><path d="M4 17h16"/>',
         hdd: '<line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/>',
+        inbox: '<polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/>',
         download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/>',
         wand: '<path d="m21.64 3.64-1.28-1.28a1.21 1.21 0 0 0-1.72 0L2.36 18.64a1.21 1.21 0 0 0 0 1.72l1.28 1.28a1.2 1.2 0 0 0 1.72 0L21.64 5.36a1.2 1.2 0 0 0 0-1.72Z"/><path d="m14 7 3 3"/><path d="M5 6v4"/><path d="M19 14v4"/><path d="M10 2v2"/><path d="M7 8H3"/><path d="M21 16h-4"/><path d="M11 3H9"/>',
         database: '<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/>',
@@ -275,6 +283,14 @@
     };
 
     const pageLoadedAt = {};
+    const LAST_ROUTE_KEY = "hub115_last_route";
+
+    function saveLastRoute(raw) {
+        const clean = String(raw || "").replace(/^#/, "").trim();
+        const head = clean.split("/")[0] || "";
+        if (!head || !PAGES[head]) return;
+        try { localStorage.setItem(LAST_ROUTE_KEY, clean); } catch (_) {}
+    }
 
     function go(rawPage, fromHash) {
         const parts = String(rawPage || "dashboard").split("/");
@@ -292,8 +308,10 @@
         }
         if (page !== "drive" && window.HubLinks && typeof window.HubLinks.onLeave === "function") window.HubLinks.onLeave();
         S.page = page;
+        const routeStr = sub.length ? [page, ...sub].join("/") : page;
+        saveLastRoute(routeStr);
         if (!fromHash) {
-            const targetHash = "#" + (sub.length ? [page, ...sub].join("/") : page);
+            const targetHash = "#" + routeStr;
             if (location.hash !== targetHash) history.replaceState(null, "", targetHash);
         }
         $$(".nav li").forEach((li) => li.classList.toggle("active", li.dataset.page === page));
@@ -2440,18 +2458,149 @@
         else if (S.page === "pool") loadPoolPage().catch(() => {});
     }, 15000);
 
+    function syncPageSizeSelect(sel, val, formatFn) {
+        if (!sel) return;
+        const n = Math.max(1, Math.min(200, Math.floor(Number(val) || 50)));
+        const sVal = String(n);
+        Array.from(sel.querySelectorAll('option[data-custom-ps="1"]')).forEach((o) => o.remove());
+        const hasFixed = Array.from(sel.options).some((o) => o.value === sVal);
+        if (!hasFixed) {
+            const opt = document.createElement("option");
+            opt.value = sVal;
+            opt.dataset.customPs = "1";
+            opt.textContent = typeof formatFn === "function" ? formatFn(n) : `每页 ${n} 条`;
+            const customOpt = sel.querySelector('option[value="custom"]');
+            if (customOpt) sel.insertBefore(opt, customOpt);
+            else sel.appendChild(opt);
+        }
+        sel.value = sVal;
+    }
+
+    function promptPageSize(opts) {
+        opts = opts || {};
+        const minV = Math.max(1, Number(opts.min || 1));
+        const maxV = Math.min(200, Math.max(minV, Number(opts.max || 200)));
+        const cur = Math.max(minV, Math.min(maxV, Math.floor(Number(opts.current || 30))));
+        const unit = opts.unit || "条";
+        const modal = $("#pageSizeModal");
+        const inp = $("#psModalInp");
+        const okBtn = $("#psModalOk");
+        const cancelBtn = $("#psModalCancel");
+        const closeBtn = $("#psModalClose");
+        if (!modal || !inp || !okBtn) {
+            const raw = window.prompt(`请输入每页显示数量（${minV}～${maxV} ${unit}）：`, String(cur));
+            if (raw === null) return Promise.resolve(null);
+            const n = Math.floor(Number(String(raw).trim()));
+            if (!Number.isFinite(n) || n < minV || n > maxV) {
+                toast(`请输入 ${minV}～${maxV} 之间的整数`, "warn");
+                return Promise.resolve(null);
+            }
+            return Promise.resolve(n);
+        }
+        $("#psModalTitle").textContent = opts.title || "自定义每页显示数量";
+        $("#psModalHint").textContent = `请输入每页显示的${unit}数（范围 ${minV}～${maxV}）：`;
+        inp.min = String(minV);
+        inp.max = String(maxV);
+        inp.value = String(cur);
+        modal.classList.add("show");
+        setTimeout(() => { inp.focus(); inp.select(); }, 40);
+        return new Promise((resolve) => {
+            const done = (v) => {
+                modal.classList.remove("show");
+                okBtn.onclick = null;
+                if (cancelBtn) cancelBtn.onclick = null;
+                if (closeBtn) closeBtn.onclick = null;
+                inp.onkeydown = null;
+                resolve(v);
+            };
+            const submit = () => {
+                const raw = String(inp.value || "").trim();
+                if (!/^\d+$/.test(raw)) {
+                    toast(`请输入 ${minV}～${maxV} 之间的整数`, "warn");
+                    inp.focus();
+                    return;
+                }
+                const n = Number(raw);
+                if (n < minV || n > maxV) {
+                    toast(`每页数量须在 ${minV}～${maxV} 之间`, "warn");
+                    inp.focus();
+                    return;
+                }
+                done(n);
+            };
+            okBtn.onclick = submit;
+            if (cancelBtn) cancelBtn.onclick = () => done(null);
+            if (closeBtn) closeBtn.onclick = () => done(null);
+            inp.onkeydown = (ev) => {
+                if (ev.key === "Enter") { ev.preventDefault(); submit(); }
+                else if (ev.key === "Escape") { ev.preventDefault(); done(null); }
+            };
+        });
+    }
+
+    function parseGoPage(val, maxPage) {
+        const raw = String(val || "").trim();
+        if (!/^\d+$/.test(raw)) return 0;
+        const n = Number(raw);
+        if (!Number.isSafeInteger(n) || n < 1) return 0;
+        return Math.min(Math.max(1, Number(maxPage || 1)), n);
+    }
+
+    function renderPager(boxEl, curPage, totalPages, attrName, goId, opts) {
+        if (!boxEl) return;
+        opts = opts || {};
+        const disAll = !!opts.disabled;
+        const tp = Math.max(1, Number(totalPages || 1));
+        const cp = Math.max(1, Math.min(tp, Number(curPage || 1)));
+        const mk = (pg, lbl, cls, dis) =>
+            `<button class="lk-pg-btn ${cls || ""}" type="button" ${attrName}="${pg}" ${(dis || disAll) ? "disabled" : ""}>${esc(lbl)}</button>`;
+        const goHtml = tp >= 2
+            ? `<input class="lk-pg-go" id="${esc(goId)}" type="number" min="1" max="${tp}" placeholder="GO" title="输入页码回车直达 (1-${tp})" ${disAll ? "disabled" : ""}>`
+            : "";
+        const out = [mk(cp - 1, "上一页", "nav", cp <= 1)];
+        const start = Math.max(1, cp - 1);
+        const end = Math.min(tp, cp <= 2 ? Math.min(tp, tp <= 3 ? tp - 1 : 3) : cp + 1);
+        if (tp === 1) {
+            out.push(mk(1, "1", "on", false));
+        } else {
+            if (start > 1) {
+                out.push(mk(1, "1", cp === 1 ? "on" : "", false));
+                if (start > 2) out.push('<span class="lk-pg-dots">…</span>');
+            }
+            for (let p = start; p <= Math.min(end, tp - 1); p++) {
+                out.push(mk(p, String(p), p === cp ? "on" : "", false));
+            }
+            if (end < tp - 1) out.push('<span class="lk-pg-dots">…</span>');
+            if (goHtml) out.push(goHtml);
+            out.push(mk(tp, String(tp), cp === tp ? "on" : "", false));
+        }
+        out.push(mk(cp + 1, "下一页", "nav", cp >= tp));
+        boxEl.innerHTML = out.join("");
+    }
+
     // 暴露轻量公共桥接供独立模块（如 drive.js）复用，避免 app.js 继续膨胀
     window.Hub = {
         $, $$, esc, ic, hydrate, api, toast, confirmDlg, copyText,
         fmtBytes, fmtNum, fmtShortTs, fmtYmdHm, go, openMasterModal,
+        syncPageSizeSelect, promptPageSize, renderPager, parseGoPage, saveLastRoute,
     };
 
-    // 启动
+    // 启动（无显式 hash 时自动恢复上次最后停留的侧栏页面）
     hydrate(document);
     bind();
     connectSSE();
     heartbeat();
-    go(location.hash.slice(1) || "dashboard", true);
+    const initHash = location.hash.slice(1).trim();
+    let initSaved = "";
+    if (!initHash) {
+        try { initSaved = String(localStorage.getItem(LAST_ROUTE_KEY) || "").trim(); } catch (_) {}
+        if (initSaved && !PAGES[initSaved.split("/")[0]]) initSaved = "";
+    }
+    const initRoute = initHash || initSaved || "dashboard";
+    if (!initHash && initSaved) {
+        history.replaceState(null, "", "#" + initSaved);
+    }
+    go(initRoute, true);
 
     // 首屏渲染稳定 1.2s 后，后台低优先级静默预热最常用侧栏页签数据（跨洲高延迟机器点切侧栏也能 0ms 秒开）
     setTimeout(() => {

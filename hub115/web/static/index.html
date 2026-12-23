@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>hub115</title>
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-    <link rel="stylesheet" href="/static/app.css?v=20261223lk2">
+    <link rel="stylesheet" href="/static/app.css?v=20261223dp10">
     <script>
         (function () {
             var t = localStorage.getItem("hub115_theme") || "dark";
@@ -288,6 +288,9 @@
                         <button class="drv-nav-item" id="drvShareShortcut" type="button">
                             <i data-ic="link"></i><span>链接分享</span>
                         </button>
+                        <button class="drv-nav-item" id="drvRecvShortcut" type="button">
+                            <i data-ic="inbox"></i><span>最近接收</span>
+                        </button>
                     </div>
                     <button class="drv-rail-sec collapsed" id="drvMapsToggle" type="button" aria-expanded="false" title="点击展开或折叠 Emby 映射目录">
                         <span class="drv-sec-l"><i data-ic="chevron" class="drv-chev"></i><span>Emby 映射目录</span></span>
@@ -331,68 +334,130 @@
                 <div class="drv-tabs-bar" id="drvTabsBar">
                     <div class="drv-tabs-scroll" id="drvTabs"></div>
                     <button class="drv-tab-add" id="drvTabAddBtn" type="button" title="新建标签页 (Alt+T)"><i data-ic="plus"></i></button>
+                    <div class="dp-bar-title" id="dpBarTitle" hidden></div>
+                    <div class="dp-bar-tools" id="dpBarTools">
+                        <div class="dp-layout-seg" id="dpLayoutSeg" role="group" aria-label="窗口布局">
+                            <button class="dp-seg-btn on" type="button" data-dplay="single" title="单栏视图"><i data-ic="pane_single"></i></button>
+                            <button class="dp-seg-btn" type="button" data-dplay="v" title="垂直双栏 · 左右并排对比 (Alt+V)"><i data-ic="pane_v"></i></button>
+                            <button class="dp-seg-btn" type="button" data-dplay="h" title="水平双栏 · 上下分栏对比 (Alt+H)"><i data-ic="pane_h"></i></button>
+                        </div>
+                        <button class="icon-btn dp-tool-btn" id="dpSwapBtn" type="button" hidden title="互换两栏位置 (Alt+S)"><i data-ic="swap"></i></button>
+                        <button class="icon-btn dp-tool-btn" id="dpLockBtn" type="button" hidden title="导航锁：同步进入/返回同名子文件夹 (Alt+L)"><i data-ic="link"></i></button>
+                        <button class="icon-btn dp-tool-btn" id="dpDiffBtn" type="button" hidden title="目录差异对比高亮 (Alt+X)"><i data-ic="compare"></i></button>
+                    </div>
                     <button class="icon-btn drv-keys-btn" id="drvKeysBtn" type="button" title="键盘快捷键速查 (?)"><i data-ic="keyboard"></i></button>
                 </div>
 
-                <div class="drv-act-bar" id="drvActBar" aria-label="基础操作栏"></div>
-
-                <div class="drv-top">
-                    <button class="icon-btn drv-rail-btn" id="drvRailToggle" type="button" title="展开/收起快捷目录"><i data-ic="folders"></i></button>
-                    <nav class="drv-crumb" id="drvCrumb" aria-label="目录路径"></nav>
-                    <div class="drv-tools">
-                        <div class="drv-search-box">
-                            <i data-ic="search"></i>
-                            <input class="drv-search-inp" id="drvSearchInp" placeholder="过滤当前页 · 回车云端搜索…" autocomplete="off">
-                            <button class="drv-search-clr" id="drvSearchClr" type="button" style="display:none" title="清除">✕</button>
-                        </div>
-                        <button class="btn btn-ghost btn-sm" id="drvCloudSearchBtn" type="button" title="在当前目录子树中调用 115 云端搜索">云端搜索</button>
+                <div class="drv-act-row" id="drvActRow">
+                    <div class="drv-act-bar" id="drvActBar" aria-label="基础操作栏"></div>
+                    <div class="drv-global-tools" id="drvGlobalTools">
+                        <button class="btn btn-ghost btn-sm" id="drvCloudSearchBtn" type="button" title="在当前活动目录子树中调用 115 云端搜索">云端搜索</button>
                         <button class="btn btn-primary btn-sm" id="drvGdRapidCurBtn" type="button" style="display:none" title="将当前整个 Google Drive 目录（含全部翻页）一键镜像同步到 115 目标目录"><i data-ic="refresh"></i>镜像同步当前目录</button>
                         <button class="btn btn-ghost btn-sm" id="drvRapidDrawerBtn" type="button" title="打开 GD → 115 秒传任务抽屉"><i data-ic="zap"></i>秒传任务</button>
                         <button class="btn btn-ghost btn-sm drv-collapse-btn" id="drvCollapseAllBtn" type="button" style="display:none" title="收起全部已展开的子文件夹">全部收起</button>
-                        <button class="btn btn-ghost btn-sm drv-flat-btn" id="drvFlatBtn" type="button" title="平面显示：一次展开当前目录下所有子文件夹的内容 (Alt+F)"><i data-ic="list"></i>平面显示</button>
+                        <button class="btn btn-ghost btn-sm drv-flat-btn" id="drvFlatBtn" type="button" title="平面显示：一次展开当前活动面板下所有子文件夹的内容 (Alt+F)"><i data-ic="list"></i>平面显示</button>
                         <button class="icon-btn" id="drvInfoToggleBtn" type="button" title="展开/收起右侧文件与文件夹详情 (I)"><i data-ic="info"></i></button>
-                        <button class="icon-btn" id="drvRefreshBtn" type="button" title="强制刷新当前页（绕过缓存）"><i data-ic="refresh"></i></button>
                     </div>
                 </div>
+                <div class="dp-diff-bar" id="dpDiffBar" hidden></div>
 
-                <div class="drv-banner emby" id="drvScopeBanner" style="display:none"></div>
-                <div class="drv-banner search" id="drvSearchBanner" style="display:none"></div>
-                <div class="drv-banner warn" id="drvCooldownBanner" style="display:none"></div>
+                <div class="drv-panes" id="drvPanes">
+                    <div class="drv-pane is-main" id="drvPaneMain">
+                        <div class="dp-pane-tabs is-main-tabs" id="dpMainTabBar" hidden>
+                            <div class="drv-tabs-scroll dp-ptabs-scroll" id="dpMainTabs"></div>
+                            <button class="drv-tab-add dp-ptab-add" id="dpMainTabAddBtn" type="button" title="在此面板新建标签页 (Alt+T)"><i data-ic="plus"></i></button>
+                        </div>
+                        <div class="drv-top">
+                            <button class="icon-btn drv-rail-btn" id="drvRailToggle" type="button" title="展开/收起快捷目录"><i data-ic="folders"></i></button>
+                            <span class="dp-role-badge src" id="dpMainRole" title="当前活动源栏（顶部操作栏与快捷键作用于此栏）">源</span>
+                            <button class="icon-btn dp-mini-btn dp-main-up" id="dpMainUpBtn" type="button" title="返回上级目录 (Backspace)"><i data-ic="up"></i></button>
+                            <nav class="drv-crumb" id="drvCrumb" aria-label="目录路径"></nav>
+                            <div class="drv-tools">
+                                <div class="drv-search-box">
+                                    <i data-ic="search"></i>
+                                    <input class="drv-search-inp" id="drvSearchInp" placeholder="过滤当前页 · 回车云端搜索…" autocomplete="off">
+                                    <button class="drv-search-clr" id="drvSearchClr" type="button" style="display:none" title="清除">✕</button>
+                                </div>
+                                <button class="icon-btn" id="drvRefreshBtn" type="button" title="强制刷新当前页（绕过缓存）"><i data-ic="refresh"></i></button>
+                            </div>
+                        </div>
 
-                <div class="drv-tbl-wrap">
-                    <table class="tbl drv-tbl">
-                        <thead>
-                            <tr>
-                                <th class="drv-col-chk"><input type="checkbox" id="drvChkAll" title="全选当前页"></th>
-                                <th class="drv-col-name drv-sort" data-sort="file_name">名称 <span class="drv-sort-ic" data-si="file_name">▲</span><span class="drv-head-stat" id="drvHeadStat"></span></th>
-                                <th class="drv-col-rapid nowrap" title="是否具备 40 位 SHA-1 支持 115 纯秒传">秒传</th>
-                                <th class="drv-col-size drv-sort num" data-sort="file_size">大小 <span class="drv-sort-ic" data-si="file_size"></span></th>
-                                <th class="drv-col-type drv-sort nowrap" data-sort="file_type">类型 <span class="drv-sort-ic" data-si="file_type"></span></th>
-                                <th class="drv-col-time drv-sort nowrap" data-sort="user_utime">修改时间 <span class="drv-sort-ic" data-si="user_utime"></span></th>
-                                <th class="drv-col-act"></th>
-                            </tr>
-                        </thead>
-                        <tbody id="drvTbody"></tbody>
-                    </table>
-                </div>
+                        <div class="drv-banner emby" id="drvScopeBanner" style="display:none"></div>
+                        <div class="drv-banner search" id="drvSearchBanner" style="display:none"></div>
+                        <div class="drv-banner warn" id="drvCooldownBanner" style="display:none"></div>
 
-                <div class="drv-pager" id="drvPager">
-                    <div class="drv-pager-l">
-                        <span id="drvTotalText">共 0 项</span>
-                        <select class="input drv-psize" id="drvPageSize" title="每页显示条数">
-                            <option value="50">50 条/页</option>
-                            <option value="100" selected>100 条/页</option>
-                            <option value="200">200 条/页</option>
-                        </select>
-                        <span class="drv-cache-tag" id="drvCacheTag"></span>
-                    </div>
-                    <div class="drv-pager-r">
-                        <div class="drv-pages" id="drvPages"></div>
-                        <div class="drv-jump" id="drvJumpBox">
-                            <span class="hint">跳至</span>
-                            <input class="input drv-jump-inp" id="drvJumpInp" type="number" min="1" placeholder="页">
+                        <div class="drv-tbl-wrap" id="drvTblWrap">
+                            <table class="tbl drv-tbl">
+                                <thead>
+                                    <tr>
+                                        <th class="drv-col-chk"><input type="checkbox" id="drvChkAll" title="全选当前页"></th>
+                                        <th class="drv-col-name drv-sort" data-sort="file_name">名称 <span class="drv-sort-ic" data-si="file_name">▲</span><span class="drv-head-stat" id="drvHeadStat"></span></th>
+                                        <th class="drv-col-rapid nowrap" title="是否具备 40 位 SHA-1 支持 115 纯秒传">秒传</th>
+                                        <th class="drv-col-size drv-sort num" data-sort="file_size">大小 <span class="drv-sort-ic" data-si="file_size"></span></th>
+                                        <th class="drv-col-type drv-sort nowrap" data-sort="file_type">类型 <span class="drv-sort-ic" data-si="file_type"></span></th>
+                                        <th class="drv-col-time drv-sort nowrap" data-sort="user_utime">修改时间 <span class="drv-sort-ic" data-si="user_utime"></span></th>
+                                        <th class="drv-col-act"></th>
+                                    </tr>
+                                </thead>
+                                <tbody id="drvTbody"></tbody>
+                            </table>
+                        </div>
+
+                        <div class="lk-pager drv-lk-pager" id="drvPager">
+                            <div class="lk-pager-btns" id="drvPages"></div>
+                            <select class="input lk-psize" id="drvPageSize" title="每页显示条数（支持自定义）">
+                                <option value="50">每页 50 条</option>
+                                <option value="100" selected>每页 100 条</option>
+                                <option value="200">每页 200 条</option>
+                                <option value="custom">自定义…</option>
+                            </select>
+                            <span class="lk-pager-tot" id="drvTotalText">共 0 项</span>
+                            <span class="drv-cache-tag lk-pager-tag" id="drvCacheTag"></span>
                         </div>
                     </div>
+
+                    <div class="dp-split" id="dpSplit" role="separator" tabindex="0" hidden title="拖动调整双栏比例（双击恢复 50/50）"></div>
+
+                    <section class="drv-pane is-dual" id="drvPaneDual" hidden aria-label="对侧对比栏">
+                        <div class="dp-pane-tabs is-dual-tabs" id="dpDualTabBar">
+                            <div class="drv-tabs-scroll dp-ptabs-scroll" id="dpDualTabs"></div>
+                            <button class="drv-tab-add dp-ptab-add" id="dpDualTabAddBtn" type="button" title="在对侧面板新建标签页"><i data-ic="plus"></i></button>
+                        </div>
+                        <div class="dp-head" id="dpHead">
+                            <span class="dp-role-badge dst" id="dpDualRole" title="对侧目标栏（点击空白处或按 Tab 切换为活动源栏）">目标</span>
+                            <button class="icon-btn dp-mini-btn" id="dpUpBtn" type="button" title="返回上级目录"><i data-ic="up"></i></button>
+                            <nav class="dp-crumb" id="dpCrumb" aria-label="对侧目录路径"></nav>
+                            <div class="dp-tools">
+                                <div class="dp-search-box">
+                                    <i data-ic="search"></i>
+                                    <input class="dp-search-inp" id="dpSearchInp" placeholder="过滤当前页…" autocomplete="off">
+                                    <button class="dp-search-clr" id="dpSearchClr" type="button" style="display:none" title="清除">✕</button>
+                                </div>
+                                <button class="icon-btn dp-mini-btn" id="dpRefreshBtn" type="button" title="强制刷新对侧目录"><i data-ic="refresh"></i></button>
+                            </div>
+                        </div>
+                        <div class="dp-banner" id="dpBanner" hidden></div>
+                        <div class="dp-tbl-wrap" id="dpTblWrap">
+                            <table class="tbl dp-tbl">
+                                <thead>
+                                    <tr>
+                                        <th class="dp-col-chk"><input type="checkbox" id="dpChkAll" title="激活并全选此栏当前页"></th>
+                                        <th class="dp-col-name dp-sort" data-dpsort="file_name">名称 <span class="dp-sort-ic" data-dpsi="file_name">▲</span><span class="drv-head-stat" id="dpHeadStat"></span></th>
+                                        <th class="dp-col-size dp-sort num" data-dpsort="file_size">大小 <span class="dp-sort-ic" data-dpsi="file_size"></span></th>
+                                        <th class="dp-col-type dp-sort nowrap" data-dpsort="file_type">类型 <span class="dp-sort-ic" data-dpsi="file_type"></span></th>
+                                        <th class="dp-col-time dp-sort nowrap" data-dpsort="user_utime">修改时间 <span class="dp-sort-ic" data-dpsi="user_utime"></span></th>
+                                        <th class="dp-col-act"></th>
+                                    </tr>
+                                </thead>
+                                <tbody id="dpTbody"></tbody>
+                            </table>
+                        </div>
+                        <div class="lk-pager dp-pager" id="dpPager">
+                            <div class="lk-pager-btns" id="dpPages"></div>
+                            <span class="lk-pager-tot" id="dpTotalText">共 0 项</span>
+                            <span class="drv-cache-tag lk-pager-tag" id="dpCacheTag"></span>
+                        </div>
+                    </section>
                 </div>
 
                 <!-- 115 回收站视图（独立视图容器，仅在 #drvShell.mode-recycle 时显示） -->
@@ -441,23 +506,16 @@
                         </table>
                     </div>
 
-                    <div class="drv-pager" id="rbPager">
-                        <div class="drv-pager-l">
-                            <span id="rbTotalText">共 0 项</span>
-                            <select class="input drv-psize" id="rbPageSize" title="每页显示条数">
-                                <option value="50" selected>50 条/页</option>
-                                <option value="100">100 条/页</option>
-                                <option value="200">200 条/页</option>
-                            </select>
-                            <span class="drv-cache-tag" id="rbChanTag"></span>
-                        </div>
-                        <div class="drv-pager-r">
-                            <div class="drv-pages" id="rbPages"></div>
-                            <div class="drv-jump">
-                                <span class="hint">跳至</span>
-                                <input class="input drv-jump-inp" id="rbJumpInp" type="number" min="1" placeholder="页">
-                            </div>
-                        </div>
+                    <div class="lk-pager" id="rbPager">
+                        <div class="lk-pager-btns" id="rbPages"></div>
+                        <select class="input lk-psize" id="rbPageSize" title="每页显示条数（支持自定义）">
+                            <option value="50" selected>每页 50 条</option>
+                            <option value="100">每页 100 条</option>
+                            <option value="200">每页 200 条</option>
+                            <option value="custom">自定义…</option>
+                        </select>
+                        <span class="lk-pager-tot" id="rbTotalText">共 0 项</span>
+                        <span class="drv-cache-tag lk-pager-tag" id="rbChanTag"></span>
                     </div>
 
                     <div class="rb-foot-note">提示：彻底删除与清空回收站将从 115 云端永久移除且不可恢复；hub115 本地 6 位安全密码与 115 官方回收站密码无关。</div>
@@ -466,7 +524,7 @@
                 <!-- 115 云下载视图（仅在 #drvShell.mode-offline 时显示） -->
                 <div class="off-pane" id="drvOfflinePane">
                     <div class="rb-head">
-                        <div class="rb-head-l">
+                        <div class="rb-head-l" id="offHeadNormal">
                             <button class="btn btn-primary btn-sm" id="offAddBtn" type="button"><i data-ic="plus"></i>添加云下载</button>
                             <div class="lk-pills" id="offFilterPills" role="tablist">
                                 <button class="lk-pill on" type="button" data-offst="all">全部 <b id="offCntAll">0</b></button>
@@ -474,6 +532,13 @@
                                 <button class="lk-pill" type="button" data-offst="failed">下载失败 <b id="offCntFail">0</b></button>
                                 <button class="lk-pill" type="button" data-offst="done">完成记录 <b id="offCntDone">0</b></button>
                             </div>
+                            <span class="badge b-blue" id="offAccBadge">115 主账号</span>
+                        </div>
+                        <div class="lk-batch-bar" id="offBatchBar" style="display:none">
+                            <span class="lk-batch-cnt" id="offBatchCnt">已选 0 项</span>
+                            <button class="lk-batch-btn danger" id="offBatchDelBtn" type="button">删除记录</button>
+                            <button class="lk-batch-btn" id="offBatchCopyBtn" type="button">复制链接</button>
+                            <button class="lk-batch-btn muted" id="offBatchClearBtn" type="button">取消选择</button>
                         </div>
                         <div class="rb-toolbar">
                             <span class="lk-quota-pill" id="offQuotaText" style="display:none"></span>
@@ -492,6 +557,7 @@
                         <table class="tbl drv-tbl off-tbl">
                             <thead>
                                 <tr>
+                                    <th class="drv-col-chk"><input type="checkbox" id="offChkAll" title="全选当前页"></th>
                                     <th class="off-col-name">文件名</th>
                                     <th class="off-col-time nowrap">添加时间</th>
                                     <th class="off-col-size num">大小</th>
@@ -503,28 +569,41 @@
                         </table>
                     </div>
 
-                    <div class="drv-pager" id="offPager">
-                        <div class="drv-pager-l">
-                            <span id="offTotalText">共 0 条记录</span>
-                        </div>
-                        <div class="drv-pager-r">
-                            <div class="drv-pages" id="offPages"></div>
-                        </div>
+                    <div class="lk-pager" id="offPager">
+                        <div class="lk-pager-btns" id="offPages"></div>
+                        <select class="input lk-psize" id="offPageSize" title="每页显示条数（支持自定义）">
+                            <option value="15">每页 15 个</option>
+                            <option value="30" selected>每页 30 个</option>
+                            <option value="50">每页 50 个</option>
+                            <option value="100">每页 100 个</option>
+                            <option value="custom">自定义…</option>
+                        </select>
+                        <span class="lk-pager-tot" id="offTotalText">共 0 个</span>
                     </div>
 
-                    <div class="rb-foot-note">提示：移除任务记录仅清理离线列表，不会删除已下载到网盘的文件；打开本页时每 60 秒自动刷新进度。</div>
+                    <div class="rb-foot-note">提示：删除记录仅清理离线任务列表，不会删除已下载到网盘的文件；打开本页时每 60 秒自动刷新进度。</div>
                 </div>
 
                 <!-- 115 链接分享视图（仅在 #drvShell.mode-share 时显示） -->
                 <div class="sh-pane" id="drvSharePane">
                     <div class="rb-head">
-                        <div class="rb-head-l">
+                        <div class="rb-head-l" id="shHeadNormal">
                             <button class="btn btn-primary btn-sm" id="shRecvBtn" type="button"><i data-ic="download"></i>接收分享链接</button>
                             <div class="lk-pills" id="shFilterPills" role="tablist">
                                 <button class="lk-pill on" type="button" data-shst="all">全部 <b id="shCntAll">0</b></button>
                                 <button class="lk-pill" type="button" data-shst="ok">正常 <b id="shCntOk">0</b></button>
                                 <button class="lk-pill" type="button" data-shst="expired">已失效 <b id="shCntExp">0</b></button>
                             </div>
+                            <span class="badge b-blue" id="shAccBadge">115 主账号</span>
+                        </div>
+                        <div class="lk-batch-bar" id="shBatchBar" style="display:none">
+                            <span class="lk-batch-cnt" id="shBatchCnt">已选 0 项</span>
+                            <button class="lk-batch-btn" id="shBatchCopyBtn" type="button">复制链接</button>
+                            <button class="lk-batch-btn" id="shBatchCodeBtn" type="button">变更访问码</button>
+                            <button class="lk-batch-btn" id="shBatchResetBtn" type="button">重置接收次数</button>
+                            <button class="lk-batch-btn" id="shBatchSkipBtn" type="button">开启免登录下载</button>
+                            <button class="lk-batch-btn danger" id="shBatchCancelBtn" type="button">取消分享</button>
+                            <button class="lk-batch-btn muted" id="shBatchClearBtn" type="button">取消选择</button>
                         </div>
                         <div class="rb-toolbar">
                             <span class="rb-count" id="shCountText">共 0 条分享</span>
@@ -543,8 +622,10 @@
                         <table class="tbl drv-tbl sh-tbl">
                             <thead>
                                 <tr>
+                                    <th class="drv-col-chk"><input type="checkbox" id="shChkAll" title="全选当前页"></th>
                                     <th class="sh-col-name">文件名</th>
                                     <th class="sh-col-state nowrap">分享状态</th>
+                                    <th class="sh-col-skip nowrap">免登录下载</th>
                                     <th class="sh-col-recv nowrap">接收次数</th>
                                     <th class="sh-col-exp nowrap">到期时间</th>
                                     <th class="sh-col-time nowrap">分享时间</th>
@@ -556,16 +637,76 @@
                         </table>
                     </div>
 
-                    <div class="drv-pager" id="shPager">
-                        <div class="drv-pager-l">
-                            <span id="shTotalText">共 0 条分享</span>
+                    <div class="lk-pager" id="shPager">
+                        <div class="lk-pager-btns" id="shPages"></div>
+                        <select class="input lk-psize" id="shPageSize" title="每页显示条数（支持自定义）">
+                            <option value="15">每页 15 条</option>
+                            <option value="30" selected>每页 30 条</option>
+                            <option value="50">每页 50 条</option>
+                            <option value="100">每页 100 条</option>
+                            <option value="custom">自定义…</option>
+                        </select>
+                        <span class="lk-pager-tot" id="shTotalText">共 0 条</span>
+                    </div>
+
+                    <div class="rb-foot-note">提示：点击任意分享标题可查看与编辑分享详情；取消分享仅使链接失效，不会删除云盘原文件。</div>
+                </div>
+
+                <!-- 115 最近接收视图（仅在 #drvShell.mode-received 时显示） -->
+                <div class="rc-pane" id="drvRecvPane">
+                    <div class="rb-head">
+                        <div class="rb-head-l" id="rcHeadNormal">
+                            <h3 class="rb-title"><i data-ic="inbox"></i><span>最近接收</span></h3>
+                            <span class="rb-count" id="rcCountText">共 0 条</span>
+                            <span class="badge b-blue" id="rcAccBadge">115 主账号</span>
                         </div>
-                        <div class="drv-pager-r">
-                            <div class="drv-pages" id="shPages"></div>
+                        <div class="lk-batch-bar" id="rcBatchBar" style="display:none">
+                            <button class="lk-batch-btn danger" id="rcBatchDelBtn" type="button">删除选中项(0)</button>
+                            <button class="lk-batch-btn muted" id="rcBatchClearBtn" type="button">取消选择</button>
+                        </div>
+                        <div class="rb-toolbar">
+                            <div class="drv-search-box rb-filter-box">
+                                <i data-ic="search"></i>
+                                <input class="drv-search-inp" id="rcFilterInp" placeholder="过滤当前页文件名…" autocomplete="off">
+                                <button class="drv-search-clr" id="rcFilterClr" type="button" style="display:none" title="清除">✕</button>
+                            </div>
+                            <button class="icon-btn" id="rcInfoToggleBtn" type="button" title="展开/收起右侧属性详情"><i data-ic="info"></i></button>
+                            <button class="icon-btn" id="rcRefreshBtn" type="button" title="刷新最近接收"><i data-ic="refresh"></i></button>
                         </div>
                     </div>
 
-                    <div class="rb-foot-note">提示：点击「接收分享链接」可解析并转存他人 115 分享；取消分享仅使链接失效，不会删除云盘原文件。</div>
+                    <div id="rcBanner"></div>
+
+                    <div class="drv-tbl-wrap rb-tbl-wrap">
+                        <table class="tbl drv-tbl rc-tbl">
+                            <thead>
+                                <tr>
+                                    <th class="drv-col-chk"><input type="checkbox" id="rcChkAll" title="全选当前页"></th>
+                                    <th class="rc-col-name">文件名</th>
+                                    <th class="rc-col-state nowrap">状态</th>
+                                    <th class="rc-col-size num">大小</th>
+                                    <th class="rc-col-date nowrap">接收日期</th>
+                                    <th class="rc-col-loc nowrap">位置</th>
+                                    <th class="rc-col-act nowrap">操作</th>
+                                </tr>
+                            </thead>
+                            <tbody id="rcTbody"></tbody>
+                        </table>
+                    </div>
+
+                    <div class="lk-pager" id="rcPager">
+                        <div class="lk-pager-btns" id="rcPages"></div>
+                        <select class="input lk-psize" id="rcPageSize" title="每页显示条数（支持自定义）">
+                            <option value="20" selected>每页 20 条</option>
+                            <option value="30">每页 30 条</option>
+                            <option value="50">每页 50 条</option>
+                            <option value="100">每页 100 条</option>
+                            <option value="custom">自定义…</option>
+                        </select>
+                        <span class="lk-pager-tot" id="rcTotalText">共 0 条</span>
+                    </div>
+
+                    <div class="rb-foot-note">提示：点击「位置」可直接跳转至云盘对应目录；删除接收记录仅清理历史条目，不会删除云盘中的文件。</div>
                 </div>
             </div>
 
@@ -1763,6 +1904,11 @@
                 <div><span>复制 / 剪切 / 粘贴 (115)</span><kbd>Ctrl+C / X / V</kbd></div>
                 <div><span>新建 / 关闭标签页</span><kbd>Alt+T / Alt+W</kbd></div>
                 <div><span>切换第 1–9 个标签页</span><kbd>Alt+1…9</kbd></div>
+                <div><span>垂直 / 水平双栏对比</span><kbd>Alt+V / Alt+H</kbd></div>
+                <div><span>切换活动源栏</span><kbd>Tab</kbd></div>
+                <div><span>互换两栏位置</span><kbd>Alt+S</kbd></div>
+                <div><span>双栏导航锁 / 差异高亮</span><kbd>Alt+L / Alt+X</kbd></div>
+                <div><span>复制 / 移动到对侧目录</span><kbd>Alt+C / Alt+M</kbd></div>
                 <div><span>取消选择 / 关闭菜单</span><kbd>Esc</kbd></div>
             </div>
         </div>
@@ -3086,6 +3232,175 @@
     </div>
 </div>
 
+<!-- ================= 分享详情对话框（复刻官方简洁分段卡片） ================= -->
+<div class="modal" id="shDetailModal">
+    <div class="modal-box sh-det-box">
+        <div class="modal-h">
+            <h3>分享详情</h3>
+            <button class="icon-btn x" type="button" data-close="shDetailModal" title="关闭"><i data-ic="x"></i></button>
+        </div>
+        <div class="modal-b sh-det-body">
+            <div class="sh-det-sec">
+                <div class="sh-det-sec-h"><span>基本信息</span></div>
+                <div class="sh-det-grid">
+                    <div class="sh-det-k">分享标题：</div>
+                    <div class="sh-det-v" id="shDetTitle">—</div>
+
+                    <div class="sh-det-k">文件大小：</div>
+                    <div class="sh-det-v mono" id="shDetSize">—</div>
+
+                    <div class="sh-det-k">分享链接：</div>
+                    <div class="sh-det-v sh-det-copy-row">
+                        <span class="sh-det-pill mono" id="shDetUrl">—</span>
+                        <button class="sh-det-link-btn" id="shDetCopyUrlBtn" type="button">复制</button>
+                    </div>
+
+                    <div class="sh-det-k">分享口令：</div>
+                    <div class="sh-det-v sh-det-copy-row">
+                        <span class="sh-det-pill sh-det-pill-sm mono" id="shDetCmd">—</span>
+                        <button class="sh-det-link-btn" id="shDetCopyCmdBtn" type="button">复制</button>
+                    </div>
+
+                    <div class="sh-det-k">有效期：</div>
+                    <div class="sh-det-v" id="shDetExpire">—</div>
+                </div>
+            </div>
+
+            <div class="sh-det-sec">
+                <div class="sh-det-sec-h">
+                    <span>分享设置</span>
+                    <button class="sh-det-link-btn" id="shDetEditToggle" type="button">编辑</button>
+                </div>
+                <div class="sh-det-grid" id="shDetCfgView">
+                    <div class="sh-det-k">访问码：</div>
+                    <div class="sh-det-v mono" id="shDetRc">—</div>
+
+                    <div class="sh-det-k">自动续期：</div>
+                    <div class="sh-det-v" id="shDetAutoRenew">—</div>
+
+                    <div class="sh-det-k">自动填充：</div>
+                    <div class="sh-det-v" id="shDetAutoFill">—</div>
+
+                    <div class="sh-det-k">分享时长：</div>
+                    <div class="sh-det-v" id="shDetDuration">—</div>
+                </div>
+                <div class="sh-det-edit" id="shDetCfgEdit" style="display:none">
+                    <div class="sh-det-grid">
+                        <div class="sh-det-k">访问码：</div>
+                        <div class="sh-det-v sh-det-copy-row">
+                            <input class="input mono" id="shDetEditRc" maxlength="4" placeholder="4位字母/数字，留空取消" style="width:170px;height:32px">
+                            <button class="btn btn-ghost btn-xs" id="shDetRandRcBtn" type="button">随机生成</button>
+                        </div>
+
+                        <div class="sh-det-k">自动续期：</div>
+                        <div class="sh-det-v"><label class="check"><input type="checkbox" id="shDetEditRenew"><span>到期前自动续期</span></label></div>
+
+                        <div class="sh-det-k">自动填充：</div>
+                        <div class="sh-det-v"><label class="check"><input type="checkbox" id="shDetEditFill"><span>打开链接自动填充访问码</span></label></div>
+
+                        <div class="sh-det-k">分享时长：</div>
+                        <div class="sh-det-v">
+                            <select class="input" id="shDetEditDur" style="width:140px;height:32px;padding:2px 8px">
+                                <option value="-1">长期</option>
+                                <option value="1">1 天</option>
+                                <option value="3">3 天</option>
+                                <option value="5">5 天</option>
+                                <option value="7">7 天</option>
+                                <option value="15">15 天</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="sh-det-edit-acts">
+                        <button class="btn btn-ghost btn-xs" id="shDetEditCancelBtn" type="button">取消</button>
+                        <button class="btn btn-primary btn-xs" id="shDetEditSaveBtn" type="button">保存设置</button>
+                    </div>
+                </div>
+            </div>
+
+            <div class="sh-det-sec">
+                <div class="sh-det-sec-h"><span>统计信息</span></div>
+                <div class="sh-det-grid">
+                    <div class="sh-det-k">转存次数：</div>
+                    <div class="sh-det-v sh-det-copy-row">
+                        <span id="shDetRecvCnt">—</span>
+                        <button class="sh-det-link-btn" id="shDetResetRecvBtn" type="button">重置次数</button>
+                    </div>
+
+                    <div class="sh-det-k">转存人数：</div>
+                    <div class="sh-det-v" id="shDetRecvUsers">—</div>
+                </div>
+            </div>
+
+            <div class="sh-det-sec sh-det-sec-last">
+                <div class="sh-det-sec-h"><span>免登录下载</span></div>
+                <div class="sh-det-skip-row">
+                    <span id="shDetSkipState">关闭</span>
+                    <button class="btn btn-soft-primary btn-sm" id="shDetSkipToggleBtn" type="button">开启免登录下载</button>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- ================= 变更访问码弹窗 ================= -->
+<div class="modal lk-dir-modal" id="shCodeModal">
+    <div class="modal-box" style="max-width:420px">
+        <div class="modal-h">
+            <h3>变更访问码</h3>
+            <button class="icon-btn x" type="button" data-close="shCodeModal" title="关闭"><i data-ic="x"></i></button>
+        </div>
+        <div class="modal-b">
+            <div class="hint" id="shCodeSub" style="margin-bottom:10px"></div>
+            <div class="sh-code-modes">
+                <label class="check"><input type="radio" name="shCodeMode" value="custom" checked><span>自定义 4 位字母或数字</span></label>
+                <input class="input mono" id="shCodeValInp" maxlength="4" placeholder="例如 rad5" autocomplete="off" style="margin:6px 0 10px;width:100%">
+                <label class="check"><input type="radio" name="shCodeMode" value="random"><span>由系统随机生成新访问码</span></label>
+                <label class="check" style="margin-top:8px"><input type="radio" name="shCodeMode" value="clear"><span>取消访问码（公开免密码访问）</span></label>
+            </div>
+        </div>
+        <div class="modal-f">
+            <button class="btn btn-ghost" type="button" data-close="shCodeModal">取消</button>
+            <button class="btn btn-primary" id="shCodeSaveBtn" type="button">确定变更</button>
+        </div>
+    </div>
+</div>
+
+<!-- ================= 复制成功反馈对话框 ================= -->
+<div class="modal lk-dir-modal" id="lkCopyModal">
+    <div class="modal-box" style="max-width:520px">
+        <div class="modal-h">
+            <h3 class="lk-copy-ok-h"><i data-ic="checkc"></i><span id="lkCopyTitle">复制成功</span></h3>
+            <button class="icon-btn x" type="button" data-close="lkCopyModal" title="关闭"><i data-ic="x"></i></button>
+        </div>
+        <div class="modal-b">
+            <div class="hint" id="lkCopySub" style="margin-bottom:8px">以下内容已复制到剪贴板，可直接粘贴发送：</div>
+            <pre class="console-box lk-copy-pre" id="lkCopyPre"></pre>
+        </div>
+        <div class="modal-f">
+            <button class="btn btn-ghost" id="lkCopyAgainBtn" type="button"><i data-ic="copy"></i>再次复制</button>
+            <button class="btn btn-primary" type="button" data-close="lkCopyModal">知道了</button>
+        </div>
+    </div>
+</div>
+
+<!-- ================= 自定义每页显示数量弹窗 ================= -->
+<div class="modal lk-dir-modal" id="pageSizeModal">
+    <div class="modal-box" style="max-width:380px">
+        <div class="modal-h">
+            <h3 id="psModalTitle">自定义每页显示数量</h3>
+            <button class="icon-btn x" id="psModalClose" type="button" title="关闭"><i data-ic="x"></i></button>
+        </div>
+        <div class="modal-b">
+            <div class="hint" id="psModalHint" style="margin-bottom:10px">请输入每页显示条数（范围 1～200）：</div>
+            <input class="input mono" id="psModalInp" type="number" min="1" max="200" step="1" placeholder="例如 40" autocomplete="off">
+        </div>
+        <div class="modal-f">
+            <button class="btn btn-ghost" id="psModalCancel" type="button">取消</button>
+            <button class="btn btn-primary" id="psModalOk" type="button">确定</button>
+        </div>
+    </div>
+</div>
+
 <!-- ================= 通用确认弹窗 ================= -->
 <div class="modal" id="confirmModal">
     <div class="modal-box" style="max-width:440px">
@@ -3097,16 +3412,17 @@
 
 <div class="drv-upload-pop" id="drvUploadPop" style="display:none"></div>
 <div class="toasts" id="toasts"></div>
-<script src="/static/app.js?v=20261223lk2"></script>
+<script src="/static/app.js?v=20261223dp10"></script>
 <script src="/static/clouds.js?v=20261221p115r5"></script>
-<script src="/static/rapid.js?v=20261222tk1"></script>
+<script src="/static/rapid.js?v=20261223dp1"></script>
 <script src="/static/media.js?v=20261216m1"></script>
 <script src="/static/tidy.js?v=20261222v3"></script>
 <script src="/static/merge.js?v=20261222rb2"></script>
 <script src="/static/reidentify.js?v=20261218r1"></script>
-<script src="/static/recycle.js?v=20261223lk2"></script>
-<script src="/static/links.js?v=20261223lk2"></script>
-<script src="/static/drive.js?v=20261223lk2"></script>
+<script src="/static/recycle.js?v=20261223dp10"></script>
+<script src="/static/links.js?v=20261223dp10"></script>
+<script src="/static/drive.js?v=20261223dp10"></script>
+<script src="/static/dual.js?v=20261223dp10"></script>
 <script src="/static/backup.js?v=20261222bk1"></script>
 <script src="/static/tasks.js?v=20261222tk1"></script>
 <script src="/static/embydelete.js?v=20261222ed1"></script>

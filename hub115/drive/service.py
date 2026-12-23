@@ -1523,6 +1523,8 @@ class DriveService(RecycleMixin):
                 timeout=22.0 if is_meta else (10.0 if is_read else 15.0),
                 logger=self._logger,
             )
+            if not self._is_master and getattr(gate, "pause", None) is not None:
+                gate.pause._record_global = False
             if is_read:
                 self._read_api, self._read_gate = api, gate
             elif is_meta:
@@ -1949,66 +1951,190 @@ class DriveService(RecycleMixin):
                             "cooldown": self._cooldown_seconds(),
                         }
 
-        def _fetch() -> dict[str, Any]:
-            # 永久或长效缓存目录（含百万级 PB 超大容器如 萌新群_RIP / #Best_Media）：
-            # 首页列表直接落盘持久化，即使超限无法建整棵子树，服务重启依然 0 API 毫秒秒开！
-            should_disk_page = DirCachePolicyStore.should_persist_disk(pol["effective_ttl"], pol["source"])
-            is_disk_first_page = (
-                should_disk_page
-                and not force
-                and off == 0
-                and not dirs_only
-                and eff_order == "file_name"
-                and bool(asc)
-                and bool(folders_first)
-            )
-            if is_disk_first_page:
-                disk_pg = self.policies.load_disk_snapshot(self._page_provider, cid_s, effective_ttl=pol["effective_ttl"])
-                if disk_pg is not None and isinstance(disk_pg[0], dict):
-                    cached_pg = dict(disk_pg[0])
-                    if int(cached_pg.get("limit") or 0) >= lim or int(cached_pg.get("count") or 0) <= len(cached_pg.get("items") or []):
-                        cached_pg["items"] = list(cached_pg.get("items") or [])[:lim]
-                        return cached_pg
-            self._raise_if_cooldown()
-            with self._read_lane.acquire():
-                self._raise_if_cooldown()
-                try:
-                    api, _ = self._ensure_client("read")
-                    fetched = api.list_dir_page(
-                        cid_s,
-                        offset=off,
-                        limit=lim,
-                        order=eff_order,
-                        asc=asc,
-                        folders_first=folders_first,
-                        dirs_only=dirs_only,
-                    )
-                except Exception as exc:
-                    raise self._wrap_api_exc(exc) from exc
-            if should_disk_page and off == 0 and not dirs_only and eff_order == "file_name" and bool(asc) and bool(folders_first):
-                try:
-                    self.policies.save_disk_snapshot(self._page_provider, cid_s, {"limit": lim, **fetched})
-                except Exception:
-                    pass
-            return fetched
+        _SYS_ROOT_ORDER = {"手机相册": 0, "云下载": 1, "最近接收": 2}
+
+        def _sort_direct_items(items_in: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+            arr = [dict(x) for x in items_in]
+            if not arr:
+                return arr
+            if folders_first:
+                dirs_all = [x for x in arr if x.get("is_dir")]
+                files_all = [x for x in arr if not x.get("is_dir")]
+                top_dirs = [x for x in dirs_all if int(x.get("is_top") or 0)]
+                if cid_s == "0":
+                    sys_dirs = [
+                        x for x in dirs_all
+                        if not int(x.get("is_top") or 0) and str(x.get("name") or "") in _SYS_ROOT_ORDER
+                    ]
+                    sys_dirs.sort(key=lambda x: _SYS_ROOT_ORDER[str(x.get("name") or "")])
+                    norm_dirs = [
+                        x for x in dirs_all
+                        if not int(x.get("is_top") or 0) and str(x.get("name") or "") not in _SYS_ROOT_ORDER
+                    ]
+                else:
+                    sys_dirs = []
+                    norm_dirs = [x for x in dirs_all if not int(x.get("is_top") or 0)]
+                top_files = [x for x in files_all if int(x.get("is_top") or 0)]
+                norm_files = [x for x in files_all if not int(x.get("is_top") or 0)]
+                return top_dirs + sys_dirs + norm_dirs + top_files + norm_files
+            user_top = [x for x in arr if int(x.get("is_top") or 0)]
+            if cid_s == "0":
+                sys_dirs = [
+                    x for x in arr
+                    if x.get("is_dir") and not int(x.get("is_top") or 0) and str(x.get("name") or "") in _SYS_ROOT_ORDER
+                ]
+                sys_dirs.sort(key=lambda x: _SYS_ROOT_ORDER[str(x.get("name") or "")])
+                rest = [
+                    x for x in arr
+                    if not int(x.get("is_top") or 0) and not (x.get("is_dir") and str(x.get("name") or "") in _SYS_ROOT_ORDER)
+                ]
+                return user_top + sys_dirs + rest
+            rest = [x for x in arr if not int(x.get("is_top") or 0)]
+            return user_top + rest
 
         page_ttl = (
             0.0
             if pol["is_permanent"]
             else (float(pol["effective_ttl"]) if pol["source"] != "default" else self.cache.list_ttl)
         )
-        raw_page, from_cache = self.cache.get_or_fetch(
-            key,
-            ttl=page_ttl,
-            force=bool(force),
-            owner_cid=cid_s,
-            fetch_fn=_fetch,
-            ancestors_fn=lambda d: [n.get("cid", "") for n in (d.get("path") or [])],
-        )
 
-        path_nodes = raw_page.get("path") or []
-        pol = self._resolve_cache_policy(cid_s, path_nodes)
-        raw_items = raw_page.get("items") or []
+        # 根目录（cid="0"）：一次拉齐全部根条目（常规 <=200 项仅 1 次 API）并在全量上执行五段置顶排序再分页切片，
+        # 确保无论自定义每页多少条，用户置顶与「手机相册 / 云下载 / 最近接收」三大系统目录始终稳定置顶在第一页，翻页 0 API；
+        # 超大根目录（off + lim > 2000）整页回落至 115 原生偏移分页，避免 2000 边界跨页漏项。
+        use_full_root = cid_s == "0" and (off + lim) <= 2000
+        if use_full_root:
+            root_key = ("l_root", eff_order, bool(asc), bool(folders_first), bool(dirs_only))
+
+            def _fetch_root() -> dict[str, Any]:
+                should_disk_page = DirCachePolicyStore.should_persist_disk(pol["effective_ttl"], pol["source"])
+                is_disk_default = (
+                    should_disk_page
+                    and not force
+                    and not dirs_only
+                    and eff_order == "file_name"
+                    and bool(asc)
+                    and bool(folders_first)
+                )
+                if is_disk_default:
+                    disk_pg = self.policies.load_disk_snapshot(self._page_provider, "0", effective_ttl=pol["effective_ttl"])
+                    if disk_pg is not None and isinstance(disk_pg[0], dict) and disk_pg[0].get("full_root"):
+                        return dict(disk_pg[0])
+                self._raise_if_cooldown()
+                with self._read_lane.acquire():
+                    self._raise_if_cooldown()
+                    try:
+                        api, _ = self._ensure_client("read")
+                        first = api.list_dir_page(
+                            "0",
+                            offset=0,
+                            limit=200,
+                            order=eff_order,
+                            asc=asc,
+                            folders_first=folders_first,
+                            dirs_only=dirs_only,
+                        )
+                        all_rows = list(first.get("items") or [])
+                        tot_c = int(first.get("count") or len(all_rows))
+                        cur_off = len(all_rows)
+                        while tot_c > cur_off and cur_off < 2000:
+                            nxt = api.list_dir_page(
+                                "0",
+                                offset=cur_off,
+                                limit=200,
+                                order=eff_order,
+                                asc=asc,
+                                folders_first=folders_first,
+                                dirs_only=dirs_only,
+                            )
+                            batch = list(nxt.get("items") or [])
+                            if not batch:
+                                break
+                            all_rows.extend(batch)
+                            cur_off += len(batch)
+                            if len(batch) < 200:
+                                break
+                    except Exception as exc:
+                        raise self._wrap_api_exc(exc) from exc
+                sorted_all = _sort_direct_items(all_rows)
+                bundle = {
+                    **first,
+                    "items": sorted_all,
+                    "count": max(tot_c, len(sorted_all)),
+                    "full_root": True,
+                }
+                if should_disk_page and not dirs_only and eff_order == "file_name" and bool(asc) and bool(folders_first):
+                    try:
+                        self.policies.save_disk_snapshot(self._page_provider, "0", bundle)
+                    except Exception:
+                        pass
+                return bundle
+
+            raw_page, from_cache = self.cache.get_or_fetch(
+                root_key,
+                ttl=page_ttl,
+                force=bool(force),
+                owner_cid="0",
+                fetch_fn=_fetch_root,
+                ancestors_fn=lambda d: [n.get("cid", "") for n in (d.get("path") or [])],
+            )
+            path_nodes = raw_page.get("path") or []
+            pol = self._resolve_cache_policy(cid_s, path_nodes)
+            raw_items = [dict(x) for x in (raw_page.get("items") or [])[off : off + lim]]
+        else:
+            def _fetch() -> dict[str, Any]:
+                # 永久或长效缓存目录（含百万级 PB 超大容器如 萌新群_RIP / #Best_Media）：
+                # 首页列表直接落盘持久化，即使超限无法建整棵子树，服务重启依然 0 API 毫秒秒开！
+                should_disk_page = DirCachePolicyStore.should_persist_disk(pol["effective_ttl"], pol["source"])
+                is_disk_first_page = (
+                    should_disk_page
+                    and not force
+                    and off == 0
+                    and not dirs_only
+                    and eff_order == "file_name"
+                    and bool(asc)
+                    and bool(folders_first)
+                )
+                if is_disk_first_page:
+                    disk_pg = self.policies.load_disk_snapshot(self._page_provider, cid_s, effective_ttl=pol["effective_ttl"])
+                    if disk_pg is not None and isinstance(disk_pg[0], dict):
+                        cached_pg = dict(disk_pg[0])
+                        if int(cached_pg.get("limit") or 0) >= lim or int(cached_pg.get("count") or 0) <= len(cached_pg.get("items") or []):
+                            cached_pg["items"] = list(cached_pg.get("items") or [])[:lim]
+                            return cached_pg
+                self._raise_if_cooldown()
+                with self._read_lane.acquire():
+                    self._raise_if_cooldown()
+                    try:
+                        api, _ = self._ensure_client("read")
+                        fetched = api.list_dir_page(
+                            cid_s,
+                            offset=off,
+                            limit=lim,
+                            order=eff_order,
+                            asc=asc,
+                            folders_first=folders_first,
+                            dirs_only=dirs_only,
+                        )
+                    except Exception as exc:
+                        raise self._wrap_api_exc(exc) from exc
+                if should_disk_page and off == 0 and not dirs_only and eff_order == "file_name" and bool(asc) and bool(folders_first):
+                    try:
+                        self.policies.save_disk_snapshot(self._page_provider, cid_s, {"limit": lim, **fetched})
+                    except Exception:
+                        pass
+                return fetched
+
+            raw_page, from_cache = self.cache.get_or_fetch(
+                key,
+                ttl=page_ttl,
+                force=bool(force),
+                owner_cid=cid_s,
+                fetch_fn=_fetch,
+                ancestors_fn=lambda d: [n.get("cid", "") for n in (d.get("path") or [])],
+            )
+            path_nodes = raw_page.get("path") or []
+            pol = self._resolve_cache_policy(cid_s, path_nodes)
+            raw_items = _sort_direct_items(raw_page.get("items") or [])
         # 若子文件夹已在子树缓存或目录统计缓存中，直接回填精确大小（0 API）
         for it in raw_items:
             if it.get("is_dir") and not it.get("size_ready"):
@@ -2565,6 +2691,8 @@ class DriveService(RecycleMixin):
             }
 
         eff_pid = str(item.get("parent_id") or from_s or "0")
+        if eff_pid == "0" and bool(item.get("is_dir")) and str(item.get("name") or "") in ("手机相册", "云下载", "最近接收"):
+            raise DriveForbiddenError(f"系统内置目录「{item['name']}」禁止重命名")
         from_path = self._ensure_dir_path(eff_pid)
         cfg = self._cfg_getter()
         with self._ro_conn() as conn:
@@ -2645,6 +2773,49 @@ class DriveService(RecycleMixin):
             "cloud": {"done": [fid_s], "skipped_conflicts": [], "failed": []},
             "local": {"state": local_state},
         }
+
+    def set_top(
+        self,
+        *,
+        fids: Sequence[str],
+        from_cid: str,
+        top: bool = True,
+    ) -> dict[str, Any]:
+        """设置或取消 115 文件/文件夹置顶（同步 115 云端原生置顶状态并原地刷新缓存）。"""
+        fid_list = _validate_fids(list(fids))
+        from_s = _validate_cid(from_cid, field="from_cid", allow_root=True)
+        if self._is_master and self._is_external_busy():
+            raise DriveConflictError("媒体整理或合并入库正在写云盘，请稍后再调整置顶")
+        self._raise_if_cooldown()
+        with self._write_lane.acquire():
+            self._raise_if_cooldown()
+            try:
+                api, _ = self._ensure_client("write")
+            except Exception as exc:
+                raise self._wrap_api_exc(exc) from exc
+            try:
+                resp = api.gate.call(
+                    "fs_top",
+                    lambda: api.cookie_client.fs_top(fid_list, top=bool(top)),
+                    channel="cookie",
+                )
+            except Exception as exc:
+                raise self._wrap_api_exc(exc) from exc
+        if not isinstance(resp, dict) or resp.get("state") not in (True, 1, "1"):
+            msg = str((resp or {}).get("error") or (resp or {}).get("message") or "设置置顶失败") if isinstance(resp, dict) else "设置置顶失败"
+            raise DriveError(msg, status=409)
+
+        # 原地修补内存树、对 Emby SQLite 直读目录开启短暂回源，并失效父目录分页缓存与磁盘首页快照
+        t_hit = self.subtree_cache.find_tree(from_s)
+        if t_hit is not None and t_hit.patch_top(fid_list, top=bool(top)):
+            self._schedule_persist_tree(t_hit)
+        self._invalidate_cheap([from_s], [self.registry.get_dir_path(from_s) or []])
+        self._mark_live_bypass([from_s], ttl=300.0)
+        try:
+            self.policies.delete_disk_snapshot(self._page_provider, from_s)
+        except Exception:
+            pass
+        return {"ok": True, "top": bool(top), "fids": fid_list}
 
     def move(
         self,

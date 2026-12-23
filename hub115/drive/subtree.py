@@ -62,6 +62,7 @@ def _norm_node(raw: Mapping[str, Any], default_pid: str) -> Optional[dict[str, A
         "pickcode": str(raw.get("pickcode") or ""),
         "sha1": "" if is_dir else str(raw.get("sha1") or "").upper(),
         "ext": "" if is_dir else extract_file_ext(name).lower(),
+        "is_top": 1 if int(raw.get("is_top") or 0) else 0,
     }
 
 
@@ -200,6 +201,7 @@ class P115SubtreeSnapshot:
                             "ctime": it["ctime"],
                             "mtime": it["mtime"],
                             "pickcode": it["pickcode"],
+                            "is_top": int(it.get("is_top") or 0),
                         }
                     )
                 else:
@@ -213,6 +215,7 @@ class P115SubtreeSnapshot:
                             "mtime": it["mtime"],
                             "pickcode": it["pickcode"],
                             "sha1": it["sha1"],
+                            "is_top": int(it.get("is_top") or 0),
                         }
                     )
             return {
@@ -561,6 +564,9 @@ class P115SubtreeSnapshot:
                 if nd["pickcode"] and cur.get("pickcode") != nd["pickcode"]:
                     cur["pickcode"] = nd["pickcode"]
                     upd = True
+                if int(cur.get("is_top") or 0) != int(nd.get("is_top") or 0):
+                    cur["is_top"] = int(nd.get("is_top") or 0)
+                    upd = True
                 if not cur["is_dir"]:
                     if cur.get("size") != nd["size"] and (nd["size"] or not cur.get("size")):
                         cur["size"] = nd["size"]
@@ -619,6 +625,10 @@ class P115SubtreeSnapshot:
             if cid_s not in self.folder_ids:
                 return None
             old_children = list(self.children_by_parent.get(cid_s, ()))
+            old_top_ids = {
+                nid for nid, item in self.items_by_id.items()
+                if int(item.get("is_top") or 0)
+            }
             _ext, removed_dirs = self._remove_nodes_locked(old_children)
             self.children_by_parent.pop(cid_s, None)
 
@@ -627,6 +637,8 @@ class P115SubtreeSnapshot:
                 nd = _norm_node({**d, "is_dir": True}, cid_s)
                 if nd is None or nd["id"] in (cid_s, self.root_cid):
                     continue
+                if "is_top" not in d and nd["id"] in old_top_ids:
+                    nd["is_top"] = 1
                 raw_dirs[nd["id"]] = nd
             reach: set[str] = {cid_s}
             changed = True
@@ -666,6 +678,8 @@ class P115SubtreeSnapshot:
                 if nf["parent_id"] not in reach:
                     orphans += 1
                     continue
+                if "is_top" not in f and nf["id"] in old_top_ids:
+                    nf["is_top"] = 1
                 self.items_by_id[nf["id"]] = nf
                 lst = self.children_by_parent.setdefault(nf["parent_id"], [])
                 if nf["id"] not in lst:
@@ -844,15 +858,33 @@ class P115SubtreeSnapshot:
                 return ("" if it["is_dir"] else str(it.get("ext") or ""), nm)
             return nm
 
+        def _sort_one(group: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            top_g = [x for x in group if int(x.get("is_top") or 0)]
+            norm_g = [x for x in group if not int(x.get("is_top") or 0)]
+            top_g.sort(key=_sort_key, reverse=not asc)
+            norm_g.sort(key=_sort_key, reverse=not asc)
+            return top_g + norm_g
+
         if folders_first:
             dirs = [x for x in raw_items if x["is_dir"]]
             files = [x for x in raw_items if not x["is_dir"]]
-            dirs.sort(key=_sort_key, reverse=not asc)
-            files.sort(key=_sort_key, reverse=not asc)
-            return dirs + files
-        merged = list(raw_items)
-        merged.sort(key=_sort_key, reverse=not asc)
-        return merged
+            return _sort_one(dirs) + _sort_one(files)
+        return _sort_one(list(raw_items))
+
+    def patch_top(self, fids: Sequence[str], *, top: bool) -> bool:
+        """原地修补内存子树内指定条目的 is_top 标记（0 API）。"""
+        val = 1 if top else 0
+        changed = False
+        with self._op_lock:
+            for fid in fids:
+                it = self.items_by_id.get(str(fid))
+                if it is not None and int(it.get("is_top") or 0) != val:
+                    it["is_top"] = val
+                    changed = True
+            if changed:
+                self.rev += 1
+                self.modified_at = time.time()
+        return changed
 
     def list_folder(
         self,
@@ -1696,12 +1728,24 @@ class P115SubtreeCache:
                 return False
             self._warm_pending += 1
 
-        # 记录首页直接子目录的 mtime/ctime（list_dirs_flat 返回的目录不含时间戳，可无损合并）
+        # 记录首页直接子目录的 mtime/ctime/is_top（list_dirs_flat 返回的目录不含时间戳与置顶标记，可无损合并）
         dir_meta_by_id = {
-            str(it.get("id") or ""): (int(it.get("mtime") or 0), int(it.get("ctime") or 0))
+            str(it.get("id") or ""): (
+                int(it.get("mtime") or 0),
+                int(it.get("ctime") or 0),
+                1 if int(it.get("is_top") or 0) else 0,
+            )
             for it in init_list
             if it.get("is_dir") and it.get("id")
         }
+        old_top_ids: set[str] = set()
+        with self._lock:
+            prev_tree = self._trees.get(rcid)
+            if prev_tree is not None:
+                old_top_ids = {
+                    nid for nid, item in prev_tree.items_by_id.items()
+                    if int(item.get("is_top") or 0)
+                }
         rpath_copy = [dict(n) for n in (root_path or [])]
 
         def _still_mine() -> bool:
@@ -1747,19 +1791,33 @@ class P115SubtreeCache:
                 dirs = []
                 for d in (bundle.get("dirs") or []):
                     dd = dict(d)
-                    dm = dir_meta_by_id.get(str(dd.get("id") or ""))
+                    did_s = str(dd.get("id") or "")
+                    dm = dir_meta_by_id.get(did_s)
                     if dm is not None:
                         if not dd.get("mtime"):
                             dd["mtime"] = dm[0]
                         if not dd.get("ctime"):
                             dd["ctime"] = dm[1]
+                        if "is_top" not in dd:
+                            dd["is_top"] = dm[2]
+                    elif "is_top" not in dd and did_s in old_top_ids:
+                        dd["is_top"] = 1
                     dirs.append(dd)
+
+                files_in = []
+                for f in (bundle.get("files") or []):
+                    if "is_top" not in f and str(f.get("id") or "") in old_top_ids:
+                        ff = dict(f)
+                        ff["is_top"] = 1
+                        files_in.append(ff)
+                    else:
+                        files_in.append(f)
 
                 snap = P115SubtreeSnapshot(
                     root_cid=rcid,
                     root_path=rpath_copy,
                     dirs=dirs,
-                    files=bundle.get("files") or [],
+                    files=files_in,
                     root_info=bundle.get("root_info"),
                     ttl=eff_ttl,
                 )

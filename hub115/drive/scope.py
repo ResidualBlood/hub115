@@ -196,6 +196,7 @@ def decorate_page_items(
             "pickcode": str(it.get("pickcode") or ""),
             "sha1": str(it.get("sha1") or ""),
             "ctrl": ctrl,
+            "is_top": 1 if int(it.get("is_top") or 0) else 0,
             "locked": bool(lock_reason),
             "lock_reason": lock_reason or "",
         }

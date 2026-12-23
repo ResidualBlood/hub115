@@ -303,6 +303,7 @@ def normalize_115_item(raw: Mapping[str, Any], normalize_attr_fn: Any = None) ->
         "sha1": sha1,
         "pickcode": pickcode,
         "mtime": mtime,
+        "is_top": 1 if parse_int_safe(raw.get("is_top"), 0) else 0,
     }
 
 
