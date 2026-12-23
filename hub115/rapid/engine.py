@@ -37,6 +37,7 @@ from api115 import (
     P115Gate,
     create_client,
 )
+from api115.errors import CookieUnconfirmedError
 from api115.utils import RISK_PAT, extract_file_ext, is_timeout_error
 
 from ..clouds.gdrive.api import GDriveApiError, GDriveClient, RangeGuardError
@@ -58,6 +59,11 @@ _FS_OPS_BATCH_COUNT = 50
 _FS_OPS_FLUSH_INTERVAL = 10.0
 _RISK_COOLDOWN_SECONDS = 120
 _RAPID_SINGLETON_LOCK = "hub115-gd-rapid"
+
+
+def _fatal_reason(exc: Exception) -> str:
+    label = "115 主账号暂不可用" if isinstance(exc, CookieUnconfirmedError) else "115 主账号登录已失效"
+    return f"{label}: {exc}"
 
 
 def _split_name_ext(name: str) -> tuple[str, str]:
@@ -701,7 +707,7 @@ class RapidEngine:
         except AccountLockBusyError:
             return
         except BatchFatalError as exc:
-            self._trigger_abort("paused", f"115 主账号登录已失效: {exc}")
+            self._trigger_abort("paused", _fatal_reason(exc))
             return
         except Exception as exc:
             err_s = str(exc)
@@ -821,7 +827,7 @@ class RapidEngine:
                 return
             except BatchFatalError as exc:
                 self._release_placeholder(idx_lock, file_index, target_name, tok, replacing_old)
-                self._trigger_abort("paused", f"115 主账号登录已失效: {exc}")
+                self._trigger_abort("paused", _fatal_reason(exc))
                 return
             except Exception as exc:
                 err_s = str(exc)
@@ -1285,7 +1291,7 @@ class RapidEngine:
                 self._save_item_result(item_id, state="failed", reason=f"GD 认证失败: {exc}", dst_cid=dm.cid)
         except BatchFatalError as exc:
             self._release_placeholder(idx_lock, file_index, target_name, tok, replacing_old)
-            self._trigger_abort("paused", f"115 主账号登录已失效: {exc}")
+            self._trigger_abort("paused", _fatal_reason(exc))
         except Exception as exc:
             self._release_placeholder(idx_lock, file_index, target_name, tok, replacing_old)
             self._save_item_result(item_id, state="failed", reason=f"实体上传异常: {str(exc)[:200]}", dst_cid=dm.cid)

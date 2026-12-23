@@ -16,6 +16,13 @@ class BatchFatalError(BatchError):
     """需要立即停止任务的致命错误（如 Cookie 失效且无法自动续登）。"""
 
 
+COOKIE_UNCONFIRMED = "暂时无法向 115 确认 Cookie 状态（网络、代理或 115 服务异常，不代表 Cookie 失效）"
+
+
+class CookieUnconfirmedError(BatchFatalError):
+    """没能从 115 得到关于登录状态的答复；任务照样中止，但不按登录失效处理。"""
+
+
 class BatchConflictError(BatchError):
     """移动前检测到目标目录存在同名冲突，且冲突策略为 abort。"""
 
@@ -82,6 +89,8 @@ class RecycleOpenRequiredError(BatchError):
 __all__ = [
     "BatchError",
     "BatchFatalError",
+    "COOKIE_UNCONFIRMED",
+    "CookieUnconfirmedError",
     "BatchConflictError",
     "PartialBatchError",
     "RetryableApiError",

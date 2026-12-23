@@ -47,7 +47,9 @@ from api115 import (
     read_open_token_file,
     write_cookie_atomic,
 )
+from api115.auth import login_unconfirmed
 from api115.client import P115ApiClient
+from api115.errors import COOKIE_UNCONFIRMED
 from api115.life import BEHAVIOR_TYPE_TO_NAME
 
 from .. import __version__
@@ -1783,7 +1785,7 @@ class WebApp:
         except Exception as exc:
             out["live_checked"] = True
             out["live_ok"] = False
-            out["live_error"] = str(exc)
+            out["live_error"] = f"{COOKIE_UNCONFIRMED}：{exc}" if login_unconfirmed(exc) else str(exc)
         finally:
             gate.close()
         if out.get("live_ok") and hasattr(self, "drive"):
