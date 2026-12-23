@@ -78,7 +78,7 @@ from ..clouds.p115 import P115ExtraAccountRegistry, P115ExtraBrowseService, P115
 from ..core.config import HARD_MAX_DAILY_UPLOAD_BYTES, MAPPING_GROUPS, ConfigError, HubConfig, load_config
 from ..core.config import telegram_view, webhook_problem
 from ..core.cronexpr import CronError, parse_cron
-from ..core.db import connect, fs_ops_has_pending, get_status_summary, life_set_state, transaction, utc_now_iso
+from ..core.db import connect, fs_ops_has_pending, get_status_summary, get_subtree_stats, life_set_state, transaction, utc_now_iso
 from ..core.locks import AccountLockBusyError, LifeSingletonBusyError, WriteLockBusyError
 from ..drive import DirCachePolicyStore, DriveApplier, DriveError, DriveService
 from ..drive.embydelete import EmbyDeleteService, parse_payload
@@ -237,6 +237,14 @@ def _norm_dir_path(p: str) -> str:
     while len(s) > 1 and s.endswith("/"):
         s = s[:-1]
     return s
+
+
+def _dir_rel(parent: str, child: str) -> Optional[str]:
+    """child 是 parent 本身或其子目录时返回相对部分（本身为空串），否则 None；按目录边界比较。"""
+    if child == parent:
+        return ""
+    prefix = parent.rstrip("/") + "/"
+    return child[len(prefix):] if child.startswith(prefix) else None
 
 
 def _fallback_library_svg(name: str, ctype: str = "") -> bytes:
@@ -1880,6 +1888,21 @@ class WebApp:
         return seen
 
     # ------------------------------------------------------------ Emby 媒体库视图聚合（16:9 海报墙）
+    def _subtree_stats(
+        self, summary: Optional[dict[str, Any]], name: str, subtrees: tuple[tuple[str, ...], ...]
+    ) -> list[dict[str, Any]]:
+        """分目录统计挂在当次 DB 汇总上，随汇总一起过期、一起失效。"""
+        if summary is None:
+            return [{} for _ in subtrees]
+        cache = summary.setdefault("_subtree_stats", {})
+        if (name, subtrees) not in cache:
+            conn = connect(self.cfg.db_path, readonly=True)
+            try:
+                cache[name, subtrees] = get_subtree_stats(conn, name, subtrees)
+            finally:
+                conn.close()
+        return cache[name, subtrees]
+
     def list_emby_libraries_view(self, *, force: bool = False) -> dict[str, Any]:
         """拉取 Emby 全部媒体库，并与 hub115 映射按目录前缀自动聚合关联。"""
         summary = self.db_summary(force=force)
@@ -1896,32 +1919,37 @@ class WebApp:
         lib_buckets: list[list[dict[str, Any]]] = [[] for _ in emby_libs]
         lib_norm_locs: list[list[str]] = [[_norm_dir_path(p) for p in lb.get("locations") or [] if _norm_dir_path(p)] for lb in emby_libs]
         unmatched: list[dict[str, Any]] = []
+        partial: dict[str, list[tuple[int, list[str]]]] = {}  # 映射名 -> [(库下标, 库在映射内的子目录)]
 
         for m in maps:
-            cand_paths = []
+            hits: dict[int, list[str]] = {}
+            # 优先按 Emby 侧目录认；一个库都对不上时才退回 hub115 侧目录
             for raw_p in (m.get("emby_root") or "", m.get("local_root") or ""):
-                np = _norm_dir_path(raw_p)
-                if np and np not in cand_paths:
-                    cand_paths.append(np)
-            best_idx = -1
-            best_score = (0, 0)
-            for idx, locs in enumerate(lib_norm_locs):
-                for loc in locs:
-                    for mp in cand_paths:
-                        sc = (0, 0)
-                        if mp == loc:
-                            sc = (3, len(loc))
-                        elif mp.startswith(loc + "/"):
-                            sc = (2, len(loc))
-                        elif loc.startswith(mp + "/"):
-                            sc = (1, len(mp))
-                        if sc > best_score:
-                            best_score = sc
-                            best_idx = idx
-            if best_idx >= 0:
-                lib_buckets[best_idx].append(m)
-            else:
+                root = _norm_dir_path(raw_p)
+                if not root:
+                    continue
+                for idx, locs in enumerate(lib_norm_locs):
+                    if any(_dir_rel(loc, root) is not None for loc in locs):
+                        hits[idx] = []  # 库目录覆盖整个映射
+                    elif subs := [sub for loc in locs if (sub := _dir_rel(root, loc)) is not None]:
+                        hits[idx] = subs
+                if hits:
+                    break
+            for idx, subs in hits.items():
+                if subs:
+                    partial.setdefault(m["name"], []).append((idx, subs))
+                lib_buckets[idx].append(m)
+            if not hits:
                 unmatched.append(m)
+
+        # 库只占映射的一部分时，该库看到的数字只统计自己目录下的文件
+        for name, parts in partial.items():
+            stats = self._subtree_stats(summary, name, tuple(tuple(subs) for _, subs in parts))
+            for (idx, _), st in zip(parts, stats):
+                lib_buckets[idx] = [
+                    {**m, "partial": True, "db": m["db"] and {**m["db"], **st}} if m["name"] == name else m
+                    for m in lib_buckets[idx]
+                ]
 
         libraries: list[dict[str, Any]] = []
         for idx, lb in enumerate(emby_libs):
@@ -1947,7 +1975,8 @@ class WebApp:
                     "type_label": _LIB_TYPE_LABELS.get(ctype, "混合内容"),
                     "locations": lb.get("locations") or [],
                     "refresh_status": lb.get("refresh_status") or "",
-                    "kind": "hub115" if ms else "local",
+                    # 合集、播放列表以及没有任何目录的系统库不算本地硬盘媒体库
+                    "kind": "hub115" if ms else "system" if ctype in ("boxsets", "playlists") or not lib_norm_locs[idx] else "local",
                     "mappings": ms,
                     "mapping_count": len(ms),
                     "enabled_count": len(enabled_ms),

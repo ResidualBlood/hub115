@@ -735,7 +735,8 @@
         const libs = data.libraries || [];
         const unmatched = data.unmatched_mappings || [];
         const hubLibs = libs.filter((x) => x.kind === "hub115");
-        const locLibs = libs.filter((x) => x.kind !== "hub115");
+        const locLibs = libs.filter((x) => x.kind === "local");
+        const sysLibs = libs.filter((x) => x.kind === "system");
 
         // 更新过滤分段器数字
         const fBtns = $$("#libFilterSeg button");
@@ -769,6 +770,7 @@
             const shaPill = st.videos > 0
                 ? `<span class="lib-pill ${pct >= 100 ? "sha-ok" : "sha-part"}">SHA-1 ${pct}%</span>`
                 : "";
+            const whole = wholeDirNote(lb);
             return `<div class="lib-card ${allOff ? "all-off" : ""}" data-libid="${esc(lb.id)}">
                 <div class="lib-poster" data-libopen="${esc(lb.id)}" title="点击管理关联的 115 目录">
                     <img src="${libImgUrl(lb)}" loading="lazy" alt="${esc(lb.name)}">
@@ -791,8 +793,8 @@
                     </div>
                     <div class="bar"><i style="width:${pct}%"></i></div>
                     <div class="lib-actions">
-                        <button class="btn btn-primary btn-xs" data-libsync="${esc(lb.id)}" data-apply="1" ${allOff ? 'disabled title="该库下所有映射均已停用"' : ""}>${ic("play")}同步</button>
-                        <button class="btn btn-ghost btn-xs" data-libsync="${esc(lb.id)}" data-apply="0" ${allOff ? "disabled" : ""} title="只读预览本库变动">${ic("eye")}预览</button>
+                        <button class="btn btn-primary btn-xs" data-libsync="${esc(lb.id)}" data-apply="1" ${allOff ? 'disabled title="该库下所有映射均已停用"' : `title="${whole}"`}>${ic("play")}同步</button>
+                        <button class="btn btn-ghost btn-xs" data-libsync="${esc(lb.id)}" data-apply="0" ${allOff ? "disabled" : ""} title="${whole || "只读预览本库变动"}">${ic("eye")}预览</button>
                         <div class="r">
                             <button class="btn btn-ghost btn-xs" data-libopen="${esc(lb.id)}">${ic("folders")}${lb.mapping_count > 1 ? `目录 (${lb.mapping_count})` : "管理"}</button>
                         </div>
@@ -803,12 +805,13 @@
 
         const renderLocalCard = (lb) => {
             const locStr = (lb.locations || []).join(" · ") || "本地目录";
+            const isSys = lb.kind === "system";
             return `<div class="lib-card is-local" data-libid="${esc(lb.id)}">
-                <div class="lib-poster" data-libopen="${esc(lb.id)}" title="点击查看本地目录详情">
+                <div class="lib-poster" data-libopen="${esc(lb.id)}" title="${isSys ? "点击查看详情" : "点击查看本地目录详情"}">
                     <img src="${libImgUrl(lb)}" loading="lazy" alt="${esc(lb.name)}">
                     <div class="lib-scrim"></div>
                     <div class="lib-top">
-                        <span class="lib-pill local">${ic("hdd")}本地直通</span>
+                        <span class="lib-pill local">${isSys ? "系统库" : `${ic("hdd")}本地直通`}</span>
                         <button class="lib-emby-btn" data-librefresh="${esc(lb.id)}" data-libname="${esc(lb.name)}" title="立即触发 Emby 扫描「${esc(lb.name)}」">${ic("refresh")}</button>
                     </div>
                 </div>
@@ -817,10 +820,10 @@
                         <div class="lib-name" title="${esc(lb.name)}">${esc(lb.name)}</div>
                         <div class="lib-type">${esc(lb.type_label)}</div>
                     </div>
-                    <div class="lib-loc" title="${esc(locStr)}">${esc(locStr)}</div>
+                    <div class="lib-loc" title="${esc(locStr)}">${esc(isSys ? "Emby 内置库" : locStr)}</div>
                     <div class="lib-actions">
                         <button class="btn btn-ghost btn-xs" data-librefresh="${esc(lb.id)}" data-libname="${esc(lb.name)}">${ic("refresh")}扫描 Emby</button>
-                        <div class="r"><span class="hint">直通播放 · 无需同步</span></div>
+                        <div class="r">${isSys ? "" : '<span class="hint">直通播放 · 无需同步</span>'}</div>
                     </div>
                 </div>
             </div>`;
@@ -835,11 +838,20 @@
             html += `<div class="lib-sec-h"><span>本地硬盘媒体库</span><span class="badge b-gray">${locLibs.length}</span><span class="sub">由反代直接回源本地盘，无需 STRM 同步</span></div>`;
             html += `<div class="lib-grid">${locLibs.map(renderLocalCard).join("")}</div>`;
         }
+        if (S.libFilter !== "hub115" && S.libFilter !== "local" && sysLibs.length) {
+            html += `<div class="lib-sec-h"><span>Emby 系统库</span><span class="badge b-gray">${sysLibs.length}</span><span class="sub">合集、播放列表等，不对应媒体目录</span></div>`;
+            html += `<div class="lib-grid">${sysLibs.map(renderLocalCard).join("")}</div>`;
+        }
         if (S.libFilter !== "local" && unmatched.length) {
             html += `<div class="lib-sec-h"><span>未关联 Emby 媒体库的映射</span><span class="badge b-amber">${unmatched.length}</span><span class="sub">本地目录尚未加入到任何 Emby 媒体库</span></div>`;
             html += `<div class="map-grid">${renderMapCardsHtml(unmatched, { hideCheck: true })}</div>`;
         }
         box.innerHTML = html || `<div class="card empty">当前筛选条件下暂无媒体库</div>`;
+    }
+
+    // 库只占某个映射的一部分时，同步/预览按钮提示实际范围
+    function wholeDirNote(lb) {
+        return (lb.mappings || []).some((m) => m.partial) ? "本库只占映射目录的一部分：会处理整个映射目录，不只本库" : "";
     }
 
     function openLibDetail(libId) {
@@ -853,9 +865,11 @@
         const lb = libs.find((x) => x.id === libId);
         if (!lb) { $("#libDetailModal").classList.remove("show"); return; }
         const is115 = lb.kind === "hub115";
+        const isSys = lb.kind === "system";
+        const whole = wholeDirNote(lb);
         const st = lb.stats || {};
         $("#ldModalTitle").textContent = `Emby 媒体库 · ${lb.name}`;
-        $("#ldAddMapBtn").style.display = "";
+        $("#ldAddMapBtn").style.display = isSys ? "none" : "";
         $("#ldAddMapBtn").dataset.libid = lb.id;
 
         const locsHtml = (lb.locations || []).length
@@ -882,15 +896,18 @@
                             <span>SHA-1 <b style="color:${pct >= 100 ? "var(--success)" : "var(--warn)"}">${pct}%</b></span>
                             <span>字幕 <b>${fmtNum((db.subtitles || {}).total || 0)}</b></span>
                         </div>
+                        ${m.partial ? '<div class="hint">以上只统计本库目录；同步、强刷、预览仍处理整个映射目录</div>' : ""}
                     </div>
                     <div class="ld-row-acts">
-                        <button class="btn btn-primary btn-xs" data-run1="${esc(m.name)}" data-apply="1" title="优先读本地缓存秒写 STRM（或遵循顶部强刷开关）">${ic("play")}同步</button>
-                        <button class="btn btn-ghost btn-xs" data-run1="${esc(m.name)}" data-apply="1" data-force="1" title="强制从 115 重新拉取此目录并更新缓存">${ic("refresh")}强刷</button>
-                        <button class="btn btn-ghost btn-xs" data-run1="${esc(m.name)}" data-apply="0">${ic("eye")}预览</button>
+                        <button class="btn btn-primary btn-xs" data-run1="${esc(m.name)}" data-apply="1" title="优先读本地缓存秒写 STRM（或遵循顶部强刷开关）${m.partial ? "；会处理整个映射目录" : ""}">${ic("play")}同步</button>
+                        <button class="btn btn-ghost btn-xs" data-run1="${esc(m.name)}" data-apply="1" data-force="1" title="强制从 115 重新拉取${m.partial ? "整个映射目录" : "此目录"}并更新缓存">${ic("refresh")}强刷</button>
+                        <button class="btn btn-ghost btn-xs" data-run1="${esc(m.name)}" data-apply="0" ${m.partial ? 'title="预览整个映射目录"' : ""}>${ic("eye")}预览</button>
                         <button class="btn btn-ghost btn-xs" data-edit="${esc(m.name)}">${ic("edit")}编辑</button>
                     </div>
                 </div>`;
             }).join("")}</div>`;
+        } else if (isSys) {
+            listHtml = `<div class="card empty" style="padding:24px 16px">这是 Emby 的系统库（合集、播放列表等），不对应媒体目录，无需同步。</div>`;
         } else {
             listHtml = `<div class="card empty" style="padding:24px 16px">
                 该媒体库位于本地硬盘，播放时由 <b>hub115-proxy</b> 直接零开销回源 Emby 播放，无需生成 115 STRM。<br>
@@ -905,13 +922,13 @@
                     <div class="ld-hero-title">
                         <b>${esc(lb.name)}</b>
                         <span class="badge ${is115 ? "b-blue" : "b-gray"}">${esc(lb.type_label)}</span>
-                        ${is115 ? `<span class="badge ${st.sha1_pct >= 100 ? "b-green" : "b-amber"}">SHA-1 ${st.sha1_pct || 0}%</span>` : '<span class="badge b-gray">本地直通</span>'}
+                        ${is115 ? `<span class="badge ${st.sha1_pct >= 100 ? "b-green" : "b-amber"}">SHA-1 ${st.sha1_pct || 0}%</span>` : `<span class="badge b-gray">${isSys ? "系统库" : "本地直通"}</span>`}
                     </div>
-                    <div class="hint">${is115 ? `关联 ${lb.mapping_count} 个 115 目录（启用 ${lb.enabled_count}）· 共 ${fmtNum(st.videos || 0)} 视频 (${fmtBytes(st.bytes || 0)})` : `Emby 本地文件夹数：${(lb.locations || []).length}`}</div>
+                    <div class="hint">${is115 ? `关联 ${lb.mapping_count} 个 115 目录（启用 ${lb.enabled_count}）· 共 ${fmtNum(st.videos || 0)} 视频 (${fmtBytes(st.bytes || 0)})` : isSys ? "Emby 内置库" : `Emby 本地文件夹数：${(lb.locations || []).length}`}</div>
                     <div class="ld-hero-acts">
-                        ${is115 ? `<button class="btn btn-primary btn-sm" data-libsync="${esc(lb.id)}" data-apply="1" data-force="0" ${!lb.enabled_count ? "disabled" : ""} title="复用已缓存的目录树秒级落盘（新目录自动拉云端）">${ic("play")}缓存秒写 STRM</button>` : ""}
-                        ${is115 ? `<button class="btn btn-ghost btn-sm" data-libsync="${esc(lb.id)}" data-apply="1" data-force="1" ${!lb.enabled_count ? "disabled" : ""} title="只重拉本媒体库的 115 云端目录树并刷新缓存">${ic("refresh")}强刷本库云端</button>` : ""}
-                        ${is115 ? `<button class="btn btn-ghost btn-sm" data-libsync="${esc(lb.id)}" data-apply="0" ${!lb.enabled_count ? "disabled" : ""}>${ic("eye")}预览</button>` : ""}
+                        ${is115 ? `<button class="btn btn-primary btn-sm" data-libsync="${esc(lb.id)}" data-apply="1" data-force="0" ${!lb.enabled_count ? "disabled" : ""} title="${whole || "复用已缓存的目录树秒级落盘（新目录自动拉云端）"}">${ic("play")}缓存秒写 STRM</button>` : ""}
+                        ${is115 ? `<button class="btn btn-ghost btn-sm" data-libsync="${esc(lb.id)}" data-apply="1" data-force="1" ${!lb.enabled_count ? "disabled" : ""} title="${whole || "只重拉本媒体库的 115 云端目录树并刷新缓存"}">${ic("refresh")}强刷本库云端</button>` : ""}
+                        ${is115 ? `<button class="btn btn-ghost btn-sm" data-libsync="${esc(lb.id)}" data-apply="0" ${!lb.enabled_count ? "disabled" : ""} title="${whole}">${ic("eye")}预览</button>` : ""}
                         <button class="btn btn-ghost btn-sm" data-librefresh="${esc(lb.id)}" data-libname="${esc(lb.name)}">${ic("tv")}扫描 Emby</button>
                     </div>
                 </div>
