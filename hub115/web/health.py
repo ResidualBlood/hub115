@@ -43,10 +43,10 @@ def _read_cookie(cfg: HubConfig) -> tuple[str, float] | None:
     return parse_cookie_meta(raw)[0] or "", mtime
 
 
-def _read_db(cfg: HubConfig) -> tuple[dict[str, Any], dict[str, str]]:
+def _read_db(cfg: HubConfig, timeout: float = 0) -> tuple[dict[str, Any], dict[str, str]]:
     # 不用 core.db.connect：它的 busy_timeout 为 30 秒
     uri = f"file:{urllib.parse.quote(cfg.db_path.resolve().as_posix(), safe='/:')}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True, timeout=0)
+    conn = sqlite3.connect(uri, uri=True, timeout=timeout)
     try:
         conn.row_factory = sqlite3.Row
         state = dict(conn.execute("SELECT * FROM life_state WHERE id = 1").fetchone())

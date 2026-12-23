@@ -182,7 +182,10 @@
     "tasks": true,
     "ingest": true,
     "proxy": "",
-    "api_base": ""
+    "api_base": "",
+    "commands": false,
+    "users": [],
+    "link_dir": ""
   },
   "life": {
     "enabled": false,

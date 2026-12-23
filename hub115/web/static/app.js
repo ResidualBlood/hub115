@@ -1609,6 +1609,8 @@
         if (tt) { tt.value = ""; tt.placeholder = tg.bot_token_set ? "已配置（留空保持不变）" : "123456:ABC..."; }
         const tgp = $('[data-k="telegram.proxy"]', scope);
         if (tgp) tgp.placeholder = tg.proxy_auth_set ? "已配置带认证代理（留空保持不变）" : "可选，如 socks5://127.0.0.1:7890";
+        const tgb = $("#tgBotState", scope);
+        if (tgb) tgb.textContent = tg.commands ? `机器人：${(tg.bot || {}).text || ""}` : "";
         const tgm = $("#tgMigrated", scope);
         if (tgm) {
             const moved = Object.entries(tg.migrated || {});
@@ -2333,6 +2335,15 @@
             for (const [a, b] of Object.entries(res.migrated || {})) rows.push(`群 ${a} 已升级为超级群组 ${b}，请更新发送目标`);
             box.textContent = rows.join("\n");
             box.style.display = rows.length ? "" : "none";
+        };
+        $("#tgUseDirBtn").onclick = async () => {
+            const cid = localStorage.getItem("hub115_links_cid");
+            if (!cid) { toast("请先到「添加链接」页选定一个目标目录", "warn"); return; }
+            try {
+                const t = await api("/api/links/target", { body: { cid } });
+                $('[data-k="telegram.link_dir"]').value = t.cid;
+                $("#tgDirPath").textContent = `${t.path}（保存后生效）`;
+            } catch (e) { toast(e.message, "err"); }
         };
         $("#schedSaveBtn").onclick = async () => {
             try { await api("/api/schedules", { body: { schedules: S.schedDraft } }); toast("定时计划已保存", "ok"); loadSettings(); }

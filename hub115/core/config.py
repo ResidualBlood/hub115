@@ -329,6 +329,10 @@ class TelegramCfg:
     ingest: bool = True
     proxy: str = field(default="", repr=False)
     api_base: str = ""
+    # 机器人命令用。不参与比较：改这三项不应打断正在发送的通知
+    commands: bool = field(default=False, compare=False)
+    users: tuple[str, ...] = field(default=(), compare=False)
+    link_dir: str = field(default="", compare=False)
 
 
 _TG_TOKEN_LIKE = re.compile(r"[0-9]+:(?=[0-9_-]*[A-Za-z])[A-Za-z0-9_-]{10,}")
@@ -338,6 +342,8 @@ _TG_TARGET = re.compile(r"(-?[1-9][0-9]{0,19}|@[A-Za-z][A-Za-z0-9_]{3,31})(:[1-9
 def telegram_from_raw(raw: dict[str, Any]) -> TelegramCfg:
     targets = raw.get("targets") or []
     targets = targets if isinstance(targets, list) else ["?"]  # 非数组交给 telegram_problem 报格式错误
+    users = raw.get("users") or []
+    users = users if isinstance(users, list) else ["?"]
     return TelegramCfg(
         enabled=raw.get("enabled", False),
         bot_token=str(raw.get("bot_token") or "").strip(),
@@ -346,7 +352,31 @@ def telegram_from_raw(raw: dict[str, Any]) -> TelegramCfg:
         **{k: raw.get(k, True) for k in ("alerts", "tasks", "ingest")},
         proxy=str(raw.get("proxy") or "").strip(),
         api_base=str(raw.get("api_base") or "").strip().rstrip("/"),
+        commands=raw.get("commands", False),
+        users=tuple(dict.fromkeys(u for u in (str(x).strip() for x in users) if u)),
+        link_dir=str(raw.get("link_dir") or "").strip(),
     )
+
+
+# 匿名管理员、频道身份、服务账号：它们背后是谁无法确认
+_TG_NOT_PEOPLE = frozenset(("1087968824", "136817688", "777000"))
+
+
+def telegram_commands_problem(tg: TelegramCfg) -> str:
+    """机器人命令配置的问题；单独判断，出错只停用命令，不影响通知。"""
+    if not isinstance(tg.commands, bool):
+        return "telegram.commands 须为 true 或 false"
+    if len(tg.users) > 20 or not all(re.fullmatch(r"[1-9][0-9]{0,19}", u) and u not in _TG_NOT_PEOPLE for u in tg.users):
+        return "telegram.users 每项须为个人账号的数字用户 ID，最多 20 个"
+    if tg.link_dir and not re.fullmatch(r"[1-9][0-9]{0,19}", tg.link_dir):
+        return "telegram.link_dir 须为 115 目录的数字 ID（不能是根目录）"
+    if not tg.commands:
+        return ""
+    if problem := telegram_problem(replace(tg, enabled=False)):
+        return problem
+    if not (tg.bot_token and tg.users and any(not t.startswith("@") for t in tg.targets)):
+        return "启用机器人命令须填写 bot_token、允许的用户 ID，以及至少一个数字会话 ID 的目标"
+    return ""
 
 
 def _url_ok(url: str, schemes: tuple[str, ...]) -> bool:
@@ -410,7 +440,9 @@ def telegram_view(tg: TelegramCfg, migrated: dict[str, str]) -> dict[str, Any]:
     info = proxy_safe_info(tg.proxy)  # 只用解析后重建的地址；带账号的整个不回显，避免原样存回丢掉账号
     proxy = f"{info['scheme']}://{info['host']}:{info['port']}" if info["enabled"] and "@" not in tg.proxy else ""
     return {
-        **{k: getattr(tg, k) is True for k in ("enabled", "alerts", "tasks", "ingest")},
+        **{k: getattr(tg, k) is True for k in ("enabled", "alerts", "tasks", "ingest", "commands")},
+        "users": [u for u in tg.users if u.isdigit() and clean(u)],
+        "link_dir": tg.link_dir if tg.link_dir.isdigit() and clean(tg.link_dir) else "",
         "api_base": "" if telegram_problem(TelegramCfg(api_base=tg.api_base)) else clean(tg.api_base),
         "targets": [t for t in tg.targets if clean(t)],
         "bot_token": "",
@@ -1157,6 +1189,10 @@ def load_config(config_path: str | Path = "") -> HubConfig:
     if tg_problem:
         warnings.append(f"Telegram 通知已停用: {tg_problem}")
         telegram = replace(telegram, enabled=False)
+    if problem := telegram_commands_problem(telegram):
+        if telegram.commands:
+            warnings.append(f"Telegram 机器人命令已停用: {problem}")
+        telegram = replace(telegram, commands=False)
 
     # ---- life (115 生活事件实时增量同步)
     life_raw = raw.get("life") or {}

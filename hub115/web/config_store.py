@@ -24,7 +24,7 @@ from ..core.config import (
     webhook_from_raw,
     webhook_problem,
 )
-from ..core.config import telegram_from_raw, telegram_problem
+from ..core.config import telegram_commands_problem, telegram_from_raw, telegram_problem
 
 _SECTION_KEYS: dict[str, tuple[str, ...]] = {
     "safety": (
@@ -223,7 +223,8 @@ def _merge_emby_delete(cur: Any, patch: dict[str, Any]) -> dict[str, Any]:
 def _merge_telegram(cur: Any, patch: dict[str, Any]) -> dict[str, Any]:
     """Token 留空即保留；换 API 地址须重填或清除，避免旧 Token 发给新接收方。"""
     cur = cur if isinstance(cur, dict) else {}
-    new = {**cur, **{k: patch[k] for k in ("enabled", "targets", "alerts", "tasks", "ingest", "api_base") if k in patch}}
+    keys = ("enabled", "targets", "alerts", "tasks", "ingest", "api_base", "commands", "users", "link_dir")
+    new = {**cur, **{k: patch[k] for k in keys if k in patch}}
     token = str(patch.get("bot_token") or "").strip()
     if patch.get("clear_bot_token"):
         new["bot_token"] = ""
@@ -237,7 +238,8 @@ def _merge_telegram(cur: Any, patch: dict[str, Any]) -> dict[str, Any]:
     moved = str(new.get("api_base") or "").strip().rstrip("/") != str(cur.get("api_base") or "").strip().rstrip("/")
     if moved and new.get("bot_token") and new["bot_token"] != token:
         raise ConfigError("更换 Telegram API 地址时请重新填写 Bot Token，或勾选清除已保存的 Token")
-    if problem := telegram_problem(telegram_from_raw(new)):
+    tg = telegram_from_raw(new)
+    if problem := telegram_problem(tg) or telegram_commands_problem(tg):
         raise ConfigError(problem)
     return new
 
