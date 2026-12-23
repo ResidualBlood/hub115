@@ -212,6 +212,9 @@ class UniversalTransferEngine:
         self._dst_local_root_abs: str = ""
         self._dst_local_root_real: str = ""
         self._dst_files_index: dict[str, dict[str, dict[str, Any]]] = {}  # rel_dir_cf -> {name_cf: meta}
+        # 目标端现有写法（目录含尚未重名者）：小写相对路径 -> {实际写法: id/meta}；目录 id 为 None 表示不可穿过的链接
+        self._dst_dir_spellings: dict[str, dict[str, Optional[str]]] = {}
+        self._dst_file_spellings: dict[str, dict[str, dict[str, Any]]] = {}
         self._dst_dup_dirs: set[str] = set()  # 同目录下存在同名文件的目录及其祖先（禁止整目录删除/复用）
         self._dst_extra_files: list[tuple[str, str, dict[str, Any]]] = []  # 被同名覆盖的额外目标文件（纳入计数与保留判定）
         self._dst_dirs_existing: dict[str, str] = {}  # rel_dir_cf -> id/path（供 sync 清理空目录）
@@ -973,6 +976,68 @@ class UniversalTransferEngine:
             self._scan_incomplete = f"目标端有多个同名或只差大小写的「{rel}」，分不清哪个是外层目录"
         self._dst_dir_cache[key] = self._dst_dirs_existing[key] = did
         self._dst_dirs_orig[key] = rel
+        self._dst_dir_spellings.setdefault(key, {})[rel] = did
+
+    def _index_dst_file(self, rel_dir: str, ent: dict[str, Any]) -> None:
+        if "/" in ent["name"]:  # GD 名称可含 "/"，拼成路径会冒充子目录里的文件
+            return
+        rel = f"{rel_dir}/{ent['name']}" if rel_dir else str(ent["name"])
+        self._dst_file_spellings.setdefault(rel.casefold(), {})[rel] = ent
+
+    def _pick_spelling(self, spellings: Mapping[str, Any], want: str) -> str:
+        """在同一父目录下只差大小写的现有写法里定位 want：同名优先；唯一候选沿用；没有返回 ""。"""
+        if want in spellings:
+            return want
+        parent = want.rpartition("/")[0]
+        found = sorted(p for p in spellings if p.rpartition("/")[0] == parent)
+        if len(found) > 1:
+            names = "、".join(p.rpartition("/")[2] for p in found)
+            raise ValueError(f"目标端有多个只差大小写的同名项（{names}），分不清「{want}」应写哪个，已跳过")
+        return found[0] if found else ""
+
+    def _match_dst_dir(self, rel_dir: str) -> tuple[str, bool]:
+        """按目标端现有写法逐级定位目录，返回 (实际相对路径, 途中是否有大小写重名)。"""
+        real, collided = "", False
+        if self._dst_dir_spellings.get("", {}).get("", "") is None:
+            raise ValueError("安全拦截：目标根目录读取失败，看不到其中的链接与重名，已跳过")
+        for seg in filter(None, rel_dir.split("/")):
+            if _is_mount_ep(self._dst_ep):
+                seg = seg.strip()  # 挂载驱动按去掉首尾空格的名称读写
+            want = f"{real}/{seg}" if real else seg
+            spellings = self._dst_dir_spellings.get(want.casefold()) or {}
+            collided = collided or len(spellings) > 1
+            real = self._pick_spelling(spellings, want) or want
+            if real in spellings and spellings[real] is None:
+                raise ValueError(f"安全拦截：目标目录「{real}」不能写入（链接指向范围外或无法确认，或目录读取失败），已跳过")
+        return real, collided
+
+    def _dst_needs_resolve(self, rel_dir: str, name: str) -> bool:
+        """路径上有大小写重名或不可穿过的链接：合并后的小写索引不可靠，须逐项定位。"""
+        try:
+            real, collided = self._match_dst_dir(rel_dir)
+        except ValueError:
+            return True
+        want = f"{real}/{name}" if real else name
+        return collided or ("/" not in name and len(self._dst_file_spellings.get(want.casefold()) or ()) > 1)
+
+    def _mount_link_in_scope(self, parent_rel: str, ent: Any, rel: str) -> bool:
+        """目录链接的真实指向须仍在目标目录内（keep_root 下外层目录里的链接须留在外层目录内）。无法确认按范围外。"""
+        base = str(self._dst_ep.get("id") or "").strip("/")
+        top, deeper, _ = rel.partition("/")
+        if top.casefold() in (self._collect_prune_scopes() or ()):
+            if not deeper:  # keep_root 的外层目录自身是链接：另一头不是本任务的目录
+                return False
+            base = f"{base}/{top}".lstrip("/")
+        real_path = getattr(self._mount_dst, "real_path", None)
+        if real_path is None:
+            return False
+        try:
+            target, scope, parent = real_path(ent.rel_path), real_path(base), real_path(parent_rel)
+        except Exception:
+            return False
+        if target == f"{parent.rstrip('/')}/{ent.name}":  # 链接没有被解析出指向
+            return False
+        return target == scope or target.startswith(scope.rstrip("/") + "/")
 
     def _preload_dest_snapshot(self) -> None:
         dk = self._dst_ep["kind"]
@@ -991,16 +1056,24 @@ class UniversalTransferEngine:
                 m_rel, cur_rel = q_m.popleft()
                 try:
                     entries = self._mount_dst.list_dir(m_rel)
-                except Exception:
+                except Exception:  # 里面可能有链接或重名，看不到就不写
+                    self._dst_dir_spellings.setdefault(cur_rel.casefold(), {})[cur_rel] = None
                     continue
                 for ent in entries:
                     if ent.name.endswith(".hub115.part"):
                         continue
+                    nrel = f"{cur_rel}/{ent.name}" if cur_rel else ent.name
+                    if ent.is_link and not (ent.is_dir and self._mount_link_in_scope(m_rel, ent, nrel)):
+                        # 不穿过去写，也不列举进去（镜像清理因此碰不到链接另一头）
+                        self._dst_dir_spellings.setdefault(nrel.casefold(), {})[nrel] = None
+                        if nrel.casefold() in (self._collect_prune_scopes() or ()):
+                            self._scan_incomplete = f"目标端外层目录「{nrel}」是链接，分不清清理范围"
+                        if ent.is_dir:
+                            continue
                     if ent.is_dir:
                         if ent.rel_path in seen_m:
                             continue
                         seen_m.add(ent.rel_path)
-                        nrel = f"{cur_rel}/{ent.name}" if cur_rel else ent.name
                         self._index_dst_dir(nrel, ent.rel_path)
                         q_m.append((ent.rel_path, nrel))
                     else:
@@ -1010,7 +1083,10 @@ class UniversalTransferEngine:
                             "size": int(ent.size or 0),
                             "mtime": int(ent.mtime or 0),
                             "sha1": "",
+                            # SMB 删除会跟随链接递归进去，链接条目本身不删
+                            "keep": ent.is_link and getattr(self._mount_dst, "real_path", None) is None,
                         }
+                        self._index_dst_file(cur_rel, self._dst_files_index[cur_rel.casefold()][ent.name.casefold()])
         elif dk == "local":
             lbs = LocalBrowseService(lambda: self._cfg)
             root_abs = lbs.assert_allowed_path(str(self._dst_ep["path"]), must_exist=False, role="dst")
@@ -1047,6 +1123,7 @@ class UniversalTransferEngine:
                                     "sha1": "",
                                     "stat_failed": stat_failed,
                                 }
+                                self._index_dst_file(cur_rel, self._dst_files_index[cur_rel.casefold()][entry.name.casefold()])
                 except OSError:
                     continue
         elif dk == "115":
@@ -1122,6 +1199,7 @@ class UniversalTransferEngine:
                         self._dst_extra_files.append((d_cf, n_cf, prev_f))
                         self._mark_dup_dir_chain(d_cf)
                     dmap_f[n_cf] = ent_f
+                    self._index_dst_file(prel, ent_f)
                 if orphan_dst_files > 0:
                     raise RuntimeError(f"目标平铺文件存在 {orphan_dst_files} 个文件无法匹配父目录")
                 if cached_d is None and not pending_dirs and orphan_dst_files == 0:
@@ -1134,6 +1212,8 @@ class UniversalTransferEngine:
                 self._dst_extra_files.clear()
                 self._dst_dirs_existing.clear()
                 self._dst_dirs_orig.clear()
+                self._dst_dir_spellings.clear()
+                self._dst_file_spellings.clear()
                 self._dst_dir_cache = {"": rcid}
                 try:
                     q_115: deque[tuple[str, str, int]] = deque([(rcid, "", 0)])
@@ -1177,6 +1257,7 @@ class UniversalTransferEngine:
                                         self._dst_extra_files.append((d_cf_b, n_cf_b, prev_b))
                                         self._mark_dup_dir_chain(d_cf_b)
                                     dmap_b[n_cf_b] = ent_b
+                                    self._index_dst_file(cur_rel_d, ent_b)
                             off_d += len(its_d)
                             tot_d = int(pg_d.get("count") or 0)
                             want_d = max(want_d, tot_d)
@@ -1240,6 +1321,8 @@ class UniversalTransferEngine:
                                 "sha1": str(it.get("sha1") or "").upper(),
                                 "keep": slashed,
                             }
+                            if not slashed:
+                                self._index_dst_file(cur_rel, dmap[n_cf])
                     tok = str(page.get("next_page_token") or "")
                     if not tok:
                         break
@@ -1264,14 +1347,15 @@ class UniversalTransferEngine:
             rd = str(rel_dir or "").strip("/")
         key = rd.casefold()
         with self._meta_lock:
-            hit = self._dst_dir_cache.get(key)
+            real, collided = self._match_dst_dir(rd)
+            hit = self._dst_dir_spellings.get(key, {}).get(real) if collided else self._dst_dir_cache.get(key)
             if hit is not None:
                 return hit
             lk = self._dst_dir_locks.setdefault(key, threading.Lock())
 
         with lk:
             with self._meta_lock:
-                hit2 = self._dst_dir_cache.get(key)
+                hit2 = self._dst_dir_spellings.get(key, {}).get(real) if collided else self._dst_dir_cache.get(key)
                 if hit2 is not None:
                     return hit2
             parent_rel, leaf = rd.rsplit("/", 1) if "/" in rd else ("", rd)
@@ -1307,7 +1391,10 @@ class UniversalTransferEngine:
             else:
                 raise ValueError(f"不支持的目标类型: {dk!r}")
             with self._meta_lock:
-                self._dst_dir_cache[key] = new_id
+                if collided:  # 小写缓存分不开重名目录
+                    self._dst_dir_spellings.setdefault(key, {})[real] = new_id
+                else:
+                    self._dst_dir_cache[key] = new_id
             return new_id
 
     # ============================================================ 3. 源流适配器
@@ -1429,6 +1516,15 @@ class UniversalTransferEngine:
         with self._meta_lock:
             dmap = self._dst_files_index.get(rel_dir.casefold()) or {}
             ex = dmap.get(name.casefold())
+            real, collided = self._match_dst_dir(rel_dir)
+            want = f"{real}/{name}" if real else name
+            spellings = {} if "/" in name else self._dst_file_spellings.get(want.casefold()) or {}
+            if collided or len(spellings) > 1:
+                if self._conflict == "replace":
+                    pick = self._pick_spelling(spellings, want)
+                else:  # 跳过/改名不覆盖任何现有文件，不必区分是哪一个
+                    pick = want if want in spellings else next((p for p in spellings if p.rpartition("/")[0] == real), "")
+                ex = spellings.get(pick)
         if ex is None:
             return "proceed", name, None
 
@@ -3433,6 +3529,7 @@ class UniversalTransferEngine:
                 ]
                 skip_updates: list[tuple[str, str, str, int, int]] = []
                 exact_ids_set: set[int] = set()
+                resolve_ids: set[int] = set()
                 now_diff = int(time.time())
                 for cr in cand_rows:
                     rdir_c = str(cr["rel_dir"] or "").strip("/")
@@ -3443,6 +3540,9 @@ class UniversalTransferEngine:
                         src_mt_c = int(str(cr.get("mime") or "0"))
                     except ValueError:
                         src_mt_c = 0
+                    if self._dst_needs_resolve(rdir_c, nm_c):
+                        resolve_ids.add(int(cr["id"]))
+                        continue
                     dmap_c = self._dst_files_index.get(rdir_c.casefold())
                     if not dmap_c:
                         continue
@@ -3487,7 +3587,9 @@ class UniversalTransferEngine:
                 conn.execute("UPDATE rapid_jobs SET current_name='', heartbeat_at=? WHERE id=?", (now_diff, self._job_id))
                 rapid_job_recount(conn, self._job_id, in_tx=True)
 
-            n_reused = self._plan_and_reuse_115_mirror(conn, cand_rows, exact_ids_set)
+            n_reused = self._plan_and_reuse_115_mirror(
+                conn, [c for c in cand_rows if int(c["id"]) not in resolve_ids], exact_ids_set
+            )
             n_dst_dirs = len(self._dst_dirs_existing)
             n_dst_files = sum(len(m) for m in self._dst_files_index.values())
             n_left = max(0, len(cand_rows) - len(skip_updates) - n_reused)

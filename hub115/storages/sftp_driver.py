@@ -584,7 +584,8 @@ class SftpStorageDriver:
                 if not nm or nm in (".", "..") or nm.endswith(".hub115.part"):
                     continue
                 is_d = stat_mod.S_ISDIR(at.st_mode or 0)
-                if stat_mod.S_ISLNK(at.st_mode or 0):
+                is_l = stat_mod.S_ISLNK(at.st_mode or 0)
+                if is_l:
                     try:
                         st_l = sftp.stat(posixpath.join(rp, nm))
                         is_d = stat_mod.S_ISDIR(st_l.st_mode or 0)
@@ -600,6 +601,7 @@ class SftpStorageDriver:
                         size=0 if is_d else int(at.st_size or 0),
                         mtime=int(at.st_mtime or 0),
                         ext="" if is_d else os.path.splitext(nm)[1].lower(),
+                        is_link=is_l,
                     )
                 )
             return out
@@ -610,8 +612,8 @@ class SftpStorageDriver:
                 "import os,json,sys;"
                 "p=sys.argv[1];out=[];"
                 "\nfor e in os.scandir(p):"
-                "\n try: d=e.is_dir(follow_symlinks=True); st=e.stat(follow_symlinks=True); out.append([e.name,1 if d else 0,0 if d else st.st_size,int(st.st_mtime)])"
-                "\n except OSError: out.append([e.name,-1,0,0])"
+                "\n try: d=e.is_dir(follow_symlinks=True); st=e.stat(follow_symlinks=True); out.append([e.name,1 if d else 0,0 if d else st.st_size,int(st.st_mtime),e.is_symlink()])"
+                "\n except OSError: out.append([e.name,-1,0,0,False])"
                 "\nprint(json.dumps(out,ensure_ascii=False))"
             )
             try:
@@ -622,7 +624,7 @@ class SftpStorageDriver:
                 )
                 arr = json.loads(raw.decode("utf-8", errors="replace") or "[]")
                 out = []
-                for nm, is_d_i, sz, mt in arr:
+                for nm, is_d_i, sz, mt, is_l in arr:
                     if not nm or nm.endswith(".hub115.part"):
                         continue
                     if is_d_i < 0:
@@ -638,6 +640,7 @@ class SftpStorageDriver:
                             size=0 if is_d else int(sz),
                             mtime=int(mt),
                             ext="" if is_d else os.path.splitext(str(nm))[1].lower(),
+                            is_link=bool(is_l),
                         )
                     )
                 return out
@@ -658,8 +661,15 @@ class SftpStorageDriver:
             is_d = parts[0].startswith("d")
             sz = 0 if is_d else (int(parts[4]) if parts[4].isdigit() else 0)
             child_rel = f"{rel}/{nm}" if rel else nm
-            out.append(StorageEntry(name=nm, rel_path=child_rel, is_dir=is_d, size=sz, mtime=0, ext="" if is_d else os.path.splitext(nm)[1].lower()))
+            out.append(StorageEntry(name=nm, rel_path=child_rel, is_dir=is_d, size=sz, mtime=0, ext="" if is_d else os.path.splitext(nm)[1].lower(), is_link=parts[0].startswith("l")))
         return out
+
+    def real_path(self, rel_path: str) -> str:
+        """服务端解析链接后的真实路径。"""
+        rp = self._remote_path(rel_path)
+        if self.backend == "paramiko":
+            return self._get_sftp()[1].normalize(rp)
+        return self._ssh_exec_bytes(f"readlink -f -- {shlex.quote(rp)}", timeout=15).decode("utf-8").rstrip("\n")
 
     def stat(self, rel_path: str) -> StorageEntry:
         rel = normalize_rel_path(rel_path)
@@ -779,7 +789,7 @@ class SftpStorageDriver:
         if self.backend == "paramiko":
             _, sftp = self._get_sftp()
             try:
-                at = sftp.stat(rp)
+                at = sftp.lstat(rp)  # 链接只删链接本身，不跟进去递归删除
                 if stat_mod.S_ISDIR(at.st_mode or 0):
                     self._rmdir_recursive_paramiko(sftp, rp)
                 else:
