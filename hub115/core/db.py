@@ -1517,6 +1517,46 @@ def get_status_summary(
     }
 
 
+def get_subtree_stats(
+    conn: sqlite3.Connection, mapping_name: str, subtrees: Sequence[Sequence[str]]
+) -> list[dict[str, Any]]:
+    """
+    按映射内的子目录汇总视频/字幕（只读）。subtrees 每组是若干相对目录，组内取并集；
+    返回与各组对应的 {"videos": ..., "subtitles": ...}，结构同 get_status_summary。单次扫描完成。
+    """
+    # 组内嵌套的目录只留最外层，之后各目录互不重叠，组的数字就是目录数字之和
+    groups = [{d for d in g if not any(d.startswith(o + "/") for o in g)} for g in subtrees]
+    dirs = sorted(set().union(*groups))
+    # 每个目录只算一次、直接在聚合里判断：按标志分组要对全部行做临时排序，几十万行时慢数倍
+    cols = ", ".join(
+        f"SUM(p >= ? AND p < ?) AS n{i}, SUM(CASE WHEN p >= ? AND p < ? THEN size END) AS b{i}" for i in range(len(dirs))
+    )
+    params = [bound for d in dirs for bound in (d + "/", d + "0") * 2]  # "0" 是 "/" 的下一个字符
+    rows = conn.execute(
+        f"SELECT file_type, state, {cols} "
+        "FROM (SELECT file_type, state, size, COALESCE(local_rel, rel_path) AS p FROM master_files "
+        "WHERE mapping_id = (SELECT id FROM mappings WHERE name = ?)) "
+        "GROUP BY file_type, state",
+        [*params, mapping_name],
+    ).fetchall()
+
+    out: list[dict[str, Any]] = [
+        {kind: {"total": 0, "bytes": 0, "by_state": {}} for kind in ("videos", "subtitles")} for _ in groups
+    ]
+    for r in rows:
+        kind = "videos" if r["file_type"] == "video" else "subtitles"
+        for i, d in enumerate(dirs):
+            if not (cnt := int(r[f"n{i}"] or 0)):
+                continue
+            for group, st in zip(groups, out):
+                if d in group:
+                    agg = st[kind]
+                    agg["total"] += cnt
+                    agg["bytes"] += int(r[f"b{i}"] or 0)
+                    agg["by_state"][r["state"]] = agg["by_state"].get(r["state"], 0) + cnt
+    return out
+
+
 # ---------------------------------------------------------------- Phase 3：生活事件 & Emby 去抖 DAO
 
 _LIFE_STATE_FIELDS = frozenset({
