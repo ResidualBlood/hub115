@@ -4,6 +4,27 @@
 
 ---
 
+## [v0.12.1] - 2026-12-23
+
+### 核心亮点：Emby 媒体库归属与子目录精准统计（PR #42）、备份覆盖与镜像清理防越界保护（PR #44）、断网/SSL/5xx 不再误报「Cookie 无效」（PR #46）
+
+### 修复与优化 (Fixed)
+
+- **Emby 媒体库页不再把已同步的库误标为「本地直通」（PR #42，Closes #41，`hub115/core/db.py`、`web/server.py`、`app.js`、`index.html`）**：
+  - 同一映射目录下挂载多个 Emby 子目录库时，改为按目录包含关系归属（一个映射可关联多个 Emby 库），优先匹配 `emby_root`，避免容器路径巧合误认本地库。
+  - 新增只读单次扫描查询 `get_subtree_stats`（随现有 30 秒汇总缓存失效），对仅覆盖部分映射目录的库精准统计视频数、容量、SHA-1 与字幕，并在同步/强刷/预览按钮及详情弹窗注明实际处理范围仍为整个映射。
+  - 将合集、播放列表及无目录的系统库独立归为「Emby 系统库」，不再混入本地硬盘媒体库计数。
+- **备份「覆盖」与镜像清理严守目标目录边界（PR #44，Closes #43，`hub115/backup/transfer_engine.py`、`storages/{base,local_driver,sftp_driver,smb_driver}.py`）**：
+  - 修复目标端存在仅大小写不同的重名目录/文件（如 `Movies/` 与 `movies/`）时错盖其他目录的问题：同名精确匹配优先，无精确匹配且存在多个大小写候选时拒绝猜测并记为失败项（覆盖本机、挂载、115、Google Drive 目标）。
+  - 挂载目标下指向范围外的目录链接（含 `keep_root` 外层目录自身为链接）一律拒绝穿透写入与列举清理，无法解析指向的 SMB 链接同样拒绝写入与清理；修复 SFTP（paramiko）删除链接时递归误删目标的问题（改用 `lstat` 仅删除链接本身）；目标目录列举失败时拒绝盲写。
+- **网络异常 / SSL 断连 / 5xx 不再误报「Cookie 无效」（PR #46，Closes #45，`api115/{auth,errors}.py`、`hub115/drive/service.py`、`backup/transfer_engine.py`、`rapid/engine.py`、`web/{health,server}.py`）**：
+  - 在 `load_cookie_client` 与 `CookieReloginManager.relogin` 源头区分「无法向 115 确认登录状态（断网、SSL 断连、超时、代理、5xx、408、限流风控、验证页）」与「115 明确拒绝登录（401、99、990001 等）」，前者抛 `CookieUnconfirmedError`（`BatchFatalError` 子类），提示暂不可用且跳过注定失败的自动续登。
+  - 云盘页返回 503 且不再弹出重新扫码引导，`/health`、Webhook 与 Telegram 告警不再把此类瞬时断网误判为 `master_cookie: invalid`；明确登录拒绝仍保持最高判定优先级与即时告警。
+
+> **测试覆盖**：新增 34 项离线单元测试（`tests/test_emby_libraries_view.py` 4 项 + `tests/test_backup_replace_scope.py` 21 项 + `tests/test_login_unconfirmed.py` 9 项），全量 550+ 项测试套件在 Linux CI 全绿通过，零 SQLite Schema 变更（保持 `v10`）。
+
+---
+
 ## [v0.12.0] - 2026-12-23
 
 ### 核心亮点：垂直/水平双栏独立分屏与实时目录差异对比、全账号 115 云下载 / 链接分享 / 最近接收深度集成、115 原生置顶与三大系统目录守护、全云盘统一自定义分页（1～200）及自动记忆上次停留页
