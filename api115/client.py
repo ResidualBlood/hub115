@@ -714,6 +714,7 @@ class P115ApiClient:
         folders_first: bool = True,
         dirs_only: bool = False,
         strict_count: bool = False,
+        page_cap: int = 200,
     ) -> dict[str, Any]:
         """
         单页按需列举目录直接子项（严格只发 1 次 API 请求，绝不循环翻页，专供大目录前端分页浏览）：
@@ -723,7 +724,7 @@ class P115ApiClient:
         返回 {cid, count, path: [{cid, name}], items, offset, limit}。
         """
         cid_s = str(cid or "0").strip() or "0"
-        lim = max(1, min(int(limit or 100), 200))
+        lim = max(1, min(int(limit or 100), page_cap))
         off = max(0, int(offset or 0))
         eff_order = str(order or "file_name").strip()
         if eff_order not in ("file_name", "file_size", "user_utime", "file_type"):
@@ -1040,7 +1041,7 @@ class P115ApiClient:
         # 单级目录优先走官方 OpenAPI fs_mkdir_open
         if len(rem_parts) == 1 and self.has_open:
             seg = rem_parts[0]
-            cid = self._mkdir_single_open(seg, cur_pid)
+            cid, _created = self._mkdir_single_open(seg, cur_pid)
             self.dir_cache[key] = cid
             return cid
 
@@ -1051,6 +1052,13 @@ class P115ApiClient:
             cid_s = str(cid_int)
         self.dir_cache[key] = cid_s
         return cid_s
+
+    def create_dir(self, name: str, pid: str = "0") -> tuple[str, bool]:
+        """确保单级目录存在，返回 (cid, created)；只有 115 明确应答本次新建成功时 created 才为 True。"""
+        seg = normalize_115_path(name)
+        if seg and "/" not in seg and self.has_open:
+            return self._mkdir_single_open(seg, str(pid))
+        return self.ensure_dir(name, pid=pid), False
 
     def mkdir(self, name: str, pid: str = "0", *, exist_ok: bool = False) -> str:
         """
@@ -1107,7 +1115,7 @@ class P115ApiClient:
         self.dir_cache[(pid_s, seg)] = cid_s
         return cid_s
 
-    def _mkdir_single_open(self, name: str, pid: str) -> str:
+    def _mkdir_single_open(self, name: str, pid: str) -> tuple[str, bool]:
         try:
             resp = self._call_open(
                 "fs_mkdir_open",
@@ -1118,7 +1126,7 @@ class P115ApiClient:
             data = resp.get("data") or {}
             cid = str(data.get("file_id") or data.get("cid") or data.get("id") or "").strip()
             if cid:
-                return cid
+                return cid, True
         except BudgetExceededError:
             raise
         except Exception as exc:
@@ -1128,7 +1136,7 @@ class P115ApiClient:
         # 目录已存在或超时后查一次子目录拿现存 cid
         for it in self.list_dir_children(pid, dirs_only=True):
             if it["is_dir"] and it["name"] == name:
-                return it["id"]
+                return it["id"], False
         raise BatchError(f"fs_mkdir_open 创建/查找目录失败: pid={pid} name={name!r}")
 
     # ---------------------------------------------------------------- 4. 高倍效接口 #3：批量改名（>=5走 Cookie 1,000/批，小批量走 OpenAPI）
