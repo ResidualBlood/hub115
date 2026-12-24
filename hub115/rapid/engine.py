@@ -32,6 +32,7 @@ from typing import Any, Optional
 from api115 import (
     BatchError,
     BatchFatalError,
+    CallAbortedError,
     OssMultipartClient,
     P115ApiClient,
     P115Gate,
@@ -57,7 +58,6 @@ from .transfer import StreamingUploader
 LogFn = Callable[[str], None]
 _FS_OPS_BATCH_COUNT = 50
 _FS_OPS_FLUSH_INTERVAL = 10.0
-_RISK_COOLDOWN_SECONDS = 120
 _RAPID_SINGLETON_LOCK = "hub115-gd-rapid"
 
 
@@ -139,6 +139,7 @@ class RapidEngine:
         self._stop_event = threading.Event()
         self._sigterm_received = False
         self._abort_state: Optional[tuple[str, int, str]] = None  # (target_state, cooldown_until, reason)
+        self._tls = threading.local()
 
         self._dir_locks: dict[str, threading.Lock] = {}
         self._rel_to_dir: dict[str, _DirMeta] = {}
@@ -230,6 +231,62 @@ class RapidEngine:
             if self._abort_state is None:
                 self._abort_state = (target_state, int(cooldown_until), str(reason or "")[:400])
         self._stop_event.set()
+
+    def _halt_if_risk(self, server_msg: str = "") -> bool:
+        pause = getattr(self._gate, "pause", None)
+        if not getattr(pause, "hits", 0):
+            if not RISK_PAT.search(server_msg):
+                return False
+            pause.hit(self._gate.risk_pause_seconds)  # 补记到闸门，之后的请求照样拦下
+        from ..backup.transfer_engine import _RISK_COOLDOWN_SEC  # 避免 backup <-> rapid 循环导入
+
+        detail = getattr(pause, "reason", "") or server_msg
+        self._trigger_abort(
+            "queued",
+            f"115 风控/限流，已停止请求，{_RISK_COOLDOWN_SEC // 3600} 小时后自动续传（暂停后点「继续」可提前重试）；"
+            f"待传条目已保留{f': {detail}' if detail else ''}",
+            cooldown_until=int(time.time()) + _RISK_COOLDOWN_SEC,
+        )
+        return True
+
+    def _should_abort_115(self) -> bool:
+        if getattr(self._tls, "replacing", False):
+            return False
+        if self._halt_if_risk():
+            return True
+        return not getattr(self._tls, "cancelling", False) and self._read_control() in ("pause", "cancel")
+
+    @contextmanager
+    def _exempt_115(self, flag: str) -> Iterator[None]:
+        """replacing：新文件已传上去，改名删旧要做完；cancelling：终止后的清理照做，风控仍拦。"""
+        setattr(self._tls, flag, True)
+        try:
+            yield
+        finally:
+            setattr(self._tls, flag, False)
+
+    def _run_115_phase(self, fn: Callable[[], Any]) -> None:
+        try:
+            fn()
+        except Exception as exc:
+            if not (self._halt_if_risk() or isinstance(exc, CallAbortedError)):
+                raise
+
+    def _wait_out_risk_cooldown(self, conn: sqlite3.Connection) -> bool:
+        """别的任务刚命中风控时，本任务跟着排队，不去碰 115。"""
+        with self._db_lock, transaction(conn):
+            until = conn.execute(
+                "SELECT MAX(cooldown_until) FROM rapid_jobs WHERE id<>? AND state='queued' AND wait_reason='risk' AND cooldown_until>?",
+                (self._job_id, int(time.time())),
+            ).fetchone()[0]
+            if not until:
+                return False
+            conn.execute(
+                "UPDATE rapid_jobs SET state='queued', wait_reason='risk_hold', cooldown_until=?, control='', pid=NULL, error=? WHERE id=?",
+                (until, "其他任务刚命中 115 风控，等冷却结束后自动执行", self._job_id),
+            )
+        self._log(f"[hub115-rapid] 任务 #{self._job_id} 风控冷却中，延后执行")
+        return True
 
     @contextmanager
     def _account_lock_if_controlled(self) -> Iterator[None]:
@@ -348,7 +405,7 @@ class RapidEngine:
                     with sub_lk:
                         subdirs = self._subdir_cache.get(parent_cid)
                         if subdirs is None:
-                            children = self._api.list_dir_children(parent_cid, dirs_only=True)
+                            children = self._api.list_dir_children(parent_cid, dirs_only=True, require_complete=True)
                             subdirs = {str(c["name"]).casefold(): str(c["id"]) for c in children if c.get("is_dir") and c.get("id")}
                             self._subdir_cache[parent_cid] = subdirs
                         found_cid = subdirs.get(seg.casefold(), "")
@@ -364,19 +421,20 @@ class RapidEngine:
                         fresh_in_proc=False,
                     )
                 else:
-                    def _do_mkdir() -> str:
+                    def _do_mkdir() -> tuple[str, bool]:
                         with self._account_lock_if_controlled():
-                            return self._api.ensure_dir(seg, pid=parent_cid)
+                            return self._api.create_dir(seg, pid=parent_cid)
 
-                    new_cid = str(self._run_with_sync_wait(_do_mkdir))
+                    made_cid, created = self._run_with_sync_wait(_do_mkdir)
+                    new_cid = str(made_cid)
                     dm = _DirMeta(
                         rel_dir=next_rel,
                         parent_rel=cur_rel,
                         name=seg,
                         cid=new_cid,
                         parent_cid=parent_cid,
-                        created_by_job=True,
-                        fresh_in_proc=True,
+                        created_by_job=created or not self._api.has_open,
+                        fresh_in_proc=created,
                     )
                     with self._meta_lock:
                         if parent_cid in self._subdir_cache:
@@ -416,7 +474,7 @@ class RapidEngine:
                 fresh: dict[str, dict[str, Any]] = {}
             else:
                 assert self._api is not None
-                children = self._api.list_dir_children(dm.cid, dirs_only=False)
+                children = self._api.list_dir_children(dm.cid, dirs_only=False, require_complete=True)
                 fresh = {}
                 for it in children:
                     if it.get("is_dir"):
@@ -555,7 +613,7 @@ class RapidEngine:
         """F3 对账：区分 ('found', info) / ('absent', None) / ('error', None)，绝不把列目录失败误判为未落盘（P1-7）。"""
         assert self._api is not None
         try:
-            children = self._api.list_dir_children(dst_cid, dirs_only=False)
+            children = self._api.list_dir_children(dst_cid, dirs_only=False, require_complete=True)
         except Exception as exc:
             self._log(f"[hub115-rapid] uncertain 对账列目录失败 (cid={dst_cid}): {exc}")
             return "error", None
@@ -587,6 +645,26 @@ class RapidEngine:
         return _read_range
 
     def _swap_replace_file(
+        self,
+        *,
+        old_fid: str,
+        old_name: str,
+        new_fid: str,
+        tmp_name: str,
+        target_name: str,
+        keep_new_on_step1_fail: bool = False,
+    ) -> tuple[bool, str]:
+        with self._exempt_115("replacing"):
+            return self._swap_replaced_file(
+                old_fid=old_fid,
+                old_name=old_name,
+                new_fid=new_fid,
+                tmp_name=tmp_name,
+                target_name=target_name,
+                keep_new_on_step1_fail=keep_new_on_step1_fail,
+            )
+
+    def _swap_replaced_file(
         self,
         *,
         old_fid: str,
@@ -631,7 +709,7 @@ class RapidEngine:
             raise
         except Exception as exc:
             # 旧文件完好无损；纯秒传清理临时新文件，实体上传保留新文件以免浪费 24h 上传配额（P1-12）
-            if not keep_new_on_step1_fail:
+            if not keep_new_on_step1_fail and not self._halt_if_risk():
                 try:
                     with self._account_lock_if_controlled():
                         self._api.batch_delete([new_fid])
@@ -662,6 +740,7 @@ class RapidEngine:
                     self._api.batch_rename([(old_fid, old_name)], old_names={old_fid: bak_name}, allow_ext_change=True)
             except Exception as rb_exc:
                 self._log(f"[hub115-rapid] 严重警告: 回滚旧文件 {bak_name} -> {old_name} 失败: {rb_exc}")
+                return False, f"替换中断：旧文件暂名 {bak_name}，新文件暂名 {tmp_name}，均未删除: {str(exc)[:100]}"
             return False, f"替换阶段新文件改名失败（已回滚恢复旧文件）: {str(exc)[:140]}"
 
         # Step 3: 删除旧文件备份（允许旧文件已被外部删除的幂等情形）
@@ -704,15 +783,14 @@ class RapidEngine:
         try:
             dm = self._ensure_dir_chain(rel_dir)
             file_index = self._get_file_index(dm)
-        except AccountLockBusyError:
+        except (AccountLockBusyError, CallAbortedError):
             return
         except BatchFatalError as exc:
             self._trigger_abort("paused", _fatal_reason(exc))
             return
         except Exception as exc:
             err_s = str(exc)
-            if RISK_PAT.search(err_s):
-                self._trigger_abort("paused", f"115 触发风控冷却: {err_s}", cooldown_until=int(time.time()) + _RISK_COOLDOWN_SECONDS)
+            if self._halt_if_risk(err_s):
                 return
             self._save_item_result(item_id, state="failed", reason=f"准备目标目录失败: {err_s[:200]}", dst_cid="")
             return
@@ -807,7 +885,7 @@ class RapidEngine:
 
                 res = self._run_with_sync_wait(_do_rapid)
                 break
-            except AccountLockBusyError:
+            except (AccountLockBusyError, CallAbortedError):
                 self._release_placeholder(idx_lock, file_index, target_name, tok, replacing_old)
                 return
             except GDriveAuthError as exc:
@@ -831,13 +909,8 @@ class RapidEngine:
                 return
             except Exception as exc:
                 err_s = str(exc)
-                if RISK_PAT.search(err_s):
+                if self._halt_if_risk(err_s):
                     self._release_placeholder(idx_lock, file_index, target_name, tok, replacing_old)
-                    self._trigger_abort(
-                        "paused",
-                        f"115 触发风控冷却: {err_s}",
-                        cooldown_until=int(time.time()) + _RISK_COOLDOWN_SECONDS,
-                    )
                     return
                 if not _is_ambiguous_upload_error(exc):
                     # 确定性失败直接标 failed，不做无效对账与重发（P1-7）
@@ -882,6 +955,9 @@ class RapidEngine:
                 if r_st == "found" and found:
                     new_fid = found["file_id"]
                     new_pc = new_pc or found["pickcode"]
+                elif replacing_old is not None and self._should_abort_115():
+                    self._release_placeholder(idx_lock, file_index, target_name, tok, replacing_old)
+                    return
 
             replaced_ev: Optional[dict[str, Any]] = None
             reason_msg = "网络对账确认命中" if reconciled else ""
@@ -902,7 +978,8 @@ class RapidEngine:
                     return
                 if not swap_ok:
                     self._release_placeholder(idx_lock, file_index, target_name, tok, replacing_old)
-                    self._save_item_result(item_id, state="failed", reason=swap_msg, fid=new_fid, pickcode=new_pc, dst_cid=dm.cid)
+                    state = "pending" if self._halt_if_risk() else "failed"
+                    self._save_item_result(item_id, state=state, reason=swap_msg, fid=new_fid, pickcode=new_pc, dst_cid=dm.cid)
                     return
                 reason_msg = swap_msg
                 if old_fid:
@@ -985,12 +1062,7 @@ class RapidEngine:
 
         self._release_placeholder(idx_lock, file_index, target_name, tok, replacing_old)
         msg = str(res.get("statusmsg") or f"未知返回状态 status={status}")
-        if RISK_PAT.search(msg):
-            self._trigger_abort(
-                "paused",
-                f"115 触发风控冷却: {msg}",
-                cooldown_until=int(time.time()) + _RISK_COOLDOWN_SECONDS,
-            )
+        if self._halt_if_risk(msg):
             return
         self._save_item_result(item_id, state="failed", reason=msg[:220], dst_cid=dm.cid)
 
@@ -1091,7 +1163,8 @@ class RapidEngine:
                         return
                     if not swap_ok:
                         self._release_placeholder(idx_lock, file_index, target_name, tok, replacing_old)
-                        self._save_item_result(item_id, state="failed", reason=swap_msg, fid=new_fid, pickcode=new_pc, dst_cid=dm.cid)
+                        state = "need_upload" if self._should_abort_115() else "failed"
+                        self._save_item_result(item_id, state=state, reason=swap_msg, fid=new_fid, pickcode=new_pc, dst_cid=dm.cid)
                         return
                     reason_msg = f"{reason_in} · {swap_msg}"
                     if old_fid:
@@ -1282,7 +1355,8 @@ class RapidEngine:
                 return
 
             self._release_placeholder(idx_lock, file_index, target_name, tok, replacing_old)
-            self._save_item_result(item_id, state="failed", reason=out.reason, dst_cid=dm.cid)
+            stopped = self._should_abort_115()  # 上传器把被拦下的请求也报成 failed
+            self._save_item_result(item_id, state="need_upload" if stopped else "failed", reason=out.reason, dst_cid=dm.cid)
         except GDriveAuthError as exc:
             self._release_placeholder(idx_lock, file_index, target_name, tok, replacing_old)
             if exc.invalid_grant:
@@ -1294,7 +1368,8 @@ class RapidEngine:
             self._trigger_abort("paused", _fatal_reason(exc))
         except Exception as exc:
             self._release_placeholder(idx_lock, file_index, target_name, tok, replacing_old)
-            self._save_item_result(item_id, state="failed", reason=f"实体上传异常: {str(exc)[:200]}", dst_cid=dm.cid)
+            state = "need_upload" if self._should_abort_115() else "failed"
+            self._save_item_result(item_id, state=state, reason=f"实体上传异常: {str(exc)[:200]}", dst_cid=dm.cid)
         finally:
             self._budget.release_file_base()
 
@@ -1376,7 +1451,7 @@ class RapidEngine:
           - 仅收集最顶层空子树（子目录随父空目录一并删除），复核为空后合并 1 次 batch_delete(200/批)，
             彻底避免逐个调用 fs_delete_open 触发 115 并发删除锁 code=990019！
         """
-        if not self._clean_empty or self._api is None:
+        if not self._clean_empty or self._api is None or self._halt_if_risk():
             return 0
         # P1-9: 空目录保护集合与镜像删除守卫完全一致，覆盖所有待续传/延后/失败/不确定条目，防删除后重试失联
         protected_rels: set[str] = set()
@@ -1422,6 +1497,8 @@ class RapidEngine:
                     confirmed_empty_cids.add(dm.cid)
                     confirmed_empty_rels.add(dm.rel_dir)
                     confirmed_by_rel[dm.rel_dir] = dm
+            except CallAbortedError:
+                return 0
             except Exception as exc:
                 self._log(f"[hub115-rapid] 检查空目录 {dm.rel_dir} 跳过: {exc}")
 
@@ -1650,6 +1727,7 @@ class RapidEngine:
         flat_files: list[dict[str, Any]] = []
         snap_src = "云端平铺快照"
 
+        partial = False
         emby_snap = self._load_emby_sqlite_snapshot() if self._controlled else None
         if emby_snap is not None and (self._file_filter == "media" or len(emby_snap[1]) > 5000):
             flat_dirs, flat_files = emby_snap
@@ -1659,9 +1737,11 @@ class RapidEngine:
             info = self._api.get_item_info(self._dst_cid)
             fcnt = int(info.get("file_count") or 0)
             dcnt = int(info.get("folder_count") or 0)
+            partial = fcnt == 0 and dcnt == 0
             flat_dirs = self._api.list_dirs_flat(self._dst_cid) if dcnt > 0 else []
             flat_files, _, reported = self._api.list_files_flat(self._dst_cid) if fcnt > 0 else ([], [], 0)
-            if reported > len(flat_files):
+            if reported > len(flat_files) or (fcnt > 0 and reported == 0):
+                partial = True
                 self._scan_incomplete = f"115 目标平铺文件不完整（实得 {len(flat_files)} / 报告 {reported}）"
 
         children_by_p: dict[str, list[tuple[str, str]]] = {}
@@ -1715,6 +1795,7 @@ class RapidEngine:
             rdir = cid_to_rel.get(pcid)
             if rdir is None:
                 if not self._sync_snapshot_from_sqlite:  # 本地索引快照可能含目标目录之外的文件
+                    partial = True
                     self._scan_incomplete = "115 目标目录列表不完整（有文件找不到父目录）"
                 continue
             nm = str(f.get("name") or "")
@@ -1745,6 +1826,8 @@ class RapidEngine:
         self._sync_live_files = live_files
         self._sync_dup_dirs = dup_dirs_cf
         self._sync_live_dirs = live_dirs_cf
+        if partial:  # 缺项的缓存会让阶段二把漏掉的文件当作不存在而重复上传，改为逐目录列举
+            rel_to_dm, sub_cache, file_idx = {}, {}, {}
         with self._meta_lock:
             for rk, dmv in rel_to_dm.items():
                 self._rel_to_dir.setdefault(rk, dmv)
@@ -1991,6 +2074,18 @@ class RapidEngine:
             f"批量改名复用 {self._sync_stats['renamed']} | 剩余待秒传 {len(rem_pending) - len(reused_done)}"
         )
 
+    def _delete_in_chunks(self, ids: list[str], deleted: set[str]) -> None:
+        """逐批记下已删 ID，中途停下时已删的部分仍能通知本地。"""
+
+        def _do() -> None:
+            assert self._api is not None
+            with self._account_lock_if_controlled():
+                for i in range(0, len(ids), 200):
+                    res = self._api.batch_delete(ids[i : i + 200], chunk_size=200)
+                    deleted.update(str(x) for x in (res.get("deleted_fids") or []))
+
+        self._run_with_sync_wait(_do)
+
     def _mirror_prune_surplus(self) -> None:
         """
         镜像同步阶段三（rclone sync 删除阶段）：
@@ -2141,19 +2236,14 @@ class RapidEngine:
                     (f"镜像同步：批量清理 {len(surplus_files)} 个多余文件…", int(time.time()), self._job_id),
                 )
             fids_del = [f["fid"] for f in surplus_files]
+            del_set: set[str] = set()
             try:
-                def _do_del_files() -> dict[str, Any]:
-                    assert self._api is not None
-                    with self._account_lock_if_controlled():
-                        return self._api.batch_delete(fids_del, chunk_size=200)
-
-                del_res = self._run_with_sync_wait(_do_del_files)
-                del_set = set(str(x) for x in (del_res.get("deleted_fids") or []))
+                self._delete_in_chunks(fids_del, del_set)
             except Exception as exc:
                 self._sync_stats["prune_held"] = f"批量删除多余文件异常: {str(exc)[:160]}"
                 self._save_sync_stats()
                 self._log(f"[hub115-rapid] {self._sync_stats['prune_held']}")
-                return
+                top_surplus_dirs = []  # 已删掉的部分照常记事件
 
             for lf in surplus_files:
                 if lf["fid"] in del_set:
@@ -2189,16 +2279,9 @@ class RapidEngine:
             dd_set: set[str] = set()
             if dcids_del:
                 try:
-                    def _do_del_dirs() -> dict[str, Any]:
-                        assert self._api is not None
-                        with self._account_lock_if_controlled():
-                            return self._api.batch_delete(dcids_del, chunk_size=200)
-
-                    dd_res = self._run_with_sync_wait(_do_del_dirs)
-                    dd_set = set(str(x) for x in (dd_res.get("deleted_fids") or []))
+                    self._delete_in_chunks(dcids_del, dd_set)
                 except Exception as exc:
                     self._log(f"[hub115-rapid] 批量清理多余目录部分异常: {exc}")
-                    dd_set = set()
             for dm in verified_dirs:
                 if dm.cid in dd_set:
                     deleted_dir_items.append(
@@ -2364,9 +2447,6 @@ class RapidEngine:
             fcnt = int(info.get("file_count") or 0)
             dcnt = int(info.get("folder_count") or 0)
             if fcnt == 0 and dcnt == 0:
-                with self._meta_lock:
-                    self._subdir_cache[self._dst_cid] = {}
-                    self._dir_file_index[self._dst_cid] = {}
                 return
             if fcnt > 25000 or dcnt > 15000:
                 self._log(
@@ -2375,7 +2455,8 @@ class RapidEngine:
                 return
 
             flat_dirs = self._api.list_dirs_flat(self._dst_cid) if dcnt > 0 else []
-            flat_files, _, _ = self._api.list_files_flat(self._dst_cid) if fcnt > 0 else ([], [], 0)
+            flat_files, _, reported = self._api.list_files_flat(self._dst_cid) if fcnt > 0 else ([], [], 0)
+            partial = reported > len(flat_files) or (fcnt > 0 and reported == 0)
 
             children_by_p2: dict[str, list[tuple[str, str]]] = {}
             for d in flat_dirs:
@@ -2420,6 +2501,7 @@ class RapidEngine:
                 pcid = str(f.get("parent_id") or "").strip()
                 rdir = cid_to_rel2.get(pcid)
                 if rdir is None:
+                    partial = True
                     continue
                 nm = str(f.get("name") or "")
                 if not nm:
@@ -2436,6 +2518,8 @@ class RapidEngine:
                 live_map[(rdir.casefold(), nm.casefold())] = {**ent, "dst_cid": pcid}
 
             # 注入实时平铺快照至引擎缓存（阶段二对这些已存在目录 0 次额外 list_dir_children）
+            if partial:  # 缺项的缓存会导致重复上传；查到的同名同 SHA-1 仍可跳过
+                rel_to_dm2, sub_cache2, file_idx2 = {}, {}, {}
             with self._meta_lock:
                 for rel_k, dm_v in rel_to_dm2.items():
                     self._rel_to_dir.setdefault(rel_k, dm_v)
@@ -2471,7 +2555,11 @@ class RapidEngine:
                 f"载入 {len(flat_dirs)} 目录 / {len(flat_files)} 文件，批量跳过 {len(t2_hits)} 个已存在项，"
                 f"剩余 {len(rem_rows) - len(t2_hits)} 个进入秒传"
             )
+        except CallAbortedError:
+            raise
         except Exception as exc:
+            if self._halt_if_risk():
+                raise
             self._log(f"[hub115-rapid] 115 全局快照预热失败（自动回退按目录列举）: {exc}")
 
     def run(self) -> int:
@@ -2533,12 +2621,15 @@ class RapidEngine:
             with transaction(conn):
                 claimed = conn.execute(
                     "UPDATE rapid_jobs SET state = 'scanning', pid = ?, started_at = COALESCE(started_at, ?), "
-                    "heartbeat_at = ?, error = '' WHERE id = ? AND state IN ('queued','paused')",
+                    "heartbeat_at = ?, error = '', wait_reason = '', cooldown_until = 0 WHERE id = ? AND state IN ('queued','paused')",
                     (os.getpid(), now, now, self._job_id),
                 ).rowcount
             if claimed == 0:
                 self._log(f"[hub115-rapid] 任务 #{self._job_id} 当前状态为 {job.get('state')}，无法重复启动")
                 return 1
+
+            if self._wait_out_risk_cooldown(conn):
+                return 0
 
             hb_thread = self._start_heartbeat(hb_stop)
 
@@ -2633,6 +2724,9 @@ class RapidEngine:
             )
             self._api = api
             self._gate = gate
+            pause = getattr(gate, "pause", None)
+            if pause is not None:
+                pause.should_abort = self._should_abort_115
 
             # 若开启「秒传优先 + 实体上传兜底」，提前初始化配额账本以便按剩余额度精准唤醒（P1-10）
             if self._transfer_mode == "rapid_then_upload":
@@ -2701,10 +2795,7 @@ class RapidEngine:
                         )
 
             # ---- 阶段 1.5：115 目标全局内存预对比（镜像模式全树快照+批量移动改名复用；复制模式本地 0-API + 平铺快照预热）
-            if self._sync_mode == "sync":
-                self._prediff_mirror_sync()
-            else:
-                self._prediff_against_115()
+            self._run_115_phase(self._prediff_mirror_sync if self._sync_mode == "sync" else self._prediff_against_115)
 
             # 若开启「秒传优先 + 实体上传兜底」，初始化并发护栏、OSS 直连客户端、实时双向遥测与流式上传器
             if self._transfer_mode == "rapid_then_upload":
@@ -2877,38 +2968,49 @@ class RapidEngine:
                 except Exception as exc_ab:
                     self._log(f"[hub115-upload] 终止任务清理 OSS 分片会话告警: {exc_ab}")
 
-            if self._abort_state is not None:
-                st_out, cd_until, reason = self._abort_state
-                with self._db_lock, transaction(conn):
-                    conn.execute(
-                        "UPDATE rapid_jobs SET state = ?, control = '', pid = NULL, cooldown_until = ?, error = ?, "
-                        "current_name = '', finished_at = ? WHERE id = ?",
-                        (st_out, cd_until, reason, now_end if st_out == "failed" else None, self._job_id),
-                    )
-                _sync_rule_summary()
-                self._log(f"[hub115-rapid] 任务 #{self._job_id} 已暂停/中止 ({st_out}): {reason}")
-                return 0
+            def _finish_stopped(ctrl: str) -> bool:
+                self._halt_if_risk()
+                cooling = self._abort_state is not None and self._abort_state[0] == "queued"
+                if self._abort_state is not None and not (cooling and ctrl == "cancel"):
+                    st_out, cd_until, reason = self._abort_state
+                    wait = "risk" if st_out == "queued" else ""
+                    with self._db_lock, transaction(conn):
+                        # 冷却排队期间用户已点暂停的，按暂停收尾
+                        conn.execute(
+                            "UPDATE rapid_jobs SET state = CASE WHEN ? = 'queued' AND control = 'pause' THEN 'paused' ELSE ? END, "
+                            "wait_reason = ?, control = '', pid = NULL, cooldown_until = ?, error = ?, "
+                            "current_name = '', finished_at = ? WHERE id = ?",
+                            (st_out, st_out, wait, cd_until, reason, now_end if st_out == "failed" else None, self._job_id),
+                        )
+                    _sync_rule_summary()
+                    self._log(f"[hub115-rapid] 任务 #{self._job_id} 已暂停/中止 ({st_out}): {reason}")
+                    return True
 
-            if ctrl_end == "cancel":
-                _abort_open_sessions_on_cancel()
-                self._cleanup_empty_dirs()
-                with self._db_lock, transaction(conn):
-                    conn.execute(
-                        "UPDATE rapid_jobs SET state = 'cancelled', control = '', pid = NULL, current_name = '', finished_at = ? WHERE id = ?",
-                        (now_end, self._job_id),
-                    )
-                _sync_rule_summary()
-                self._log(f"[hub115-rapid] 任务 #{self._job_id} 已终止")
-                return 0
+                if ctrl == "cancel":
+                    with self._exempt_115("cancelling"):
+                        _abort_open_sessions_on_cancel()
+                        self._cleanup_empty_dirs()
+                    with self._db_lock, transaction(conn):
+                        conn.execute(
+                            "UPDATE rapid_jobs SET state = 'cancelled', control = '', pid = NULL, current_name = '', finished_at = ? WHERE id = ?",
+                            (now_end, self._job_id),
+                        )
+                    _sync_rule_summary()
+                    self._log(f"[hub115-rapid] 任务 #{self._job_id} 已终止")
+                    return True
 
-            if ctrl_end == "pause" or self._sigterm_received:
-                with self._db_lock, transaction(conn):
-                    conn.execute(
-                        "UPDATE rapid_jobs SET state = 'paused', control = '', pid = NULL, current_name = '' WHERE id = ?",
-                        (self._job_id,),
-                    )
-                _sync_rule_summary()
-                self._log(f"[hub115-rapid] 任务 #{self._job_id} 已暂停")
+                if ctrl == "pause" or self._sigterm_received:
+                    with self._db_lock, transaction(conn):
+                        conn.execute(
+                            "UPDATE rapid_jobs SET state = 'paused', control = '', pid = NULL, current_name = '' WHERE id = ?",
+                            (self._job_id,),
+                        )
+                    _sync_rule_summary()
+                    self._log(f"[hub115-rapid] 任务 #{self._job_id} 已暂停")
+                    return True
+                return False
+
+            if _finish_stopped(ctrl_end):
                 return 0
 
             # 检查是否仍有因 24h 配额延后的文件：置为 queued + cooldown_until 并主动退出释放单任务锁，到点由 Runner 自动唤醒！
@@ -2975,9 +3077,11 @@ class RapidEngine:
                 _sync_rule_summary()
                 return 1
 
-            self._cleanup_empty_dirs()
+            self._run_115_phase(self._cleanup_empty_dirs)
             if self._sync_mode == "sync":
-                self._mirror_prune_surplus()
+                self._run_115_phase(self._mirror_prune_surplus)
+            if _finish_stopped(self._read_control()):
+                return 0
             with self._db_lock, transaction(conn):
                 conn.execute(
                     "UPDATE rapid_jobs SET state = 'done', wait_reason = '', cooldown_until = 0, control = '', "
