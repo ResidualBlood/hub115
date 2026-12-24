@@ -528,23 +528,54 @@ class OssMultipartClient:
         """幂等上传单个分片（携带 Content-MD5 端到端校验），每次实际发送（含重试）前均触发 before_send 记账。"""
         if not md5_b64:
             md5_b64 = base64.b64encode(hashlib.md5(data).digest()).decode("ascii")
-        _st, hdrs, _body = self._request(
-            "PUT",
-            bucket,
-            object_key,
-            query_params={"partNumber": str(int(part_no)), "uploadId": str(upload_id)},
-            headers={"Content-Type": "application/octet-stream", "Content-MD5": md5_b64},
-            body=data,
-            timeout=timeout,
-            max_retries=4,
-            before_send=before_send,
-            on_progress=on_progress,
-            on_attempt_start=on_attempt_start,
-        )
+        try:
+            _st, hdrs, _body = self._request(
+                "PUT",
+                bucket,
+                object_key,
+                query_params={"partNumber": str(int(part_no)), "uploadId": str(upload_id)},
+                headers={"Content-Type": "application/octet-stream", "Content-MD5": md5_b64},
+                body=data,
+                timeout=timeout,
+                max_retries=4,
+                before_send=before_send,
+                on_progress=on_progress,
+                on_attempt_start=on_attempt_start,
+            )
+        except OssError as exc:
+            if exc.oss_code != "PartAlreadyExist":
+                raise
+            return self._confirm_stored_part(bucket, object_key, upload_id, int(part_no), data)
         etag = str(hdrs.get("etag") or "").strip()
         if not etag:
             raise OssError(f"UploadPart #{part_no} 响应缺少 ETag", status_code=200)
         return etag if etag.startswith('"') else f'"{etag}"'
+
+    def _confirm_stored_part(
+        self, bucket: str, object_key: str, upload_id: str, part_no: int, data: bytes | memoryview
+    ) -> str:
+        """
+        sequential 会话拒绝覆盖（409 PartAlreadyExist），多为首发已落盘、响应丢失后重发：
+        以 ListParts 为准，大小与 MD5 都一致才返回 ETag。ListParts 自身失败时沿用其状态码，调用方可保留会话续传。
+        """
+        try:
+            parts = self.list_parts(bucket, object_key, upload_id)
+        except OssError as exc:
+            raise OssError(
+                f"UploadPart #{part_no} 已存在 (409)，ListParts 对账失败: {exc}",
+                status_code=exc.status_code,
+                oss_code=exc.oss_code,
+                retryable=exc.retryable,
+            ) from exc
+        md5_hex = hashlib.md5(data).hexdigest()
+        for pno, etag, size in parts:
+            if pno == part_no and size == len(data) and etag.strip('"').lower() == md5_hex:
+                return etag
+        raise OssError(
+            f"UploadPart #{part_no} 已存在 (409)，对账发现 OSS 分片缺失或与本机内容不一致，放弃本次分片会话",
+            status_code=409,
+            oss_code="PartAlreadyExist",
+        )
 
     def list_parts(self, bucket: str, object_key: str, upload_id: str) -> list[tuple[int, str, int]]:
         """分页列出该 uploadId 在 OSS 已落盘的所有分片 [(part_no, etag, size), ...]，用于断点续传对账。"""

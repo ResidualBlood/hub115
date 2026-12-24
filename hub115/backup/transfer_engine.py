@@ -2425,6 +2425,8 @@ class UniversalTransferEngine:
                     self._oss.abort(bucket, obj_key, upload_id)
                 self._save_item_state(item_id, state="quota_deferred", reason="触发 24h 配额硬熔断，等待额度释放自动续传", defer_until=quota_hit[0], dst_cid=dst_cid, bytes_sent=bytes_sent_tot, sha1=sha1)
                 return
+            if isinstance(exc, OssError) and exc.oss_code == "PartAlreadyExist":
+                self._oss.abort(bucket, obj_key, upload_id)
             raise
         except OssError as exc:
             if exc.status_code == 203:
