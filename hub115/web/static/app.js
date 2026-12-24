@@ -2460,6 +2460,11 @@
         try {
             const r = await fetch("/health", { cache: "no-store" });
             if (!r.ok) throw new Error();
+            const d = await r.json().catch(() => null);
+            if (d && d.version) {
+                const ve = $("#verText");
+                if (ve) ve.textContent = "v" + d.version;
+            }
             el.style.color = "var(--success)";
             el.innerHTML = '<span class="dot"></span>运行正常';
         } catch (e) {
