@@ -2241,29 +2241,44 @@ class DriveService(RecycleMixin):
             raise DriveError("请输入搜索关键词", status=400)
         off = max(0, int(offset or 0))
         lim = max(1, min(int(limit or 100), 200))
-        key = ("s", cid_s, kw, off, lim)
 
-        def _fetch() -> dict[str, Any]:
-            self._raise_if_cooldown()
-            with self._read_lane.acquire():
+        # 优先在已就绪的子树内存快照内做 0-API 递归秒搜（免消耗 115 搜索接口额度与风控风险）
+        tree_cached = False
+        sub_res: Optional[dict[str, Any]] = None
+        if not force and cid_s != "0":
+            sub_tree = self.subtree_cache.find_tree(cid_s)
+            if sub_tree is not None and not sub_tree.is_dirty_within(cid_s):
+                sub_res = sub_tree.search_subtree(cid_s, kw, offset=off, limit=lim)
+
+        if sub_res is not None:
+            raw_res = sub_res
+            from_cache = True
+            tree_cached = True
+            path_nodes = sub_res.get("path") or self.registry.get_dir_path(cid_s) or []
+        else:
+            key = ("s", cid_s, kw, off, lim)
+
+            def _fetch() -> dict[str, Any]:
                 self._raise_if_cooldown()
-                try:
-                    api, _ = self._ensure_client("read")
-                    return api.search_page(kw, cid=cid_s, offset=off, limit=lim)
-                except Exception as exc:
-                    raise self._wrap_api_exc(exc) from exc
+                with self._read_lane.acquire():
+                    self._raise_if_cooldown()
+                    try:
+                        api, _ = self._ensure_client("read")
+                        return api.search_page(kw, cid=cid_s, offset=off, limit=lim)
+                    except Exception as exc:
+                        raise self._wrap_api_exc(exc) from exc
 
-        raw_res, from_cache = self.cache.get_or_fetch(
-            key,
-            ttl=self.cache.search_ttl,
-            force=bool(force),
-            owner_cid=cid_s,
-            fetch_fn=_fetch,
-        )
-        self.registry.remember_items(raw_res.get("items") or [], fallback_pid=cid_s)
+            raw_res, from_cache = self.cache.get_or_fetch(
+                key,
+                ttl=self.cache.search_ttl,
+                force=bool(force),
+                owner_cid=cid_s,
+                fetch_fn=_fetch,
+            )
+            self.registry.remember_items(raw_res.get("items") or [], fallback_pid=cid_s)
+            path_nodes = self.registry.get_dir_path(cid_s) or []
 
         cfg = self._cfg_getter()
-        path_nodes = self.registry.get_dir_path(cid_s) or []
         with self._ro_conn() as conn:
             scopes = self._load_scopes(conn, cfg)
             dir_scope, decorated = decorate_page_items(
@@ -2280,6 +2295,7 @@ class DriveService(RecycleMixin):
             "items": decorated,
             "scope": dir_scope,
             "from_cache": from_cache,
+            "tree_cached": tree_cached,
             "cooldown": self._cooldown_seconds(),
         }
 

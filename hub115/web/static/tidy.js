@@ -1028,9 +1028,98 @@
         } catch (_) {}
     }
 
+    function syncMetaDbModeButtons() {
+        const mdb = TD.mdbState || {};
+        const mode = mdb.mode || "off";
+        const ready = !!mdb.ready;
+        const isExt = mode === "external";
+        const isCreate = mode === "managed" && mdb.origin === "created";
+        const isImport = mode === "managed" && mdb.origin !== "created";
+        const isOff = mode === "off";
+
+        // 卡片 ①：自有本地目录 / 离线库
+        const extInp = $("#setTidyExtPath");
+        const extBtn = $("#setTidyUseExtBtn");
+        const extReload = $("#setTidyReloadExtBtn");
+        const curExt = (extInp ? extInp.value : "").trim();
+        const savedExt = String(mdb.external_path || "").trim();
+        const extDirty = curExt !== savedExt;
+        if (extBtn) {
+            const busy = extBtn.dataset.busy === "1";
+            if (isExt && ready && !extDirty) {
+                extBtn.className = "btn btn-soft-ok btn-sm";
+                extBtn.innerHTML = ic("check") + "<span>已启用</span>";
+                extBtn.disabled = true;
+            } else if (isExt && !ready) {
+                extBtn.className = curExt ? "btn btn-primary btn-sm" : "btn btn-ghost btn-sm";
+                extBtn.textContent = extDirty ? "校验并切换" : "重新校验";
+                extBtn.disabled = busy || !curExt;
+            } else if (isExt && extDirty) {
+                extBtn.className = curExt ? "btn btn-primary btn-sm" : "btn btn-ghost btn-sm";
+                extBtn.textContent = "校验并切换";
+                extBtn.disabled = busy || !curExt;
+            } else {
+                extBtn.className = (extDirty && curExt) ? "btn btn-primary btn-sm" : "btn btn-ghost btn-sm";
+                extBtn.textContent = "校验并启用";
+                extBtn.disabled = busy;
+            }
+        }
+        if (extReload) {
+            const showReload = isExt && ready && !extDirty && !!savedExt;
+            extReload.style.display = showReload ? "" : "none";
+            if (extReload.dataset.busy !== "1") extReload.disabled = false;
+        }
+
+        // 卡片 ②：一键启用空白本机叠加层
+        const createBtn = $("#setTidyCreateBlankBtn");
+        if (createBtn) {
+            const busy = createBtn.dataset.busy === "1";
+            if (isCreate && ready) {
+                createBtn.className = "btn btn-soft-ok btn-sm";
+                createBtn.innerHTML = ic("check") + "<span>已启用</span>";
+                createBtn.disabled = true;
+            } else if (isCreate && !ready) {
+                createBtn.className = "btn btn-primary btn-sm";
+                createBtn.textContent = "重新初始化";
+                createBtn.disabled = busy;
+            } else {
+                createBtn.className = "btn btn-ghost btn-sm";
+                createBtn.textContent = "初始化本机层";
+                createBtn.disabled = busy;
+            }
+        }
+
+        // 卡片 ③：在线 URL 导入公开包（启用态仍保留升级/补导入口）
+        const impInp = $("#setTidyImpUrl");
+        const impBtn = $("#setTidyImportBtn");
+        if (impBtn) {
+            const busy = impBtn.dataset.busy === "1";
+            const hasUrl = !!((impInp ? impInp.value : "").trim());
+            impBtn.className = hasUrl ? "btn btn-primary btn-sm" : "btn btn-ghost btn-sm";
+            impBtn.textContent = isImport ? "导入 / 更新公开包" : "开始在线导入";
+            impBtn.disabled = busy;
+        }
+
+        // 卡片 ④：纯在线模式
+        const offBtn = $("#setTidyUseOffBtn");
+        if (offBtn) {
+            const busy = offBtn.dataset.busy === "1";
+            if (isOff) {
+                offBtn.className = "btn btn-soft-ok btn-sm";
+                offBtn.innerHTML = ic("check") + "<span>已启用</span>";
+                offBtn.disabled = true;
+            } else {
+                offBtn.className = "btn btn-ghost btn-sm";
+                offBtn.textContent = "切换为纯在线";
+                offBtn.disabled = busy;
+            }
+        }
+    }
+
     function renderSettingsMetaDb(st, cand) {
         const badge = $("#setTidyStatusBadge");
         const mdb = (st && st.metadb) || {};
+        TD.mdbState = mdb;
         if (badge) {
             if (st && st.ready) {
                 badge.className = "badge b-green";
@@ -1068,7 +1157,7 @@
             }
         }
 
-        // 高亮 4 张模式卡
+        // 高亮 4 张模式卡并渲染标题栏状态徽标
         $$("#setTidyMdbModes .td-mode-card").forEach((el) => {
             const m = el.dataset.mdbmode;
             let on = false;
@@ -1076,13 +1165,26 @@
             else if (m === "external") on = mdb.mode === "external";
             else if (m === "create") on = mdb.mode === "managed" && mdb.origin === "created";
             else if (m === "import") on = mdb.mode === "managed" && mdb.origin !== "created";
+            const err = on && m !== "off" && !mdb.ready;
             el.classList.toggle("on", on);
+            el.classList.toggle("err", err);
+            const tag = el.querySelector(".td-mc-tag");
+            if (tag) {
+                if (on && !err) {
+                    tag.innerHTML = '<span class="badge b-green"><span class="dot"></span>当前已启用</span>';
+                } else if (err) {
+                    tag.innerHTML = `<span class="badge b-amber">${m === "external" ? "路径异常 · 需重新校验" : "未就绪 · 需重新处理"}</span>`;
+                } else {
+                    tag.innerHTML = "";
+                }
+            }
         });
 
         const extInp = $("#setTidyExtPath");
         if (extInp && !extInp.matches(":focus")) {
             extInp.value = mdb.external_path || "";
         }
+        syncMetaDbModeButtons();
 
         // 托管版本列表 & inbox 投递列表
         const verBox = $("#setTidyManagedList");
@@ -1299,38 +1401,62 @@
             finally { btn.disabled = false; }
         });
 
+        $("#setTidyExtPath")?.addEventListener("input", syncMetaDbModeButtons);
+        $("#setTidyImpUrl")?.addEventListener("input", syncMetaDbModeButtons);
+
         $("#setTidyUseOffBtn")?.addEventListener("click", async () => {
+            const btn = $("#setTidyUseOffBtn");
+            btn.dataset.busy = "1";
+            btn.disabled = true;
             try {
                 await api("/api/tidy/metadb/switch", { body: { mode: "off" } });
                 toast("已切换为纯在线模式（停用离线库）", "ok");
-                loadSettingsCard();
+                await loadSettingsCard();
             } catch (e) { toast(e.message, "err"); }
+            finally { delete btn.dataset.busy; syncMetaDbModeButtons(); }
         });
 
         $("#setTidyUseExtBtn")?.addEventListener("click", async () => {
             const p = ($("#setTidyExtPath") ? $("#setTidyExtPath").value : "").trim();
-            if (!p) { toast("请输入本地离线库文件的绝对路径", "err"); return; }
+            if (!p) { toast("请输入本地离线库目录或文件的绝对路径", "err"); return; }
             const btn = $("#setTidyUseExtBtn");
+            btn.dataset.busy = "1";
             btn.disabled = true;
             try {
                 await api("/api/tidy/metadb/switch", { body: { mode: "external", external_path: p } });
                 toast("自有本地离线库校验通过并已启用", "ok");
-                loadSettingsCard();
+                await loadSettingsCard();
             } catch (e) { toast(e.message, "err"); }
-            finally { btn.disabled = false; }
+            finally { delete btn.dataset.busy; syncMetaDbModeButtons(); }
+        });
+
+        $("#setTidyReloadExtBtn")?.addEventListener("click", async () => {
+            const p = ($("#setTidyExtPath") ? $("#setTidyExtPath").value : "").trim()
+                || String((TD.mdbState && TD.mdbState.external_path) || "").trim();
+            if (!p) { toast("未找到当前本地目录路径", "err"); return; }
+            const btn = $("#setTidyReloadExtBtn");
+            btn.dataset.busy = "1";
+            btn.disabled = true;
+            try {
+                await api("/api/tidy/metadb/switch", { body: { mode: "external", external_path: p } });
+                toast("已重新校验并重载本地离线库", "ok");
+                await loadSettingsCard();
+            } catch (e) { toast(e.message, "err"); }
+            finally { delete btn.dataset.busy; syncMetaDbModeButtons(); }
         });
 
         $("#setTidyCreateBlankBtn")?.addEventListener("click", async () => {
             const ok = await confirmDlg("初始化空白本机叠加层？", "将在数据目录初始化独立 ctmdb_local.sqlite（Schema v2.0）并启用纯本机沉淀模式。后续可随时在线导入公开元数据包或指纹包，本机沉淀数据永不受影响。");
             if (!ok) return;
             const btn = $("#setTidyCreateBlankBtn");
+            btn.dataset.busy = "1";
             btn.disabled = true;
             try {
                 const r = await api("/api/tidy/metadb/create", { body: {} });
                 toast(`已初始化并启用本机叠加层：${r.file}`, "ok");
-                loadSettingsCard();
+                await loadSettingsCard();
             } catch (e) { toast(e.message, "err"); }
-            finally { btn.disabled = false; }
+            finally { delete btn.dataset.busy; syncMetaDbModeButtons(); }
         });
 
         $("#setTidyImportBtn")?.addEventListener("click", async () => {
@@ -1339,6 +1465,7 @@
             const sha = ($("#setTidyImpSha") ? $("#setTidyImpSha").value : "").trim();
             const useProxy = !!($("#setTidyImpProxy") && $("#setTidyImpProxy").checked);
             const btn = $("#setTidyImportBtn");
+            btn.dataset.busy = "1";
             btn.disabled = true;
             try {
                 const r = await api("/api/tidy/metadb/import", {
@@ -1348,7 +1475,7 @@
                 toast("已开始后台流式导入并审计公开数据集，请查看进度条", "info");
                 pollSettingsImportJob(r.job_id);
             } catch (e) { toast(e.message, "err"); }
-            finally { btn.disabled = false; }
+            finally { delete btn.dataset.busy; syncMetaDbModeButtons(); }
         });
 
         $("#setTidyImpCancelBtn")?.addEventListener("click", async () => {

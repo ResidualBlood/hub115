@@ -165,6 +165,9 @@ body.collapsed .main { margin-left: 16px; }
 .btn-danger { background: var(--danger); color: #fff; }
 .btn-soft-danger { background: var(--danger-soft); color: var(--danger); border-color: rgba(239, 68, 68, .25); }
 .btn-soft-danger:hover:not(:disabled) { background: var(--danger); color: #fff; }
+.btn-soft-ok { background: var(--success-soft); color: var(--success); border-color: rgba(16, 185, 129, .32); font-weight: 600; }
+.btn-soft-ok:disabled { opacity: .92; cursor: default; }
+[data-theme="light"] .btn-soft-ok { color: #059669; background: rgba(16, 185, 129, .12); border-color: rgba(5, 150, 105, .3); }
 .btn-warn { background: linear-gradient(135deg, #d97706, #f59e0b); color: #fff; }
 .btn-sm { padding: 6px 12px; font-size: 12.5px; border-radius: 9px; }
 .btn-xs { padding: 4px 9px; font-size: 12px; border-radius: 8px; }
@@ -2166,8 +2169,20 @@ select.input.bk-ep-gd { width: 155px; flex: none; padding: 8px 10px; font-size: 
     padding: 10px 12px; border-radius: 9px; background: var(--panel-2); border: 1px solid var(--border);
     transition: border-color .15s;
 }
-.td-mode-card.on { border-color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); }
+.td-mode-card.on {
+    border-color: rgba(16, 185, 129, .45);
+    box-shadow: inset 3px 0 0 var(--success);
+    background: linear-gradient(90deg, rgba(16, 185, 129, .06), transparent 45%), var(--panel-2);
+}
+.td-mode-card.on.err {
+    border-color: rgba(245, 158, 11, .5);
+    box-shadow: inset 3px 0 0 var(--warn);
+    background: linear-gradient(90deg, rgba(245, 158, 11, .06), transparent 45%), var(--panel-2);
+}
 .td-mc-h { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 7px; font-size: 12.5px; flex-wrap: wrap; }
+.td-mc-title { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.td-mc-tag:empty { display: none; }
+.td-mc-tag .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; display: inline-block; }
 .td-mc-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .td-mc-row .input { flex: 1; min-width: 180px; }
 .td-mc-col { display: flex; flex-direction: column; gap: 7px; }

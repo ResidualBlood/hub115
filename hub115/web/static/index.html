@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>hub115</title>
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-    <link rel="stylesheet" href="/static/app.css?v=20261223dp10">
+    <link rel="stylesheet" href="/static/app.css?v=20261224mdb1">
     <script>
         (function () {
             var t = localStorage.getItem("hub115_theme") || "dark";
@@ -375,7 +375,7 @@
                             <div class="drv-tools">
                                 <div class="drv-search-box">
                                     <i data-ic="search"></i>
-                                    <input class="drv-search-inp" id="drvSearchInp" placeholder="过滤当前页 · 回车云端搜索…" autocomplete="off">
+                                    <input class="drv-search-inp" id="drvSearchInp" placeholder="过滤当前页 · 无结果自动云搜…" autocomplete="off">
                                     <button class="drv-search-clr" id="drvSearchClr" type="button" style="display:none" title="清除">✕</button>
                                 </div>
                                 <button class="icon-btn" id="drvRefreshBtn" type="button" title="强制刷新当前页（绕过缓存）"><i data-ic="refresh"></i></button>
@@ -1222,30 +1222,31 @@
                     <div class="td-mode-grid" id="setTidyMdbModes">
                         <!-- 模式 1：自有本地库 / v2 目录 -->
                         <div class="td-mode-card" data-mdbmode="external">
-                            <div class="td-mc-h"><b>① 自有本地目录 / 离线库</b><span class="hint">支持 v2 目录、ctmdb.sqlite 或旧版 v1 只读</span></div>
+                            <div class="td-mc-h"><span class="td-mc-title"><b>① 自有本地目录 / 离线库</b><span class="td-mc-tag" data-mdbtag="external"></span></span><span class="hint">支持 v2 目录、ctmdb.sqlite 或旧版 v1 只读</span></div>
                             <div class="td-mc-row">
                                 <input class="input mono" id="setTidyExtPath" placeholder="/mnt/ctmdb 或 /mnt/ctmdb/ctmdb.sqlite">
-                                <button class="btn btn-primary btn-sm" type="button" id="setTidyUseExtBtn" style="flex:none">校验并启用</button>
+                                <button class="btn btn-ghost btn-sm" type="button" id="setTidyReloadExtBtn" style="flex:none;display:none" title="重新扫描并重载当前目录（新增指纹包或更新库文件后使用）"><i data-ic="refresh"></i><span>重载</span></button>
+                                <button class="btn btn-ghost btn-sm" type="button" id="setTidyUseExtBtn" style="flex:none">校验并启用</button>
                             </div>
                         </div>
 
                         <!-- 模式 2：纯本机叠加层冷启动 -->
                         <div class="td-mode-card" data-mdbmode="create">
-                            <div class="td-mc-h"><b>② 一键启用空白本机叠加层</b><span class="hint">无需公共库，整理自动沉淀成长</span></div>
+                            <div class="td-mc-h"><span class="td-mc-title"><b>② 一键启用空白本机叠加层</b><span class="td-mc-tag" data-mdbtag="create"></span></span><span class="hint">无需公共库，整理自动沉淀成长</span></div>
                             <div class="td-mc-row">
                                 <span class="hint" style="flex:1">自动初始化独立 <code>ctmdb_local.sqlite</code>（Schema v2.0），后续可随时接入公开元数据包/指纹包，本机沉淀永不丢失。</span>
-                                <button class="btn btn-primary btn-sm" type="button" id="setTidyCreateBlankBtn" style="flex:none">初始化本机层</button>
+                                <button class="btn btn-ghost btn-sm" type="button" id="setTidyCreateBlankBtn" style="flex:none">初始化本机层</button>
                             </div>
                         </div>
 
                         <!-- 模式 3：在线 URL 导入公开数据集 -->
                         <div class="td-mode-card" data-mdbmode="import">
-                            <div class="td-mc-h"><b>③ 在线 URL 导入公开包</b><span class="hint">自动识别元数据包 / 指纹包，导入前强制防泄漏审计</span></div>
+                            <div class="td-mc-h"><span class="td-mc-title"><b>③ 在线 URL 导入公开包</b><span class="td-mc-tag" data-mdbtag="import"></span></span><span class="hint">自动识别元数据包 / 指纹包，导入前强制防泄漏审计</span></div>
                             <div class="td-mc-col">
                                 <input class="input mono" id="setTidyImpUrl" placeholder="输入远程直链（如 https://.../ctmdb.sqlite.gz 或 ctmdb_fp.sqlite.gz）">
                                 <div class="td-mc-row">
                                     <input class="input mono" id="setTidyImpSha" placeholder="可选：期望 SHA-256 校验值（64 位十六进制）">
-                                    <button class="btn btn-primary btn-sm" type="button" id="setTidyImportBtn" style="flex:none">开始在线导入</button>
+                                    <button class="btn btn-ghost btn-sm" type="button" id="setTidyImportBtn" style="flex:none">开始在线导入</button>
                                 </div>
                                 <div class="td-mc-opts">
                                     <span class="hint">本机沉淀独立保存于 <code>ctmdb_local.sqlite</code>，升级公共包零合并、永不覆盖本机数据</span>
@@ -1263,7 +1264,7 @@
 
                         <!-- 模式 4：纯在线模式 -->
                         <div class="td-mode-card" data-mdbmode="off">
-                            <div class="td-mc-h"><b>④ 纯在线模式（停用离线库）</b><span class="hint">零磁盘占用，仅靠 TMDB + 持久缓存</span></div>
+                            <div class="td-mc-h"><span class="td-mc-title"><b>④ 纯在线模式（停用离线库）</b><span class="td-mc-tag" data-mdbtag="off"></span></span><span class="hint">零磁盘占用，仅靠 TMDB + 持久缓存</span></div>
                             <div class="td-mc-row">
                                 <span class="hint" style="flex:1">不加载本地离线元数据库，直接通过 TMDB API 与独立响应缓存刮削整理。</span>
                                 <button class="btn btn-ghost btn-sm" type="button" id="setTidyUseOffBtn" style="flex:none">切换为纯在线</button>
@@ -3416,13 +3417,13 @@
 <script src="/static/clouds.js?v=20261221p115r5"></script>
 <script src="/static/rapid.js?v=20261224ver1"></script>
 <script src="/static/media.js?v=20261216m1"></script>
-<script src="/static/tidy.js?v=20261222v3"></script>
+<script src="/static/tidy.js?v=20261224mdb1"></script>
 <script src="/static/merge.js?v=20261222rb2"></script>
 <script src="/static/reidentify.js?v=20261218r1"></script>
 <script src="/static/recycle.js?v=20261223dp10"></script>
 <script src="/static/links.js?v=20261223dp10"></script>
-<script src="/static/drive.js?v=20261223dp10"></script>
-<script src="/static/dual.js?v=20261223dp10"></script>
+<script src="/static/drive.js?v=20261224srch1"></script>
+<script src="/static/dual.js?v=20261224srch1"></script>
 <script src="/static/backup.js?v=20261224ver1"></script>
 <script src="/static/tasks.js?v=20261224ver1"></script>
 <script src="/static/embydelete.js?v=20261222ed1"></script>

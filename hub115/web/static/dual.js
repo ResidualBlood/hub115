@@ -45,6 +45,12 @@
         loading: false,
         errMsg: "",
         expSeq: 0,
+        searchAutoTimer: null,
+        searchAutoPending: false,
+        searchAutoTriggered: false,
+        searchBaseSnap: null,
+        searchComposing: false,
+        mountServerFiltered: false,
         dropTimer: 0,
         copyFollowTimer: 0,
         pendingCopyTarget: null, // { prov, cid, until }
@@ -713,6 +719,110 @@
         }
     }
 
+    function cancelDualSearchAutoTimer() {
+        if (DS.searchAutoTimer) {
+            clearTimeout(DS.searchAutoTimer);
+            DS.searchAutoTimer = null;
+        }
+        DS.searchAutoPending = false;
+    }
+
+    function dualViewKey(view) {
+        if (!view) return "";
+        const s = view.src || { kind: "115" };
+        return `${B.provKeyOf(s)}:${B.folderIdOfView(view)}`;
+    }
+
+    function captureDualSearchBaseSnap(view) {
+        if (!view || DS.searchBaseSnap) return;
+        DS.searchBaseSnap = {
+            key: dualViewKey(view),
+            page: Math.max(1, Number(view.page || 1)),
+            items: Array.isArray(view.items) ? view.items.slice() : [],
+            total: Number(view.total || 0),
+            path: Array.isArray(view.path) ? view.path.map((n) => ({ cid: n.cid, name: n.name })) : [],
+            scope: view.scope || null,
+            fromCache: !!view.fromCache,
+            treeCached: !!view.treeCached,
+            sqliteIndex: !!view.sqliteIndex,
+            cacheRev: view.cacheRev || "",
+            cachePolicy: view.cachePolicy || null,
+            cacheExpiresAt: Number(view.cacheExpiresAt || 0),
+            expanded: view.expanded instanceof Set ? new Set(view.expanded) : new Set(),
+            expKids: view.expKids instanceof Map ? new Map(view.expKids) : new Map(),
+            expKey: view.expKey || "",
+            flatMode: !!view.flatMode,
+        };
+    }
+
+    function restoreDualSearchBaseSnap(view, nextFilter) {
+        if (!view || !DS.searchBaseSnap || DS.searchBaseSnap.key !== dualViewKey(view)) {
+            DS.searchBaseSnap = null;
+            return false;
+        }
+        const s = DS.searchBaseSnap;
+        view.page = s.page;
+        view.items = s.items.slice();
+        view.total = s.total;
+        view.path = s.path.map((n) => ({ cid: n.cid, name: n.name }));
+        view.scope = s.scope;
+        view.fromCache = s.fromCache;
+        view.treeCached = s.treeCached;
+        view.sqliteIndex = s.sqliteIndex;
+        view.cacheRev = s.cacheRev;
+        view.cachePolicy = s.cachePolicy;
+        view.cacheExpiresAt = s.cacheExpiresAt;
+        view.expanded = new Set(s.expanded);
+        view.expKids = new Map(s.expKids);
+        view.expKey = s.expKey;
+        view.flatMode = s.flatMode;
+        view.localFilter = nextFilter || "";
+        if (!nextFilter) DS.searchBaseSnap = null;
+        return true;
+    }
+
+    function dualMatchName(name, kw) {
+        if (!kw) return true;
+        const low = String(name || "").toLowerCase();
+        const toks = kw.split(/\s+/).filter(Boolean);
+        return toks.length <= 1 ? low.includes(kw) : toks.every((t) => low.includes(t));
+    }
+
+    function dualBaseSnapHasHit(view, q) {
+        const kw = String(q || "").trim().toLowerCase();
+        if (!kw || !view || !DS.searchBaseSnap || DS.searchBaseSnap.key !== dualViewKey(view)) return false;
+        const s = DS.searchBaseSnap;
+        if ((s.items || []).some((it) => dualMatchName(it.name, kw))) return true;
+        if (s.expKids instanceof Map) {
+            for (const ch of s.expKids.values()) {
+                if (ch && Array.isArray(ch.items) && ch.items.some((it) => dualMatchName(it.name, kw))) return true;
+            }
+        }
+        return false;
+    }
+
+    function exitDualCloudSearch() {
+        const view = getDualView();
+        cancelDualSearchAutoTimer();
+        DS.searchAutoTriggered = false;
+        DS.mountServerFiltered = false;
+        if (!view) return;
+        view.searchMode = false;
+        view.searchQ = "";
+        view.localFilter = "";
+        const dpSearch = $("#dpSearchInp");
+        const dpClr = $("#dpSearchClr");
+        if (dpSearch) dpSearch.value = "";
+        if (dpClr) dpClr.style.display = "none";
+        if (restoreDualSearchBaseSnap(view, "")) {
+            renderDualAll();
+            recomputeAndApplyDiff();
+            return;
+        }
+        view.page = 1;
+        fetchDualPage({ force: false });
+    }
+
     function renderDualBanner() {
         const ban = $("#dpBanner");
         if (!ban) return;
@@ -724,7 +834,10 @@
         }
         if (view && view.searchMode && view.searchQ) {
             ban.hidden = false;
-            ban.textContent = `云端搜索结果：「${view.searchQ}」（激活此栏可退出搜索）`;
+            const srcLbl = view.treeCached ? "子树缓存搜索" : "云端搜索";
+            ban.innerHTML = `<span>${DS.searchAutoTriggered ? "自动" : ""}${srcLbl}：<b>${esc(view.searchQ)}</b>（共 ${fmtNum(view.total || 0)} 项）</span> <button class="btn btn-ghost btn-xs" id="dpExitSearchBtn" type="button" style="margin-left:8px">退出搜索</button>`;
+            const ex = $("#dpExitSearchBtn");
+            if (ex) ex.onclick = exitDualCloudSearch;
             return;
         }
         ban.hidden = true;
@@ -843,7 +956,7 @@
                     }
                     onPath.delete(it.id);
                 }
-                const selfHit = !kw || String(it.name || "").toLowerCase().includes(kw);
+                const selfHit = dualMatchName(it.name, kw);
                 if (selfHit || subHit) {
                     out.push({ it, depth, open });
                     for (const s of sub) out.push(s);
@@ -986,7 +1099,12 @@
         }
 
         if (!rows.length) {
-            const msg = DS.loading ? "加载中…" : (view.localFilter ? "当前页无匹配项" : "此目录为空");
+            const s = view.src || { kind: "115" };
+            let msg;
+            if (DS.loading) msg = "加载中…";
+            else if (DS.searchAutoPending) msg = s.kind === "mount" ? "当前页无匹配项，正在自动搜索当前目录…" : (view.treeCached ? "当前页无匹配项，正在子树缓存内自动搜索…" : "当前页无匹配项，正在自动发起云端搜索…");
+            else if (view.searchMode) msg = "未搜索到匹配的文件或文件夹";
+            else msg = view.localFilter ? "当前页无匹配项" : "此目录为空";
             tb.innerHTML = `<tr><td colspan="6" class="empty" style="padding:36px 12px">${esc(msg)}</td></tr>`;
             return;
         }
@@ -1067,14 +1185,25 @@
 
     function renderDualAll() {
         const st = B.state();
+        if (DS.lastBoundDualId && DS.lastBoundDualId !== st.dualTabId) {
+            cancelDualSearchAutoTimer();
+            DS.searchAutoTriggered = false;
+            DS.searchBaseSnap = null;
+            DS.mountServerFiltered = false;
+        }
         DS.lastActiveTabId = st.activeTabId;
         DS.lastBoundDualId = st.dualTabId;
         const view = getDualView();
         if (!view) return;
         const sInp = $("#dpSearchInp");
         const sClr = $("#dpSearchClr");
-        if (sInp && sInp.value !== (view.localFilter || "")) sInp.value = view.localFilter || "";
-        if (sClr) sClr.style.display = view.localFilter ? "" : "none";
+        const dispQ = view.searchMode ? (view.searchQ || "") : (view.localFilter || "");
+        if (sInp) {
+            const sk = (view.src && view.src.kind) || "115";
+            sInp.placeholder = sk === "mount" ? "搜索当前目录…" : (sk === "gd" ? "过滤当前页…" : "过滤当前页 · 无结果自动云搜…");
+            if (!sInp.matches(":focus") && sInp.value !== dispQ) sInp.value = dispQ;
+        }
+        if (sClr) sClr.style.display = (sInp ? sInp.value : dispQ) ? "" : "none";
         renderDualCrumb();
         renderDualSortIcons();
         renderDualBanner();
@@ -1110,6 +1239,10 @@
         view.localFilter = "";
         view.searchMode = false;
         view.searchQ = "";
+        cancelDualSearchAutoTimer();
+        DS.searchAutoTriggered = false;
+        DS.searchBaseSnap = null;
+        DS.mountServerFiltered = false;
         view.selected = new Set();
         view.expanded = new Set();
         view.expKids = new Map();
@@ -1160,6 +1293,10 @@
         view.localFilter = "";
         view.searchMode = false;
         view.searchQ = "";
+        cancelDualSearchAutoTimer();
+        DS.searchAutoTriggered = false;
+        DS.searchBaseSnap = null;
+        DS.mountServerFiltered = false;
         view.selected = new Set();
         view.scrollTop = 0;
         const wrap = $("#dpTblWrap");
@@ -2038,17 +2175,183 @@
         });
         const dpSearch = $("#dpSearchInp");
         const dpClr = $("#dpSearchClr");
-        dpSearch?.addEventListener("input", () => {
+        function runDualSearchInput() {
+            if (DS.searchComposing) return;
             const view = getDualView();
             if (!view) return;
-            view.localFilter = dpSearch.value || "";
-            if (dpClr) dpClr.style.display = view.localFilter ? "" : "none";
+            cancelDualSearchAutoTimer();
+            const s = view.src || { kind: "115" };
+            const is115Like = s.kind === "115" || s.kind === "p115";
+            const isMt = s.kind === "mount";
+            const raw = dpSearch ? dpSearch.value : "";
+            const q = raw.trim();
+            if (dpClr) dpClr.style.display = raw ? "" : "none";
+
+            if (!q) {
+                if (view.searchMode) { exitDualCloudSearch(); return; }
+                if (isMt && DS.mountServerFiltered) {
+                    view.localFilter = "";
+                    DS.mountServerFiltered = false;
+                    if (restoreDualSearchBaseSnap(view, "")) { renderDualAll(); recomputeAndApplyDiff(); }
+                    else { view.page = 1; fetchDualPage({ force: false }); }
+                    return;
+                }
+                view.localFilter = "";
+                renderDualTable();
+                recomputeAndApplyDiff();
+                return;
+            }
+
+            if (view.searchMode && is115Like) {
+                if (DS.searchAutoTriggered && dualBaseSnapHasHit(view, q)) {
+                    if (restoreDualSearchBaseSnap(view, raw)) {
+                        view.searchMode = false;
+                        view.searchQ = "";
+                        DS.searchAutoTriggered = false;
+                        renderDualAll();
+                        recomputeAndApplyDiff();
+                        return;
+                    }
+                }
+                if (q === view.searchQ) return;
+                const delay = (DS.searchBaseSnap && DS.searchBaseSnap.treeCached) || view.treeCached ? 260 : 480;
+                const snapKey = dualViewKey(view);
+                DS.searchAutoTimer = setTimeout(() => {
+                    DS.searchAutoTimer = null;
+                    const v2 = getDualView();
+                    if (DS.searchComposing || !v2 || dualViewKey(v2) !== snapKey) return;
+                    const curQ = dpSearch ? dpSearch.value.trim() : "";
+                    if (!curQ || curQ !== q) return;
+                    v2.searchQ = curQ;
+                    v2.page = 1;
+                    fetchDualPage({ force: false });
+                }, delay);
+                return;
+            }
+
+            view.localFilter = raw;
+            const hits = dualVisibleItems(view).length;
+            if (hits > 0) {
+                renderDualTable();
+                recomputeAndApplyDiff();
+                if (isMt && DS.mountServerFiltered) {
+                    const snapKey = dualViewKey(view);
+                    DS.searchAutoTimer = setTimeout(() => {
+                        DS.searchAutoTimer = null;
+                        const v2 = getDualView();
+                        if (!v2 || dualViewKey(v2) !== snapKey) return;
+                        if ((dpSearch ? dpSearch.value.trim() : "") !== q) return;
+                        v2.page = 1;
+                        fetchDualPage({ force: false });
+                    }, 320);
+                }
+                return;
+            }
+
+            if (is115Like) {
+                const st = B.state();
+                if (st.cooldownUntil > Date.now() && !view.treeCached) {
+                    renderDualTable();
+                    recomputeAndApplyDiff();
+                    return;
+                }
+                DS.searchAutoPending = true;
+                renderDualTable();
+                recomputeAndApplyDiff();
+                const delay = view.treeCached ? 260 : 480;
+                const snapKey = dualViewKey(view);
+                DS.searchAutoTimer = setTimeout(() => {
+                    DS.searchAutoTimer = null;
+                    DS.searchAutoPending = false;
+                    const v2 = getDualView();
+                    if (DS.searchComposing || !v2 || dualViewKey(v2) !== snapKey) return;
+                    const curQ = dpSearch ? dpSearch.value.trim() : "";
+                    if (!curQ || curQ !== q) return;
+                    captureDualSearchBaseSnap(v2);
+                    v2.searchMode = true;
+                    DS.searchAutoTriggered = true;
+                    v2.searchQ = curQ;
+                    v2.page = 1;
+                    fetchDualPage({ force: false });
+                }, delay);
+                return;
+            }
+
+            if (isMt && (Number(view.total || 0) > (view.items || []).length || Number(view.page || 1) > 1 || DS.mountServerFiltered)) {
+                DS.searchAutoPending = true;
+                renderDualTable();
+                recomputeAndApplyDiff();
+                const snapKey = dualViewKey(view);
+                DS.searchAutoTimer = setTimeout(() => {
+                    DS.searchAutoTimer = null;
+                    DS.searchAutoPending = false;
+                    const v2 = getDualView();
+                    if (DS.searchComposing || !v2 || dualViewKey(v2) !== snapKey) return;
+                    if ((dpSearch ? dpSearch.value.trim() : "") !== q) return;
+                    captureDualSearchBaseSnap(v2);
+                    DS.mountServerFiltered = true;
+                    v2.page = 1;
+                    fetchDualPage({ force: false });
+                }, 320);
+                return;
+            }
+
             renderDualTable();
             recomputeAndApplyDiff();
+        }
+        dpSearch?.addEventListener("compositionstart", () => {
+            DS.searchComposing = true;
+            cancelDualSearchAutoTimer();
+        });
+        dpSearch?.addEventListener("compositionend", () => {
+            DS.searchComposing = false;
+            runDualSearchInput();
+        });
+        dpSearch?.addEventListener("input", runDualSearchInput);
+        dpSearch?.addEventListener("keydown", (ev) => {
+            if (ev.key !== "Enter") return;
+            const view = getDualView();
+            if (!view) return;
+            cancelDualSearchAutoTimer();
+            const s = view.src || { kind: "115" };
+            const q = dpSearch.value.trim();
+            if (s.kind === "115" || s.kind === "p115") {
+                if (!q) { if (view.searchMode) exitDualCloudSearch(); return; }
+                if (!view.searchMode) captureDualSearchBaseSnap(view);
+                view.searchMode = true;
+                DS.searchAutoTriggered = false;
+                view.searchQ = q;
+                view.page = 1;
+                fetchDualPage({ force: false });
+            } else if (s.kind === "mount") {
+                if (!q) {
+                    view.localFilter = "";
+                    DS.mountServerFiltered = false;
+                    if (restoreDualSearchBaseSnap(view, "")) { renderDualAll(); recomputeAndApplyDiff(); }
+                    else { view.page = 1; fetchDualPage({ force: false }); }
+                    return;
+                }
+                if (!DS.mountServerFiltered) captureDualSearchBaseSnap(view);
+                view.localFilter = dpSearch.value;
+                DS.mountServerFiltered = true;
+                view.page = 1;
+                fetchDualPage({ force: false });
+            }
         });
         dpClr?.addEventListener("click", () => {
             const view = getDualView();
             if (!view) return;
+            cancelDualSearchAutoTimer();
+            if (view.searchMode) { exitDualCloudSearch(); return; }
+            if (view.src && view.src.kind === "mount" && DS.mountServerFiltered) {
+                view.localFilter = "";
+                DS.mountServerFiltered = false;
+                if (dpSearch) dpSearch.value = "";
+                dpClr.style.display = "none";
+                if (restoreDualSearchBaseSnap(view, "")) { renderDualAll(); recomputeAndApplyDiff(); }
+                else { view.page = 1; fetchDualPage({ force: false }); }
+                return;
+            }
             view.localFilter = "";
             if (dpSearch) dpSearch.value = "";
             dpClr.style.display = "none";

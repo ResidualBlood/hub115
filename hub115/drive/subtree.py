@@ -22,7 +22,7 @@ import os
 import sys
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, Optional
 
@@ -942,6 +942,54 @@ class P115SubtreeSnapshot:
             "count": len(merged),
             "path": anc,
             "items": merged,
+        }
+
+    def search_subtree(
+        self,
+        cid: str,
+        keyword: str,
+        *,
+        offset: int = 0,
+        limit: int = 100,
+    ) -> Optional[dict[str, Any]]:
+        """在已缓存的子树内存快照内做 0-API 递归文件名搜索（忽略大小写，支持空格多关键词与匹配）。"""
+        cid_s = str(cid)
+        kw_low = str(keyword or "").strip().lower()
+        if not kw_low:
+            return None
+        tokens = [t for t in kw_low.split() if t]
+        if not tokens:
+            return None
+        with self._op_lock:
+            if cid_s not in self.folder_ids:
+                return None
+            matched: list[dict[str, Any]] = []
+            queue: deque[str] = deque([cid_s])
+            visited: set[str] = {cid_s}
+            while queue:
+                cur = queue.popleft()
+                for child_id in self.children_by_parent.get(cur, ()):
+                    it = self.items_by_id.get(child_id)
+                    if it is None:
+                        continue
+                    name_low = str(it.get("name") or "").lower()
+                    if all(tok in name_low for tok in tokens):
+                        matched.append(self._decorate_item(it))
+                    if it.get("is_dir") and child_id not in visited:
+                        visited.add(child_id)
+                        queue.append(child_id)
+            anc = self.get_ancestors(cid_s)
+        merged = self._sort_items(matched, order="file_name", asc=True, folders_first=True)
+        total = len(merged)
+        off = max(0, int(offset or 0))
+        lim = max(1, min(int(limit or 100), 200))
+        return {
+            "cid": cid_s,
+            "count": total,
+            "path": anc,
+            "items": merged[off : off + lim],
+            "offset": off,
+            "limit": lim,
         }
 
 

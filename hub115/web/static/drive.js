@@ -56,6 +56,12 @@
         searchMode: false,
         searchQ: "",
         localFilter: "",
+        searchAutoTimer: null,
+        searchAutoPending: false,
+        searchAutoTriggered: false,
+        searchBaseSnap: null,
+        searchComposing: false,
+        mountServerFiltered: false,
         selected: new Set(),
         focusFid: "",
         lastAnchorFid: "",
@@ -375,7 +381,7 @@
         $("#drvGdNav").style.display = gd ? "" : "none";
         $("#drvCloudSearchBtn").style.display = (gd || mt) ? "none" : "";
         $("#drvGdRapidCurBtn").style.display = gd ? "" : "none";
-        $("#drvSearchInp").placeholder = mt ? "过滤当前目录文件名…" : (gd ? "过滤当前页文件名…" : "过滤当前页 · 回车云端搜索…");
+        $("#drvSearchInp").placeholder = mt ? "搜索当前目录文件名…" : (gd ? "过滤当前页文件名…" : "过滤当前页 · 无结果自动云搜…");
         renderCloudList();
         renderTabs();
         renderActionState();
@@ -383,6 +389,10 @@
 
     async function switchSource(target) {
         closeRecycleIfOpen();
+        cancelSearchAutoTimer();
+        D.searchAutoTriggered = false;
+        D.searchBaseSnap = null;
+        D.mountServerFiltered = false;
         if (D.warmTimer) { clearTimeout(D.warmTimer); D.warmTimer = null; }
         // P1-6: 离开主账号视图前保存主号位置，切回时完整还原，避免把其他账号 cid 发往主号 API
         if (D.src.kind === "115") {
@@ -1926,7 +1936,8 @@
             const qb = $("#drvSearchBanner");
             if (D.searchMode && D.searchQ) {
                 const where = D.path && D.path.length ? D.path[D.path.length - 1].name : "全部文件";
-                qb.innerHTML = `<span>云端搜索：<b>${esc(D.searchQ)}</b>（范围：${esc(where)} · 共 ${fmtNum(D.total)} 项）</span>
+                const srcLbl = D.treeCached ? "子树缓存搜索" : "云端搜索";
+                qb.innerHTML = `<span>${D.searchAutoTriggered ? "自动" : ""}${srcLbl}：<b>${esc(D.searchQ)}</b>（范围：${esc(where)} · 共 ${fmtNum(D.total)} 项）</span>
                     <button class="btn btn-ghost btn-xs" id="drvExitSearchBtn" type="button">退出搜索</button>`;
                 qb.style.display = "flex";
                 const ex = $("#drvExitSearchBtn");
@@ -1969,7 +1980,8 @@
         const qb = $("#drvSearchBanner");
         if (D.searchMode && D.searchQ) {
             const where = D.path && D.path.length ? D.path[D.path.length - 1].name : "全部文件";
-            qb.innerHTML = `<span>云端搜索：<b>${esc(D.searchQ)}</b>（范围：${esc(where)} · 共 ${fmtNum(D.total)} 项）</span>
+            const srcLbl = D.treeCached ? "子树缓存搜索" : "云端搜索";
+            qb.innerHTML = `<span>${D.searchAutoTriggered ? "自动" : ""}${srcLbl}：<b>${esc(D.searchQ)}</b>（范围：${esc(where)} · 共 ${fmtNum(D.total)} 项）</span>
                 <button class="btn btn-ghost btn-xs" id="drvExitSearchBtn" type="button">退出搜索</button>`;
             qb.style.display = "flex";
             const ex = $("#drvExitSearchBtn");
@@ -2066,6 +2078,13 @@
         if (chkAll) chkAll.checked = allChecked;
     }
 
+    function matchQueryName(name, kw) {
+        if (!kw) return true;
+        const low = String(name || "").toLowerCase();
+        const toks = kw.split(/\s+/).filter(Boolean);
+        return toks.length <= 1 ? low.includes(kw) : toks.every((t) => low.includes(t));
+    }
+
     // 按展开状态把树拍平成表格行：{ it, depth, open } 或占位行 { stub, depth, pid }
     function treeRows() {
         ensureExpKey();
@@ -2096,7 +2115,7 @@
                     }
                     onPath.delete(it.id);
                 }
-                const selfHit = !kw || String(it.name || "").toLowerCase().includes(kw);
+                const selfHit = matchQueryName(it.name, kw);
                 if (selfHit || subHit) {
                     out.push({ it, depth, open });
                     for (const s of sub) out.push(s);
@@ -2474,9 +2493,20 @@
         syncFlatBtn();
         $("#drvChkAll").checked = rows.length > 0 && rows.every((it) => D.selected.has(it.id));
         if (!rows.length) {
-            const emptyTxt = isGD()
-                ? (D.localFilter ? "当前页无匹配项" : "此文件夹为空")
-                : (D.searchMode ? "未搜索到匹配的文件或文件夹" : (D.localFilter ? "当前页无匹配项，按回车可发起 115 云端搜索" : "当前目录为空"));
+            let emptyTxt;
+            if (D.searchAutoPending) {
+                emptyTxt = isMount()
+                    ? "当前页无匹配项，正在自动搜索当前目录…"
+                    : (D.treeCached ? "当前页无匹配项，正在子树缓存内自动搜索…" : "当前页无匹配项，正在自动发起云端搜索…");
+            } else if (isGD()) {
+                emptyTxt = D.localFilter ? "当前页无匹配项" : "此文件夹为空";
+            } else if (isMount()) {
+                emptyTxt = D.localFilter ? "当前目录无匹配项" : "此文件夹为空";
+            } else {
+                emptyTxt = D.searchMode
+                    ? "未搜索到匹配的文件或文件夹"
+                    : (D.localFilter ? "当前页无匹配项（可按回车手动发起云端搜索）" : "当前目录为空");
+            }
             tbody.innerHTML = `<tr><td colspan="7" class="empty" style="padding:44px 16px">${esc(emptyTxt)}</td></tr>`;
             try { document.dispatchEvent(new CustomEvent("hubdrive:rows", { detail: { count: 0 } })); } catch (_) {}
             return;
@@ -2785,6 +2815,10 @@
         D.searchMode = !!v.searchMode;
         D.searchQ = v.searchQ || "";
         D.localFilter = v.localFilter || "";
+        cancelSearchAutoTimer();
+        D.searchAutoTriggered = false;
+        D.searchBaseSnap = null;
+        D.mountServerFiltered = false;
         D.selected = new Set(v.selected || []);
         D.focusFid = v.focusFid || "";
         D.lastAnchorFid = v.lastAnchorFid || "";
@@ -3982,6 +4016,10 @@
 
     function enterDir(cid, page) {
         closeRecycleIfOpen();
+        cancelSearchAutoTimer();
+        D.searchAutoTriggered = false;
+        D.searchBaseSnap = null;
+        D.mountServerFiltered = false;
         // 双击进入目录时立即取消第 1 下单击触发的详情探测，避免在 PB 级大目录上白发 16s get_item_info！
         if (D.insTimer) { clearTimeout(D.insTimer); D.insTimer = null; }
         if (D.insAbort) { try { D.insAbort.abort(); } catch (_) {} D.insAbort = null; }
@@ -3989,6 +4027,8 @@
             D.src.p115Cid = String(cid || "0");
             D.cid = D.src.p115Cid;
             D.page = Math.max(1, Number(page || 1));
+            D.searchMode = false;
+            D.searchQ = "";
             D.localFilter = "";
             $("#drvSearchInp").value = "";
             $("#drvSearchClr").style.display = "none";
@@ -4050,13 +4090,98 @@
         enterDir(pCid);
     }
 
+    function cancelSearchAutoTimer() {
+        if (D.searchAutoTimer) {
+            clearTimeout(D.searchAutoTimer);
+            D.searchAutoTimer = null;
+        }
+        D.searchAutoPending = false;
+    }
+
+    function captureSearchBaseSnap() {
+        if (D.searchBaseSnap) return;
+        D.searchBaseSnap = {
+            provKey: curProvKey(),
+            cid: isMount() ? String(D.src.mountPath || "") : String(D.cid || "0"),
+            page: Math.max(1, Number(D.page || 1)),
+            items: Array.isArray(D.items) ? D.items.slice() : [],
+            total: Number(D.total || 0),
+            path: Array.isArray(D.path) ? D.path.map((n) => ({ cid: n.cid, name: n.name })) : [],
+            scope: D.scope || null,
+            fromCache: !!D.fromCache,
+            treeCached: !!D.treeCached,
+            sqliteIndex: !!D.sqliteIndex,
+            cacheRev: D.cacheRev || "",
+            cachePolicy: D.cachePolicy || null,
+            cacheExpiresAt: Number(D.cacheExpiresAt || 0),
+            expanded: new Set(D.expanded),
+            expKids: new Map(D.expKids),
+            expKey: D.expKey || "",
+            flatMode: !!D.flatMode,
+        };
+    }
+
+    function baseSnapMatchesCurrent() {
+        const s = D.searchBaseSnap;
+        if (!s) return false;
+        const curCid = isMount() ? String(D.src.mountPath || "") : String(D.cid || "0");
+        return s.provKey === curProvKey() && s.cid === curCid;
+    }
+
+    function restoreSearchBaseSnap(nextFilter) {
+        if (!baseSnapMatchesCurrent()) {
+            D.searchBaseSnap = null;
+            return false;
+        }
+        const s = D.searchBaseSnap;
+        D.page = s.page;
+        D.items = s.items.slice();
+        D.total = s.total;
+        D.path = s.path.map((n) => ({ cid: n.cid, name: n.name }));
+        D.scope = s.scope;
+        D.fromCache = s.fromCache;
+        D.treeCached = s.treeCached;
+        D.sqliteIndex = s.sqliteIndex;
+        D.cacheRev = s.cacheRev;
+        D.cachePolicy = s.cachePolicy;
+        D.cacheExpiresAt = s.cacheExpiresAt;
+        D.expanded = new Set(s.expanded);
+        D.expKids = new Map(s.expKids);
+        D.expKey = s.expKey;
+        D.flatMode = s.flatMode;
+        D.localFilter = nextFilter || "";
+        if (!nextFilter) D.searchBaseSnap = null;
+        return true;
+    }
+
+    function baseSnapHasHit(q) {
+        const kw = String(q || "").trim().toLowerCase();
+        if (!kw || !baseSnapMatchesCurrent()) return false;
+        const s = D.searchBaseSnap;
+        if ((s.items || []).some((it) => matchQueryName(it.name, kw))) return true;
+        if (s.expKids instanceof Map) {
+            for (const ch of s.expKids.values()) {
+                if (ch && Array.isArray(ch.items) && ch.items.some((it) => matchQueryName(it.name, kw))) return true;
+            }
+        }
+        return false;
+    }
+
     function exitCloudSearch() {
+        cancelSearchAutoTimer();
         D.searchMode = false;
         D.searchQ = "";
+        D.searchAutoTriggered = false;
         D.localFilter = "";
-        D.page = 1;
+        D.mountServerFiltered = false;
         $("#drvSearchInp").value = "";
         $("#drvSearchClr").style.display = "none";
+        if (restoreSearchBaseSnap("")) {
+            syncActiveTabMeta();
+            renderAll();
+            return;
+        }
+        D.page = 1;
         fetchPage();
     }
 
@@ -5350,30 +5475,203 @@
         const collapseBtn = $("#drvCollapseAllBtn");
         if (collapseBtn) collapseBtn.onclick = () => collapseAll();
 
-        // 搜索与过滤
+        // 搜索与过滤（当前页有匹配即刻显示；无匹配时自动防抖搜索，无需手动回车）
         const sInp = $("#drvSearchInp");
         const sClr = $("#drvSearchClr");
-        sInp.addEventListener("input", () => {
-            const v = sInp.value;
-            sClr.style.display = v ? "" : "none";
-            if (!D.searchMode) { D.localFilter = v; renderTable(); renderHeadStat(); }
+        function runSearchInput() {
+            if (D.searchComposing) return;
+            cancelSearchAutoTimer();
+            const raw = sInp.value;
+            const q = raw.trim();
+            sClr.style.display = raw ? "" : "none";
+
+            if (!q) {
+                if (D.searchMode) {
+                    exitCloudSearch();
+                    return;
+                }
+                if (isMount() && D.mountServerFiltered) {
+                    D.localFilter = "";
+                    D.mountServerFiltered = false;
+                    if (restoreSearchBaseSnap("")) {
+                        syncActiveTabMeta();
+                        renderAll();
+                    } else {
+                        D.page = 1;
+                        fetchPage();
+                    }
+                    return;
+                }
+                D.localFilter = "";
+                renderTable();
+                renderHeadStat();
+                return;
+            }
+
+            if (D.searchMode && isAny115()) {
+                // 自动触发的云搜在用户改回原页已有的词时，0-API 秒切回当前页过滤
+                if (D.searchAutoTriggered && baseSnapHasHit(q)) {
+                    if (restoreSearchBaseSnap(raw)) {
+                        D.searchMode = false;
+                        D.searchQ = "";
+                        D.searchAutoTriggered = false;
+                        syncActiveTabMeta();
+                        renderAll();
+                        return;
+                    }
+                }
+                if (q === D.searchQ) return;
+                const delay = (D.searchBaseSnap && D.searchBaseSnap.treeCached) || D.treeCached ? 260 : 480;
+                const snapProv = curProvKey();
+                const snapCid = String(D.cid || "0");
+                D.searchAutoTimer = setTimeout(() => {
+                    D.searchAutoTimer = null;
+                    if (D.searchComposing || !isAny115()) return;
+                    if (curProvKey() !== snapProv || String(D.cid || "0") !== snapCid) return;
+                    const curQ = sInp.value.trim();
+                    if (!curQ || curQ !== q) return;
+                    D.searchQ = curQ;
+                    D.page = 1;
+                    fetchPage();
+                }, delay);
+                return;
+            }
+
+            // 普通浏览态：先在当前页（含展开项）零延迟过滤
+            D.localFilter = raw;
+            const hits = treeRows().filter((r) => r.it).length;
+            if (hits > 0) {
+                renderTable();
+                renderHeadStat();
+                if (isMount() && D.mountServerFiltered) {
+                    const snapPath = String(D.src.mountPath || "");
+                    D.searchAutoTimer = setTimeout(() => {
+                        D.searchAutoTimer = null;
+                        if (!isMount() || String(D.src.mountPath || "") !== snapPath) return;
+                        if (sInp.value.trim() !== q) return;
+                        D.page = 1;
+                        fetchPage();
+                    }, 320);
+                }
+                return;
+            }
+
+            // 当前页无命中 → 自动防抖兜底搜索
+            if (isAny115()) {
+                const inCooldown = D.cooldownUntil > Date.now();
+                if (inCooldown && !D.treeCached) {
+                    renderTable();
+                    renderHeadStat();
+                    return;
+                }
+                D.searchAutoPending = true;
+                renderTable();
+                renderHeadStat();
+                const delay = D.treeCached ? 260 : 480;
+                const snapProv = curProvKey();
+                const snapCid = String(D.cid || "0");
+                D.searchAutoTimer = setTimeout(() => {
+                    D.searchAutoTimer = null;
+                    D.searchAutoPending = false;
+                    if (D.searchComposing || !isAny115()) return;
+                    if (curProvKey() !== snapProv || String(D.cid || "0") !== snapCid) return;
+                    const curQ = sInp.value.trim();
+                    if (!curQ || curQ !== q) return;
+                    captureSearchBaseSnap();
+                    D.searchMode = true;
+                    D.searchAutoTriggered = true;
+                    D.searchQ = curQ;
+                    D.page = 1;
+                    fetchPage();
+                }, delay);
+                return;
+            }
+
+            if (isMount() && (D.total > D.items.length || D.page > 1 || D.mountServerFiltered)) {
+                D.searchAutoPending = true;
+                renderTable();
+                renderHeadStat();
+                const snapPath = String(D.src.mountPath || "");
+                D.searchAutoTimer = setTimeout(() => {
+                    D.searchAutoTimer = null;
+                    D.searchAutoPending = false;
+                    if (D.searchComposing || !isMount() || String(D.src.mountPath || "") !== snapPath) return;
+                    if (sInp.value.trim() !== q) return;
+                    captureSearchBaseSnap();
+                    D.mountServerFiltered = true;
+                    D.page = 1;
+                    fetchPage();
+                }, 320);
+                return;
+            }
+
+            renderTable();
+            renderHeadStat();
+        }
+        sInp.addEventListener("compositionstart", () => {
+            D.searchComposing = true;
+            cancelSearchAutoTimer();
         });
+        sInp.addEventListener("compositionend", () => {
+            D.searchComposing = false;
+            runSearchInput();
+        });
+        sInp.addEventListener("input", runSearchInput);
         sInp.addEventListener("keydown", (ev) => {
-            if (ev.key === "Enter" && isAny115()) {
-                const q = sInp.value.trim();
+            if (ev.key !== "Enter") return;
+            cancelSearchAutoTimer();
+            const q = sInp.value.trim();
+            if (isAny115()) {
                 if (!q) { if (D.searchMode) exitCloudSearch(); return; }
-                D.searchMode = true; D.searchQ = q; D.page = 1; fetchPage();
+                if (!D.searchMode) captureSearchBaseSnap();
+                D.searchMode = true;
+                D.searchAutoTriggered = false;
+                D.searchQ = q;
+                D.page = 1;
+                fetchPage();
+            } else if (isMount()) {
+                if (!q) {
+                    D.localFilter = "";
+                    D.mountServerFiltered = false;
+                    if (!restoreSearchBaseSnap("")) { D.page = 1; fetchPage(); } else { renderAll(); }
+                    return;
+                }
+                if (!D.mountServerFiltered) captureSearchBaseSnap();
+                D.localFilter = sInp.value;
+                D.mountServerFiltered = true;
+                D.page = 1;
+                fetchPage();
             }
         });
         sClr.onclick = () => {
-            if (D.searchMode) exitCloudSearch();
-            else { sInp.value = ""; sClr.style.display = "none"; D.localFilter = ""; renderTable(); renderHeadStat(); }
+            cancelSearchAutoTimer();
+            if (D.searchMode) { exitCloudSearch(); return; }
+            if (isMount() && D.mountServerFiltered) {
+                sInp.value = "";
+                sClr.style.display = "none";
+                D.localFilter = "";
+                D.mountServerFiltered = false;
+                if (restoreSearchBaseSnap("")) { syncActiveTabMeta(); renderAll(); }
+                else { D.page = 1; fetchPage(); }
+                return;
+            }
+            sInp.value = "";
+            sClr.style.display = "none";
+            D.localFilter = "";
+            renderTable();
+            renderHeadStat();
         };
         $("#drvCloudSearchBtn").onclick = () => {
             if (!isAny115()) return;
+            cancelSearchAutoTimer();
             const q = sInp.value.trim();
             if (!q) { toast("请先在搜索框输入关键词", "info"); sInp.focus(); return; }
-            D.searchMode = true; D.searchQ = q; D.page = 1; fetchPage();
+            if (!D.searchMode) captureSearchBaseSnap();
+            D.searchMode = true;
+            D.searchAutoTriggered = false;
+            D.searchQ = q;
+            D.page = 1;
+            fetchPage();
         };
 
         // 排序
@@ -5950,6 +6248,7 @@
         const isTargetP115 = targetProv.startsWith("p115:");
         const targetP115Id = isTargetP115 ? Number(targetProv.slice(5) || 0) : 0;
         D.insCache.clear();
+        D.searchBaseSnap = null;
         const isAll = cids === "*";
         const cidSet = Array.isArray(cids) ? new Set(cids.map((c) => String(c || "")).filter(Boolean)) : null;
         if (isAll) {
