@@ -7,6 +7,7 @@ import hashlib
 import http.client
 import re
 import threading
+import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
@@ -29,6 +30,7 @@ class FakeOss:
         self.lists = 0
         self.faults: dict[int, str] = {}
         self.list_error = 0
+        self.commit = ""  # lost=合并后断开（只一次）；203/503=完成请求一律回该状态
         self.release = threading.Event()
 
     def start(self, case) -> "FakeOss":
@@ -92,6 +94,9 @@ def _handler(oss: FakeOss):
             if pno != len(stored) + 1:
                 return self._error(400, "PartNotSequential")
             fault = oss.faults.pop(pno, "")
+            if fault == "reject":
+                time.sleep(0.5)  # 让读取线程先把队列填满
+                return self._error(400, "InvalidArgument")
             if fault == "vanish":
                 return self._error(409, "PartAlreadyExist")
             stored[pno] = bytes([data[0] ^ 1]) + data[1:] if fault == "corrupt" else data
@@ -122,9 +127,18 @@ def _handler(oss: FakeOss):
                 uid = f"u{len(oss.parts) + 1}"
                 oss.parts[uid] = {}
                 return self._reply(200, f"<R><UploadId>{uid}</UploadId></R>")
-            stored = oss.parts.pop(q["uploadId"])
+            if oss.commit == "503":
+                return self._error(503, "ServiceUnavailable")
+            if oss.commit == "203":
+                return self._reply(203, "<Error><Code>CallbackFailed</Code></Error>")
+            stored = oss.parts.pop(q["uploadId"], None)
+            if stored is None:
+                return self._error(404, "NoSuchUpload")
             numbers = [int(n) for n in re.findall(rb"<PartNumber>(\d+)</PartNumber>", body)]
             oss.objects.append(b"".join(stored[n] for n in numbers))
+            if oss.commit == "lost":
+                oss.commit, self.close_connection = "", True
+                return None
             self._reply(200, '{"state": true, "data": {"file_id": "f1", "pick_code": "p1"}}')
 
         def do_DELETE(self) -> None:

@@ -2297,6 +2297,7 @@ class UniversalTransferEngine:
 
         read_fn, close_src = self._open_src_reader(src_id, size)
         upload_id = ""
+        committing = False
         try:
             if size < SIMPLE_PUT_THRESHOLD:
                 buf = bytearray(size)
@@ -2306,6 +2307,7 @@ class UniversalTransferEngine:
                 if self._rate_lim is not None:
                     self._rate_lim.wait(n, self._stop_event)
                 md5_b64 = base64.b64encode(hashlib.md5(memoryview(buf)[:n]).digest()).decode("ascii")
+                committing = True
                 cb_res = self._oss.put_object_simple(
                     bucket,
                     obj_key,
@@ -2397,6 +2399,11 @@ class UniversalTransferEngine:
                         telem.on_part_committed(item_id, pno, got)
             except Exception:
                 pipe_stop.set()
+                try:  # 取空队列，读取线程才放得下结束标记
+                    while part_q.get(timeout=5.0) is not None:
+                        pass
+                except queue.Empty:
+                    pass
                 raise
             finally:
                 pt.join(timeout=5.0)
@@ -2409,6 +2416,7 @@ class UniversalTransferEngine:
 
             if telem is not None:
                 telem.set_phase(item_id, "completing")
+            committing = True
             cb_res = self._oss.complete(bucket, obj_key, upload_id, parts_done, callback=cb_str, callback_var=cbv_str)
             fid = str(cb_res.get("file_id") or "")
             pc = str(cb_res.get("pickcode") or "")
@@ -2419,21 +2427,24 @@ class UniversalTransferEngine:
                     return
             self._save_item_state(item_id, state="ok", via="upload", reason=f"实体分片上传完成 ({len(parts_done)} 片)", fid=fid, pickcode=pc, dst_cid=dst_cid, bytes_sent=bytes_sent_tot, sha1=sha1)
             self._record_115_fs_op(dst_cid, fid, pc, final_name, sha1, size)
+        except OssError as exc:  # OssError 是 RuntimeError 的子类，须排在前面
+            if self._risk_hit():
+                raise
+            if exc.status_code != 203 and upload_id:
+                self._oss.abort(bucket, obj_key, upload_id)
+            if exc.status_code == 203:
+                why = "OSS 已合并但 115 回调异常 (203)"
+            elif committing and (exc.retryable or exc.oss_code == "NoSuchUpload"):
+                why = "OSS 提交结果未知，重跑时先核对目标目录"
+            else:
+                raise
+            self._save_item_state(item_id, state="uncertain", reason=f"{why}: {str(exc)[:180]}", dst_cid=dst_cid, bytes_sent=bytes_sent_tot, sha1=sha1)
         except RuntimeError as exc:
             if str(exc) == "__QUOTA_STOP__":
                 if upload_id:
                     self._oss.abort(bucket, obj_key, upload_id)
                 self._save_item_state(item_id, state="quota_deferred", reason="触发 24h 配额硬熔断，等待额度释放自动续传", defer_until=quota_hit[0], dst_cid=dst_cid, bytes_sent=bytes_sent_tot, sha1=sha1)
                 return
-            if isinstance(exc, OssError) and exc.oss_code == "PartAlreadyExist":
-                self._oss.abort(bucket, obj_key, upload_id)
-            raise
-        except OssError as exc:
-            if exc.status_code == 203:
-                self._save_item_state(item_id, state="uncertain", reason=f"OSS 已合并但 115 回调异常 (203): {str(exc)[:180]}", dst_cid=dst_cid, bytes_sent=bytes_sent_tot, sha1=sha1)
-                return
-            if upload_id:
-                self._oss.abort(bucket, obj_key, upload_id)
             raise
         finally:
             close_src()

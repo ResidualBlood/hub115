@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import io
 import os
@@ -17,7 +18,9 @@ from unittest import mock
 from fake115 import Base
 from fake_oss import FakeOss, token
 
+import hub115.backup.transfer_engine as te
 from api115 import OssError, OssMultipartClient
+from hub115.backup.rules import backup_rule_create, backup_rule_get
 from hub115.core.db import connect
 from hub115.rapid.budget import ByteRateLimiter, TransferBudget
 from hub115.rapid.quota import QuotaLedger
@@ -252,6 +255,55 @@ class LocalBackupTests(Base):
         job = self._exec(jid)
         self.assertEqual((job["items"], self.oss.objects, self.oss.aborted), ({"big.bin": "failed"}, [], ["u1"]))
         self.assertIn("对账", self.reason(jid))
+
+    def resume(self, jid: int) -> dict:
+        self.oss.puts.clear()
+        self._sql("UPDATE rapid_jobs SET state='queued' WHERE id=?", jid)
+        return self._exec(jid)["items"]
+
+    def test_lost_complete_is_uncertain_and_resume_does_not_upload_again(self) -> None:
+        self.oss.commit = "lost"
+        jid = self._make()
+        self.assertEqual(self._exec(jid)["items"], {"big.bin": "uncertain"}, self.reason(jid))
+        self.drive.add("big.bin", size=len(self.data))
+        self.assertEqual((self.resume(jid), self.oss.puts), ({"big.bin": "exists"}, []))
+
+    def test_unconfirmed_upload_is_sent_again_on_resume(self) -> None:
+        self.oss.commit = "503"
+        jid = self._make()
+        self.assertEqual((self._exec(jid)["items"], self.oss.aborted), ({"big.bin": "uncertain"}, ["u1"]))
+        self.oss.commit = ""
+        self.assertEqual((self.resume(jid), self.oss.objects), ({"big.bin": "ok"}, [self.data]))
+
+    def test_callback_203_is_uncertain_and_shown_in_rule_summary(self) -> None:
+        self.oss.commit = "203"
+        conn = connect(self.cfg.db_path)
+        local = {"kind": "local", "path": str(self.src)}
+        rid = backup_rule_create(conn, {"name": "r", "src_endpoint": local, "dst_endpoint": {**local, "path": str(self.dst)}})["id"]
+        conn.close()
+        self.assertEqual(self._exec(self._make(rule_id=rid))["items"], {"big.bin": "uncertain"})
+        conn = connect(self.cfg.db_path)
+        summary = backup_rule_get(conn, rid)["last_result"]
+        conn.close()
+        self.assertEqual((summary["n_uncertain"], summary["n_failed"], self.oss.aborted), (1, 0, []))
+
+    def test_part_error_fails_and_aborts_session(self) -> None:
+        self.oss.faults[1] = "reject"
+        self.assertEqual((self._exec(self._make())["items"], self.oss.aborted), ({"big.bin": "failed"}, ["u1"]))
+
+    def test_risk_stop_keeps_item_waiting(self) -> None:
+        self.oss.faults[1] = "reject"
+        with mock.patch.object(te.UniversalTransferEngine, "_risk_hit", lambda _e: bool(self.oss.puts)):
+            self.assertEqual((self._exec(self._make())["items"], self.oss.aborted), ({"big.bin": "need_upload"}, []))
+
+    def test_part_error_does_not_strand_reader_thread(self) -> None:
+        (self.src / "big.bin").write_bytes(os.urandom(13 * MB))
+        self.cfg = dataclasses.replace(self.cfg, backup=dataclasses.replace(self.cfg.backup, part_size_mb=4))
+        self.oss.faults[1] = "reject"
+        before = set(threading.enumerate())
+        self.assertEqual(self._exec(self._make())["items"], {"big.bin": "failed"})
+        stuck = [t.name for t in set(threading.enumerate()) - before if "_producer" in t.name]
+        self.assertEqual(stuck, [])
 
 
 if __name__ == "__main__":
