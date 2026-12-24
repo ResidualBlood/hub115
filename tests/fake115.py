@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import io
 from types import SimpleNamespace
 from unittest import mock
 
@@ -99,7 +100,39 @@ class Drive:
         self._record("info", cid)
         kids = self._subtree(cid)
         n_dirs = sum(1 for k in kids if self.nodes[k][2])
-        return _ok(data={"file_id": cid, "file_category": "0", "count": len(kids) - n_dirs, "folder_count": n_dirs})
+        return _ok(data={"file_id": cid, "file_name": self.nodes[cid][1], "file_category": "0", "count": len(kids) - n_dirs, "folder_count": n_dirs})
+
+    export_reply = {"state": True, "data": {"export_id": "e1"}}
+
+    def export_dir(self, cid):
+        self._record("export", str(cid))
+        self._exported = str(cid)
+        return self.export_reply
+
+    def export_dir_status(self, export_id):
+        self._record("export_status", export_id)
+        return _ok(data={"export_id": export_id, "file_id": "txt1", "pick_code": "pctxt"})
+
+    def download_url(self, pickcode, app=""):
+        self._record("export_url", pickcode)
+        return "export://" + pickcode
+
+    def fs_delete(self, fid):
+        self._record("delete", fid)
+        return _ok()
+
+    def export_text(self) -> str:
+        parent, name, _, _ = self.nodes[self._exported]
+        lines = ["|——" + (self.nodes[parent][1] if parent in self.nodes else "根目录"), "| |-" + name]
+
+        def walk(cid: str, depth: int) -> None:
+            for kid in self._children(cid):
+                _, name, is_dir, _ = self.nodes[kid]
+                lines.append("| " * depth + "|-" + name)
+                walk(kid, depth + 1)
+
+        walk(self._exported, 2)
+        return "\n".join(lines) + "\n"
 
     def fs_mkdir_open(self, payload):
         name, pid = payload["file_name"], str(payload["pid"])
@@ -132,6 +165,7 @@ def risk_405() -> None:
 
 class Base(base._Base):
     risk_pause = 0.01
+    export_poll = 0.0
 
     def setUp(self) -> None:
         super().setUp()
@@ -151,6 +185,8 @@ class Base(base._Base):
 
         api.upload_init_full = upload_init_full
         self.gate = gate
+        api.export_poll_sec = self.export_poll
+        api._read_export = lambda url: io.StringIO(self.drive.export_text())
         return api, gate, "1"
 
     def _make(self, *, rule_id=None, dst_id: str = ROOT, src_ep=None, dst_ep=None, **opts) -> int:

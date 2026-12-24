@@ -15,6 +15,7 @@ hub115 Web 管理面板（100% 纯标准库 ThreadingHTTPServer + 原生 HTML/CS
 from __future__ import annotations
 
 import base64
+import functools
 import gzip
 import hmac
 import html
@@ -404,7 +405,7 @@ class WebApp:
         )
         self.backup_scheduler = BackupScheduler(
             lambda: self.cfg,
-            self.backup_run_rule,
+            functools.partial(self.backup_run_rule, scheduled=True),
             logger=self.log.info,
         )
         self.p115_uploads = P115UploadManager(lambda: self.cfg, self.drive, logger=self.log.info)
@@ -1051,7 +1052,7 @@ class WebApp:
             conn.close()
         return {"ok": True, "rule": rule}
 
-    def backup_run_rule(self, rule_id: int) -> dict[str, Any]:
+    def backup_run_rule(self, rule_id: int, *, scheduled: bool = False) -> dict[str, Any]:
         rid = int(rule_id)
         conn = connect(self.cfg.db_path, readonly=False)
         try:
@@ -1150,6 +1151,7 @@ class WebApp:
                 "concurrency": int(opts_r.get("concurrency") or self.cfg.rapid.concurrency or 4),
                 "src_endpoint": src_ep,
                 "dst_endpoint": dst_ep,
+                "scheduled": scheduled,
             }
             conn_j = connect(self.cfg.db_path, readonly=False)
             try:
