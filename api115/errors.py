@@ -82,6 +82,10 @@ class BudgetExceededError(RuntimeError):
     """达到 P115Gate(max_calls=...) 调用预算上限，应在安全边界停机并提示续跑。"""
 
 
+class CallAbortedError(BudgetExceededError):
+    """调用方要求停下（暂停/终止），本次请求未发出。"""
+
+
 class RecycleOpenRequiredError(BatchError):
     """回收站写操作（还原 / 彻底删除 / 清空）需要官方 OpenAPI 授权，当前账号未就绪。"""
 
@@ -96,5 +100,6 @@ __all__ = [
     "RetryableApiError",
     "HttpApiError",
     "BudgetExceededError",
+    "CallAbortedError",
     "RecycleOpenRequiredError",
 ]

@@ -464,6 +464,8 @@
         const isQuotaWait = j.state === "queued" && j.wait_reason === "quota" && Number(j.cooldown_until || 0) > 0;
         if (isQuotaWait) {
             sm = { lbl: `等待配额 ${fmtCountdown(j.cooldown_until)}`, cls: "b-amber" };
+        } else if (j.state === "queued" && String(j.wait_reason || "").startsWith("risk")) {
+            sm = { lbl: `风控冷却 ${fmtCountdown(j.cooldown_until)}`, cls: "b-amber" };
         }
         const isActive = ACTIVE_STATES.has(j.state);
         const tot = Math.max(1, Number(j.n_total || 0));

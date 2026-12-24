@@ -73,6 +73,7 @@ from .errors import (
     BatchError,
     BatchFatalError,
     BudgetExceededError,
+    CallAbortedError,
     HttpApiError,
     PartialBatchError,
     RecycleOpenRequiredError,
@@ -368,6 +369,7 @@ __all__ = [
     "RetryableApiError",
     "HttpApiError",
     "BudgetExceededError",
+    "CallAbortedError",
     "RecycleOpenRequiredError",
     # recycle bin
     "RB_MAX_LIMIT",
