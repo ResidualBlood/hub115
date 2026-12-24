@@ -1631,6 +1631,16 @@ class NativeCookieClient:
             body.update(dict(payload))
         return self._request(url, method="POST", data=body)
 
+    def export_dir(self, cid: int | str) -> dict[str, Any]:
+        """POST https://webapi.115.com/files/export_dir（原生导出目录树到根目录；账号级单任务、不可中止）。"""
+        url = _build_url(WEB_BASE_URL, "/files/export_dir")
+        return self._request(url, method="POST", data={"file_ids": str(cid), "target": "U_1_0"})
+
+    def export_dir_status(self, export_id: int | str) -> dict[str, Any]:
+        """GET https://webapi.115.com/files/export_dir：未完成时 data 为空。"""
+        url = _build_url(WEB_BASE_URL, "/files/export_dir")
+        return self._request(url, method="GET", params={"export_id": str(export_id)})
+
     def fs_category_get(self, cid: int | str) -> dict[str, Any]:
         """GET https://webapi.115.com/category/get（Cookie 端获取单个目录统计信息：总大小/文件数/目录数/时间）。"""
         url = _build_url(WEB_BASE_URL, "/category/get")

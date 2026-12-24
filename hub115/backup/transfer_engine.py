@@ -26,6 +26,8 @@ import time
 from collections import deque
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import closing
+from itertools import chain
 from pathlib import Path
 from typing import Any, Optional
 
@@ -41,7 +43,7 @@ from api115 import (
     create_client,
 )
 from api115.errors import CookieUnconfirmedError
-from api115.utils import RISK_PAT
+from api115.utils import RISK_PAT, iter_export_tree
 
 from ..clouds import CloudRegistry, ProxyError
 from ..clouds.p115 import P115ExtraAccountRegistry
@@ -127,6 +129,8 @@ _RISK_COOLDOWN_SEC = 2 * 3600
 _FLAT_MIN_REL_DIRS = 3
 _FLAT_MAX_FILES = 25000
 _FLAT_MAX_DIRS = 15000
+# 逐目录核对超过这么多已存在目录时改用原生导出：按 3 次/秒约 17 秒，导出一次通常以分钟计但只占几个请求
+_EXPORT_MIN_DIRS = 50
 
 
 class ListingBlockedError(RuntimeError):
@@ -154,6 +158,14 @@ def _unchanged_source(cur: Mapping[str, Any], old: Mapping[str, Any]) -> bool:
     if cur["sha1"]:
         return cur["sha1"] == old["sha1"]
     return str(cur["mime"]).isdigit() and int(cur["mime"]) > 0
+
+
+_UNSETTLED_SQL = "(state IN ('pending','uncertain','need_upload','uploading') OR (state='quota_deferred' AND defer_until<=?))"
+
+
+def _loose_path(path: str) -> str:
+    """115 落盘时会改掉末尾的点和空格，按此规整后比较。"""
+    return "/".join(seg.strip().rstrip(". ").casefold() for seg in path.split("/"))
 
 
 def _split_name_ext(name: str) -> tuple[str, str]:
@@ -1156,8 +1168,7 @@ class UniversalTransferEngine:
         assert self._conn is not None
         with self._db_lock:
             rows = self._conn.execute(
-                "SELECT DISTINCT rel_dir FROM rapid_job_items WHERE job_id=? AND "
-                "(state IN ('pending','uncertain','need_upload','uploading') OR (state='quota_deferred' AND defer_until<=?))",
+                f"SELECT DISTINCT rel_dir FROM rapid_job_items WHERE job_id=? AND {_UNSETTLED_SQL}",
                 (self._job_id, int(time.time())),
             ).fetchall()
         return {str(r["rel_dir"] or "").strip("/").casefold() for r in rows}
@@ -1248,7 +1259,114 @@ class UniversalTransferEngine:
         with self._meta_lock:
             self._match_dst_dir(rel_dir)  # 没列全的目录在这里拒绝写入
 
-    def _walk_dst_115(self, rcid: str, wanted: Optional[set[str]]) -> None:
+    def _check_by_export(self, rcid: str) -> list[tuple[int, str, str]]:
+        """用原生导出批量标记已存在的条目（只认「有」，不认「没有」）。
+
+        返回只有规整后才对上的 [(条目 ID, 115 上的目录, 115 上的文件名)]，须列目录复核。
+        """
+        assert self._api115 is not None and self._conn is not None
+        with self._db_lock:
+            rows = self._conn.execute(
+                f"SELECT id, rel_dir, name FROM rapid_job_items WHERE job_id=? AND {_UNSETTLED_SQL}",
+                (self._job_id, int(time.time())),
+            ).fetchall()
+        exact: dict[str, list[int]] = {}
+        for r in rows:
+            exact.setdefault("/".join(filter(None, (r["rel_dir"], r["name"]))), []).append(int(r["id"]))
+        loose: dict[str, list[str]] = {}
+        for path in exact:
+            loose.setdefault(_loose_path(path), []).append(path)
+        found: set[str] = set()
+        near: dict[str, str] = {}
+        total = 0
+        tops: list[str] = []  # 第 0 层是目标的父目录，第 1 层是目标自己，之后才是内容
+        self._set_current("导出 115 目录树批量核对…")
+        try:
+            info = self._api115.get_item_info(rcid)
+            n_files, n_dirs = int(info.get("file_count") or 0), int(info.get("folder_count") or 0)
+            stack: list[str] = []
+            prev: tuple[int, str] = (0, "")
+            with closing(self._api115.export_tree(rcid)) as lines:
+                for depth, name in chain(iter_export_tree(lines), [(0, "")]):
+                    level, path = prev
+                    if level and depth <= level:  # 没有下级的节点按文件看待
+                        if path not in exact:
+                            for local in loose.get(_loose_path(path), ()):
+                                if local.rpartition("/")[0] == path.rpartition("/")[0]:  # 目录写法不同的交给列目录判断
+                                    near[local] = path
+                        elif os.path.splitext(path)[1]:  # 无扩展名的叶子可能是空目录，留给列目录确认
+                            found.add(path)
+                    if depth == 1:
+                        tops.append(name)
+                    if depth > 1:
+                        total += 1
+                        del stack[depth - 2 :]
+                        stack.append(name)
+                        prev = (depth, "/".join(stack))
+                    else:
+                        prev = (0, "")
+        except CallAbortedError:
+            raise
+        except Exception as exc:
+            if _is_risk_error(exc):
+                raise ListingBlockedError(f"115 目录树导出被限制: {exc}") from exc
+            self._log(f"[hub115-backup] 目录树导出不可用，改为逐目录列举: {exc}")
+            return []
+        if tops != [str(info.get("name") or "")]:
+            self._log("[hub115-backup] 目录树导出结构与目标目录对不上，改为逐目录列举")
+            return []
+        if total != n_files + n_dirs:  # 实测大目录会少一两个文件；少得多了可能漏过目录行
+            self._log(f"[hub115-backup] 目录树导出 {total} 项，目录属性为 {n_files + n_dirs} 项")
+        if not n_files or total < (n_files + n_dirs) * 0.999:
+            self._log("[hub115-backup] 目录树导出缺得太多或无法核对，改为逐目录列举")
+            return []
+        hits = [(int(time.time()), i) for path in found for i in exact[path]]
+        with self._db_lock, transaction(self._conn):
+            self._conn.executemany(
+                "UPDATE rapid_job_items SET state='exists', reason='115 目录树导出核对：同名已存在', updated_at=? WHERE id=?",
+                hits,
+            )
+            rapid_job_recount(self._conn, self._job_id, in_tx=True)
+        self._log(f"[hub115-backup] 目录树导出核对：{len(hits)} 个已存在")
+        return [(i, *path.rpartition("/")[::2]) for local, path in near.items() if local not in found for i in exact[local]]
+
+    def _skip_near_names(self, near: list[tuple[int, str, str]]) -> None:
+        assert self._conn is not None
+        hits = []
+        for item_id, rel_dir, name in near:
+            listed = (self._dst_files_index.get(rel_dir.casefold()) or {}).values()
+            ent = next((e for e in listed if _loose_path(e["name"]) == _loose_path(name)), None)
+            if ent is not None:
+                why = f"115 上有「{ent['name']}」，与本机名只差大小写或末尾点/空格，按同名跳过"
+                hits.append((why[:300], ent["id"], ent["pickcode"], int(time.time()), item_id))
+        with self._db_lock, transaction(self._conn):
+            self._conn.executemany(
+                "UPDATE rapid_job_items SET state='exists', reason=?, fid=?, pickcode=?, updated_at=? WHERE id=?", hits
+            )
+            rapid_job_recount(self._conn, self._job_id, in_tx=True)
+
+    def _wanted_dirs(self, rel_dirs: set[str]) -> set[str]:
+        return {"/".join(p[:i]) for p in (d.split("/") for d in rel_dirs) for i in range(1, len(p) + 1)}
+
+    def _list_needed_dirs(self, rcid: str, rel_dirs: set[str]) -> None:
+        """逐目录核对；已存在的目录太多且只按名字跳过时，先用原生导出筛一遍。"""
+        listed: dict[str, list[tuple[str, str]]] = {}
+        may_export = self._conflict == "skip" and rcid != "0" and not int(self._dst_ep.get("account_id") or 0)
+        if self._walk_dst_115(rcid, self._wanted_dirs(rel_dirs), listed, _EXPORT_MIN_DIRS if may_export else 0):
+            return
+        near = self._check_by_export(rcid)
+        rest = self._pending_rel_dirs()
+        if rest:
+            self._walk_dst_115(rcid, self._wanted_dirs(rest | {d.casefold() for _, d, _ in near}), listed)
+        self._skip_near_names(near)
+
+    def _walk_dst_115(
+        self,
+        rcid: str,
+        wanted: Optional[set[str]],
+        listed: Optional[dict[str, list[tuple[str, str]]]] = None,
+        max_dirs: int = 0,
+    ) -> bool:
         """逐目录列举目标端；给出 wanted（要写入的目录链，小写相对路径）时不进无关目录。"""
         try:
             q: deque[tuple[str, str, int]] = deque([(rcid, "", 0)])
@@ -1259,10 +1377,18 @@ class UniversalTransferEngine:
                     self._scan_incomplete = "115 目标目录深度超过 30 层，暂缓镜像清理"
                     self._block_dst_dir(rel)
                     continue
-                for sub_cid, sub_rel in self._list_dst_115_dir(cid, rel):
+                subdirs = listed.get(cid) if listed is not None else None
+                if subdirs is None:
+                    subdirs = self._list_dst_115_dir(cid, rel)
+                    if listed is not None:
+                        listed[cid] = subdirs
+                for sub_cid, sub_rel in subdirs:
                     if sub_cid not in seen and (wanted is None or sub_rel.casefold() in wanted):
                         seen.add(sub_cid)
                         q.append((sub_cid, sub_rel, depth + 1))
+                if max_dirs and len(seen) > max_dirs:  # 根不计
+                    return False
+            return True
         except CallAbortedError:
             raise
         except Exception as exc:
@@ -1441,9 +1567,9 @@ class UniversalTransferEngine:
                 rel_dirs = self._pending_rel_dirs()
                 if not rel_dirs:
                     return
-                wanted = {"/".join(p[:i]) for p in (d.split("/") for d in rel_dirs) for i in range(1, len(p) + 1)}
+                wanted = self._wanted_dirs(rel_dirs)
                 if not self._prefers_flat_listing(rcid, len(rel_dirs)):
-                    self._walk_dst_115(rcid, wanted)
+                    self._list_needed_dirs(rcid, rel_dirs)
                     return
             # 若目标目录在 115 下可平铺拉取，一次性载入避免逐目录 list
             try:

@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import threading
 import time
 import urllib.request
@@ -45,6 +46,7 @@ from .errors import (
     BatchError,
     BatchFatalError,
     BudgetExceededError,
+    CallAbortedError,
     HttpApiError,
     PartialBatchError,
     RecycleOpenRequiredError,
@@ -780,6 +782,55 @@ class P115ApiClient:
             "offset": off,
             "limit": lim,
         }
+
+    export_poll_sec = 10.0
+    export_timeout_sec = 1800.0  # 实测 63 万文件约 3 分钟、55 万文件约 13 分钟
+
+    def export_tree(self, cid: str) -> Iterator[str]:
+        """走 115 原生导出，逐行产出整棵目录树文本（只有层级和名称，空目录可能缺失），用完删除本次生成的文件。"""
+        resp = self._call_cookie("export_dir", lambda c: c.export_dir, str(cid), idempotent=False)
+        export_id = (resp.get("data") or {}).get("export_id")
+        if not export_id:
+            raise BatchError(f"导出目录树未返回任务 ID: {resp}")
+        deadline = time.monotonic() + self.export_timeout_sec
+        data: Mapping[str, Any] = {}
+        try:
+            while not data.get("pick_code"):
+                if time.monotonic() >= deadline:
+                    raise BatchError("导出目录树超时")
+                wake = time.monotonic() + self.export_poll_sec
+                while True:
+                    self._check_abort()
+                    if time.monotonic() >= wake:
+                        break
+                    time.sleep(min(1.0, max(0.0, wake - time.monotonic())))
+                data = self._call_cookie("export_dir_status", lambda c: c.export_dir_status, export_id).get("data") or {}
+        except Exception:
+            self._log(f"[p115] 导出任务 {export_id} 无法中止，完成后根目录可能留下导出的 txt")
+            raise
+        try:
+            url = self._call_cookie("download_url_web", lambda c: c.download_url, data["pick_code"], app="web")["data"]
+            yield from self._read_export(url)
+        finally:
+            try:
+                self._call_cookie("export_dir_delete", lambda c: c.fs_delete, data["file_id"], idempotent=False)
+            except Exception as exc:
+                self._log(f"[p115] 导出文件未删除 (file_id={data.get('file_id')}): {exc}")
+
+    def _check_abort(self) -> None:
+        abort = getattr(self.gate.pause, "should_abort", None)
+        if abort is not None and abort():
+            raise CallAbortedError("已按暂停/终止指令停下")
+
+    def _read_export(self, url: str) -> Iterator[str]:
+        req = urllib.request.Request(str(url), headers=dict(getattr(url, "headers", None) or {}))
+        with urllib.request.urlopen(req, timeout=60) as resp:  # 大目录几十万行，边下边解析
+            for n, line in enumerate(io.TextIOWrapper(resp, encoding="utf-16", newline="\n")):
+                if not n % 4096:
+                    self._check_abort()
+                yield line
+            if getattr(resp, "length", None):  # 提前断开时 read 不报错，半截文件名会对错
+                raise BatchError("导出文件下载不完整")
 
     def get_item_info(self, fid: str) -> dict[str, Any]:
         """

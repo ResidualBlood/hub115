@@ -11,7 +11,7 @@ import re
 import socket
 import urllib.error
 import urllib.parse
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +30,30 @@ OPEN_TOKEN_EXPIRED_PAT = re.compile(
     re.I,
 )
 DIR_EXISTS_PAT = re.compile(r"目录已存在|文件夹已存在|同名|已存在|\balready\s+exist(?:s|ed)?\b|\b20004\b", re.I)
+
+
+def iter_export_tree(lines: Iterable[str]) -> Iterator[tuple[int, str]]:
+    """解析原生导出的目录树为 (层级, 名称)，根为 0 层；名称里的换行并回原项。"""
+    depth, name = -1, ""
+    for raw in lines:
+        line = raw.removesuffix("\n").removesuffix("\r")
+        if depth < 0:
+            if not line.startswith("|——"):
+                raise ValueError("导出目录树缺少根节点行")
+            depth, name = 0, line[3:]
+            continue
+        level = 0
+        while line.startswith("| ", 2 * level):
+            level += 1
+        if level and line.startswith("|-", 2 * level):
+            if level > depth + 1:
+                raise ValueError("导出目录树层级跳增，缺少目录行")
+            yield depth, name
+            depth, name = level, line[2 * level + 2 :]
+        elif line:
+            name += "\n" + line
+    if depth >= 0:
+        yield depth, name
 
 
 def normalize_115_path(path: str) -> str:
