@@ -374,6 +374,8 @@
         let sm = JOB_STATE_META[j.state] || { lbl: j.state, cls: "b-gray" };
         if (j.state === "queued" && j.wait_reason === "quota" && Number(j.cooldown_until || 0) > 0) {
             sm = { lbl: `等待配额 ${fmtCountdown(j.cooldown_until)}`, cls: "b-amber" };
+        } else if (j.state === "queued" && String(j.wait_reason || "").startsWith("risk")) {
+            sm = { lbl: `风控冷却 ${fmtCountdown(j.cooldown_until)}`, cls: "b-amber" };
         }
         const ss = j.sync_stats || {};
         if (j.state === "done" && ss.scan_incomplete) sm = { lbl: "扫描不全", cls: "b-amber" };

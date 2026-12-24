@@ -32,6 +32,7 @@ from typing import Any, Optional
 from api115 import (
     SIMPLE_PUT_THRESHOLD,
     BatchFatalError,
+    CallAbortedError,
     OssError,
     OssMultipartClient,
     P115ApiClient,
@@ -39,6 +40,7 @@ from api115 import (
     create_client,
 )
 from api115.errors import CookieUnconfirmedError
+from api115.utils import RISK_PAT
 
 from ..clouds import CloudRegistry, ProxyError
 from ..clouds.p115 import P115ExtraAccountRegistry
@@ -119,6 +121,15 @@ def _assert_within_local_root(root_real: str, candidate_abs: str, *, allow_root:
 LogFn = Callable[[str], None]
 _RAPID_SINGLETON_LOCK = "hub115-gd-rapid"
 _HASH_CHUNK = 1024 * 1024  # 1 MiB 零拷贝块
+_RISK_COOLDOWN_SEC = 2 * 3600
+
+
+class ListingBlockedError(RuntimeError):
+    pass
+
+
+def _is_risk_error(exc: BaseException) -> bool:
+    return bool(getattr(exc, "is_rate_limited", False) or RISK_PAT.search(str(exc)))
 
 
 def _split_name_ext(name: str) -> tuple[str, str]:
@@ -224,6 +235,9 @@ class UniversalTransferEngine:
         self._src_expected_dirs: set[str] = set()
         self._keep_root_scope: str = ""
         self._scan_incomplete: str = ""
+        self._halt_reason: str = ""
+        self._halt_risk = False
+        self._tls = threading.local()
         self._sync_stats: dict[str, Any] = {
             "moved": 0,
             "renamed": 0,
@@ -239,14 +253,108 @@ class UniversalTransferEngine:
             self._logger(msg)
 
     def _read_control(self) -> str:
-        if self._stop_event.is_set() or self._conn is None:
+        if self._conn is None:
             return "pause"
+        ctrl = ""
         try:
             with self._db_lock:
                 row = self._conn.execute("SELECT control FROM rapid_jobs WHERE id = ?", (self._job_id,)).fetchone()
-            return str(row["control"] or "") if row is not None else ""
+            ctrl = str(row["control"] or "") if row is not None else ""
         except Exception:
-            return ""
+            pass
+        # SIGTERM 兜底晚于面板终止指令到达时仍按终止收尾；命中风控视同内部暂停
+        return "pause" if (self._stop_event.is_set() or self._risk_hit()) and ctrl != "cancel" else ctrl
+
+    def _stop_requested(self) -> bool:
+        return self._read_control() in ("pause", "cancel")
+
+    def _check_stop(self) -> None:
+        if self._stop_requested():
+            raise CallAbortedError("已按暂停/终止指令停下")
+
+    def _pauses_115(self) -> list[Any]:
+        return [p for p in (getattr(g, "pause", None) for g in (self._gate115, self._gate115_src)) if p is not None]
+
+    def _risk_hit(self) -> bool:
+        return any(getattr(p, "hits", 0) for p in self._pauses_115())
+
+    def _abort_115(self) -> bool:
+        return not getattr(self._tls, "replacing", False) and self._stop_requested()
+
+    def _arm_abort(self) -> None:
+        for pause in self._pauses_115():
+            pause.should_abort = self._abort_115
+
+    def _halt(self, exc: BaseException) -> None:
+        self._halt_risk = self._risk_hit()
+        if self._halt_risk:
+            prefix = f"115 风控/限流，已停止请求，{_RISK_COOLDOWN_SEC // 3600} 小时后自动续传（暂停后点「继续」可提前重试）"
+            detail = next((p.reason for p in self._pauses_115() if getattr(p, "reason", "")), str(exc))
+            self._halt_reason = f"{prefix}；待传条目已保留: {detail}"[:400]
+        elif not isinstance(exc, CallAbortedError):
+            self._halt_reason = f"已停下避免重复上传，排除问题后点「继续」；待传条目已保留: {exc}"[:400]
+        self._stop_event.set()
+
+    def _settle_stop(self, conn: sqlite3.Connection, ctrl: str) -> str:
+        now = int(time.time())
+        if ctrl == "cancel":
+            conn.execute("UPDATE rapid_jobs SET state='cancelled', control='', pid=NULL, finished_at=? WHERE id=?", (now, self._job_id))
+            return "cancelled"
+        if self._halt_risk:
+            conn.execute(
+                "UPDATE rapid_jobs SET state='queued', wait_reason='risk', cooldown_until=?, control='', pid=NULL, error=? WHERE id=?",
+                (now + _RISK_COOLDOWN_SEC, self._halt_reason, self._job_id),
+            )
+            return "queued"
+        conn.execute(
+            "UPDATE rapid_jobs SET state='paused', control='', pid=NULL, error=CASE WHEN ?<>'' THEN ? ELSE error END WHERE id=?",
+            (self._halt_reason, self._halt_reason, self._job_id),
+        )
+        return "paused"
+
+    def _end_during_listing(self, conn: sqlite3.Connection, exc: Exception) -> int:
+        if not (isinstance(exc, (CallAbortedError, ListingBlockedError)) or self._risk_hit()):
+            raise exc
+        self._halt(exc)
+        ctrl = self._read_control()
+        with self._db_lock, transaction(conn):
+            rapid_job_recount(conn, self._job_id, in_tx=True)
+            conn.execute("UPDATE rapid_jobs SET current_name='' WHERE id=?", (self._job_id,))
+            final_st = self._settle_stop(conn, ctrl)
+        self._record_rule_result(conn)
+        self._log(f"[hub115-backup] 任务 #{self._job_id} 结束: state={final_st} {self._halt_reason}")
+        return 0
+
+    def _record_rule_result(self, conn: sqlite3.Connection) -> None:
+        if self._rule_id is None:
+            return
+        try:
+            from .rules import backup_rule_record_result
+
+            with self._db_lock:
+                j_cur = rapid_job_get(conn, self._job_id)
+                if j_cur is not None:
+                    backup_rule_record_result(conn, self._rule_id, j_cur)
+        except Exception:
+            pass
+
+    def _wait_out_risk_cooldown(self, conn: sqlite3.Connection) -> bool:
+        """别的任务刚命中风控时，本任务跟着排队，不去碰 115。"""
+        if "115" not in (self._src_ep["kind"], self._dst_ep["kind"]):
+            return False
+        with self._db_lock, transaction(conn):
+            until = conn.execute(
+                "SELECT MAX(cooldown_until) FROM rapid_jobs WHERE id<>? AND state='queued' AND wait_reason='risk' AND cooldown_until>?",
+                (self._job_id, int(time.time())),
+            ).fetchone()[0]
+            if not until:
+                return False
+            conn.execute(
+                "UPDATE rapid_jobs SET state='queued', wait_reason='risk_hold', cooldown_until=?, control='', pid=NULL, error=? WHERE id=?",
+                (until, "其他任务刚命中 115 风控，等冷却结束后自动执行", self._job_id),
+            )
+        self._log(f"[hub115-backup] 任务 #{self._job_id} 风控冷却中，延后执行")
+        return True
 
     def _set_current(self, text: str) -> None:
         if self._conn is None:
@@ -686,7 +794,11 @@ class UniversalTransferEngine:
             if cached is None and not pending_dirs and orphan_files == 0:
                 self._save_115_disk_snapshot(src_aid, rcid, root_nm, src_anc, flat_dirs, flat_files)
             return "done", files_out
+        except CallAbortedError:
+            raise
         except Exception as exc:
+            if _is_risk_error(exc):
+                raise ListingBlockedError(f"115 源目录列举被限制: {exc}") from exc
             self._log(f"[hub115-backup] 115 源平铺扫描回退 BFS: {exc}")
             st, fl, _dirs = scan_115_tree(
                 api,
@@ -985,6 +1097,10 @@ class UniversalTransferEngine:
         rel = f"{rel_dir}/{ent['name']}" if rel_dir else str(ent["name"])
         self._dst_file_spellings.setdefault(rel.casefold(), {})[rel] = ent
 
+    def _block_dst_dir(self, rel: str) -> None:
+        """没列全的目录看不到里面已有什么，其下一律不写，避免传出同名副本。"""
+        self._dst_dir_spellings.setdefault(rel.casefold(), {})[rel] = None
+
     def _pick_spelling(self, spellings: Mapping[str, Any], want: str) -> str:
         """在同一父目录下只差大小写的现有写法里定位 want：同名优先；唯一候选沿用；没有返回 ""。"""
         if want in spellings:
@@ -1054,6 +1170,7 @@ class UniversalTransferEngine:
             q_m: deque[tuple[str, str]] = deque([(root_rel, "")])
             seen_m: set[str] = {root_rel}
             while q_m:
+                self._check_stop()
                 m_rel, cur_rel = q_m.popleft()
                 try:
                     entries = self._mount_dst.list_dir(m_rel)
@@ -1097,6 +1214,7 @@ class UniversalTransferEngine:
             self._dst_dir_cache[""] = root_abs
             q: deque[tuple[str, str]] = deque([(root_abs, "")])
             while q:
+                self._check_stop()
                 cur_abs, cur_rel = q.popleft()
                 try:
                     with os.scandir(cur_abs) as it:
@@ -1206,7 +1324,11 @@ class UniversalTransferEngine:
                 if cached_d is None and not pending_dirs and orphan_dst_files == 0:
                     dst_nm_root = str(self._dst_ep.get("path") or "").strip("/").rsplit("/", 1)[-1] or rcid
                     self._save_115_disk_snapshot(dst_aid, rcid, dst_nm_root, dst_anc, flat_dirs, flat_files)
+            except CallAbortedError:
+                raise
             except Exception as exc:
+                if _is_risk_error(exc):
+                    raise ListingBlockedError(f"115 目标目录列举被限制: {exc}") from exc
                 self._log(f"[hub115-backup] 115 目标平铺快照失败（回退 BFS 逐目录列举）: {exc}")
                 self._dst_files_index.clear()
                 self._dst_dup_dirs.clear()
@@ -1223,11 +1345,13 @@ class UniversalTransferEngine:
                         cur_cid_d, cur_rel_d, depth_d = q_115.popleft()
                         if depth_d > 30:
                             self._scan_incomplete = "115 目标目录深度超过 30 层，暂缓镜像清理"
+                            self._block_dst_dir(cur_rel_d)
                             continue
                         off_d = want_d = 0
                         ids_d: set[str] = set()
                         while True:
-                            pg_d = self._api115.list_dir_page(cur_cid_d, offset=off_d, limit=200)
+                            self._check_stop()
+                            pg_d = self._api115.list_dir_page(cur_cid_d, offset=off_d, limit=200, strict_count=True)
                             its_d = pg_d.get("items") or []
                             for it_d in its_d:
                                 nm_it = str(it_d.get("name") or "").strip()
@@ -1262,13 +1386,15 @@ class UniversalTransferEngine:
                             off_d += len(its_d)
                             tot_d = int(pg_d.get("count") or 0)
                             want_d = max(want_d, tot_d)
-                            if not its_d or (tot_d > 0 and off_d >= tot_d) or len(its_d) < 200:
+                            if not its_d or off_d >= tot_d:
                                 if len(ids_d) < want_d:
                                     self._scan_incomplete = f"115 目标目录列表不完整（{len(ids_d)}/{want_d}）"
+                                    self._block_dst_dir(cur_rel_d)
                                 break
+                except CallAbortedError:
+                    raise
                 except Exception as exc_bfs:
-                    self._scan_incomplete = f"115 目标 BFS 快照失败: {exc_bfs}"
-                    self._log(f"[hub115-backup] {self._scan_incomplete}")
+                    raise ListingBlockedError(f"115 目标 BFS 快照失败: {exc_bfs}") from exc_bfs
         elif dk == "gdrive":
             assert self._gd_dst is not None
             root_id = str(self._dst_ep["id"] or "root")
@@ -1284,6 +1410,7 @@ class UniversalTransferEngine:
                     continue
                 tok = ""
                 while True:
+                    self._check_stop()
                     page = self._gd_dst.list_folder(
                         fid,
                         drive_id=did,
@@ -1359,6 +1486,8 @@ class UniversalTransferEngine:
                 hit2 = self._dst_dir_spellings.get(key, {}).get(real) if collided else self._dst_dir_cache.get(key)
                 if hit2 is not None:
                     return hit2
+            if dk == "115":
+                self._check_stop()  # 排队等锁期间可能已命中风控或被终止
             parent_rel, leaf = rd.rsplit("/", 1) if "/" in rd else ("", rd)
             parent_id = self._ensure_dest_dir(parent_rel)
             if _is_mount_ep(self._dst_ep):
@@ -1631,6 +1760,7 @@ class UniversalTransferEngine:
             dst_parent = self._ensure_dest_dir(rel_dir)
             dk = self._dst_ep["kind"]
             if dk == "115":
+                self._check_stop()
                 self._transfer_to_115(item_id, src_id, rel_dir, final_name, dst_parent, size, sha1, preid, existing)
             elif dk == "gdrive":
                 self._transfer_to_gdrive(item_id, src_id, rel_dir, final_name, dst_parent, size, sha1, existing)
@@ -1638,8 +1768,10 @@ class UniversalTransferEngine:
                 self._transfer_to_mount(item_id, src_id, rel_dir, final_name, dst_parent, size, sha1, mtime, existing)
             elif dk == "local":
                 self._transfer_to_local(item_id, src_id, rel_dir, final_name, dst_parent, size, sha1, mtime, existing)
-        except InterruptedError:
-            self._save_item_state(item_id, state="need_upload", reason="任务暂停/取消，保留待续传")
+        except (InterruptedError, CallAbortedError) as exc:
+            if self._risk_hit():
+                self._halt(exc)
+            self._save_item_state(item_id, state="need_upload", reason=self._halt_reason or "任务暂停/取消，保留待续传")
         except GDriveUploadQuotaError as exc:
             self._save_item_state(
                 item_id,
@@ -1656,7 +1788,13 @@ class UniversalTransferEngine:
             self._save_item_state(item_id, state="failed", reason=f"{acc_lbl}{'暂不可用' if isinstance(exc, CookieUnconfirmedError) else '失效'}: {exc}")
             self._stop_event.set()
         except Exception as exc:
-            self._save_item_state(item_id, state="failed", reason=f"传输异常: {type(exc).__name__}: {exc}"[:260])
+            if isinstance(exc, ListingBlockedError) or self._risk_hit():
+                self._halt(exc)
+                self._save_item_state(item_id, state="need_upload", reason=self._halt_reason)
+            elif self._stop_requested():  # 停机指令被客户端包成了普通异常
+                self._save_item_state(item_id, state="need_upload", reason="任务暂停/取消，保留待续传")
+            else:
+                self._save_item_state(item_id, state="failed", reason=f"传输异常: {type(exc).__name__}: {exc}"[:260])
         finally:
             if self._telemetry is not None:
                 self._telemetry.finish_item(item_id)
@@ -1699,6 +1837,14 @@ class UniversalTransferEngine:
                     pass
 
     def _finalize_replace_115(self, old_id: str, new_fid: str, upload_name: str, final_name: str) -> tuple[bool, str]:
+        """新文件已传上去：改名删旧要做完，期间不响应暂停/终止与风控停机。"""
+        self._tls.replacing = True
+        try:
+            return self._swap_replaced_115(old_id, new_fid, upload_name, final_name)
+        finally:
+            self._tls.replacing = False
+
+    def _swap_replaced_115(self, old_id: str, new_fid: str, upload_name: str, final_name: str) -> tuple[bool, str]:
         assert self._api115 is not None
         nf = str(new_fid or "").strip()
         oid = str(old_id or "").strip()
@@ -1713,6 +1859,8 @@ class UniversalTransferEngine:
                 self._api115.batch_rename([(nf, final_name)], allow_ext_change=True)
                 renamed_ok = True
             except Exception as exc_r1:
+                if _is_risk_error(exc_r1) or self._risk_hit():  # 删了旧的很可能改不成新的
+                    return False, f"115 风控中未改名，旧文件保留，新文件暂名 {upload_name}: {exc_r1}"
                 if oid and oid != nf:
                     try:
                         self._api115.batch_delete([oid])
@@ -3450,7 +3598,8 @@ class UniversalTransferEngine:
             now = int(time.time())
             with transaction(conn):
                 claimed = conn.execute(
-                    "UPDATE rapid_jobs SET state='scanning', pid=?, started_at=COALESCE(started_at, ?), heartbeat_at=?, error='' "
+                    "UPDATE rapid_jobs SET state='scanning', pid=?, started_at=COALESCE(started_at, ?), heartbeat_at=?, error='', "
+                    "wait_reason='', cooldown_until=0 "
                     "WHERE id=? AND state IN ('queued','paused')",
                     (os.getpid(), now, now, self._job_id),
                 ).rowcount
@@ -3488,13 +3637,20 @@ class UniversalTransferEngine:
                 f"(sync={self._sync_mode}, conflict={self._conflict}, 并发={bk.max_files})"
             )
 
+            if self._wait_out_risk_cooldown(conn):
+                return 0
+
             self._init_clients()
             if self._quota is not None:
                 with self._db_lock:
                     self._quota.gc_stale(conn)
 
             # 阶段 1：源扫描
-            scan_st = self._scan_source()
+            self._arm_abort()
+            try:
+                scan_st = self._scan_source()
+            except Exception as exc:
+                return self._end_during_listing(conn, exc)
             if scan_st in ("paused", "cancelled"):
                 with self._db_lock, transaction(conn):
                     conn.execute(
@@ -3505,7 +3661,11 @@ class UniversalTransferEngine:
 
             # 阶段 2：目标预对比快照 + 内存级树 diff 批量秒跳（0 读盘 / 0 算哈希 / 0 逐条 API）
             t_snap0 = time.monotonic()
-            self._preload_dest_snapshot()
+            try:
+                self._preload_dest_snapshot()
+                self._check_stop()
+            except Exception as exc:
+                return self._end_during_listing(conn, exc)
             with self._db_lock, transaction(conn):
                 conn.execute(
                     "UPDATE rapid_jobs SET state='running', current_name='内存树比对中…', wait_reason='', cooldown_until=0, heartbeat_at=? WHERE id=?",
@@ -3625,6 +3785,8 @@ class UniversalTransferEngine:
             self._flush_fs_ops(force=True)
             if not self._stop_event.is_set() and self._read_control() not in ("pause", "cancel"):
                 self._prune_mirror_extras()
+            if self._risk_hit() and not self._halt_risk:
+                self._halt(RuntimeError("115 返回风控/限流"))
 
             # 阶段 4：状态收敛（支持配额延后自动排队唤醒）
             ctrl_end = self._read_control()
@@ -3653,12 +3815,8 @@ class UniversalTransferEngine:
                 n_qdef = int(def_row["c"] or 0) if def_row else 0
                 nxt_def = int(def_row["nxt"] or (now_end + 1800)) if def_row else (now_end + 1800)
 
-                if ctrl_end == "cancel":
-                    final_st = "cancelled"
-                    conn.execute("UPDATE rapid_jobs SET state='cancelled', control='', pid=NULL, finished_at=? WHERE id=?", (now_end, self._job_id))
-                elif ctrl_end == "pause" or self._stop_event.is_set():
-                    final_st = "paused"
-                    conn.execute("UPDATE rapid_jobs SET state='paused', control='', pid=NULL WHERE id=?", (self._job_id,))
+                if ctrl_end in ("cancel", "pause") or self._stop_event.is_set():
+                    final_st = self._settle_stop(conn, ctrl_end)
                 elif n_qdef > 0:
                     final_st = "queued"
                     conn.execute(
@@ -3669,16 +3827,7 @@ class UniversalTransferEngine:
                     final_st = "done"
                     conn.execute("UPDATE rapid_jobs SET state='done', current_name='', control='', pid=NULL, finished_at=? WHERE id=?", (now_end, self._job_id))
 
-            if self._rule_id is not None:
-                try:
-                    from .rules import backup_rule_record_result
-
-                    with self._db_lock:
-                        j_cur = rapid_job_get(conn, self._job_id)
-                        if j_cur is not None:
-                            backup_rule_record_result(conn, self._rule_id, j_cur)
-                except Exception:
-                    pass
+            self._record_rule_result(conn)
 
             warn = f"（{self._sync_stats['scan_incomplete']}，结果不完整）" if self._sync_stats.get("scan_incomplete") else ""
             self._log(f"[hub115-backup] 任务 #{self._job_id} 结束: state={final_st}{warn}")

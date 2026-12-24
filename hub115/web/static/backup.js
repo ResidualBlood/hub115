@@ -219,7 +219,7 @@
         }
         $$("[data-bkcd]").forEach((sp) => {
             const ts = Number(sp.dataset.bkcd || 0);
-            if (ts > 0) sp.textContent = "等待配额 " + fmtCountdown(ts);
+            if (ts > 0) sp.textContent = sp.dataset.bklbl + " " + fmtCountdown(ts);
         });
     }
 
@@ -323,8 +323,9 @@
             let stBadge = `<span class="badge b-gray">空闲</span>`;
             if (!r.enabled) stBadge = `<span class="badge b-gray">已停用</span>`;
             if (aj) {
-                if (aj.state === "queued" && aj.wait_reason === "quota" && Number(aj.cooldown_until || 0) > 0) {
-                    stBadge = `<span class="badge b-amber" data-bkcd="${aj.cooldown_until}">等待配额 ${fmtCountdown(aj.cooldown_until)}</span>`;
+                if (aj.state === "queued" && ["quota", "risk", "risk_hold"].includes(aj.wait_reason) && Number(aj.cooldown_until || 0) > 0) {
+                    const lbl = aj.wait_reason === "quota" ? "等待配额" : "风控冷却";
+                    stBadge = `<span class="badge b-amber" data-bkcd="${aj.cooldown_until}" data-bklbl="${lbl}">${lbl} ${fmtCountdown(aj.cooldown_until)}</span>`;
                 } else if (aj.state === "scanning") {
                     stBadge = `<span class="badge b-blue">扫描目录…</span>`;
                 } else if (aj.state === "running") {

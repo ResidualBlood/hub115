@@ -18,7 +18,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from .errors import BudgetExceededError
+from .errors import BudgetExceededError, CallAbortedError
+from .utils import RISK_PAT, resp_error_text
 
 HARD_MAX_RATE = 3.0
 
@@ -181,19 +182,26 @@ class Pause:
         self.until = 0.0
         self.lock = threading.Lock()
         self._record_global = bool(record_global)
+        self.hits = 0
+        self.reason = ""
+        # 返回 True 时不再放行任何请求（批量接口与 Cookie 内部步骤也走 wait）
+        self.should_abort: Optional[Callable[[], bool]] = None
 
     def hit(self, seconds: float) -> None:
         with self.lock:
             self.until = max(self.until, time.monotonic() + float(seconds))
+            self.hits += 1
         if self._record_global:
             _record_risk_pause(float(seconds))
 
     def wait(self) -> None:
         while True:
+            if self.should_abort is not None and self.should_abort():
+                raise CallAbortedError("已停止请求（暂停/终止或风控），本次 115 请求未发出")
             d = self.until - time.monotonic()
             if d <= 0:
                 return
-            time.sleep(min(d, 5.0))
+            time.sleep(min(d, 5.0 if self.should_abort is None else 1.0))
 
 
 class NoopLimiter:
@@ -306,14 +314,23 @@ class P115Gate:
             try:
                 resp = fn(*args, **kwargs)
                 ok = True
+                self._note_risk(resp_error_text(resp))
                 return resp
             except Exception as exc:
                 detail = f"{type(exc).__name__}: {exc}"
+                self._note_risk(detail, limited=bool(getattr(exc, "is_rate_limited", False)))
                 raise
             finally:
                 self.limiter.mark_finished()
                 elapsed_ms = int((time.monotonic() - t0) * 1000)
                 self.record_call(channel, api_name, elapsed_ms, ok, detail)
+
+    def _note_risk(self, text: str, *, limited: bool = False) -> None:
+        """要停机的调用方：释放串行锁前就记下风控，排队中的线程不会再抢发一次。"""
+        if getattr(self.pause, "should_abort", None) is None or not (limited or RISK_PAT.search(text)):
+            return
+        self.pause.reason = text[:200]
+        self.pause.hit(self.risk_pause_seconds)
 
     def summary_line(self) -> str:
         return (
