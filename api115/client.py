@@ -665,11 +665,13 @@ class P115ApiClient:
         *,
         dirs_only: bool = False,
         page_size: int = DEFAULT_FILES_PAGE_SIZE,
+        require_complete: bool = False,
     ) -> list[dict[str, Any]]:
         """列举单个目录的直接子项（cur=1），优先走官方 OpenAPI fs_files_open。"""
         cid_s = str(cid or "0").strip()
         items: list[dict[str, Any]] = []
         offset = 0
+        total = 0
         while True:
             payload: dict[str, Any] = {
                 "cid": cid_s,
@@ -678,7 +680,7 @@ class P115ApiClient:
                 "show_dir": 1,
                 "cur": 1,
             }
-            if dirs_only:
+            if dirs_only and not require_complete:
                 payload["nf"] = 1
             if self.has_open:
                 resp = self._call_open("fs_files_open_cur", lambda c: c.fs_files_open, payload)
@@ -687,6 +689,12 @@ class P115ApiClient:
             if offset == 0:
                 verify_resp_cid(resp, cid_s, "list_dir_children")
             batch = resp.get("data") or []
+            if not require_complete:
+                total = parse_int_safe(resp.get("count"), 0)
+            elif offset == 0:
+                total = parse_int_safe(resp.get("count"), -1)
+            if require_complete and (total < 0 or (total == 0 and batch) or (not batch and offset < total)):
+                raise BatchError(f"list_dir_children 列表不完整 (cid={cid_s}, 实得 {offset + len(batch)} / count {total})")
             if not batch:
                 break
             for raw in batch:
@@ -698,7 +706,6 @@ class P115ApiClient:
                         self.cookie_client.seed_stable_point(it["pickcode"])
                     items.append(it)
             offset += len(batch)
-            total = parse_int_safe(resp.get("count"), 0)
             if (total > 0 and offset >= total) or (total == 0 and len(batch) < page_size):
                 break
         return items
@@ -1040,7 +1047,7 @@ class P115ApiClient:
         # 单级目录优先走官方 OpenAPI fs_mkdir_open
         if len(rem_parts) == 1 and self.has_open:
             seg = rem_parts[0]
-            cid = self._mkdir_single_open(seg, cur_pid)
+            cid, _created = self._mkdir_single_open(seg, cur_pid)
             self.dir_cache[key] = cid
             return cid
 
@@ -1051,6 +1058,13 @@ class P115ApiClient:
             cid_s = str(cid_int)
         self.dir_cache[key] = cid_s
         return cid_s
+
+    def create_dir(self, name: str, pid: str = "0") -> tuple[str, bool]:
+        """确保单级目录存在，返回 (cid, created)；只有 115 明确应答本次新建成功时 created 才为 True。"""
+        seg = normalize_115_path(name)
+        if seg and "/" not in seg and self.has_open:
+            return self._mkdir_single_open(seg, str(pid))
+        return self.ensure_dir(name, pid=pid), False
 
     def mkdir(self, name: str, pid: str = "0", *, exist_ok: bool = False) -> str:
         """
@@ -1107,7 +1121,7 @@ class P115ApiClient:
         self.dir_cache[(pid_s, seg)] = cid_s
         return cid_s
 
-    def _mkdir_single_open(self, name: str, pid: str) -> str:
+    def _mkdir_single_open(self, name: str, pid: str) -> tuple[str, bool]:
         try:
             resp = self._call_open(
                 "fs_mkdir_open",
@@ -1118,7 +1132,7 @@ class P115ApiClient:
             data = resp.get("data") or {}
             cid = str(data.get("file_id") or data.get("cid") or data.get("id") or "").strip()
             if cid:
-                return cid
+                return cid, True
         except BudgetExceededError:
             raise
         except Exception as exc:
@@ -1128,7 +1142,7 @@ class P115ApiClient:
         # 目录已存在或超时后查一次子目录拿现存 cid
         for it in self.list_dir_children(pid, dirs_only=True):
             if it["is_dir"] and it["name"] == name:
-                return it["id"]
+                return it["id"], False
         raise BatchError(f"fs_mkdir_open 创建/查找目录失败: pid={pid} name={name!r}")
 
     # ---------------------------------------------------------------- 4. 高倍效接口 #3：批量改名（>=5走 Cookie 1,000/批，小批量走 OpenAPI）
