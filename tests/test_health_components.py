@@ -14,12 +14,15 @@ import tempfile
 import threading
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
+from api115.errors import COOKIE_UNCONFIRMED
 from api115.ratelimit import Pause, risk_pause_path
 from hub115.core.config import load_config
 from hub115.core.db import connect, life_set_state
+from hub115.web import telegram, tgapi, webhook
 from hub115.web.health import components
 from hub115.web.server import WebApp, _make_handler, _Server
 
@@ -109,10 +112,63 @@ class TestLife(_Base):
                 self.assertEqual(self.get()["life"], "stopped")
 
     def test_error_states(self) -> None:
-        for kv in ({"status": "error"}, {"status": "backoff"}, {"status": "idle", "needs_full": 1, "last_error": "x"}):
+        for kv in (
+            {"status": "error", "fail_streak": 3, "last_error": f"{COOKIE_UNCONFIRMED}：TimeoutError: timed out"},
+            {"status": "backoff", "fail_streak": 3, "last_error": "Cookie life_behavior_detail_app 重试耗尽: TimeoutError"},
+            {"status": "error", "fail_streak": 1, "last_error": "Cookie life_behavior_detail 登录已失效: x"},
+            {"status": "backoff", "fail_streak": 1, "last_error": "Cookie life_behavior_detail 失败 (HTTP 401): x"},
+            {"status": "idle", "needs_full": 1, "last_error": "x", "fail_streak": 0},
+            {
+                "status": "error",
+                "fail_streak": 1,
+                "last_error": "母 cookie 自动签发 android 失败（请检查母 cookie 是否过期）：HttpApiError: HTTP 401 (POST https://passportapi.115.com/app/1.0/android/1.0/login/another): ",
+            },
+            {
+                "status": "error",
+                "fail_streak": 1,
+                "last_error": "母 cookie 设备端 (android) 与目标工作端 (android) 相同！同端签发会把母 cookie 挤下线，请用不同 app 分别扫码",
+            },
+            {
+                "status": "error",
+                "fail_streak": 1,
+                "last_error": "母 cookie (uid=900000002) 与工作 cookie (uid=900000001) 不属于同一 115 账号，拒绝自动重登",
+            },
+            {"status": "error", "fail_streak": 1, "last_error": "应用增量变更失败: OSError: disk full"},
+        ):
             with self.subTest(kv=kv):
+                self.life(status="idle", fail_streak=0, needs_full=0, last_error="", last_poll_at=int(time.time()))
                 self.life(**kv)
                 self.assertEqual(self.get()["life"], "error")
+
+    def test_transient_error_or_backoff_below_streak_threshold_is_not_error(self) -> None:
+        cases = (
+            ("backoff", "Cookie life_behavior_detail_app 重试耗尽: TimeoutError: timed out"),
+            ("error", f"{COOKIE_UNCONFIRMED}：TimeoutError: timed out"),
+        )
+        for status, err in cases:
+            for streak in (1, 2):
+                with self.subTest(status=status, streak=streak, err=err):
+                    self.life(
+                        status=status,
+                        fail_streak=streak,
+                        needs_full=0,
+                        last_error=err,
+                        last_poll_at=int(time.time()),
+                        uid=_UID,
+                    )
+                    self.assertEqual(self.get()["life"], "ok")
+                    self.assertEqual(self.get()["master_cookie"], "unknown")
+
+    def test_transient_backoff_still_honors_held_and_stale_and_uid(self) -> None:
+        self.life(status="backoff", fail_streak=2, last_error="TimeoutError: timed out", last_poll_at=int(time.time()) - 7200)
+        self.assertEqual(self.get()["life"], "unknown")
+        self.life(status="backoff", fail_streak=1, last_error="TimeoutError: timed out", last_poll_at=int(time.time()), uid="900000002")
+        self.assertEqual(self.get()["life"], "unknown")
+        self.life(status="backoff", fail_streak=2, last_error="TimeoutError: timed out", last_poll_at=int(time.time()), uid=_UID)
+        self.hold(_MAPS[0])
+        self.assertEqual(self.get()["life"], "partial")
+        self.hold(_MAPS[1])
+        self.assertEqual(self.get()["life"], "stopped")
 
     def test_unknown_when_stale_switched_or_unreadable(self) -> None:
         self.life(last_poll_at=int(time.time()) - 7200)
@@ -300,6 +356,135 @@ class TestHealthRoute(_Base):
         self.assertEqual(status, 200)
         got = json.loads(body)["components"]
         self.assertEqual((got["life"], got["master_cookie"]), ("unknown", "unknown"))
+
+
+class TestLifeTransientAlerts(_Base):
+    def setUp(self) -> None:
+        super().setUp()
+        self.log = logging.getLogger("test_health_transient_alerts")
+        self.log.addHandler(logging.NullHandler())
+        self.cfg = replace(
+            self.cfg,
+            webhook=replace(self.cfg.webhook, enabled=True, url="http://127.0.0.1:9/hook"),
+            telegram=replace(self.cfg.telegram, enabled=True, bot_token="123456:AAtoken", targets=("1001",), alerts=True),
+        )
+
+    def test_webhook_ignores_transient_life_backoff_and_alerts_on_streak_or_auth(self) -> None:
+        sent: list[dict] = []
+
+        def fake_post(_wh, body: bytes) -> str:
+            sent.append(json.loads(body.decode("utf-8")))
+            return ""
+
+        notifier = webhook.WebhookNotifier(lambda: self.cfg, self.history, self.log)
+        notifier._load()
+        with patch.object(webhook, "_post", side_effect=fake_post):
+            for _ in range(2):
+                notifier._tick()
+            self.assertEqual(sent, [])
+
+            for status, streak in (("backoff", 1), ("error", 2)):
+                self.life(status=status, fail_streak=streak, last_error=f"{COOKIE_UNCONFIRMED}：TimeoutError: timed out")
+                for _ in range(3):
+                    notifier._tick()
+            self.assertEqual(sent, [])
+
+            self.life(status="backoff", fail_streak=3, last_error="Cookie life_behavior_detail_app 重试耗尽: TimeoutError")
+            for _ in range(2):
+                notifier._tick()
+            self.assertEqual(
+                [(m["event"], m["component"], m["old_state"], m["new_state"]) for m in sent],
+                [("alert", "life", "ok", "error")],
+            )
+
+            self.life(status="idle", fail_streak=0, last_error="", last_poll_at=int(time.time()))
+            for _ in range(2):
+                notifier._tick()
+            self.assertEqual(
+                [(m["event"], m["component"], m["old_state"], m["new_state"]) for m in sent[1:]],
+                [("recovery", "life", "error", "ok")],
+            )
+
+            self.life(status="error", fail_streak=1, last_error="Cookie life_behavior_detail 登录已失效: code=99")
+            for _ in range(2):
+                notifier._tick()
+            self.assertEqual(
+                {(m["event"], m["component"], m["new_state"]) for m in sent[2:]},
+                {("alert", "life", "error"), ("alert", "master_cookie", "invalid")},
+            )
+
+    def test_telegram_ignores_transient_life_backoff_and_alerts_on_streak_or_auth(self) -> None:
+        texts: list[str] = []
+
+        def fake_send(_tg, _target, text: str, **_kw):
+            texts.append(text)
+            return tgapi.Reply(ok=True)
+
+        notifier = telegram.TelegramNotifier(lambda: self.cfg, self.history, self.log)
+        notifier._load()
+        with patch.object(tgapi, "send", side_effect=fake_send):
+            for _ in range(2):
+                notifier._tick()
+            self.assertEqual(texts, [])
+
+            for status, streak in (("backoff", 1), ("error", 2)):
+                self.life(status=status, fail_streak=streak, last_error=f"{COOKIE_UNCONFIRMED}：TimeoutError: timed out")
+                for _ in range(3):
+                    notifier._tick()
+            self.assertEqual(texts, [])
+
+            self.life(status="error", fail_streak=3, last_error=f"{COOKIE_UNCONFIRMED}：TimeoutError: timed out")
+            for _ in range(2):
+                notifier._tick()
+            self.assertEqual(texts, ["⚠️ hub115 告警\n实时增量同步 (Life)：出错"])
+
+            self.life(status="idle", fail_streak=0, last_error="", last_poll_at=int(time.time()))
+            for _ in range(2):
+                notifier._tick()
+            self.assertEqual(texts[1:], ["✅ hub115 恢复\n实时增量同步 (Life)：正常"])
+
+            self.life(status="error", fail_streak=1, last_error="115 cookie 无效或已过期，请重新扫码登录：BatchError: code=990001")
+            for _ in range(2):
+                notifier._tick()
+            self.assertEqual(
+                set(texts[2:]),
+                {"⚠️ hub115 告警\n实时增量同步 (Life)：出错", "⚠️ hub115 告警\n115 Cookie：已失效"},
+            )
+
+    def test_notifiers_alert_immediately_on_first_relogin_or_local_error(self) -> None:
+        errors = (
+            "母 cookie 自动签发 android 失败（请检查母 cookie 是否过期）：HttpApiError: HTTP 401 (POST https://passportapi.115.com/app/1.0/android/1.0/login/another): ",
+            "母 cookie 设备端 (android) 与目标工作端 (android) 相同！同端签发会把母 cookie 挤下线，请用不同 app 分别扫码",
+            "母 cookie (uid=900000002) 与工作 cookie (uid=900000001) 不属于同一 115 账号，拒绝自动重登",
+            "应用增量变更失败: OSError: disk full",
+        )
+        for err in errors:
+            with self.subTest(err=err):
+                for name in ("webhook_state.json", "telegram_state.json"):
+                    self.history.with_name(name).unlink(missing_ok=True)
+                self.life(status="idle", fail_streak=0, needs_full=0, last_error="", last_poll_at=int(time.time()))
+                wh_sent: list[dict] = []
+                tg_sent: list[str] = []
+                wh = webhook.WebhookNotifier(lambda: self.cfg, self.history, self.log)
+                tg = telegram.TelegramNotifier(lambda: self.cfg, self.history, self.log)
+                wh._load()
+                tg._load()
+                with (
+                    patch.object(webhook, "_post", side_effect=lambda _w, b: wh_sent.append(json.loads(b.decode())) or ""),
+                    patch.object(tgapi, "send", side_effect=lambda _t, _to, text, **_kw: tg_sent.append(text) or tgapi.Reply(ok=True)),
+                ):
+                    for _ in range(2):
+                        wh._tick()
+                        tg._tick()
+                    self.life(status="error", fail_streak=1, last_error=err)
+                    for _ in range(2):
+                        wh._tick()
+                        tg._tick()
+                self.assertEqual(
+                    [(m["event"], m["component"], m["old_state"], m["new_state"]) for m in wh_sent],
+                    [("alert", "life", "ok", "error")],
+                )
+                self.assertEqual(tg_sent, ["⚠️ hub115 告警\n实时增量同步 (Life)：出错"])
 
 
 if __name__ == "__main__":

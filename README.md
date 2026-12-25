@@ -192,7 +192,7 @@ docker compose up -d && docker logs hub115
 
 | 组件 | 取值 |
 |---|---|
-| `life` | `ok` 正常 / `partial` 部分映射冻结 / `stopped` 暂停、熔断、洪峰降级或全部冻结 / `error` 拉取或应用失败 / `disabled` 未启用 / `unknown`（含超过 1 小时（或 10 个轮询间隔）未成功拉取） |
+| `life` | `ok` 正常 / `partial` 部分映射冻结 / `stopped` 暂停、熔断、洪峰降级或全部冻结 / `error` 瞬时拉取连续失败（≥3 次）、认证/致命错误或应用失败 / `disabled` 未启用 / `unknown`（含超过 1 小时（或 10 个轮询间隔）未成功拉取） |
 | `master_cookie` | `ok` 近 24 小时内有成功记录 / `invalid` 记录到登录失效 / `missing` 未配置 / `unknown`（未启用 Life 且近期无任务时常见） |
 | `last_task` | 面板最近一次结束的同步任务：`ok` / `partial` / `tripped` / `failed` / `stopped` / `none` / `unknown`（不含命令行任务、备份与整理作业） |
 | `risk_pause` | `active` 有进程处于 115 风控停顿 / `none` / `unknown` |

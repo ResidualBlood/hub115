@@ -29,6 +29,7 @@ _TASK_STATES = {
     "ok": "ok", "partial": "partial", "tripped": "tripped", "stopped": "stopped",
     "failed": "failed", "lock_busy": "failed", "config_error": "failed",
 }
+_LIFE_ERROR_STREAK = 3
 
 
 def _auth_failed(error: str) -> bool:
@@ -80,8 +81,16 @@ def _life(cfg: HubConfig, cookie, db) -> str:
     held = sum(flags.get(n) == "held" for n in names)
     if st["paused"] or st["status"] in ("tripped", "paused", "flood", "disabled") or held == len(names):
         return "stopped"
-    if st["status"] in ("error", "backoff") or (st["needs_full"] and st["last_error"]):
+    last_error = st["last_error"] or ""
+    if st["needs_full"] and last_error:
         return "error"
+    if st["status"] in ("error", "backoff"):
+        transient = (
+            (st["status"] == "backoff" and not _auth_failed(last_error))
+            or (st["status"] == "error" and COOKIE_UNCONFIRMED in last_error)
+        )
+        if not transient or int(st.get("fail_streak") or 0) >= _LIFE_ERROR_STREAK:
+            return "error"
     if held:
         return "partial"
     ck = cookie()

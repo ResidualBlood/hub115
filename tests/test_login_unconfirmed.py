@@ -110,12 +110,14 @@ class TestUnreachedIsNotLoginFailure(_Case):
                     self.assertNotIn("cookie 无效", rep.error)
                     self.assertNotIn("请检查母 cookie", rep.error)
                     self.assertIn("无法向 115 确认", rep.error)
-                    self.assertEqual((self.get()["master_cookie"], self.get()["life"]), ("unknown", "error"))
+                    self.assertEqual((self.get()["master_cookie"], self.get()["life"]), ("unknown", "ok"))
                     self.assertEqual(len(urls), 1, urls)  # 不为此续登，不多打 115
 
     def test_recovers_by_itself(self) -> None:
         self.send(UNREACHED["SSL 断连"])
-        self.tick()
+        for expected_life in ("ok", "ok", "error"):
+            self.tick()
+            self.assertEqual((self.get()["master_cookie"], self.get()["life"]), ("unknown", expected_life))
         self.send(_reply(200, {**_OK_USER, "data": {"list": []}}))
         self.tick()
         self.assertEqual((self.get()["master_cookie"], self.get()["life"]), ("ok", "ok"))
@@ -159,7 +161,7 @@ class TestRejectionStillReported(_Case):
                 self.send(fn)
                 rep = self.tick()
                 self.assertIn("115 cookie 无效或已过期", rep.error)
-                self.assertEqual(self.get()["master_cookie"], "invalid")
+                self.assertEqual((self.get()["master_cookie"], self.get()["life"]), ("invalid", "error"))
 
     def test_auth_cookie_still_tries_to_relogin(self) -> None:
         self._account(True)
@@ -169,6 +171,22 @@ class TestRejectionStillReported(_Case):
                 urls = self.send(fn)
                 self.tick()
                 self.assertGreater(len(urls), 1, urls)
+
+    def test_relogin_failures_report_life_error_on_first_tick(self) -> None:
+        self._account(True)
+        cases = (
+            ("双端 HTTP 401", f"UID={_UID}_D1_1; CID=c; SEID=s", REJECTED["HTTP 401 空体"]),
+            ("母与工作同设备端", f"UID={_UID}_A1_1; CID=c; SEID=s", REJECTED["HTTP 401 空体"]),
+            ("母与工作不同 UID", "UID=900000002_D1_1; CID=c; SEID=s", REJECTED["HTTP 401 空体"]),
+        )
+        for name, auth_text, fn in cases:
+            with self.subTest(name):
+                self.auth_cookie.write_text(auth_text, encoding="utf-8")
+                self.life(status="idle", last_error="", fail_streak=0)
+                self.send(fn)
+                rep = self.tick()
+                self.assertEqual(rep.status, "error")
+                self.assertEqual(self.get()["life"], "error")
 
     def test_relogin_interrupted_by_network_is_not_reported_as_bad_auth_cookie(self) -> None:
         self._account(True)
