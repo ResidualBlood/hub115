@@ -404,6 +404,9 @@ def backup_rule_record_result(conn: sqlite3.Connection, rule_id: int, job: Mappi
         "n_miss": int(job.get("n_miss") or 0),
         "n_deferred": int(job.get("n_deferred") or 0),
         "n_failed": int(job.get("n_failed") or 0),
+        "n_uncertain": conn.execute(
+            "SELECT COUNT(*) FROM rapid_job_items WHERE job_id = ? AND state = 'uncertain'", (int(job.get("id") or 0),)
+        ).fetchone()[0],
         "bytes_ok": int(job.get("bytes_ok") or 0),
         "bytes_uploaded": int(job.get("bytes_uploaded") or 0),
         "sync_stats": dict(job.get("sync_stats") or {}),

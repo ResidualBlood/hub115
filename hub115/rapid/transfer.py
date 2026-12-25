@@ -778,6 +778,9 @@ class StreamingUploader:
                     exc_e = val_e
                     if isinstance(exc_e, OssError) and (exc_e.status_code == 404 or exc_e.oss_code == "NoSuchUpload"):
                         self._set_session_state(session_id, "aborted")
+                    elif isinstance(exc_e, OssError) and exc_e.oss_code == "PartAlreadyExist":
+                        cleaned = self._oss.abort(bucket, obj_key, upload_id)
+                        self._set_session_state(session_id, "aborted" if cleaned else "orphan")
                     raise exc_e
 
                 if ctrl_aborted == "cancel":
