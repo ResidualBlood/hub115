@@ -1834,7 +1834,7 @@ select.input.bk-ep-gd { width: 155px; flex: none; padding: 8px 10px; font-size: 
 }
 .drv-tab-add:hover { border-color: var(--primary); color: var(--primary-2); background: var(--panel-2); }
 .drv-tab-add .ic { width: 14px; height: 14px; }
-.drv-keys-btn { width: 28px; height: 28px; margin-bottom: 4px; flex: none; }
+.drv-keys-btn { flex: none; }
 
 .drv-act-row {
     display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;
@@ -2809,33 +2809,127 @@ select.input.lk-psize {
 .sh-item-sz { font-size: 11.5px; font-family: var(--mono); color: var(--text-3); flex: none; }
 .sh-more-wrap { margin-top: 6px; text-align: center; }
 
-/* ================= 双栏对比视图（垂直左右 / 水平上下，.dp-*） ================= */
+/* ================= 双栏对比视图与 Directory Opus 风格顶部图标工具栏（.dp-*） ================= */
 .dp-bar-tools {
-    display: inline-flex; align-items: center; gap: 6px; flex: none; margin-left: 2px;
+    display: inline-flex; align-items: center; gap: 4px; flex: none;
+    margin-left: 4px; margin-bottom: 4px;
 }
-.dp-layout-seg {
-    display: inline-flex; align-items: center; gap: 2px;
-    padding: 2px; border-radius: 8px;
-    background: var(--panel-2); border: 1px solid var(--border);
+.dp-opus-grp {
+    display: inline-flex; align-items: center; gap: 2px; flex: none;
 }
-.dp-seg-btn {
+.dp-opus-grp[hidden], .dp-opus-sep[hidden] { display: none !important; }
+.dp-opus-sep {
+    width: 1px; height: 16px; margin: 0 3px; flex: none;
+    background: var(--border); opacity: .9;
+}
+.dp-opus-btn {
     display: inline-grid; place-items: center;
-    width: 28px; height: 26px; padding: 0; border: 0; border-radius: 6px;
-    background: transparent; color: var(--muted); cursor: pointer;
-    transition: background .14s, color .14s;
+    width: 28px; height: 26px; padding: 0;
+    border: 1px solid transparent; border-radius: 6px;
+    background: transparent; color: var(--text-3);
+    cursor: pointer; flex: none;
+    transition: background .12s, color .12s, border-color .12s, box-shadow .12s, opacity .12s;
 }
-.dp-seg-btn svg { width: 15px; height: 15px; }
-.dp-seg-btn:hover:not(:disabled) { color: var(--text); background: var(--panel-3); }
-.dp-seg-btn.on { background: var(--primary); color: #fff; }
-.dp-seg-btn:disabled { opacity: .4; cursor: not-allowed; }
-.dp-tool-btn { width: 30px; height: 30px; border-radius: 8px; }
-.dp-tool-btn.on {
-    background: color-mix(in srgb, var(--primary) 16%, var(--panel-2));
-    border-color: color-mix(in srgb, var(--primary) 45%, var(--border));
+.dp-opus-btn svg { width: 16px; height: 16px; }
+.dp-opus-btn:hover:not(:disabled):not(.is-disabled) {
+    background: var(--panel-2);
+    border-color: var(--border);
+    color: var(--text);
+}
+.dp-opus-btn.on {
+    background: color-mix(in srgb, var(--success) 20%, var(--panel-2));
+    border-color: color-mix(in srgb, var(--success) 58%, transparent);
+    color: #4ade80;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, .10);
+}
+[data-theme="light"] .dp-opus-btn.on {
+    background: color-mix(in srgb, var(--success) 16%, #ffffff);
+    border-color: color-mix(in srgb, var(--success) 55%, transparent);
+    color: #15803d;
+}
+.dp-opus-btn.on:hover:not(:disabled):not(.is-disabled) {
+    background: color-mix(in srgb, var(--success) 28%, var(--panel-2));
+    border-color: color-mix(in srgb, var(--success) 72%, transparent);
+}
+.dp-opus-btn.paused {
+    background: var(--warn-soft); border-color: var(--warn); color: var(--warn);
+}
+.dp-opus-btn:disabled,
+.dp-opus-btn.is-disabled {
+    opacity: .36; cursor: not-allowed;
+}
+.dp-opus-btn.is-disabled:hover {
+    background: var(--panel-2); border-color: transparent; color: var(--text-3);
+}
+.dp-opus-btn.drv-flat-btn.on {
+    background: color-mix(in srgb, var(--primary) 22%, var(--panel-2));
+    border-color: color-mix(in srgb, var(--primary) 62%, transparent);
     color: var(--primary-2);
 }
-.dp-tool-btn.paused {
-    background: var(--warn-soft); border-color: var(--warn); color: var(--warn);
+[data-theme="light"] .dp-opus-btn.drv-flat-btn.on {
+    background: color-mix(in srgb, var(--primary) 15%, #ffffff);
+    border-color: color-mix(in srgb, var(--primary) 55%, transparent);
+    color: #2563eb;
+}
+
+/* 特殊视图下按需隐藏不适用工具图标 */
+.drive-shell.mode-recycle .dp-opus-view-grp,
+.drive-shell.mode-recycle .dp-opus-view-sep,
+.drive-shell.mode-recycle .dp-info-btn,
+.drive-shell.mode-offline .dp-opus-view-grp,
+.drive-shell.mode-offline .dp-opus-view-sep,
+.drive-shell.mode-offline .dp-info-btn,
+.drive-shell.mode-share .dp-opus-view-grp,
+.drive-shell.mode-share .dp-opus-view-sep,
+.drive-shell.mode-share .dp-info-btn,
+.drive-shell.mode-received .dp-opus-view-grp,
+.drive-shell.mode-received .dp-opus-view-sep { display: none !important; }
+
+/* Directory Opus 风格悬停说明浮层 */
+.opus-tip {
+    position: fixed; z-index: 9999; pointer-events: none;
+    max-width: 290px; padding: 9px 12px; border-radius: 7px;
+    background: #1b2230; color: #e2e8f0;
+    border: 1px solid rgba(96, 165, 250, .48);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, .48), 0 0 0 1px rgba(0, 0, 0, .25);
+    opacity: 0; transform: translateY(-2px);
+    transition: opacity .12s ease, transform .12s ease;
+    font-size: 12px; line-height: 1.48;
+}
+.opus-tip.show { opacity: 1; transform: translateY(0); }
+[data-theme="light"] .opus-tip {
+    background: #ffffff; color: #1e293b;
+    border-color: rgba(37, 99, 235, .42);
+    box-shadow: 0 10px 26px rgba(15, 23, 42, .16), 0 0 0 1px rgba(15, 23, 42, .05);
+}
+.opus-tip-h {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: 12.5px; font-weight: 700; color: #f8fafc; margin-bottom: 3px;
+}
+[data-theme="light"] .opus-tip-h { color: #0f172a; }
+.opus-tip-k {
+    font-family: var(--mono); font-size: 10.5px; font-weight: 600;
+    padding: 1px 5px; border-radius: 4px; flex: none;
+    background: rgba(148, 163, 184, .18); color: #93c5fd;
+    border: 1px solid rgba(148, 163, 184, .24);
+}
+[data-theme="light"] .opus-tip-k {
+    background: #eff6ff; color: #2563eb; border-color: rgba(37, 99, 235, .24);
+}
+.opus-tip-d { color: #cbd5e1; font-size: 12px; }
+[data-theme="light"] .opus-tip-d { color: #475569; }
+.opus-tip-n {
+    display: flex; align-items: flex-start; gap: 5px;
+    margin-top: 6px; padding-top: 6px;
+    border-top: 1px solid rgba(148, 163, 184, .18);
+    font-size: 11.5px; color: #94a3b8; font-style: italic;
+}
+[data-theme="light"] .opus-tip-n { color: #64748b; border-top-color: rgba(15, 23, 42, .09); }
+.opus-tip-ni {
+    display: inline-grid; place-items: center; flex: none;
+    width: 14px; height: 14px; margin-top: 1px; border-radius: 50%;
+    background: #3b82f6; color: #fff; font-style: normal;
+    font-size: 10px; font-weight: 700; line-height: 1;
 }
 
 /* 顶部标签页的对侧栏指示 */
@@ -3188,7 +3282,9 @@ tr.dp-df-same-weak { opacity: .76; }
 .dp-diff-only #dpTbody tr.dp-df-same-weak { display: none; }
 
 @media (max-width: 760px) {
-    .dp-bar-tools { display: none; }
+    .dp-layout-seg .dp-seg-btn,
+    .dp-dual-grp,
+    .dp-dual-sep { display: none !important; }
 }
 
 /* ================= Emby 删片联动范围与系统日志分栏 ================= */

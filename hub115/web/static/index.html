@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>hub115</title>
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-    <link rel="stylesheet" href="/static/app.css?v=20261225xfer2">
+    <link rel="stylesheet" href="/static/app.css?v=20261227opus1">
     <script>
         (function () {
             var t = localStorage.getItem("hub115_theme") || "dark";
@@ -335,30 +335,35 @@
             <div class="drive-main card">
                 <div class="drv-tabs-bar" id="drvTabsBar">
                     <div class="drv-tabs-scroll" id="drvTabs"></div>
-                    <button class="drv-tab-add" id="drvTabAddBtn" type="button" title="新建标签页 (Alt+T)"><i data-ic="plus"></i></button>
+                    <button class="drv-tab-add" id="drvTabAddBtn" type="button" data-tip-title="新建标签页" data-tip-key="Alt+T" data-tip-desc="在当前活动面板新增一个独立目录标签页"><i data-ic="plus"></i></button>
                     <div class="dp-bar-title" id="dpBarTitle" hidden></div>
-                    <div class="dp-bar-tools" id="dpBarTools">
-                        <div class="dp-layout-seg" id="dpLayoutSeg" role="group" aria-label="窗口布局">
-                            <button class="dp-seg-btn on" type="button" data-dplay="single" title="单栏视图"><i data-ic="pane_single"></i></button>
-                            <button class="dp-seg-btn" type="button" data-dplay="v" title="垂直双栏 · 左右并排对比 (Alt+V)"><i data-ic="pane_v"></i></button>
-                            <button class="dp-seg-btn" type="button" data-dplay="h" title="水平双栏 · 上下分栏对比 (Alt+H)"><i data-ic="pane_h"></i></button>
+                    <div class="dp-bar-tools dp-opus-bar" id="dpBarTools">
+                        <div class="dp-opus-grp dp-opus-view-grp" role="group" aria-label="视图展开">
+                            <button class="dp-opus-btn drv-flat-btn" id="drvFlatBtn" type="button" data-tip-title="平面显示" data-tip-key="Alt+F" data-tip-desc="显示当前活动栏的子文件夹中的所有内容" data-tip-note="点击一键展开，再次点击退出平面显示"><i data-ic="flat_view"></i></button>
+                            <button class="dp-opus-btn drv-collapse-btn" id="drvCollapseAllBtn" type="button" style="display:none" data-tip-title="全部收起" data-tip-desc="一键折叠当前栏内所有已手动展开的子文件夹"><i data-ic="collapse_all"></i></button>
                         </div>
-                        <button class="icon-btn dp-tool-btn" id="dpSwapBtn" type="button" hidden title="互换两栏位置 (Alt+S)"><i data-ic="swap"></i></button>
-                        <button class="icon-btn dp-tool-btn" id="dpLockBtn" type="button" hidden title="导航锁：同步进入/返回同名子文件夹 (Alt+L)"><i data-ic="link"></i></button>
-                        <button class="icon-btn dp-tool-btn" id="dpDiffBtn" type="button" hidden title="目录差异对比高亮 (Alt+X)"><i data-ic="compare"></i></button>
+                        <span class="dp-opus-sep dp-opus-view-sep" aria-hidden="true"></span>
+                        <div class="dp-opus-grp dp-layout-seg" id="dpLayoutSeg" role="group" aria-label="窗口布局">
+                            <button class="dp-opus-btn dp-seg-btn on" type="button" data-dplay="single" data-tip-title="单栏视图" data-tip-desc="以单一文件列表窗口浏览当前目录" data-tip-note="点击可退出双栏对比模式"><i data-ic="pane_single"></i></button>
+                            <button class="dp-opus-btn dp-seg-btn" type="button" data-dplay="v" data-tip-title="垂直双栏" data-tip-key="Alt+V" data-tip-desc="左右并排显示两个独立文件栏，方便对照与整理" data-tip-note="双栏同存储点移动/复制直接落到对侧目录，无需弹窗"><i data-ic="pane_v"></i></button>
+                            <button class="dp-opus-btn dp-seg-btn" type="button" data-dplay="h" data-tip-title="水平双栏" data-tip-key="Alt+H" data-tip-desc="上下分栏显示两个独立文件栏，适合长文件名浏览" data-tip-note="双栏同存储点移动/复制直接落到对侧目录，无需弹窗"><i data-ic="pane_h"></i></button>
+                            <button class="dp-opus-btn dp-info-btn" id="drvInfoToggleBtn" type="button" data-tip-title="详情面板" data-tip-key="I" data-tip-desc="展开或收起右侧文件属性、媒体信息与目录缓存面板"><i data-ic="pane_info"></i></button>
+                        </div>
+                        <span class="dp-opus-sep dp-dual-sep" id="dpDualSep" hidden aria-hidden="true"></span>
+                        <div class="dp-opus-grp dp-dual-grp" id="dpDualGrp" hidden role="group" aria-label="双栏联动">
+                            <button class="dp-opus-btn dp-tool-btn" id="dpSwapBtn" type="button" hidden data-tip-title="互换两栏" data-tip-key="Alt+S" data-tip-desc="交换主栏与对侧栏的显示位置"><i data-ic="swap"></i></button>
+                            <button class="dp-opus-btn dp-tool-btn" id="dpLockBtn" type="button" hidden data-tip-title="导航锁" data-tip-key="Alt+L" data-tip-desc="双栏同步进入或返回同名子文件夹"><i data-ic="link"></i></button>
+                            <button class="dp-opus-btn dp-tool-btn" id="dpDiffBtn" type="button" hidden data-tip-title="目录差异对比" data-tip-key="Alt+X" data-tip-desc="按文件名与大小实时高亮两栏独有、变更与相同项"><i data-ic="compare"></i></button>
+                        </div>
+                        <span class="dp-opus-sep" aria-hidden="true"></span>
+                        <button class="dp-opus-btn drv-keys-btn" id="drvKeysBtn" type="button" data-tip-title="键盘快捷键" data-tip-key="?" data-tip-desc="查看云盘浏览、多选与双栏操作的快捷键速查"><i data-ic="keyboard"></i></button>
                     </div>
-                    <button class="icon-btn drv-keys-btn" id="drvKeysBtn" type="button" title="键盘快捷键速查 (?)"><i data-ic="keyboard"></i></button>
                 </div>
 
                 <div class="drv-act-row" id="drvActRow">
                     <div class="drv-act-bar" id="drvActBar" aria-label="基础操作栏"></div>
-                    <div class="drv-global-tools" id="drvGlobalTools">
-                        <button class="btn btn-ghost btn-sm" id="drvCloudSearchBtn" type="button" title="在当前活动目录子树中调用 115 云端搜索">云端搜索</button>
+                    <div class="drv-global-tools" id="drvGlobalTools" style="display:none">
                         <button class="btn btn-primary btn-sm" id="drvGdRapidCurBtn" type="button" style="display:none" title="将当前整个 Google Drive 目录（含全部翻页）一键镜像同步到 115 目标目录"><i data-ic="refresh"></i>镜像同步当前目录</button>
-                        <button class="btn btn-ghost btn-sm" id="drvRapidDrawerBtn" type="button" title="打开 GD → 115 秒传任务抽屉"><i data-ic="zap"></i>秒传任务</button>
-                        <button class="btn btn-ghost btn-sm drv-collapse-btn" id="drvCollapseAllBtn" type="button" style="display:none" title="收起全部已展开的子文件夹">全部收起</button>
-                        <button class="btn btn-ghost btn-sm drv-flat-btn" id="drvFlatBtn" type="button" title="平面显示：一次展开当前活动面板下所有子文件夹的内容 (Alt+F)"><i data-ic="list"></i>平面显示</button>
-                        <button class="icon-btn" id="drvInfoToggleBtn" type="button" title="展开/收起右侧文件与文件夹详情 (I)"><i data-ic="info"></i></button>
                     </div>
                 </div>
                 <div class="dp-diff-bar" id="dpDiffBar" hidden></div>
@@ -3551,7 +3556,7 @@
 
 <div class="drv-upload-pop" id="drvUploadPop" style="display:none"></div>
 <div class="toasts" id="toasts"></div>
-<script src="/static/app.js?v=20261225ed1"></script>
+<script src="/static/app.js?v=20261227opus1"></script>
 <script src="/static/clouds.js?v=20261221p115r5"></script>
 <script src="/static/rapid.js?v=20261224ver1"></script>
 <script src="/static/media.js?v=20261216m1"></script>
@@ -3560,8 +3565,8 @@
 <script src="/static/reidentify.js?v=20261218r1"></script>
 <script src="/static/recycle.js?v=20261223dp10"></script>
 <script src="/static/links.js?v=20261225lk1"></script>
-<script src="/static/drive.js?v=20261225dp15"></script>
-<script src="/static/dual.js?v=20261225dp15"></script>
+<script src="/static/drive.js?v=20261227opus1"></script>
+<script src="/static/dual.js?v=20261227opus1"></script>
 <script src="/static/backup.js?v=20261224ver1"></script>
 <script src="/static/tasks.js?v=20261225tk3"></script>
 <script src="/static/embydelete.js?v=20261225ed1"></script>

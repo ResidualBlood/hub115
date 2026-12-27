@@ -192,6 +192,10 @@
         const swapBtn = $("#dpSwapBtn");
         const lockBtn = $("#dpLockBtn");
         const diffBtn = $("#dpDiffBtn");
+        const dualGrp = $("#dpDualGrp");
+        const dualSep = $("#dpDualSep");
+        if (dualGrp) dualGrp.hidden = !dualOn;
+        if (dualSep) dualSep.hidden = !dualOn;
         if (swapBtn) {
             swapBtn.hidden = !dualOn;
             swapBtn.disabled = DS.suspended;
@@ -201,16 +205,27 @@
             lockBtn.disabled = DS.suspended;
             lockBtn.classList.toggle("on", DS.navLock && !DS.navPaused);
             lockBtn.classList.toggle("paused", DS.navLock && DS.navPaused);
-            lockBtn.title = !DS.navLock
-                ? "导航锁：同步进入/返回同名子文件夹 (Alt+L)"
-                : (DS.navPaused
-                    ? "导航锁已暂停（对侧未找到同名目录，返回对应层级自动恢复）"
-                    : "导航锁已开启：点击关闭 (Alt+L)");
+            if (!DS.navLock) {
+                lockBtn.dataset.tipTitle = "导航锁";
+                lockBtn.dataset.tipDesc = "双栏同步进入或返回同名子文件夹";
+                lockBtn.dataset.tipNote = "点击开启导航锁";
+            } else if (DS.navPaused) {
+                lockBtn.dataset.tipTitle = "导航锁（已暂停）";
+                lockBtn.dataset.tipDesc = "对侧未找到同名子目录，已暂挂同步";
+                lockBtn.dataset.tipNote = "返回对应层级后将自动恢复，点击关闭";
+            } else {
+                lockBtn.dataset.tipTitle = "导航锁（已开启）";
+                lockBtn.dataset.tipDesc = "正在同步两栏的同名子目录导航";
+                lockBtn.dataset.tipNote = "再次点击关闭导航锁";
+            }
         }
         if (diffBtn) {
             diffBtn.hidden = !dualOn;
             diffBtn.disabled = DS.suspended;
             diffBtn.classList.toggle("on", DS.diff);
+            diffBtn.dataset.tipTitle = DS.diff ? "目录差异对比（已开启）" : "目录差异对比";
+            diffBtn.dataset.tipDesc = DS.diff ? "正在按文件名与大小实时高亮两栏目录差异" : "按文件名与大小实时高亮两栏独有、变更与相同项";
+            diffBtn.dataset.tipNote = DS.diff ? "再次点击关闭目录对比" : "";
         }
     }
 

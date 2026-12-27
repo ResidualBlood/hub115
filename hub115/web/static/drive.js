@@ -383,8 +383,9 @@
         const rcSc = $("#drvRecvShortcut");
         if (rcSc) rcSc.style.display = isAny115Now ? "" : "none";
         $("#drvGdNav").style.display = gd ? "" : "none";
-        $("#drvCloudSearchBtn").style.display = (gd || mt) ? "none" : "";
         $("#drvGdRapidCurBtn").style.display = gd ? "" : "none";
+        const gt = $("#drvGlobalTools");
+        if (gt) gt.style.display = gd ? "" : "none";
         $("#drvSearchInp").placeholder = mt ? "搜索当前目录文件名…" : (gd ? "过滤当前页文件名…" : "过滤当前页 · 无结果自动云搜…");
         renderCloudList();
         renderTabs();
@@ -814,7 +815,13 @@
         if (D.insAbort) { try { D.insAbort.abort(); } catch (_) {} D.insAbort = null; }
         $("#drvInspector").classList.remove("show");
         $("#drvShell")?.classList.remove("ins-open");
-        $("#drvInfoToggleBtn").classList.remove("on");
+        const ib = $("#drvInfoToggleBtn");
+        if (ib) {
+            ib.classList.remove("on");
+            ib.dataset.tipTitle = "详情面板";
+            ib.dataset.tipDesc = "展开右侧文件属性、媒体信息与目录缓存面板";
+            ib.dataset.tipNote = "";
+        }
     }
 
     function scheduleInspect(fid, opts) {
@@ -855,7 +862,13 @@
             D.insOpen = true;
             $("#drvInspector").classList.add("show");
             $("#drvShell")?.classList.add("ins-open");
-            $("#drvInfoToggleBtn").classList.add("on");
+            const ib = $("#drvInfoToggleBtn");
+            if (ib) {
+                ib.classList.add("on");
+                ib.dataset.tipTitle = "详情面板（已展开）";
+                ib.dataset.tipDesc = "点击收起右侧属性与详情面板，扩大文件列表区域";
+                ib.dataset.tipNote = "";
+            }
         }
         if (item) {
             $("#drvInsIcon").innerHTML = itemIcon(item);
@@ -2307,10 +2320,21 @@
         const unsupported = D.searchMode || (!isGD() && !isMount() && D.cid === "0");
         b.classList.toggle("on", !!D.flatMode);
         b.classList.toggle("busy", !!D.flatBusy);
-        b.disabled = unsupported && !D.flatMode;
-        b.title = unsupported
-            ? "平面显示：根目录与云端搜索结果不支持（可点文件夹前 ▸ 逐级展开）"
-            : (D.flatMode ? "退出平面显示（收起全部子文件夹，Alt+F）" : "平面显示：一次展开当前目录下所有子文件夹的内容 (Alt+F)");
+        b.classList.toggle("is-disabled", unsupported && !D.flatMode);
+        b.setAttribute("aria-disabled", (unsupported && !D.flatMode) ? "true" : "false");
+        if (unsupported && !D.flatMode) {
+            b.dataset.tipTitle = "平面显示";
+            b.dataset.tipDesc = "显示当前活动栏的子文件夹中的所有内容";
+            b.dataset.tipNote = "根目录与云端搜索模式下暂不可用，可点文件夹前 ▸ 逐级展开";
+        } else if (D.flatMode) {
+            b.dataset.tipTitle = "平面显示（已开启）";
+            b.dataset.tipDesc = "已展开当前栏的子文件夹中的所有内容";
+            b.dataset.tipNote = "再次点击退出平面显示并收起全部子文件夹";
+        } else {
+            b.dataset.tipTitle = "平面显示";
+            b.dataset.tipDesc = "显示当前活动栏的子文件夹中的所有内容";
+            b.dataset.tipNote = "点击一键展开，再次点击退出平面显示";
+        }
         const cb = $("#drvCollapseAllBtn");
         if (cb) cb.style.display = (!D.flatMode && D.expanded.size > 0) ? "" : "none";
     }
@@ -5768,11 +5792,75 @@
         else if ((k === "n" || k === "N") && ev.shiftKey) runIf("mkdir");
     }
 
+    // Directory Opus 风格悬停说明浮层（支持标题、快捷键徽标、描述与状态提示）
+    function bindOpusTooltips() {
+        let tipEl = $("#opusTooltip");
+        if (!tipEl) {
+            tipEl = document.createElement("div");
+            tipEl.id = "opusTooltip";
+            tipEl.className = "opus-tip";
+            tipEl.setAttribute("role", "tooltip");
+            document.body.appendChild(tipEl);
+        }
+        let timer = null;
+        let curTarget = null;
+        const hide = () => {
+            if (timer) { clearTimeout(timer); timer = null; }
+            curTarget = null;
+            tipEl.classList.remove("show");
+        };
+        const renderAndPos = (el) => {
+            const title = el.dataset.tipTitle || "";
+            if (!title) { hide(); return; }
+            const key = el.dataset.tipKey || "";
+            const desc = el.dataset.tipDesc || "";
+            const note = el.dataset.tipNote || "";
+            let html = `<div class="opus-tip-h"><span>${esc(title)}</span>${key ? `<kbd class="opus-tip-k">${esc(key)}</kbd>` : ""}</div>`;
+            if (desc) html += `<div class="opus-tip-d">${esc(desc)}</div>`;
+            if (note) html += `<div class="opus-tip-n"><span class="opus-tip-ni">i</span><span>${esc(note)}</span></div>`;
+            tipEl.innerHTML = html;
+            tipEl.style.left = "-9999px";
+            tipEl.style.top = "-9999px";
+            tipEl.classList.add("show");
+            const r = el.getBoundingClientRect();
+            const tw = tipEl.offsetWidth || 220;
+            const th = tipEl.offsetHeight || 60;
+            let left = r.right - tw;
+            if (left < 10) left = Math.max(10, r.left);
+            if (left + tw > window.innerWidth - 10) left = Math.max(10, window.innerWidth - tw - 10);
+            let top = r.bottom + 8;
+            if (top + th > window.innerHeight - 10) top = Math.max(10, r.top - th - 8);
+            tipEl.style.left = `${Math.round(left)}px`;
+            tipEl.style.top = `${Math.round(top)}px`;
+        };
+        const host = $("#drvTabsBar");
+        if (!host) return;
+        host.addEventListener("pointerover", (ev) => {
+            const btn = ev.target.closest("[data-tip-title]");
+            if (!btn || btn === curTarget) return;
+            if (timer) { clearTimeout(timer); timer = null; }
+            curTarget = btn;
+            timer = setTimeout(() => {
+                timer = null;
+                if (curTarget === btn && document.body.contains(btn)) renderAndPos(btn);
+            }, 150);
+        });
+        host.addEventListener("pointerout", (ev) => {
+            if (!curTarget) return;
+            const rel = ev.relatedTarget;
+            if (rel && curTarget.contains(rel)) return;
+            hide();
+        });
+        host.addEventListener("pointerdown", hide);
+        window.addEventListener("scroll", hide, true);
+        window.addEventListener("blur", hide);
+    }
+
     // ============================================================ 事件绑定
     function bindDrive() {
+        bindOpusTooltips();
         $("#drvRailToggle").onclick = () => $("#drvShell").classList.toggle("rail-open");
         $("#drvAddCloudBtn").onclick = () => { if (window.HubClouds) window.HubClouds.openAddPicker(); };
-        $("#drvRapidDrawerBtn").onclick = () => { if (window.HubRapid) window.HubRapid.openDrawer(); };
         $("#drvKeysBtn").onclick = () => $("#drvKeysModal").classList.add("show");
         $("#drvTabAddBtn").onclick = () => openNewTab();
         $("#drvGdRapidCurBtn").onclick = () => {
@@ -6095,7 +6183,14 @@
             renderActionState();
             const effSel = selectedEffectiveItems();
             if (effSel.length > 1) {
-                D.insOpen = true; $("#drvInspector").classList.add("show"); $("#drvShell")?.classList.add("ins-open"); $("#drvInfoToggleBtn").classList.add("on");
+                D.insOpen = true; $("#drvInspector").classList.add("show"); $("#drvShell")?.classList.add("ins-open");
+                const ib = $("#drvInfoToggleBtn");
+                if (ib) {
+                    ib.classList.add("on");
+                    ib.dataset.tipTitle = "详情面板（已展开）";
+                    ib.dataset.tipDesc = "点击收起右侧属性与详情面板，扩大文件列表区域";
+                    ib.dataset.tipNote = "";
+                }
                 renderMultiInspector();
             } else {
                 const curFallback = isGD()
@@ -6332,18 +6427,6 @@
             D.localFilter = "";
             renderTable();
             renderHeadStat();
-        };
-        $("#drvCloudSearchBtn").onclick = () => {
-            if (!isAny115()) return;
-            cancelSearchAutoTimer();
-            const q = sInp.value.trim();
-            if (!q) { toast("请先在搜索框输入关键词", "info"); sInp.focus(); return; }
-            if (!D.searchMode) captureSearchBaseSnap();
-            D.searchMode = true;
-            D.searchAutoTriggered = false;
-            D.searchQ = q;
-            D.page = 1;
-            fetchPage();
         };
 
         // 排序
