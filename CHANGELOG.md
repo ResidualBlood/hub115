@@ -4,6 +4,22 @@
 
 ---
 
+## [v0.12.6] - 2026-12-27
+
+### 核心亮点：Emby 反代新增「纯数字搜索快通路」，配合「纯数字视为 TMDB ID」插件时数字搜索提速约 29 倍
+
+### 新增 (Added)
+
+- **纯数字 TMDB ID 搜索快通路（`hub115/proxy/server.py`、`core/config.py`、`web/{config_store.py,static/index.html}`）**：
+  - Emby 开启「纯数字搜索词视为 TMDB ID」类插件后，Emby Web 搜索页一次并发 10~12 路分类搜索，演员 / 分集 / 音乐 / 工作室 / 流派 / 标签等分类会被改写为全表 `ProviderIds` 扫描（单路 1.5~3.2s），手动连续输入数字时极易排满 Emby 数据库连接池导致整页卡死 15~25 秒。
+  - 新增 `proxy.fast_digit_search` 开关（**默认关闭**，在「设置 → 播放与反代策略」勾选「纯数字搜索快通路」即可开启）：仅对 `GET/HEAD` 且 `SearchTerm` 为 ≥2 位纯 ASCII 数字的请求生效——`/Persons`、`/Studios`、`/Genres`、`/MusicGenres`、`/Artists`、`/Tags` 及纯非影视类型的 `/Items` 查询直接返回空列表；`TopResults` 等混合类型查询仅剔除慢类型、保留 `Movie / Series / BoxSet / Playlist / Video` 后透传；纯影视查询、中文 / 英文 / 混合词、1 位数字及其他接口完全不受影响，并与安全层已有的请求改写叠加生效。
+  - 线上 110 万条目库实测：单波 12 路并发数字搜索 `4.70s → 0.16s`，连续 4 波 48 路请求由卡死 15~25s 降至合计 `1.25s`。
+  - 未安装该插件的用户请保持关闭（否则纯数字词将搜不到同名演员、分集或专辑）。
+
+> **测试覆盖**：新增 `tests/test_proxy_digit_search.py`（6 项），零 SQLite Schema 变更（保持 `v10`）。
+
+---
+
 ## [v0.12.5] - 2026-12-26
 
 ### 核心亮点：修复中文/非 ASCII 唯一名称映射目录树缓存碰撞串库缺陷、备份与秒传任务结束后统一合并推送 Emby 刷新

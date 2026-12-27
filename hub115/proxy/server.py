@@ -83,6 +83,76 @@ _RE_STREAM_AUDIO = re.compile(r"^(?:/emby)*/Audio/([^/]+)/(?:universal(?:\.[^/?]
 _RE_AUTH_BY_NAME = re.compile(r"^(?:/emby)*/Users/AuthenticateByName/?$", re.I)
 _RE_PLAY_STOPPED = re.compile(r"^(?:/emby)*/Sessions/Playing/Stopped/?$", re.I)
 _RE_PLAY_PROGRESS = re.compile(r"^(?:/emby)*/Sessions/Playing/Progress/?$", re.I)
+_RE_DIGIT_SEARCH_NON_MEDIA_EP = re.compile(
+    r"^(?:/emby)*/(?:Persons|Studios|Genres|MusicGenres|Artists|Artists/AlbumArtists|Tags)/?$",
+    re.I,
+)
+_RE_ITEMS_SEARCH_EP = re.compile(r"^(?:/emby)*(?:/Users/[^/]+)?/Items/?$", re.I)
+_NON_TMDB_SEARCH_ITEM_TYPES = frozenset({
+    "person",
+    "episode",
+    "audio",
+    "musicalbum",
+    "musicartist",
+    "musicgenre",
+    "studio",
+    "genre",
+    "tag",
+    "channel",
+    "tvchannel",
+    "program",
+    "livetvprogram",
+    "book",
+    "game",
+    "gamesystem",
+    "trailer",
+})
+
+
+def _optimize_digit_search(
+    path: str,
+    raw_query: str,
+    query: dict[str, list[str]],
+) -> tuple[bool, Optional[str]]:
+    """纯数字 TMDB ID 搜索快通路。
+
+    返回 (short_circuit, rewritten_target):
+      - short_circuit=True: 非影视实体或纯非影视类型查询，直接 1ms 返回空结果；
+      - rewritten_target!=None: 混合 IncludeItemTypes（如 TopResults）剔除 Person/Episode/Audio 等慢类型后透传；
+      - (False, None): 非纯数字搜索或纯电影/剧集查询，原样透传。
+    """
+    term = ""
+    include_types_raw: list[str] = []
+    for k, vals in query.items():
+        kl = k.lower()
+        if kl == "searchterm" and vals:
+            term = str(vals[0]).strip()
+        elif kl == "includeitemtypes" and vals:
+            include_types_raw.extend(str(v) for v in vals)
+    if len(term) < 2 or not term.isascii() or not term.isdigit():
+        return False, None
+    if _RE_DIGIT_SEARCH_NON_MEDIA_EP.match(path):
+        return True, None
+    if _RE_ITEMS_SEARCH_EP.match(path) and include_types_raw:
+        orig_types = [t.strip() for raw in include_types_raw for t in raw.split(",") if t.strip()]
+        if orig_types:
+            kept = [t for t in orig_types if t.lower() not in _NON_TMDB_SEARCH_ITEM_TYPES]
+            if not kept:
+                return True, None
+            if len(kept) < len(orig_types) and raw_query:
+                pairs = urllib.parse.parse_qsl(raw_query, keep_blank_values=True)
+                new_pairs: list[tuple[str, str]] = []
+                replaced = False
+                for pk, pv in pairs:
+                    if pk.lower() == "includeitemtypes":
+                        if not replaced:
+                            new_pairs.append((pk, ",".join(kept)))
+                            replaced = True
+                    else:
+                        new_pairs.append((pk, pv))
+                rewritten_q = urllib.parse.urlencode(new_pairs, doseq=True)
+                return False, f"{path}?{rewritten_q}" if rewritten_q else path
+    return False, None
 
 
 class _EmbyConnPool:
@@ -483,10 +553,29 @@ def _make_handler(rt: ProxyRuntime) -> type[http.server.BaseHTTPRequestHandler]:
                         if self._try_handle_stream(m_st.group(1), query):
                             return
 
+                # 8.5 纯数字 TMDB ID 搜索快通路（proxy.fast_digit_search 开启时）：短路演员/分集/音频/工作室等慢查询，并裁剪混合 TopResults
+                digit_rewritten_target: Optional[str] = None
+                if self.command in ("GET", "HEAD") and rt.cfg.proxy.fast_digit_search:
+                    if sec.rewritten_target:
+                        eff_path, eff_raw_q = split_request_target(sec.rewritten_target)
+                        eff_q = urllib.parse.parse_qs(eff_raw_q, keep_blank_values=True)
+                    else:
+                        eff_path, eff_raw_q, eff_q = path, raw_query, query
+                    sc_empty, digit_rewritten_target = _optimize_digit_search(eff_path, eff_raw_q, eff_q)
+                    if sc_empty:
+                        self._send_bytes(
+                            200,
+                            b'{"Items":[],"TotalRecordCount":0,"StartIndex":0}',
+                            "application/json; charset=utf-8",
+                            extra={"Cache-Control": "no-cache", "Access-Control-Allow-Origin": "*"},
+                            head_only=(self.command == "HEAD"),
+                        )
+                        return
+
                 # 9. 其他一切请求全流式透传给 Emby :8096
                 self._passthrough(
                     pre_read_body=auth_body,
-                    target_path=sec.rewritten_target,
+                    target_path=(digit_rewritten_target or sec.rewritten_target),
                     strip_blank_device_id=sec.strip_blank_device_id_header,
                 )
             except (BrokenPipeError, ConnectionResetError):

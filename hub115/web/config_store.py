@@ -73,6 +73,7 @@ _SECTION_KEYS: dict[str, tuple[str, ...]] = {
         "default_cache_quota_gb",
         "proxy_url",
         "template_emby_user_id",
+        "fast_digit_search",
     ),
     "web": ("host", "port", "session_hours", "gateway_url", "schedules"),
     "life": (

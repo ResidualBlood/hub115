@@ -178,6 +178,7 @@ class ProxyCfg:
     default_cache_quota_gb: int = 500
     proxy_url: str = ""
     template_emby_user_id: str = ""
+    fast_digit_search: bool = False  # 纯数字搜索快通路（配合 Emby 插件「纯数字视为 TMDB ID」使用）
 
 
 MAPPING_GROUPS: tuple[str, ...] = ("daily", "movies", "series", "others")
@@ -1133,6 +1134,7 @@ def load_config(config_path: str | Path = "") -> HubConfig:
         default_cache_quota_gb=max(1, _as_int(px_raw.get("default_cache_quota_gb"), 500, "proxy.default_cache_quota_gb")),
         proxy_url=str(px_raw.get("proxy_url") or "").strip().rstrip("/"),
         template_emby_user_id=str(px_raw.get("template_emby_user_id") or "").strip(),
+        fast_digit_search=bool(px_raw.get("fast_digit_search", False)),
     )
 
     # ---- web (管理面板 + 定时计划)
