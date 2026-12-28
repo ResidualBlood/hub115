@@ -1091,6 +1091,8 @@ def execute_subtitles(
     perms: Optional[FilePerms] = None,
     logger: Optional[LogFn] = None,
     newly_created_dirs: Optional[set[str]] = None,
+    progress: Optional[Any] = None,
+    progress_map_idx: int = 0,
 ) -> list[tuple[str, str]]:
     """逐个经 api115.read_small_file 拉取外挂字幕（与 STRM 落盘彻底解耦，绝不阻塞全库 STRM 写入）。"""
     if not sub_fetch_ops:
@@ -1130,19 +1132,27 @@ def execute_subtitles(
         for idx, op in enumerate(sub_fetch_ops, 1):
             assert op.fid and op.dst_rel and op.remote_file is not None
             if _blocked_md(op.dst_rel):
+                if progress is not None:
+                    progress.skip(progress_map_idx, "moved")
                 continue
             if local_key(op.dst_rel) in failed_vacate_keys:
                 sub_err_cnt += 1
                 res.errors.append(f"SUB_FETCH 阻断（目标槽位未释放）: {op.dst_rel}")
+                if progress is not None:
+                    progress.settle(progress_map_idx, "failed")
                 continue
             rf = op.remote_file
             dst_p = _rel_to_path(mapping_cfg.local_root, op.dst_rel)
+            if progress is not None:
+                progress.begin(progress_map_idx, op.dst_rel)
             ok_sub, st, detail = fetch_subtitle(api, rf, dst_p, fsync=cfg.safety.fsync, perms=perms)
             first_seen = op.prev_row.first_seen_run if op.prev_row is not None else run_id
             prev_att = op.prev_row.attempts if op.prev_row is not None else 0
             ts_now = utc_now_iso()
             if ok_sub and st is not None:
                 sub_ok_cnt += 1
+                if progress is not None:
+                    progress.settle(progress_map_idx, "ok", int(st.st_size or 0))
                 written_rels.add(op.dst_rel)
                 sub_p_rel = _parent_rel(op.dst_rel)
                 emby_raw_rel.append((sub_p_rel, "Created"))
@@ -1187,6 +1197,8 @@ def execute_subtitles(
                 )
                 if is_perm_banned:
                     res.stats["sub_skip"] += 1
+                    if progress is not None:
+                        progress.skip(progress_map_idx, "banned")
                     if logger:
                         logger(f"[hub115-sub] 字幕因 115 违规限制永久不可下载（已标记跳过，不阻断全量对账）{op.dst_rel}: {detail_s}")
                     sub_batch.append(
@@ -1206,6 +1218,8 @@ def execute_subtitles(
                     )
                 else:
                     sub_err_cnt += 1
+                    if progress is not None:
+                        progress.settle(progress_map_idx, "failed")
                     new_att = prev_att + 1
                     if new_att <= 5 and logger:
                         logger(f"[hub115-sub] 字幕拉取失败（已隔离跳过）{op.dst_rel}: {detail}")
@@ -1229,7 +1243,12 @@ def execute_subtitles(
                 _flush_sub_batch()
                 if logger and total_n >= 50:
                     logger(f"[hub115-sub] {mapping_cfg.name} 外挂字幕进度: {idx}/{total_n} (成功 {sub_ok_cnt} / 失败 {sub_err_cnt})")
-    except (BudgetExceededError, BatchFatalError, KeyboardInterrupt):
+    except BudgetExceededError as exc:
+        if progress is not None:
+            progress.freeze("budget", str(exc))
+        _flush_sub_batch()
+        raise
+    except (BatchFatalError, KeyboardInterrupt):
         _flush_sub_batch()
         raise
     finally:
@@ -1261,6 +1280,7 @@ def execute_metadata(
     api: P115ApiClient,
     cfg: HubConfig,
     logger: Optional[LogFn] = None,
+    progress_emit: Optional[Callable[[dict[str, Any]], None]] = None,
 ) -> None:
     """
     下载本地缺少的元数据文件，tasks 为 (mapping_cfg, mapping_id, scan_cid, exec_res)。须持 A 与 W。
@@ -1268,6 +1288,7 @@ def execute_metadata(
     所有映射一起排队：没失败过的在前，失败过的按上次尝试时间排在后面，固定失败项不会长期占住额度。
     """
     from .meta_upload import note_downloaded
+    from .progress import StageProgress, make_pause_left_fn
 
     remaining = cfg.metadata.max_downloads_per_run or None  # 本次运行跨映射共享
     retry_path = cfg.db_path.with_name(f"{cfg.db_path.name}.metadata_retry.json")
@@ -1277,12 +1298,15 @@ def execute_metadata(
         failed = {}
     saved = dict(failed)
 
+    per_map = [(mcfg.name, len(res.pending_meta_ops)) for mcfg, _, _, res in tasks]
     queue: list[tuple[float, int, str, str, Op]] = []  # (上次失败时间, 映射序号, dst_rel, 失败记录键, op)
     for n, (mcfg, _, _, res) in enumerate(tasks):
         for op in res.pending_meta_ops:
             key = f"{mcfg.name}/{op.dst_rel}"
             queue.append((failed.get(key, 0.0), n, op.dst_rel or "", key, op))
         res.pending_meta_ops = []
+    if not queue:
+        return
     queue.sort(key=lambda q: q[:3])
 
     contexts: dict[int, tuple[Any, FilePerms, str]] = {}
@@ -1290,76 +1314,96 @@ def execute_metadata(
     skipped: set[int] = set()  # 文件系统不支持硬链接的映射
     exhausted = False  # API 预算耗尽
     try:
-        for _, n, _, key, op in queue:
-            mcfg, mapping_id, scan_cid, res = tasks[n]
-            assert op.dst_rel and op.remote_file is not None
-            if n in skipped:
-                failed[key] = time.time()  # 整个映射排到队尾，下次别再先占额度
-            if exhausted or remaining == 0 or n in skipped:
-                res.stats["meta_defer"] += 1
-                continue
-            if n not in contexts:
-                perms = resolve_file_perms(
-                    owner=cfg.safety.owner,
-                    file_mode=cfg.safety.file_mode,
-                    dir_mode=cfg.safety.dir_mode,
-                    inherit_from=mcfg.local_root,
-                )
-                contexts[n] = (load_mapping_dirs(conn, mapping_id), perms, os.path.normcase(os.path.realpath(mcfg.local_root)))
-            dirs, perms, root_real = contexts[n]
-            rf = op.remote_file
-            parent_rel = _parent_rel(op.dst_rel)
-            dir_row = dirs.get(rf.pid)
-            # 规划后目录可能已改名（面板批量操作、锁间隙）或 MOVE_DIR 失败：以当前库内路径为准
-            if parent_rel != ("" if rf.pid == scan_cid else (dir_row.local_rel if dir_row else None)):
-                res.stats["meta_defer"] += 1
-                continue
-            dst = _rel_to_path(mcfg.local_root, op.dst_rel)
-            if os.path.lexists(dst):
-                failed.pop(key, None)
-                continue
-            parent_real = os.path.normcase(os.path.realpath(dst.parent))
-            if parent_real != root_real and not parent_real.startswith(os.path.join(root_real, "")):
-                res.stats["meta_error"] += 1
-                res.warnings.append(f"元数据跳过（目录指向映射根目录之外）: {op.dst_rel}")
-                continue
-            try:
-                data, detail = download_verified(api, rf)
-            except BatchFatalError:
-                failed[key] = time.time()
-                raise
-            except BudgetExceededError as exc:
-                exhausted = True
-                res.stats["meta_defer"] += 1
-                res.warnings.append(f"API 预算用尽，其余元数据留到下次同步: {exc}")
-                continue
-            if remaining is not None:
-                remaining -= 1
-            if data is not None:
+        with StageProgress(
+            "metadata",
+            per_map,
+            limit=remaining,
+            logger=logger,
+            emit=progress_emit,
+            pause_left=make_pause_left_fn(api),
+        ) as prog:
+            for _, n, _, key, op in queue:
+                mcfg, mapping_id, scan_cid, res = tasks[n]
+                assert op.dst_rel and op.remote_file is not None
+                if n in skipped:
+                    failed[key] = time.time()  # 整个映射排到队尾，下次别再先占额度
+                if exhausted or remaining == 0 or n in skipped:
+                    res.stats["meta_defer"] += 1
+                    prog.defer(n)
+                    continue
+                if n not in contexts:
+                    perms = resolve_file_perms(
+                        owner=cfg.safety.owner,
+                        file_mode=cfg.safety.file_mode,
+                        dir_mode=cfg.safety.dir_mode,
+                        inherit_from=mcfg.local_root,
+                    )
+                    contexts[n] = (load_mapping_dirs(conn, mapping_id), perms, os.path.normcase(os.path.realpath(mcfg.local_root)))
+                dirs, perms, root_real = contexts[n]
+                rf = op.remote_file
+                parent_rel = _parent_rel(op.dst_rel)
+                dir_row = dirs.get(rf.pid)
+                # 规划后目录可能已改名（面板批量操作、锁间隙）或 MOVE_DIR 失败：以当前库内路径为准
+                if parent_rel != ("" if rf.pid == scan_cid else (dir_row.local_rel if dir_row else None)):
+                    res.stats["meta_defer"] += 1
+                    prog.skip(n, "moved")
+                    continue
+                dst = _rel_to_path(mcfg.local_root, op.dst_rel)
+                if os.path.lexists(dst):
+                    failed.pop(key, None)
+                    prog.skip(n, "exists")
+                    continue
+                parent_real = os.path.normcase(os.path.realpath(dst.parent))
+                if parent_real != root_real and not parent_real.startswith(os.path.join(root_real, "")):
+                    res.stats["meta_error"] += 1
+                    res.warnings.append(f"元数据跳过（目录指向映射根目录之外）: {op.dst_rel}")
+                    prog.skip(n, "unsafe")
+                    continue
+                prog.begin(n, op.dst_rel)
                 try:
-                    note_downloaded(cfg, mcfg, dst.name, data)  # 回传开启过时记下来源，避免传回 115
-                    atomic_write_bytes(dst, data, tag=f"m{rf.fid}", fsync=cfg.safety.fsync, perms=perms, replace=False)
-                except OSError as exc:
-                    if os.path.lexists(dst):
-                        failed.pop(key, None)
-                        continue  # 下载期间本地出现同名文件：保留本地
-                    data, detail = None, f"write_failed:{type(exc).__name__}:{exc}"
-                    if exc.errno in _NO_HARDLINK_ERRNOS:
-                        skipped.add(n)
-                        failed[key] = time.time()
-                        res.stats["meta_error"] += 1
-                        res.warnings.append(f"元数据写入需要支持硬链接的文件系统，本映射本次跳过: {exc}")
-                        continue
-            if data is None:
-                failed[key] = time.time()
-                res.stats["meta_error"] += 1
-                res.warnings.append(f"元数据下载失败 {op.dst_rel}: {detail}")
-                if logger:
-                    logger(f"[hub115-meta] 下载失败（已隔离跳过）{op.dst_rel}: {detail}")
-                continue
-            failed.pop(key, None)
-            res.stats["meta_ok"] += 1
-            done_dirs[n].add(parent_rel)
+                    data, detail = download_verified(api, rf)
+                except BatchFatalError:
+                    failed[key] = time.time()
+                    raise
+                except BudgetExceededError as exc:
+                    exhausted = True
+                    res.stats["meta_defer"] += 1
+                    res.warnings.append(f"API 预算用尽，其余元数据留到下次同步: {exc}")
+                    prog.freeze("budget", str(exc))
+                    prog.defer(n)
+                    continue
+                if remaining is not None:
+                    remaining -= 1
+                if data is not None:
+                    try:
+                        note_downloaded(cfg, mcfg, dst.name, data)  # 回传开启过时记下来源，避免传回 115
+                        atomic_write_bytes(dst, data, tag=f"m{rf.fid}", fsync=cfg.safety.fsync, perms=perms, replace=False)
+                    except OSError as exc:
+                        if os.path.lexists(dst):
+                            failed.pop(key, None)
+                            prog.settle(n, "kept")
+                            continue  # 下载期间本地出现同名文件：保留本地
+                        data, detail = None, f"write_failed:{type(exc).__name__}:{exc}"
+                        if exc.errno in _NO_HARDLINK_ERRNOS:
+                            skipped.add(n)
+                            failed[key] = time.time()
+                            res.stats["meta_error"] += 1
+                            res.warnings.append(f"元数据写入需要支持硬链接的文件系统，本映射本次跳过: {exc}")
+                            prog.settle(n, "failed")
+                            prog.drop_map(n)
+                            continue
+                if data is None:
+                    failed[key] = time.time()
+                    res.stats["meta_error"] += 1
+                    res.warnings.append(f"元数据下载失败 {op.dst_rel}: {detail}")
+                    if logger:
+                        logger(f"[hub115-meta] 下载失败（已隔离跳过）{op.dst_rel}: {detail}")
+                    prog.settle(n, "failed")
+                    continue
+                failed.pop(key, None)
+                res.stats["meta_ok"] += 1
+                done_dirs[n].add(parent_rel)
+                prog.settle(n, "ok", len(data))
     finally:
         for (mcfg, _, _, res), dirs_n in zip(tasks, done_dirs):
             for d in sorted(dirs_n):

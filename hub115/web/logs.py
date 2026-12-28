@@ -26,6 +26,9 @@ _SOURCES: tuple[tuple[str, str], ...] = (
     ("web.log", "web"),
 )
 _ERR_HINT = re.compile(r"\[302-[45]\d\d\]|\[play-[45]\d\d\]|失败|异常|错误|熔断|Traceback|Error|中止")
+# 豁免元数据/字幕正常进度与汇总行（文件名或映射名本身可能含「异常」「错误」「Error」等词，不得误标为异常日志；
+# 真正的「下载失败（已隔离跳过）」与「写入失败记录出错」仍正常命中 _ERR_HINT）
+_PROGRESS_INFO_RE = re.compile(r"^\[hub115-(?:meta|sub)\]\s+(?:本次计划下载|下载进度|下载结束|115 风控暂停|  )")
 
 
 def _tail_lines(path: Path, max_bytes: int) -> list[str]:
@@ -63,7 +66,12 @@ def _parse(lines: list[str], source: str) -> list[dict[str, Any]]:
         elif out and ln.strip():
             out[-1]["msg"] += "\n" + ln
     for it in out:
-        it["error"] = it["level"] in ("WARNING", "ERROR", "CRITICAL") or bool(_ERR_HINT.search(it["msg"]))
+        if it["level"] in ("WARNING", "ERROR", "CRITICAL"):
+            it["error"] = True
+        elif it["level"] == "INFO" and _PROGRESS_INFO_RE.match(it["msg"]):
+            it["error"] = False
+        else:
+            it["error"] = bool(_ERR_HINT.search(it["msg"]))
     return out
 
 

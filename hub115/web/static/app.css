@@ -402,6 +402,55 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
 }
 
 /* 控制台/日志终端 */
+.con-prog {
+    margin-bottom: 12px; padding: 11px 14px; border-radius: 12px;
+    background: var(--panel-2); border: 1px solid var(--border-strong);
+    display: flex; flex-direction: column; gap: 7px;
+}
+.con-prog[hidden] { display: none !important; }
+.con-prog.is-paused {
+    border-color: rgba(245, 158, 11, .45); background: var(--warn-soft);
+}
+.con-prog.is-done {
+    border-color: rgba(34, 197, 94, .38);
+}
+.con-prog.is-warn {
+    border-color: rgba(239, 68, 68, .42);
+}
+.con-prog-top {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+}
+.con-prog-title { font-size: 13px; font-weight: 700; color: var(--text); }
+.con-prog-cnt { font-size: 12.5px; font-weight: 600; color: var(--primary-2); }
+.con-prog.is-paused .con-prog-cnt { color: var(--warn); }
+.con-prog-bar { height: 7px; background: var(--panel-3); }
+.con-prog-bar > i { transition: width .28s ease; }
+.con-prog.is-paused .con-prog-bar > i { background: var(--warn); }
+.con-prog.is-warn .con-prog-bar > i { background: var(--danger); }
+.con-prog-stats { font-size: 12px; color: var(--text-2); line-height: 1.5; }
+.con-prog-limit { font-size: 11.5px; color: var(--muted); }
+.con-prog-limit[hidden] { display: none !important; }
+.con-prog-foot {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; min-width: 0;
+}
+.con-prog-file {
+    font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis;
+    white-space: nowrap; flex: 1; min-width: 0;
+}
+.con-prog-maps-btn { flex: none; padding: 2px 8px; }
+.con-prog-maps-btn[hidden] { display: none !important; }
+.con-prog-maps {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 6px 12px;
+    padding-top: 6px; border-top: 1px solid var(--border); font-size: 11.5px; color: var(--text-2);
+}
+.con-prog-maps[hidden] { display: none !important; }
+.con-prog-map-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0;
+}
+.con-prog-map-nm {
+    font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.con-prog-map-st { font-family: var(--mono); color: var(--muted); white-space: nowrap; flex: none; }
 .console-box {
     background: #070a10; border: 1px solid var(--border-strong); border-radius: 12px;
     padding: 12px 14px; font-family: var(--mono); font-size: 12px; line-height: 1.62;

@@ -932,44 +932,58 @@ def run_sync(
             )
             sub_tasks = [t for t in pending_sub_tasks if t[3].pending_sub_ops]
             tot_meta_n = sum(len(t[3].pending_meta_ops) for t in pending_sub_tasks)
-            if logger and tot_meta_n:
-                logger(f"[hub115-meta] 本地缺少 {tot_meta_n} 个元数据文件，开始下载...")
             try:
                 with SyncSession(cfg, enable_call_log=True, logger=logger) as sess_sub:
                     assert sess_sub.api is not None and sess_sub.gate is not None
                     gate_ref = sess_sub.gate
                     with hub_write_lock(cfg, wait_seconds=300.0, logger=logger):
-                        for mcfg, mapping_id, plan, exec_res, prev_item_cnt in sub_tasks:
-                            execute_subtitles(
-                                exec_res.pending_sub_ops,
-                                mapping_cfg=mcfg,
-                                mapping_id=mapping_id,
-                                run_id=run_id or 0,
-                                conn=conn,
-                                api=sess_sub.api,
-                                cfg=cfg,
-                                res=exec_res,
-                                logger=logger,
-                            )
-                            exec_res.pending_sub_ops.clear()
-                            if exec_res.errors:
-                                has_partial_err = True
-                            if run_id is not None:
-                                mark_mapping_synced(
-                                    conn,
-                                    mapping_id,
-                                    run_id,
-                                    ok=(not plan.tripped and not exec_res.errors),
-                                )
-                            if not no_emby and cfg.emby.enabled and len(exec_res.emby_items) > prev_item_cnt:
-                                emby_q_sub.enqueue_rel_items(
-                                    conn,
-                                    exec_res.emby_items[prev_item_cnt:],
-                                    mapping_id=mapping_id,
-                                    local_root=mcfg.local_root,
-                                    emby_root=mcfg.emby_root,
-                                )
-                            all_emby_updates.extend(exec_res.emby_updates)
+                        if sub_tasks:
+                            from .progress import StageProgress, make_pause_left_fn
+
+                            sub_per_map = [(t[0].name, len(t[3].pending_sub_ops)) for t in sub_tasks]
+                            with StageProgress(
+                                "subtitles",
+                                sub_per_map,
+                                limit=None,
+                                logger=None,
+                                pause_left=make_pause_left_fn(sess_sub.api),
+                                log=False,
+                            ) as sub_prog:
+                                for sub_idx, (mcfg, mapping_id, plan, exec_res, prev_item_cnt) in enumerate(sub_tasks):
+                                    execute_subtitles(
+                                        exec_res.pending_sub_ops,
+                                        mapping_cfg=mcfg,
+                                        mapping_id=mapping_id,
+                                        run_id=run_id or 0,
+                                        conn=conn,
+                                        api=sess_sub.api,
+                                        cfg=cfg,
+                                        res=exec_res,
+                                        logger=logger,
+                                        progress=sub_prog,
+                                        progress_map_idx=sub_idx,
+                                    )
+                                    exec_res.pending_sub_ops.clear()
+                                    if exec_res.errors:
+                                        has_partial_err = True
+                                    if run_id is not None:
+                                        mark_mapping_synced(
+                                            conn,
+                                            mapping_id,
+                                            run_id,
+                                            ok=(not plan.tripped and not exec_res.errors),
+                                        )
+                                    if not no_emby and cfg.emby.enabled and len(exec_res.emby_items) > prev_item_cnt:
+                                        emby_q_sub.enqueue_rel_items(
+                                            conn,
+                                            exec_res.emby_items[prev_item_cnt:],
+                                            mapping_id=mapping_id,
+                                            local_root=mcfg.local_root,
+                                            emby_root=mcfg.emby_root,
+                                        )
+                                    all_emby_updates.extend(exec_res.emby_updates)
+                        if logger and tot_meta_n:
+                            logger(f"[hub115-meta] 本地缺少 {tot_meta_n} 个元数据文件，开始下载...")
                         all_emby_updates.extend(
                             _run_metadata_tasks(
                                 conn,

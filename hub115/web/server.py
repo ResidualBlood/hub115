@@ -6017,21 +6017,23 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
             self.close_connection = True
             cur0 = app.tasks.current()
             last_state = ((cur0 or {}).get("id"), (cur0 or {}).get("status"))
+            last_prog_rev = app.tasks.progress_rev()
             init = json.dumps({"seq": since, "task": cur0}, ensure_ascii=False, default=_json_default)
             self.wfile.write(f"retry: 3000\ndata: {init}\n\n".encode("utf-8"))
             self.wfile.flush()
             deadline = time.time() + 3600
             while time.time() < deadline:
-                lines, seq = app.tasks.wait_lines(since, timeout=12.0)
+                lines, seq, prog_rev = app.tasks.wait_update(since, last_prog_rev, timeout=12.0)
                 cur = app.tasks.current()
                 state_key = (cur or {}).get("id"), (cur or {}).get("status")
                 payload: dict[str, Any] = {"seq": seq}
                 if lines:
                     payload["lines"] = [[s, t] for s, t in lines[-1500:]]
                     since = lines[-1][0]
-                if lines or state_key != last_state:
+                if lines or state_key != last_state or prog_rev != last_prog_rev:
                     payload["task"] = cur
                     last_state = state_key
+                    last_prog_rev = prog_rev
                     data = json.dumps(payload, ensure_ascii=False, default=_json_default)
                     self.wfile.write(f"data: {data}\n\n".encode("utf-8"))
                 else:

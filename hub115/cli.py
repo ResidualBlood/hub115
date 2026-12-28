@@ -206,22 +206,46 @@ def _print_op_samples(mr: MappingReport, *, sample_limit: Optional[int]) -> None
 
 
 def _cmd_sync(args: argparse.Namespace) -> int:
+    import signal
+
     cfg = load_config(args.config)
     log = _setup_logger(cfg, enable_file=bool(args.apply), verbose=bool(args.verbose))
     for w in cfg.warnings:
         log.warning(w)
 
-    report = run_sync(
-        cfg,
-        apply=bool(args.apply),
-        mapping_names=args.mapping or None,
-        no_emby=bool(args.no_emby),
-        no_subs=bool(args.no_subs),
-        adopt_strm=bool(args.adopt_strm),
-        force_delete=bool(args.force_delete),
-        force_refresh=bool(args.force_refresh),
-        logger=log.info,
-    )
+    # 决策 2A：将 SIGTERM 与 Windows SIGBREAK 转为 KeyboardInterrupt，确保优雅输出进度汇总并标记同步中断
+    prev_handlers: dict[int, Any] = {}
+
+    def _raise_interrupt(_signum: int, _frame: Any) -> None:
+        raise KeyboardInterrupt()
+
+    for sig_name in ("SIGTERM", "SIGBREAK"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _raise_interrupt)
+            except (OSError, ValueError, RuntimeError):
+                pass
+
+    try:
+        report = run_sync(
+            cfg,
+            apply=bool(args.apply),
+            mapping_names=args.mapping or None,
+            no_emby=bool(args.no_emby),
+            no_subs=bool(args.no_subs),
+            adopt_strm=bool(args.adopt_strm),
+            force_delete=bool(args.force_delete),
+            force_refresh=bool(args.force_refresh),
+            logger=log.info,
+        )
+    finally:
+        for sig, prev in prev_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except (OSError, ValueError, RuntimeError, TypeError):
+                pass
     _render_sync_report(report, verbose=bool(args.verbose))
     if args.json_report:
         _write_json_report(Path(args.json_report), report)

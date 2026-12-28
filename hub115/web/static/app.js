@@ -155,7 +155,7 @@
     }
     function fmtIso(s) {
         if (!s) return "-";
-        const d = new Date(s);
+        const d = typeof s === "number" && s > 0 && s < 1e11 ? new Date(s * 1000) : new Date(s);
         if (isNaN(d.getTime())) return String(s).replace("T", " ").replace("Z", "");
         const p = (n) => String(n).padStart(2, "0");
         return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
@@ -1028,7 +1028,7 @@
         $("#syncHistTable").innerHTML = list.length
             ? `<table class="tbl"><thead><tr><th>#</th><th>任务</th><th>状态</th><th class="num">耗时</th><th>时间</th><th>操作</th></tr></thead><tbody>${list.map((h) => {
                 const st = h.status === "ok" ? '<span class="badge b-green">成功</span>' : h.status === "running" ? '<span class="badge b-blue">运行中</span>' : '<span class="badge b-red">' + esc(h.status) + "</span>";
-                return `<tr><td class="mono">#${h.id}</td><td><b>${esc(h.label)}</b></td><td>${st}</td><td class="num">${fmtDur(h.duration)}</td><td class="nowrap hint">${fmtIso(h.started_at)}</td><td><button class="btn btn-ghost btn-xs" data-viewlog="${h.id}">查看日志</button></td></tr>`;
+                return `<tr><td class="mono">#${h.id}</td><td><b>${esc(h.label)}</b></td><td>${st}</td><td class="num">${fmtDur(h.duration)}</td><td class="nowrap hint">${fmtYmdHm(h.started_at)}</td><td><button class="btn btn-ghost btn-xs" data-viewlog="${h.id}">查看日志</button></td></tr>`;
             }).join("")}</tbody></table>`
             : `<table class="tbl"><tbody><tr><td class="empty">暂无历史同步记录</td></tr></tbody></table>`;
     }
@@ -1096,6 +1096,8 @@
             $$("#runOpts input[data-opt]").forEach((el) => { el.checked = false; });
             $("#runOpts").style.display = "none";
             S.conLive = true;
+            if ($("#conHistBackBtn")) $("#conHistBackBtn").style.display = "none";
+            if ($("#conLiveBtn")) $("#conLiveBtn").style.display = "none";
             updateTask(d.task);
             go("sync");
             setSyncView("console");
@@ -1110,13 +1112,136 @@
     }
 
     let prevTaskId = null;
+    let conProgMapsOpen = false;
+
+    function fmtEtaShort(sec) {
+        const t = Math.max(0, Math.round(Number(sec || 0)));
+        if (t < 60) return `${t}s`;
+        const m = Math.floor(t / 60);
+        const s = t % 60;
+        if (m < 60) return `${m}m${s}s`;
+        const h = Math.floor(m / 60);
+        return `${h}h${m % 60}m`;
+    }
+
+    function calcProgPct(p) {
+        const planned = Math.max(0, Number((p && p.planned) || 0));
+        const done = Math.max(0, Number((p && p.done) || 0));
+        if (planned > 0) return Math.min(100, Math.floor((done * 100) / planned));
+        return (p && (p.state === "done" || p.state === "limit")) ? 100 : 0;
+    }
+
+    function renderConProgress(task) {
+        const box = $("#conProg");
+        if (!box) return;
+        const p = (S.conLive && task && task.status === "running" && task.progress && typeof task.progress === "object")
+            ? task.progress
+            : null;
+        if (!p) {
+            box.hidden = true;
+            return;
+        }
+        const planned = Math.max(0, Number(p.planned || 0));
+        const done = Math.max(0, Number(p.done || 0));
+        const need = Math.max(0, Number(p.need || 0));
+        const limit = Math.max(0, Number(p.limit || 0));
+        const droppedMaps = Number(p.dropped_maps || 0);
+        const pct = calcProgPct(p);
+        const phaseLbl = p.phase === "subtitles" ? "下载外挂字幕" : "下载元数据";
+        const allDroppedWarn = droppedMaps > 0 && Number(p.ok || 0) === 0;
+
+        box.hidden = false;
+        box.classList.toggle("is-paused", p.state === "paused");
+        box.classList.toggle("is-done", !allDroppedWarn && (p.state === "done" || p.state === "limit"));
+        box.classList.toggle("is-warn", allDroppedWarn || p.state === "budget" || p.state === "stopped" || p.state === "failed");
+
+        $("#conProgTitle").textContent = p.mapping ? `${phaseLbl} · ${p.mapping}` : phaseLbl;
+        $("#conProgCnt").textContent = `${fmtNum(done)} / ${fmtNum(planned)}（${pct}%）`;
+        const bar = $("#conProgBar");
+        if (bar) bar.setAttribute("aria-valuenow", String(pct));
+        const fill = $("#conProgFill");
+        if (fill) fill.style.width = `${pct}%`;
+
+        const okN = fmtNum(p.ok || 0);
+        const failN = fmtNum(p.failed || 0);
+        const keptN = Number(p.kept || 0);
+        const bytesTxt = fmtBytes(p.bytes || 0);
+        const statsEl = $("#conProgStats");
+        if (statsEl) {
+            if (p.state === "paused") {
+                const sec = Math.max(1, Number(p.pause_left || 0));
+                statsEl.textContent = `115 风控暂停，约 ${sec}s 后自动继续 · 成功 ${okN} · 未成功 ${failN} · 已下 ${bytesTxt} · 预计剩余 —`;
+            } else if (p.state === "limit") {
+                statsEl.textContent = `本次 ${fmtNum(done)}/${fmtNum(planned)} 已完成 · 成功 ${okN} · 未成功 ${failN} · ${bytesTxt}，其余下次继续`;
+            } else if (p.state === "budget") {
+                statsEl.textContent = `API 预算用尽，停在 ${fmtNum(done)}/${fmtNum(planned)} · 成功 ${okN} · 未成功 ${failN} · ${bytesTxt}`;
+            } else if (p.state === "stopped" || p.state === "failed") {
+                statsEl.textContent = `已停在 ${fmtNum(done)}/${fmtNum(planned)} · 成功 ${okN} · 未成功 ${failN} · ${bytesTxt}`;
+            } else {
+                const parts = [`成功 ${okN}`, `未成功 ${failN}`];
+                if (keptN > 0) parts.push(`保留本地 ${fmtNum(keptN)}`);
+                parts.push(bytesTxt);
+                const fps = Number(p.fps || 0);
+                const bps = Number(p.bps || 0);
+                if (fps > 0) parts.push(`${fps.toFixed(1)} 个/秒` + (bps > 0 ? ` (${fmtBytes(bps)}/s)` : ""));
+                const etaTxt = (p.eta != null && Number(p.eta) > 0) ? `剩余约 ${fmtEtaShort(p.eta)}` : "剩余 —";
+                parts.push(etaTxt);
+                statsEl.textContent = parts.join(" · ");
+            }
+        }
+
+        const limEl = $("#conProgLimit");
+        if (limEl) {
+            if (limit > 0 && need > planned) {
+                limEl.hidden = false;
+                limEl.textContent = `本地共缺 ${fmtNum(need)} 个，本次上限 ${fmtNum(limit)} 个，其余 ${fmtNum(Math.max(0, need - planned))} 个下次继续`;
+            } else {
+                limEl.hidden = true;
+            }
+        }
+
+        const fileEl = $("#conProgFile");
+        if (fileEl) {
+            const fname = String(p.file || "");
+            fileEl.textContent = fname;
+            fileEl.title = fname;
+        }
+
+        const mapsBtn = $("#conProgMapsBtn");
+        const mapsEl = $("#conProgMaps");
+        const mapsArr = Array.isArray(p.maps) ? p.maps : [];
+        const mapsTotal = Math.max(mapsArr.length, Number(p.maps_total || 0));
+        if (mapsBtn && mapsEl) {
+            const showMaps = mapsTotal > 1;
+            mapsBtn.hidden = !showMaps;
+            mapsBtn.textContent = (conProgMapsOpen ? "▾ " : "▸ ") + `各映射进度 (${mapsTotal})`;
+            mapsEl.hidden = !(showMaps && conProgMapsOpen);
+            if (showMaps && conProgMapsOpen) {
+                mapsEl.innerHTML = mapsArr.map((m) =>
+                    `<div class="con-prog-map-row"><span class="con-prog-map-nm" title="${esc(m.name || "")}">${esc(m.name || "")}</span><span class="con-prog-map-st">${fmtNum(m.done || 0)}/${fmtNum(m.need || 0)} · 成 ${fmtNum(m.ok || 0)} / 未 ${fmtNum(m.failed || 0)}</span></div>`
+                ).join("");
+            }
+        }
+    }
+
     function updateTask(task, silent) {
         const running = task && task.status === "running";
         S.task = running ? task : null;
         $("#taskPill").classList.toggle("show", !!running);
         $("#syncNavDot").classList.toggle("show", !!running);
         $("#conStopBtn").style.display = running ? "" : "none";
-        if (running) $("#taskPillText").textContent = task.label || "同步中";
+        if (running) {
+            let pillTxt = task.label || "同步中";
+            const p = task.progress;
+            if (p && typeof p === "object") {
+                const pct = calcProgPct(p);
+                const tag = p.phase === "subtitles" ? "字幕" : "元数据";
+                pillTxt += p.state === "paused"
+                    ? ` · ${tag}暂停 ${Math.max(1, Number(p.pause_left || 0))}s`
+                    : ` · ${tag} ${pct}%`;
+            }
+            $("#taskPillText").textContent = pillTxt;
+        }
         if (S.conLive) {
             if (task) {
                 $("#conTitle").textContent = `#${task.id} ${task.label || "同步任务"}`;
@@ -1124,10 +1249,12 @@
             }
             if (task && task.id !== prevTaskId) {
                 prevTaskId = task.id;
+                conProgMapsOpen = false;
                 $("#conBody").textContent = "";
                 S.conCount = 0;
             }
         }
+        renderConProgress(task);
         if (!silent && !running && prevTaskId) {
             loadSyncPage(true).catch(() => {});
         }
@@ -1169,6 +1296,8 @@
             const r = await fetch("/api/tasks/log/" + encodeURIComponent(tid), { credentials: "same-origin" });
             if (!r.ok) throw new Error("日志不存在");
             S.conLive = false;
+            renderConProgress(null);
+            if ($("#conHistBackBtn")) $("#conHistBackBtn").style.display = "";
             $("#conLiveBtn").style.display = "";
             $("#conTitle").textContent = `历史任务 #${tid}`;
             $("#conMeta").textContent = "只读回看";
@@ -2048,7 +2177,26 @@
         $("#conStopBtn").onclick = stopTask;
         $("#conClearBtn").onclick = () => { $("#conBody").textContent = ""; S.conCount = 0; };
         $("#conScrollBtn").onclick = () => { S.autoScroll = !S.autoScroll; $("#conScrollBtn").textContent = "自动滚动: " + (S.autoScroll ? "开" : "关"); };
-        $("#conLiveBtn").onclick = () => { S.conLive = true; $("#conLiveBtn").style.display = "none"; $("#conBody").textContent = ""; S.conCount = 0; loadSyncPage(); };
+        $("#conProgMapsBtn")?.addEventListener("click", () => {
+            conProgMapsOpen = !conProgMapsOpen;
+            renderConProgress(S.task);
+        });
+        $("#conHistBackBtn")?.addEventListener("click", () => {
+            S.conLive = true;
+            $("#conHistBackBtn").style.display = "none";
+            $("#conLiveBtn").style.display = "none";
+            renderConProgress(S.task);
+            setSyncView("history");
+        });
+        $("#conLiveBtn").onclick = () => {
+            S.conLive = true;
+            if ($("#conHistBackBtn")) $("#conHistBackBtn").style.display = "none";
+            $("#conLiveBtn").style.display = "none";
+            $("#conBody").textContent = "";
+            S.conCount = 0;
+            renderConProgress(S.task);
+            loadSyncPage();
+        };
         $("#taskPill").onclick = () => { go("sync"); setSyncView("console"); };
         $("#batchRunBtn").onclick = () => startRun({ scope: "mappings", mappings: Array.from(S.selected) }, { apply: true });
         $("#batchPreviewBtn").onclick = () => startRun({ scope: "mappings", mappings: Array.from(S.selected) }, { apply: false });

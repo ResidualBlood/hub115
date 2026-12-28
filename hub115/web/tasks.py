@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import signal
@@ -21,6 +22,8 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Optional
+
+from ..sync.progress import PROGRESS_ENV, PROGRESS_MARKER, parse_progress_line
 
 _HISTORY_MAX = 300
 _RING_MAX = 6000
@@ -103,6 +106,8 @@ class TaskManager:
         self._current: Optional[TaskRecord] = None
         self._proc: Optional[subprocess.Popen] = None
         self._stop_requested = False
+        self._progress: Optional[dict[str, Any]] = None
+        self._progress_rev: int = 0
         self._history: list[dict[str, Any]] = self._load_history()
         self._next_id = max([int(h.get("id", 0)) for h in self._history] + [0]) + 1
 
@@ -168,6 +173,20 @@ class TaskManager:
             lines = [it for it in self._ring if it[0] > since]
             return lines, self._seq
 
+    def progress_rev(self) -> int:
+        with self._lock:
+            return self._progress_rev
+
+    def wait_update(self, since: int, last_prog_rev: int, timeout: float = 15.0) -> tuple[list[tuple[int, str]], int, int]:
+        """同时监听日志新行与结构化进度修订号变化，避免无新日志时 SSE 只发 ping。"""
+        with self._cond:
+            if since > self._seq:
+                since = 0
+            if self._seq <= since and self._progress_rev == last_prog_rev:
+                self._cond.wait(timeout=timeout)
+            lines = [it for it in self._ring if it[0] > since]
+            return lines, self._seq, self._progress_rev
+
     # ------------------------------------------------------------ 状态
     @property
     def busy(self) -> bool:
@@ -181,7 +200,12 @@ class TaskManager:
 
     def current(self) -> Optional[dict[str, Any]]:
         with self._lock:
-            return self._current.brief() if self._current is not None else None
+            if self._current is None:
+                return None
+            d = self._current.brief()
+            if self._progress is not None:
+                d["progress"] = copy.deepcopy(self._progress)
+            return d
 
     def history(self, limit: int = 50) -> list[dict[str, Any]]:
         with self._lock:
@@ -233,6 +257,8 @@ class TaskManager:
             )
             self._current = rec
             self._stop_requested = False
+            self._progress = None
+            self._progress_rev += 1
 
         try:
             self.log_dir.mkdir(parents=True, exist_ok=True)
@@ -244,6 +270,7 @@ class TaskManager:
             env["PYTHONUNBUFFERED"] = "1"
             env["PYTHONIOENCODING"] = "utf-8"
             env["HUB115_TASK_ID"] = str(tid)
+            env[PROGRESS_ENV] = "1"
             prev_pp = env.get("PYTHONPATH", "")
             env["PYTHONPATH"] = str(self.repo_root) + (os.pathsep + prev_pp if prev_pp else "")
 
@@ -289,6 +316,8 @@ class TaskManager:
                 if self._current is rec:
                     self._current = None
                     self._proc = None
+                self._progress = None
+                self._progress_rev += 1
                 self._push_locked(f"[面板] 任务 #{tid} 启动失败: {exc}")
             raise
 
@@ -315,6 +344,15 @@ class TaskManager:
             assert proc.stdout is not None
             for raw in iter(proc.stdout.readline, b""):
                 text = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                if text.startswith(PROGRESS_MARKER):
+                    parsed = parse_progress_line(text)
+                    if parsed is not None:
+                        with self._cond:
+                            if self._current is rec:
+                                self._progress = parsed
+                                self._progress_rev += 1
+                                self._cond.notify_all()
+                    continue
                 if lf is not None:
                     try:
                         lf.write(text + "\n")
@@ -385,6 +423,28 @@ class TaskManager:
             rec.results = list(report.get("mappings") or [])
             rec.fatal_error = str(report.get("fatal_error") or extra_error or "")
             rec.emby_status = str(report.get("emby_status") or "")
+            last_prog = self._progress
+            self._progress = None
+            self._progress_rev += 1
+            fallback_line = ""
+            if isinstance(last_prog, dict):
+                p_state = str(last_prog.get("state") or "")
+                p_phase = str(last_prog.get("phase") or "")
+                # L7：强杀或字幕阶段中断（字幕进度器 log=False 不打汇总）均由面板补一条停驻记录
+                need_fallback = p_state in ("running", "paused") or (p_phase == "subtitles" and p_state == "stopped")
+                if need_fallback:
+                    def _pint(k: str) -> int:
+                        try:
+                            return int(last_prog.get(k) or 0)
+                        except (TypeError, ValueError):
+                            return 0
+
+                    ph_lbl = "元数据" if p_phase == "metadata" else "外挂字幕"
+                    fallback_line = (
+                        f"[面板] {ph_lbl}下载停在 {_pint('done')}/{_pint('planned')}"
+                        f"（成功 {_pint('ok')} 未成功 {_pint('failed')}）"
+                    )
+                    self._push_locked(fallback_line)
             summary = (
                 f"[面板] 任务 #{rec.id} 结束 | 状态={rec.status} exit={rc} | 耗时 {rec.duration:.1f}s | "
                 f"API {rec.api_calls} 次 | 新建 {rec.totals.get('create', 0)} 改写 {rec.totals.get('rewrite', 0)} "
@@ -403,13 +463,15 @@ class TaskManager:
             pass
         self._prune_logs()
         if self.logger:
+            if fallback_line:
+                self.logger(fallback_line)
             self.logger(summary)
         if self.on_finish is not None:
             try:
                 self.on_finish(rec)
             except Exception:
                 pass
-        return summary
+        return f"{fallback_line}\n{summary}" if fallback_line else summary
 
     def stop(self) -> bool:
         with self._cond:

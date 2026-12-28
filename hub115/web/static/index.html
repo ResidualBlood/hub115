@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>hub115</title>
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-    <link rel="stylesheet" href="/static/app.css?v=20261228flt1">
+    <link rel="stylesheet" href="/static/app.css?v=20261228mp1">
     <script>
         (function () {
             var t = localStorage.getItem("hub115_theme") || "dark";
@@ -225,6 +225,7 @@
         <div id="syncConsolePane" style="display:none">
             <div class="card">
                 <div class="card-h">
+                    <button class="btn btn-ghost btn-xs" id="conHistBackBtn" type="button" style="display:none">← 返回同步历史</button>
                     <h3><span class="h-ic blue"><i data-ic="terminal"></i></span><span id="conTitle">实时输出</span></h3>
                     <span class="sub" id="conMeta">暂无运行任务</span>
                     <div class="right">
@@ -232,6 +233,22 @@
                         <button class="btn btn-ghost btn-xs" id="conScrollBtn">自动滚动: 开</button>
                         <button class="btn btn-ghost btn-xs" id="conClearBtn">清屏</button>
                     </div>
+                </div>
+                <div class="con-prog" id="conProg" hidden>
+                    <div class="con-prog-top">
+                        <div class="con-prog-title" id="conProgTitle">下载元数据</div>
+                        <div class="con-prog-cnt mono" id="conProgCnt">0 / 0（0%）</div>
+                    </div>
+                    <div class="bar con-prog-bar" id="conProgBar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                        <i id="conProgFill" style="width:0%"></i>
+                    </div>
+                    <div class="con-prog-stats" id="conProgStats"></div>
+                    <div class="con-prog-limit" id="conProgLimit" hidden></div>
+                    <div class="con-prog-foot">
+                        <span class="con-prog-file mono" id="conProgFile"></span>
+                        <button class="btn btn-ghost btn-xs con-prog-maps-btn" id="conProgMapsBtn" type="button" hidden>▸ 各映射进度</button>
+                    </div>
+                    <div class="con-prog-maps" id="conProgMaps" hidden></div>
                 </div>
                 <div class="console-box" id="conBody">等待任务启动…</div>
             </div>
@@ -3643,7 +3660,7 @@
 <div class="drv-menu drv-ctx vg-view-pop" id="drvViewPop" role="menu"></div>
 <div class="drv-upload-pop" id="drvUploadPop" style="display:none"></div>
 <div class="toasts" id="toasts"></div>
-<script src="/static/app.js?v=20261228flt1"></script>
+<script src="/static/app.js?v=20261228mp3"></script>
 <script src="/static/clouds.js?v=20261221p115r5"></script>
 <script src="/static/rapid.js?v=20261228fix1"></script>
 <script src="/static/media.js?v=20261216m1"></script>
