@@ -220,32 +220,76 @@ class LocalBrowseService:
     def __init__(self, cfg_getter: Callable[[], HubConfig]):
         self._cfg_getter = cfg_getter
 
-    def _protected_roots(self) -> list[str]:
-        roots: list[str] = []
+    def _protected_paths(self) -> tuple[list[str], list[str]]:
+        """返回 (递归拦截目录列表, 精确拦截路径列表)：
+        - 递归拦截：Linux 系统敏感目录，以及独立存放数据库 / Vault 密钥的专用子目录（如 data/、secrets/）；
+        - 精确拦截：config.json / cookie / vault.key 所在直接目录与敏感文件本身，
+          既防止将配置目录本身直接挂成存储泄露凭据，又不误伤同级媒体/备份子目录（如 /data/media 或 tmp/src）。
+        """
+        recursive: list[str] = []
+        exact: list[str] = []
         if os.name != "nt":
-            roots.extend(_LINUX_BLOCKED_EXACT)
+            recursive.extend(_LINUX_BLOCKED_EXACT)
         try:
             cfg = self._cfg_getter()
-            raw_files = [
-                getattr(cfg, "config_path", None),
-                getattr(cfg, "db_path", None),
-                getattr(getattr(cfg, "proxy", None), "vault_key_path", None),
+            cfg_dir = ""
+            cfg_p = getattr(cfg, "config_path", None)
+            if cfg_p:
+                cfg_rp = os.path.realpath(str(cfg_p))
+                if cfg_rp and cfg_rp not in exact:
+                    exact.append(cfg_rp)
+                cfg_dir = os.path.realpath(str(Path(str(cfg_p)).parent))
+                if cfg_dir and cfg_dir != os.sep and cfg_dir not in exact:
+                    exact.append(cfg_dir)
+
+            for raw_f in (
                 getattr(getattr(cfg, "account", None), "cookie_path", None),
                 getattr(getattr(cfg, "account", None), "auth_cookie_path", None),
-            ]
-            for item in raw_files:
-                if not item or isinstance(item, bool):
+            ):
+                if not raw_f or isinstance(raw_f, bool):
                     continue
                 try:
-                    parent = Path(str(item)).parent
-                    rp = os.path.realpath(str(parent))
-                    if rp and rp != os.sep and rp not in roots:
-                        roots.append(rp)
+                    frp = os.path.realpath(str(raw_f))
+                    if frp and frp not in exact:
+                        exact.append(frp)
+                    pdir = os.path.realpath(str(Path(str(raw_f)).parent))
+                    if pdir and pdir != os.sep and pdir not in exact:
+                        exact.append(pdir)
+                except Exception:
+                    continue
+
+            for raw_d in (
+                getattr(cfg, "db_path", None),
+                getattr(getattr(cfg, "proxy", None), "vault_key_path", None),
+            ):
+                if not raw_d or isinstance(raw_d, bool):
+                    continue
+                try:
+                    frp = os.path.realpath(str(raw_d))
+                    if frp and frp not in exact:
+                        exact.append(frp)
+                    pdir = os.path.realpath(str(Path(str(raw_d)).parent))
+                    if not pdir or pdir == os.sep:
+                        continue
+                    same_as_cfg = (pdir.casefold() == cfg_dir.casefold()) if os.name == "nt" else (pdir == cfg_dir)
+                    if cfg_dir and not same_as_cfg:
+                        if pdir not in recursive:
+                            recursive.append(pdir)
+                    elif pdir not in exact:
+                        exact.append(pdir)
                 except Exception:
                     continue
         except Exception:
             pass
-        return roots
+        return recursive, exact
+
+    def _protected_roots(self) -> list[str]:
+        recursive, exact = self._protected_paths()
+        out = list(recursive)
+        for p in exact:
+            if p not in out:
+                out.append(p)
+        return out
 
     def is_blocked(self, path_str: str) -> tuple[bool, str]:
         raw = str(path_str or "").strip()
@@ -261,17 +305,22 @@ class LocalBrowseService:
             for b in _LINUX_BLOCKED_EXACT:
                 if rp == b or rp.startswith(b + "/"):
                     return True, f"系统受保护目录禁止直接作为备份源或目标: {b}"
-        for prot in self._protected_roots():
+        recursive, exact = self._protected_paths()
+        sep = os.sep
+        for prot in recursive:
             if os.name != "nt" and prot in _LINUX_BLOCKED_EXACT:
                 continue
-            sep = os.sep
             if os.name == "nt":
                 rp_c, pr_c = rp.casefold(), prot.casefold()
                 if rp_c == pr_c or rp_c.startswith(pr_c.rstrip(sep) + sep):
-                    return True, f"hub115 自身配置与凭据目录受安全保护: {prot}"
+                    return True, f"hub115 自身数据与凭据目录受安全保护: {prot}"
             else:
                 if rp == prot or rp.startswith(prot.rstrip(sep) + sep):
-                    return True, f"hub115 自身配置与凭据目录受安全保护: {prot}"
+                    return True, f"hub115 自身数据与凭据目录受安全保护: {prot}"
+        for ex in exact:
+            hit = (rp.casefold() == ex.casefold()) if os.name == "nt" else (rp == ex)
+            if hit:
+                return True, f"hub115 自身配置与凭据路径受安全保护: {ex}"
         return False, ""
 
     def assert_allowed_path(self, path_str: str, *, must_exist: bool = False, role: str = "src") -> str:

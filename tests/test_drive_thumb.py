@@ -637,6 +637,7 @@ class TestGDriveThumb(unittest.TestCase):
             self.assertNotIn("thumbnail_link", it)
 
         snap = SubtreeSnapshot(
+            drive_id=1,
             root_folder_id="root",
             root_name="我的云端硬盘",
             root_path=[{"id": "root", "name": "我的云端硬盘"}],

@@ -43,7 +43,7 @@ class TestTreeAncestorBackfillResilience(unittest.TestCase):
 
         api.get_dir_ancestors.side_effect = _anc
         loader = P115TreeLoader(api)
-        snap = loader.export_tree("100")
+        snap = loader.load_snapshot(scan_cid="100")
 
         # 仅保留正常子目录下的文件，已删/移出子目录的孤儿文件不得落入根目录
         self.assertEqual([f["fid"] for f in snap.files], ["f1"])
@@ -55,7 +55,7 @@ class TestTreeAncestorBackfillResilience(unittest.TestCase):
         api.get_dir_ancestors.side_effect = BatchFatalError("Cookie 已失效")
         loader = P115TreeLoader(api)
         with self.assertRaises(BatchFatalError):
-            loader.export_tree("100")
+            loader.load_snapshot(scan_cid="100")
 
 
 if __name__ == "__main__":
