@@ -338,7 +338,8 @@ class TestHealthRoute(_Base):
         data = json.loads(body)
         self.assertEqual(status, 200)
         self.assertEqual((data["status"], data["task_running"]), ("ok", False))
-        self.assertEqual(set(data), {"status", "version", "task_running", "components"})
+        self.assertEqual(set(data), {"status", "version", "boot_id", "task_running", "components"})
+        self.assertRegex(str(data["boot_id"]), r"^[0-9a-f]{16}$")
         self.assertEqual(data["components"], {"life": "ok", "master_cookie": "ok", "last_task": "none", "risk_pause": "none"})
         for secret in (_UID, *_MAPS, str(self.tmp), "SEID"):
             self.assertNotIn(secret, body)
