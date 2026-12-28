@@ -150,21 +150,6 @@
                 badge.style.display = "none";
             }
         }
-        // 在任务中心页时 rapid.js 暂停独立轮询，此处同步刷新右上角「秒传」胶囊，避免任务结束后仍停留在「秒传 1」
-        const pill = $("#rapidPill");
-        const cnt = $("#rapidPillCnt");
-        if (pill && cnt) {
-            if (nActive > 0) {
-                pill.classList.add("show", "running");
-                cnt.textContent = String(nActive);
-            } else if (nTotal > 0) {
-                pill.classList.add("show");
-                pill.classList.remove("running");
-                cnt.textContent = String(nTotal);
-            } else {
-                pill.classList.remove("show", "running");
-            }
-        }
     }
 
     // ============================================================ 数据加载与轮询

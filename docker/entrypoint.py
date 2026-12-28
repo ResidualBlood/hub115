@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 APP_ROOT = Path("/app")
-CONFIG_DIR = Path(os.environ.get("HUB115_CONFIG_DIR", "/config"))
+CONFIG_DIR = Path(os.environ.get("HUB115_CONFIG_DIR") or "/config")
 CONFIG_PATH = Path(os.environ.get("HUB115_CONFIG", str(CONFIG_DIR / "config.json")))
 EXAMPLE_PATH = APP_ROOT / "hub115" / "config.example.json"
 
@@ -143,6 +143,56 @@ def _reap_children(procs: dict[str, Optional[subprocess.Popen]]) -> None:
         pass
 
 
+def _restart_flag_path() -> Path:
+    """面板重启哨兵路径，必须与 hub115/web/updater.py 的 _docker_restart_flag() 保持一致。"""
+    return CONFIG_DIR / "data" / ".restart_all"
+
+
+def _consume_restart_flag(flag: Path, handled: Optional[tuple[int, int]]) -> tuple[bool, Optional[tuple[int, int]]]:
+    """读取并清除重启哨兵，返回 (是否需要重启, 已处理但删不掉的哨兵标识)。
+
+    哨兵删除失败（只读挂载、权限异常等）时记录其 mtime 与 inode，同一个哨兵只处理一次，避免无限重启。
+    """
+    try:
+        st = flag.stat()
+    except FileNotFoundError:
+        return False, None
+    except OSError:
+        return False, handled
+    sig = (st.st_mtime_ns, st.st_ino)
+    fresh = sig != handled
+    try:
+        flag.unlink(missing_ok=True)
+        return fresh, None
+    except OSError as exc:
+        if fresh:
+            print(f"[entrypoint] 重启信号文件无法删除 ({flag}): {exc}，已记录为已处理", flush=True)
+        return fresh, sig
+
+
+def _stop_all(procs: dict[str, Optional[subprocess.Popen]], timeout: float) -> None:
+    """优雅停止全部受管子进程；超时则强杀，并务必回收，避免残留僵尸进程或旧进程占用端口。"""
+    alive = [p for p in procs.values() if p is not None and p.poll() is None]
+    for p in alive:
+        try:
+            p.terminate()
+        except OSError:
+            pass
+    deadline = time.monotonic() + timeout
+    for p in alive:
+        try:
+            p.wait(timeout=max(0.1, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            try:
+                p.kill()
+            except OSError:
+                pass
+            try:
+                p.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                print(f"[entrypoint] 子进程 pid={p.pid} 强制结束后仍未退出", flush=True)
+
+
 def main() -> int:
     _init_config()
     cfg_arg = str(CONFIG_PATH)
@@ -178,6 +228,10 @@ def main() -> int:
     next_retry: dict[str, float] = {name: 0.0 for name, _, _ in services}
     fail_streak: dict[str, int] = {name: 0 for name, _, _ in services}
     standby_logged: dict[str, bool] = {}
+    restart_flag = _restart_flag_path()
+    handled_flag: Optional[tuple[int, int]] = None
+    # 告知子进程运行在本入口看护之下（部分容器运行时不提供 /.dockerenv）
+    child_env = {**os.environ, "HUB115_IN_DOCKER": "1"}
     stopping = False
 
     def _on_signal(signum, _frame):
@@ -199,6 +253,18 @@ def main() -> int:
             now = time.monotonic()
             # PID 1 回收已退出孤儿与受管子进程，防僵尸进程累积并保留受管进程真实退出码
             _reap_children(procs)
+
+            # 面板触发的在线更新/回退重启哨兵：优雅重启全部受管子服务且免退避立即拉起
+            do_restart, handled_flag = _consume_restart_flag(restart_flag, handled_flag)
+            if do_restart:
+                print("[entrypoint] 收到面板重启信号，正在优雅重启全部服务...", flush=True)
+                _stop_all(procs, 8.0)
+                for _nm in procs:
+                    procs[_nm] = None
+                    fail_streak[_nm] = 0
+                    next_retry[_nm] = 0.0
+                    standby_logged[_nm] = False
+                now = time.monotonic()
 
             raw_cfg = _read_config_raw()
             cookie_ok = _master_cookie_ready(raw_cfg)
@@ -249,28 +315,11 @@ def main() -> int:
                     continue
                 standby_logged[name] = False
                 last_start[name] = now
-                procs[name] = subprocess.Popen(cmd, cwd=str(APP_ROOT))
+                procs[name] = subprocess.Popen(cmd, cwd=str(APP_ROOT), env=child_env)
                 print(f"[entrypoint] 已启动服务 {name} (pid={procs[name].pid})", flush=True)
             time.sleep(1.5)
     finally:
-        for name, proc in procs.items():
-            if proc is not None and proc.poll() is None:
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
-        deadline = time.monotonic() + 10.0
-        for name, proc in procs.items():
-            if proc is None:
-                continue
-            rem = max(0.1, deadline - time.monotonic())
-            try:
-                proc.wait(timeout=rem)
-            except subprocess.TimeoutExpired:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
+        _stop_all(procs, 10.0)
         print("[entrypoint] 全部服务已安全停止", flush=True)
     return 0
 

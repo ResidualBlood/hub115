@@ -339,22 +339,6 @@
     }
 
     // ============================================================ 右侧持久化任务抽屉
-    function updateTopPill() {
-        const pill = $("#rapidPill");
-        const cnt = $("#rapidPillCnt");
-        if (!pill || !cnt) return;
-        if (R.activeCount > 0) {
-            pill.classList.add("show", "running");
-            cnt.textContent = String(R.activeCount);
-        } else if (R.jobs.length > 0) {
-            pill.classList.add("show");
-            pill.classList.remove("running");
-            cnt.textContent = String(R.jobs.length);
-        } else {
-            pill.classList.remove("show", "running");
-        }
-    }
-
     function ensurePolling() {
         const onTasksPage = location.hash.startsWith("#tasks");
         const need = (R.drawerOpen || R.activeCount > 0) && !onTasksPage;
@@ -377,7 +361,6 @@
         const d = await api("/api/rapid/jobs?limit=40");
         R.jobs = d.jobs || [];
         R.activeCount = Number(d.active_count || 0);
-        updateTopPill();
         const badge = $("#tasksNavBadge");
         if (badge && !location.hash.startsWith("#tasks")) {
             badge.textContent = String(R.activeCount);
@@ -742,7 +725,6 @@
     }
 
     function bindRapid() {
-        $("#rapidPill").onclick = openDrawer;
         $("#rpDrawerClose").onclick = closeDrawer;
         $("#rpDrawerMask").onclick = closeDrawer;
         document.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && R.drawerOpen) closeDrawer(); });

@@ -133,6 +133,7 @@ from .scheduler import Scheduler, schedule_next_runs
 from .sysmon import SysMonitor
 from .tasks import TaskBusyError, TaskManager, TaskRecord, TaskSpec
 from .telegram import TelegramNotifier
+from .updater import SystemUpdater, UpdaterError
 from .tgbot import TelegramBot
 from .webhook import WebhookNotifier, send_test as send_webhook_test
 
@@ -176,6 +177,8 @@ _LIFE_ACTION_ZH: dict[str, str] = {
 }
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+# 进程唯一启动标识：前端据此确认重启后连上的确实是新进程
+BOOT_ID = secrets.token_hex(8)
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
 GROUP_LABELS = {"daily": "日常热区", "movies": "电影库", "series": "剧集库", "others": "其他"}
@@ -412,8 +415,86 @@ class WebApp:
         self.p115_uploads = P115UploadManager(lambda: self.cfg, self.drive, logger=self.log.info)
         self.sysmon = SysMonitor(cfg.db_path.parent)
         self.ipgeo = IpGeoResolver(cfg.db_path.parent / "ip_geo_cache.json")
+        self._playback_probe: tuple[float, int] = (0.0, 0)
+        self.updater = SystemUpdater(
+            lambda: self.cfg,
+            REPO_ROOT,
+            logger=self.log.info,
+            active_tasks_fn=self._list_active_tasks_for_restart,
+        )
         self.started_at = time.time()
         self._prewarm_ipgeo_async()
+
+    def _active_playback_count(self) -> int:
+        """播放反代当前活跃会话数（5 秒短缓存；反代未运行时视为 0，不影响更新与重启）。"""
+        now = time.monotonic()
+        ts, cnt = self._playback_probe
+        if ts and (now - ts) < 5.0:
+            return cnt
+        sess_d, _ = self.proxy_req("/_internal/sessions")
+        cnt = len((sess_d or {}).get("sessions") or [])
+        self._playback_probe = (now, cnt)
+        return cnt
+
+    def _list_active_tasks_for_restart(self) -> list[dict[str, str]]:
+        """实时收集全部运行中的后台任务，供版本更新/重启前防误中断提示与拦截。
+
+        任一来源探测失败都会产生一条告警条目（fail-closed），绝不静默当作空闲。
+        """
+        def _sync() -> str:
+            cur = self.tasks.current()
+            return f"STRM 同步：{str(cur.get('label') or 'STRM 同步任务').strip()}" if cur else ""
+
+        def _rapid() -> str:
+            jid = self.rapid_runner.active_job_id()
+            return f"备份/秒传/跨存储传输任务 #{jid}" if jid is not None else ""
+
+        def _tidy() -> str:
+            jid = self.tidy_runner.active_job_id()
+            return f"媒体整理/合并任务 #{jid}" if jid is not None else ""
+
+        def _uploads() -> str:
+            n = sum(
+                1 for t in self.p115_uploads.list()
+                if str(t.get("state") or "") not in ("done", "skipped", "failed", "cancelled")
+            )
+            return f"115 Web 文件上传（{n} 个进行中）" if n else ""
+
+        def _life() -> str:
+            return "115 生活事件实时增量同步" if self.life_runner.status_view().get("running") else ""
+
+        def _linkage() -> str:
+            return "本地 STRM / Emby 联动落盘" if self.drive_applier._running else ""
+
+        def _meta() -> str:
+            proc = self.meta_upload._proc
+            return "本地元数据回传 115" if proc is not None and proc.poll() is None else ""
+
+        def _playback() -> str:
+            n = self._active_playback_count()
+            return f"播放反代活跃会话（{n} 路正在播放）" if n else ""
+
+        sources = (
+            ("sync", "STRM 同步", _sync),
+            ("backup", "备份/秒传任务", _rapid),
+            ("tidy", "媒体整理", _tidy),
+            ("upload", "文件上传", _uploads),
+            ("life", "生活事件同步", _life),
+            ("linkage", "本地联动", _linkage),
+            ("meta_upload", "元数据回传", _meta),
+            ("playback", "播放会话", _playback),
+        )
+        items: list[dict[str, str]] = []
+        for kind, name, probe in sources:
+            try:
+                label = probe()
+            except Exception as exc:
+                self.log.warning("[hub115-web] 活跃任务探测失败 (%s): %s: %s", kind, type(exc).__name__, exc)
+                items.append({"kind": "probe_error", "label": f"{name}状态探测失败，无法确认是否空闲"})
+                continue
+            if label:
+                items.append({"kind": kind, "label": label})
+        return items
 
     def _prewarm_ipgeo_async(self) -> None:
         """后台静默预热近期播放记录中的公网 IP 归属地，让首次打开用户管理页面即毫秒命中具体地名。"""
@@ -3185,6 +3266,7 @@ def effective_settings(app: WebApp) -> dict[str, Any]:
             "default_cache_dir": px.default_cache_dir,
             "default_cache_quota_gb": px.default_cache_quota_gb,
             "template_emby_user_id": px.template_emby_user_id,
+            "fast_digit_search": px.fast_digit_search,
         },
         "web": {
             "host": web.host,
@@ -3736,7 +3818,7 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
 
             if path in ("/health", "/healthz"):
                 self._json(200, {
-                    "status": "ok", "version": __version__, "task_running": app.tasks.busy_nowait,
+                    "status": "ok", "version": __version__, "boot_id": BOOT_ID, "task_running": app.tasks.busy_nowait,
                     "components": health_components(app.cfg, app.tasks.history_path),
                 })
                 return
@@ -3792,6 +3874,13 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 data["groups"] = [{"key": g, "label": GROUP_LABELS.get(g, g)} for g in app._all_groups()]
                 data["emby_users"] = app.list_emby_users_view().get("users", [])
                 self._json(200, data)
+            elif path == "/api/system/version":
+                try:
+                    force_chk = str((qs.get("force") or [""])[0]).strip().lower() in ("1", "true", "yes")
+                    local_only = str((qs.get("local_only") or [""])[0]).strip().lower() in ("1", "true", "yes")
+                    self._json(200, app.updater.get_status(force=force_chk, local_only=local_only))
+                except UpdaterError as exc:
+                    self._err(exc.status, str(exc))
             elif path == "/api/tasks/status":
                 limit = int((qs.get("limit") or ["50"])[0])
                 self._json(200, {"current": app.tasks.current(), "history": app.tasks.history(limit)})
@@ -5140,6 +5229,28 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 if "telegram" in body:
                     app.telegram_bot.retry()
                 self._json(200, {"ok": True, "warnings": list(cfg.warnings)})
+            elif path == "/api/system/update":
+                try:
+                    self._json(200, app.updater.apply_release(tag=str(body.get("tag") or ""), force=body.get("force") is True))
+                except UpdaterError as exc:
+                    self._err(exc.status, str(exc))
+            elif path == "/api/system/rollback":
+                try:
+                    self._json(
+                        200,
+                        app.updater.rollback(
+                            backup_id=str(body.get("backup_id") or ""),
+                            tag=str(body.get("tag") or ""),
+                            force=body.get("force") is True,
+                        ),
+                    )
+                except UpdaterError as exc:
+                    self._err(exc.status, str(exc))
+            elif path == "/api/system/restart":
+                try:
+                    self._json(200, app.updater.trigger_restart(force=body.get("force") is True))
+                except UpdaterError as exc:
+                    self._err(exc.status, str(exc))
             elif path == "/api/emby-delete/decide":
                 ids = body.get("ids")
                 n = app.emby_delete.decide(ids if isinstance(ids, list) else [], str(body.get("action") or ""))

@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>hub115</title>
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-    <link rel="stylesheet" href="/static/app.css?v=20261227opus1">
+    <link rel="stylesheet" href="/static/app.css?v=20261228fix1">
     <script>
         (function () {
             var t = localStorage.getItem("hub115_theme") || "dark";
@@ -18,9 +18,12 @@
 <aside class="sidebar">
     <div class="brand">
         <div class="brand-logo"><i data-ic="chevron"></i></div>
-        <div>
+        <div class="brand-info">
             <div class="brand-name">hub115</div>
-            <div class="brand-sub">115 STRM · 302 中枢</div>
+            <button class="ver-pill" id="brandVerBtn" type="button" title="检查版本更新与版本回退">
+                <span id="brandVerText">v—</span>
+                <span class="ver-pill-dot" id="brandVerDot" style="display:none"></span>
+            </button>
         </div>
     </div>
     <ul class="nav" id="nav">
@@ -38,7 +41,6 @@
         <button class="side-btn" id="themeBtn"><i data-ic="sun"></i><span>切换主题</span></button>
         <button class="side-btn" id="logoutBtn"><i data-ic="logout"></i><span>退出登录</span></button>
         <div class="side-status">
-            <span id="verText">v—</span>
             <span id="onlineText"><span class="dot"></span>运行正常</span>
         </div>
     </div>
@@ -51,7 +53,6 @@
         <h1 id="pageTitle">控制台</h1>
         <div class="spacer"></div>
         <button class="pill-run" id="taskPill"><i data-ic="refresh" class="spin"></i><span id="taskPillText">同步运行中</span></button>
-        <button class="pill-rapid" id="rapidPill" type="button" title="查看 GD → 115 秒传任务队列"><i data-ic="zap"></i><span>秒传</span><b id="rapidPillCnt">0</b></button>
         <div class="seg" id="dashRangeSeg">
             <button class="on" data-v="24h">24h</button>
             <button data-v="7d">7d</button>
@@ -338,6 +339,13 @@
                     <button class="drv-tab-add" id="drvTabAddBtn" type="button" data-tip-title="新建标签页" data-tip-key="Alt+T" data-tip-desc="在当前活动面板新增一个独立目录标签页"><i data-ic="plus"></i></button>
                     <div class="dp-bar-title" id="dpBarTitle" hidden></div>
                     <div class="dp-bar-tools dp-opus-bar" id="dpBarTools">
+                        <div class="dp-opus-grp dp-view-grp" id="drvViewGrp" role="group" aria-label="视图模式">
+                            <button class="dp-opus-btn on" type="button" data-vmode="list" data-tip-title="列表视图" data-tip-key="Ctrl+Shift+1" data-tip-desc="以详细信息列表展示文件名、大小、类型与修改时间"><i data-ic="view_list"></i></button>
+                            <button class="dp-opus-btn" type="button" data-vmode="grid" data-tip-title="网格视图" data-tip-key="Ctrl+Shift+2" data-tip-desc="大图标卡片网格浏览，支持小/中/大三档尺寸、框选与悬停快捷操作" data-tip-note="Ctrl+滚轮可实时缩放卡片大小"><i data-ic="view_grid"></i></button>
+                            <button class="dp-opus-btn dp-view-opts-btn" id="drvViewOptsBtn" type="button" hidden data-tip-title="网格尺寸与排序" data-tip-desc="调整网格卡片尺寸（小/中/大）与当前排序方式"><i data-ic="chev_down"></i></button>
+                            <button class="dp-opus-btn dp-col-mode-btn" type="button" data-vmode="columns" data-tip-title="分栏视图" data-tip-key="Ctrl+Shift+3" data-tip-desc="Finder 风格横向多级分栏，逐层展开目录并在右侧预览属性" data-tip-note="单栏模式专用，← / → 键可在层级间快速穿梭"><i data-ic="view_columns"></i></button>
+                        </div>
+                        <span class="dp-opus-sep dp-view-sep" aria-hidden="true"></span>
                         <div class="dp-opus-grp dp-opus-view-grp" role="group" aria-label="视图展开">
                             <button class="dp-opus-btn drv-flat-btn" id="drvFlatBtn" type="button" data-tip-title="平面显示" data-tip-key="Alt+F" data-tip-desc="显示当前活动栏的子文件夹中的所有内容" data-tip-note="点击一键展开，再次点击退出平面显示"><i data-ic="flat_view"></i></button>
                             <button class="dp-opus-btn drv-collapse-btn" id="drvCollapseAllBtn" type="button" style="display:none" data-tip-title="全部收起" data-tip-desc="一键折叠当前栏内所有已手动展开的子文件夹"><i data-ic="collapse_all"></i></button>
@@ -408,6 +416,13 @@
                                 </thead>
                                 <tbody id="drvTbody"></tbody>
                             </table>
+                            <div class="vg-wrap" id="drvGridWrap" hidden>
+                                <div class="vg-subbar" id="drvGridBar"></div>
+                                <div class="vg-body" id="drvGridBody"></div>
+                            </div>
+                            <div class="vc-wrap" id="drvColsWrap" hidden>
+                                <div class="vc-strip" id="drvColsStrip"></div>
+                            </div>
                         </div>
 
                         <div class="lk-pager drv-lk-pager" id="drvPager">
@@ -458,6 +473,10 @@
                                 </thead>
                                 <tbody id="dpTbody"></tbody>
                             </table>
+                            <div class="vg-wrap dp-grid-wrap" id="dpGridWrap" hidden>
+                                <div class="vg-subbar" id="dpGridBar"></div>
+                                <div class="vg-body" id="dpGridBody"></div>
+                            </div>
                         </div>
                         <div class="lk-pager dp-pager" id="dpPager">
                             <div class="lk-pager-btns" id="dpPages"></div>
@@ -517,6 +536,7 @@
                             </thead>
                             <tbody id="rbTbody"></tbody>
                         </table>
+                        <div class="vg-wrap sp-grid-wrap" id="rbGridWrap" hidden></div>
                     </div>
 
                     <div class="lk-pager" id="rbPager">
@@ -580,6 +600,7 @@
                             </thead>
                             <tbody id="offTbody"></tbody>
                         </table>
+                        <div class="vg-wrap sp-grid-wrap" id="offGridWrap" hidden></div>
                     </div>
 
                     <div class="lk-pager" id="offPager">
@@ -648,6 +669,7 @@
                             </thead>
                             <tbody id="shTbody"></tbody>
                         </table>
+                        <div class="vg-wrap sp-grid-wrap" id="shGridWrap" hidden></div>
                     </div>
 
                     <div class="lk-pager" id="shPager">
@@ -705,6 +727,7 @@
                             </thead>
                             <tbody id="rcTbody"></tbody>
                         </table>
+                        <div class="vg-wrap sp-grid-wrap" id="rcGridWrap" hidden></div>
                     </div>
 
                     <div class="lk-pager" id="rcPager">
@@ -2033,7 +2056,10 @@
                 <div><span>打开选中文件夹</span><kbd>Enter</kbd></div>
                 <div><span>返回上级目录</span><kbd>Backspace</kbd></div>
                 <div><span>上下移动焦点行</span><kbd>↑ / ↓</kbd></div>
+                <div><span>网格二维移动 / 分栏穿梭</span><kbd>← / → / ↑ / ↓</kbd></div>
                 <div><span>展开 / 收起文件夹</span><kbd>→ / ←</kbd></div>
+                <div><span>列表 / 网格 / 分栏视图</span><kbd>Ctrl+Shift+1 / 2 / 3</kbd></div>
+                <div><span>网格卡片缩放</span><kbd>Ctrl+滚轮</kbd></div>
                 <div><span>切换平面显示</span><kbd>Alt+F</kbd></div>
                 <div><span>全选当前页</span><kbd>Ctrl+A</kbd></div>
                 <div><span>多选 / 范围连选</span><kbd>Ctrl / Shift+单击或勾选</kbd></div>
@@ -3554,21 +3580,24 @@
     </div>
 </div>
 
+<div class="ver-pop" id="verPopover" role="dialog" aria-label="版本更新与回退"></div>
+<div class="drv-menu drv-ctx vg-view-pop" id="drvViewPop" role="menu"></div>
 <div class="drv-upload-pop" id="drvUploadPop" style="display:none"></div>
 <div class="toasts" id="toasts"></div>
-<script src="/static/app.js?v=20261227opus1"></script>
+<script src="/static/app.js?v=20261228fix1"></script>
 <script src="/static/clouds.js?v=20261221p115r5"></script>
-<script src="/static/rapid.js?v=20261224ver1"></script>
+<script src="/static/rapid.js?v=20261228fix1"></script>
 <script src="/static/media.js?v=20261216m1"></script>
 <script src="/static/tidy.js?v=20261224mdb1"></script>
 <script src="/static/merge.js?v=20261222rb2"></script>
 <script src="/static/reidentify.js?v=20261218r1"></script>
-<script src="/static/recycle.js?v=20261223dp10"></script>
-<script src="/static/links.js?v=20261225lk1"></script>
-<script src="/static/drive.js?v=20261227opus1"></script>
-<script src="/static/dual.js?v=20261227opus1"></script>
+<script src="/static/views.js?v=20261228fix1"></script>
+<script src="/static/recycle.js?v=20261228fix1"></script>
+<script src="/static/links.js?v=20261228fix1"></script>
+<script src="/static/drive.js?v=20261228fix1"></script>
+<script src="/static/dual.js?v=20261228fix1"></script>
 <script src="/static/backup.js?v=20261224ver1"></script>
-<script src="/static/tasks.js?v=20261225tk3"></script>
+<script src="/static/tasks.js?v=20261228fix1"></script>
 <script src="/static/embydelete.js?v=20261225ed1"></script>
 </body>
 </html>

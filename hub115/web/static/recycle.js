@@ -29,6 +29,8 @@
         selected: new Set(),
         filter: "",
         loading: false,
+        viewState: "ok",   // ok | loading | error：非 ok 时不得渲染旧条目
+        lastErr: null,
         seq: 0,
         abort: null,
         channel: "open",
@@ -137,7 +139,8 @@
         }
 
         renderHead();
-        if (RB.fetchedAt > 0 && (Date.now() - RB.fetchedAt) < 60000) {
+        syncRecycleViewChrome();
+        if (RB.viewState === "ok" && RB.fetchedAt > 0 && (Date.now() - RB.fetchedAt) < 60000) {
             renderBanners();
             renderTable();
             renderPager();
@@ -146,16 +149,51 @@
         fetchList();
     }
 
+    function syncRecycleViewChrome() {
+        const V = window.HubViews;
+        const mode = V ? V.getSpecialMode("recycle") : "list";
+        const sz = V ? V.getSpecialSize() : "md";
+        const gWrap = $("#rbGridWrap");
+        const tblWrap = gWrap ? gWrap.parentElement : null;
+        if (tblWrap) tblWrap.classList.toggle("vm-grid", mode === "grid");
+        if (gWrap) gWrap.hidden = mode !== "grid";
+        if (RB.active && V) {
+            V.syncViewBar({ mode, size: sz, canColumns: false });
+        }
+    }
+
+    function setViewMode(mode) {
+        if (!window.HubViews) return;
+        window.HubViews.setSpecialMode("recycle", mode);
+        syncRecycleViewChrome();
+        renderTable();
+    }
+
+    function setGridSize(sz) {
+        if (!window.HubViews) return;
+        window.HubViews.setSpecialSize(sz);
+        syncRecycleViewChrome();
+        if (RB.viewState === "ok") renderTable();
+    }
+
+    function isGridMode() {
+        return !!(window.HubViews && window.HubViews.getSpecialMode("recycle") === "grid");
+    }
+
     function close() {
         if (!RB.active) return;
         RB.active = false;
         RB.seq++;
         if (RB.abort) { try { RB.abort.abort(); } catch (_) {} RB.abort = null; }
+        RB.loading = false;
         stopClearTimer();
         const shell = $("#drvShell");
         if (shell) shell.classList.remove("mode-recycle");
         const rbBtn = $("#drvRecycleShortcut");
         if (rbBtn) rbBtn.classList.remove("on");
+        if (window.HubDrive && window.HubDrive.dual && window.HubDrive.dual.syncViewChrome) {
+            window.HubDrive.dual.syncViewChrome();
+        }
     }
 
     function visibleItems() {
@@ -174,6 +212,16 @@
     function renderSkeleton() {
         const tb = $("#rbTbody");
         if (!tb) return;
+        RB.viewState = "loading";
+        syncRecycleViewChrome();
+        const gWrap = $("#rbGridWrap");
+        if (gWrap) gWrap.innerHTML = "";
+        if (isGridMode()) {
+            // 切换账号 / 翻页加载期间立刻移除旧卡片，防止对上一账号的条目误操作
+            tb.innerHTML = "";
+            window.HubViews.renderGridSkeleton(gWrap);
+            return;
+        }
         let html = "";
         for (let i = 0; i < 8; i++) {
             html += `<tr class="drv-skel">
@@ -300,12 +348,29 @@
     function renderTable() {
         const tb = $("#rbTbody");
         if (!tb) return;
+        if (RB.viewState === "loading") { renderSkeleton(); return; }
+        if (RB.viewState === "error" && RB.lastErr) { renderError(RB.lastErr.msg, RB.lastErr.status, RB.lastErr.data); return; }
+        syncRecycleViewChrome();
         const rows = visibleItems();
+        const emptyMsg = RB.items.length > 0 && RB.filter
+            ? "当前页没有匹配过滤条件的文件"
+            : "回收站是空的";
+        const V = window.HubViews;
+        if (V && V.getSpecialMode("recycle") === "grid") {
+            tb.innerHTML = "";
+            V.renderRecycleGrid($("#rbGridWrap"), {
+                rows,
+                emptyMsg,
+                selected: RB.selected,
+                canWrite: RB.canWrite,
+                size: V.getSpecialSize(),
+                fmtTime: fmtYmdHm,
+            });
+            renderToolbarState();
+            return;
+        }
         if (!rows.length) {
-            const msg = RB.items.length > 0 && RB.filter
-                ? "当前页没有匹配过滤条件的文件"
-                : "回收站是空的";
-            tb.innerHTML = `<tr><td colspan="7" class="empty" style="padding:46px 16px;color:var(--text-3)">${esc(msg)}</td></tr>`;
+            tb.innerHTML = `<tr><td colspan="7" class="empty" style="padding:46px 16px;color:var(--text-3)">${esc(emptyMsg)}</td></tr>`;
             renderToolbarState();
             return;
         }
@@ -360,6 +425,13 @@
     function renderError(msg, status, errData) {
         const tb = $("#rbTbody");
         if (!tb) return;
+        RB.viewState = "error";
+        RB.lastErr = { msg, status, data: errData };
+        RB.items = [];
+        RB.fetchedAt = 0;
+        RB.selected.clear();
+        syncRecycleViewChrome();
+        renderToolbarState();
         const needLogin = status === 424 || (errData && (errData.need_master_login || errData.need_login));
         let loginBtn = "";
         if (needLogin) {
@@ -367,13 +439,17 @@
                 ? `<button class="btn btn-primary btn-sm" id="rbErrLoginBtn" type="button">重新配置该 115 账号</button>`
                 : `<button class="btn btn-primary btn-sm" id="rbErrLoginBtn" type="button">重新登录 115 主账号</button>`;
         }
-        tb.innerHTML = `<tr><td colspan="7" class="empty" style="padding:40px 16px">
+        const html = `
             <div style="margin-bottom:10px;color:var(--danger)">${esc(msg || "加载回收站失败")}</div>
             <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
                 ${loginBtn}
                 <button class="btn btn-ghost btn-sm" id="rbErrRetryBtn" type="button">重试</button>
-            </div>
-        </td></tr>`;
+            </div>`;
+        // 只写入当前可见的容器，另一个清空，避免重复 ID 与残留卡片
+        const grid = isGridMode();
+        const gWrap = $("#rbGridWrap");
+        if (gWrap) gWrap.innerHTML = grid ? `<div class="vg-empty">${html}</div>` : "";
+        tb.innerHTML = grid ? "" : `<tr><td colspan="7" class="empty" style="padding:40px 16px">${html}</td></tr>`;
         const lb = $("#rbErrLoginBtn");
         if (lb) {
             lb.onclick = () => {
@@ -434,6 +510,7 @@
             }
 
             RB.loading = false;
+            RB.viewState = "ok";
             renderHead();
             renderBanners();
             renderTable();
@@ -1203,6 +1280,52 @@
             });
         }
 
+        const rbGrid = $("#rbGridWrap");
+        if (rbGrid) {
+            rbGrid.addEventListener("click", (ev) => {
+                const originBtn = ev.target.closest("button[data-rborigin]");
+                if (originBtn) {
+                    const cid = String(originBtn.dataset.rborigin || "0");
+                    if (window.HubDrive && typeof window.HubDrive.openLocation === "function") {
+                        window.HubDrive.openLocation({ kind: RB.kind, p115Id: RB.p115Id, cid });
+                    }
+                    return;
+                }
+                const actBtn = ev.target.closest("button[data-rbact]");
+                if (actBtn && !actBtn.disabled) {
+                    const id = String(actBtn.dataset.rbid || "");
+                    if (!id) return;
+                    if (actBtn.dataset.rbact === "revert") doRevert([id]);
+                    else if (actBtn.dataset.rbact === "delete") doDelete([id]);
+                    return;
+                }
+                const chk = ev.target.closest("input[data-rbchk]");
+                if (chk) {
+                    const card = chk.closest(".vg-card[data-rbid]");
+                    if (!card) return;
+                    const id = String(card.dataset.rbid || "");
+                    if (chk.checked) RB.selected.add(id);
+                    else RB.selected.delete(id);
+                    card.classList.toggle("sel", chk.checked);
+                    renderToolbarState();
+                    return;
+                }
+                if (ev.target.closest(".vg-chk-wrap")) return;
+                const card = ev.target.closest(".vg-card[data-rbid]");
+                if (card) {
+                    const id = String(card.dataset.rbid || "");
+                    const on = !RB.selected.has(id);
+                    if (on) RB.selected.add(id);
+                    else RB.selected.delete(id);
+                    card.classList.toggle("sel", on);
+                    const c = card.querySelector("input[data-rbchk]");
+                    if (c) c.checked = on;
+                    renderToolbarState();
+                }
+            });
+            if (window.HubViews) window.HubViews.bindWheelZoom(rbGrid, { getSize: window.HubViews.getSpecialSize, setSize: setGridSize });
+        }
+
         const pagesEl = $("#rbPages");
         if (pagesEl) {
             pagesEl.addEventListener("click", (ev) => {
@@ -1284,6 +1407,8 @@
         close,
         refresh,
         isActive,
+        setViewMode,
+        setGridSize,
         openPinSettings,
         loadSettingsCard,
         cancelPinModal,

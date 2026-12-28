@@ -476,9 +476,20 @@
         }
     }
 
+    // 网格模式下把骨架写进网格容器并清空表格；返回 true 表示已处理
+    function renderGridSkeletonIfNeeded(modeKey, wrapSel, tb) {
+        const V = window.HubViews;
+        const wrap = $(wrapSel);
+        syncLinksViewChrome(modeKey);
+        if (!V || !wrap || V.getSpecialMode(modeKey) !== "grid") return false;
+        tb.innerHTML = "";
+        V.renderGridSkeleton(wrap);
+        return true;
+    }
+
     function renderOfflineSkeleton() {
         const tb = $("#offTbody");
-        if (!tb) return;
+        if (!tb || renderGridSkeletonIfNeeded("offline", "#offGridWrap", tb)) return;
         let html = "";
         for (let i = 0; i < 7; i++) {
             html += `<tr class="drv-skel">
@@ -521,11 +532,22 @@
 
         const tb = $("#offTbody");
         if (!tb) return;
-        if (!filtered.length) {
-            const msg = tasks.length
-                ? "当前筛选条件下暂无任务"
-                : "暂无云下载任务，点击左上角「添加云下载」开始离线下载";
-            tb.innerHTML = `<tr><td colspan="6" class="empty" style="padding:36px 0">${esc(msg)}</td></tr>`;
+        syncLinksViewChrome("offline");
+        const emptyMsg = tasks.length
+            ? "当前筛选条件下暂无任务"
+            : "暂无云下载任务，点击左上角「添加云下载」开始离线下载";
+        const V = window.HubViews;
+        if (V && V.getSpecialMode("offline") === "grid") {
+            tb.innerHTML = "";
+            V.renderOfflineGrid($("#offGridWrap"), {
+                entries: filtered,
+                emptyMsg,
+                selected: S.off.selected,
+                size: V.getSpecialSize(),
+                fmtTime: fmtYmdHm,
+            });
+        } else if (!filtered.length) {
+            tb.innerHTML = `<tr><td colspan="6" class="empty" style="padding:36px 0">${esc(emptyMsg)}</td></tr>`;
         } else {
             tb.innerHTML = filtered.map(({ t, idx }) => {
                 const checked = !!(t.info_hash && S.off.selected.has(t.info_hash));
@@ -866,7 +888,7 @@
 
     function renderShareSkeleton() {
         const tb = $("#shTbody");
-        if (!tb) return;
+        if (!tb || renderGridSkeletonIfNeeded("share", "#shGridWrap", tb)) return;
         let html = "";
         for (let i = 0; i < 7; i++) {
             html += `<tr class="drv-skel">
@@ -921,11 +943,23 @@
 
         const tb = $("#shTbody");
         if (!tb) return;
-        if (!filtered.length) {
-            const msg = items.length
-                ? "当前筛选条件下暂无分享记录"
-                : "暂无我的分享记录，可点击左上角「接收分享链接」转存他人分享";
-            tb.innerHTML = `<tr><td colspan="9" class="empty" style="padding:36px 0">${esc(msg)}</td></tr>`;
+        syncLinksViewChrome("share");
+        const emptyMsg = items.length
+            ? "当前筛选条件下暂无分享记录"
+            : "暂无我的分享记录，可点击左上角「接收分享链接」转存他人分享";
+        const V = window.HubViews;
+        if (V && V.getSpecialMode("share") === "grid") {
+            tb.innerHTML = "";
+            V.renderShareGrid($("#shGridWrap"), {
+                entries: filtered,
+                emptyMsg,
+                selected: S.sh.selected,
+                size: V.getSpecialSize(),
+                shareStateHtml,
+                fmtYmd,
+            });
+        } else if (!filtered.length) {
+            tb.innerHTML = `<tr><td colspan="9" class="empty" style="padding:36px 0">${esc(emptyMsg)}</td></tr>`;
         } else {
             tb.innerHTML = filtered.map(({ it, idx }) => {
                 const isOk = Number(it.state) === 1;
@@ -1429,7 +1463,7 @@
 
     function renderReceivedSkeleton() {
         const tb = $("#rcTbody");
-        if (!tb) return;
+        if (!tb || renderGridSkeletonIfNeeded("received", "#rcGridWrap", tb)) return;
         let html = "";
         for (let i = 0; i < 7; i++) {
             html += `<tr class="drv-skel">
@@ -1573,9 +1607,22 @@
 
         const tb = $("#rcTbody");
         if (!tb) return;
-        if (!filtered.length) {
-            const msg = S.rc.items.length ? "当前过滤条件下无匹配记录" : "暂无最近接收记录";
-            tb.innerHTML = `<tr><td colspan="7" class="empty" style="padding:36px 0">${esc(msg)}</td></tr>`;
+        syncLinksViewChrome("received");
+        const emptyMsg = S.rc.items.length ? "当前过滤条件下无匹配记录" : "暂无最近接收记录";
+        const V = window.HubViews;
+        if (V && V.getSpecialMode("received") === "grid") {
+            tb.innerHTML = "";
+            V.renderReceivedGrid($("#rcGridWrap"), {
+                entries: filtered,
+                emptyMsg,
+                selected: S.rc.selected,
+                focusId: S.rc.focusId,
+                insOpen: S.rc.insOpen,
+                size: V.getSpecialSize(),
+                fmtYmd,
+            });
+        } else if (!filtered.length) {
+            tb.innerHTML = `<tr><td colspan="7" class="empty" style="padding:36px 0">${esc(emptyMsg)}</td></tr>`;
         } else {
             tb.innerHTML = filtered.map(({ it, idx }) => {
                 const checked = !!(it.id && S.rc.selected.has(it.id));
@@ -1768,6 +1815,7 @@
         }
 
         const now = Date.now();
+        syncLinksViewChrome(nextMode);
         if (nextMode === "offline") {
             if (S.off.loadedAt > 0) renderOfflineTable();
             if (S.off.loadedAt > 0 && (now - S.off.loadedAt) < 15000) {
@@ -1808,6 +1856,50 @@
         }
     }
 
+    function syncLinksViewChrome(modeKey) {
+        const k = modeKey || S.mode;
+        if (!k) return;
+        const V = window.HubViews;
+        const mode = V ? V.getSpecialMode(k) : "list";
+        const sz = V ? V.getSpecialSize() : "md";
+        const idMap = { offline: "#offGridWrap", share: "#shGridWrap", received: "#rcGridWrap" };
+        const gWrap = $(idMap[k]);
+        const tblWrap = gWrap ? gWrap.parentElement : null;
+        if (tblWrap) tblWrap.classList.toggle("vm-grid", mode === "grid");
+        if (gWrap) gWrap.hidden = mode !== "grid";
+        if (S.mode === k && V) {
+            V.syncViewBar({ mode, size: sz, canColumns: false });
+        }
+    }
+
+    function setViewMode(mode) {
+        if (!S.mode || !window.HubViews) return;
+        window.HubViews.setSpecialMode(S.mode, mode);
+        rerenderCurrent();
+    }
+
+    // 按当前加载状态重绘：首次加载尚未返回时继续显示骨架，不误报为空列表
+    function rerenderCurrent() {
+        if (!S.mode) return;
+        syncLinksViewChrome(S.mode);
+        if (S.mode === "offline") {
+            if (S.off.loading && !S.off.tasks.length) renderOfflineSkeleton();
+            else renderOfflineTable();
+        } else if (S.mode === "share") {
+            if (S.sh.loading && !S.sh.items.length) renderShareSkeleton();
+            else renderShareTable();
+        } else if (S.mode === "received") {
+            if (S.rc.loading && !S.rc.items.length) renderReceivedSkeleton();
+            else renderReceivedTable();
+        }
+    }
+
+    function setGridSize(sz) {
+        if (!window.HubViews) return;
+        window.HubViews.setSpecialSize(sz);
+        rerenderCurrent();
+    }
+
     function close() {
         if (!S.mode) return;
         closeReceivedInspector();
@@ -1816,6 +1908,9 @@
         const shell = $("#drvShell");
         if (shell) {
             shell.classList.remove("mode-offline", "mode-share", "mode-received");
+        }
+        if (window.HubDrive && window.HubDrive.dual && window.HubDrive.dual.syncViewChrome) {
+            window.HubDrive.dual.syncViewChrome();
         }
     }
 
@@ -2470,8 +2565,125 @@
                 if (t) $("#lkDirModal").classList.remove("show");
             }
         });
+
+        // 网格视图事件绑定（云下载 / 链接分享 / 最近接收）
+        const offGrid = $("#offGridWrap");
+        if (offGrid) {
+            offGrid.addEventListener("change", (ev) => {
+                const chk = ev.target.closest("input[data-offchk]");
+                if (!chk || !chk.dataset.offchk) return;
+                if (chk.checked) S.off.selected.add(chk.dataset.offchk);
+                else S.off.selected.delete(chk.dataset.offchk);
+                renderOfflineTable();
+            });
+            offGrid.addEventListener("click", (ev) => {
+                const b = ev.target.closest("button[data-offact]");
+                if (b) {
+                    const t = S.off.tasks[Number(b.dataset.idx)];
+                    if (!t) return;
+                    const act = b.dataset.offact;
+                    if (act === "view" && t.wp_path_id) jumpToAccountDir(t.wp_path_id);
+                    else if (act === "copy" && t.url) copyWithFeedback(t.url, "已复制下载链接", { modal: false });
+                    else if (act === "del") removeOfflineTasks([t]);
+                    return;
+                }
+                if (ev.target.closest(".vg-chk-wrap, input")) return;
+                const card = ev.target.closest(".vg-card[data-offhash]");
+                const h = card && card.dataset.offhash;
+                if (h) {
+                    if (S.off.selected.has(h)) S.off.selected.delete(h);
+                    else S.off.selected.add(h);
+                    renderOfflineTable();
+                }
+            });
+            if (window.HubViews) window.HubViews.bindWheelZoom(offGrid, { getSize: window.HubViews.getSpecialSize, setSize: setGridSize });
+        }
+
+        const shGrid = $("#shGridWrap");
+        if (shGrid) {
+            shGrid.addEventListener("change", (ev) => {
+                const chk = ev.target.closest("input[data-shchk]");
+                if (!chk || !chk.dataset.shchk) return;
+                if (chk.checked) S.sh.selected.add(chk.dataset.shchk);
+                else S.sh.selected.delete(chk.dataset.shchk);
+                renderShareTable();
+            });
+            shGrid.addEventListener("click", (ev) => {
+                const b = ev.target.closest("button[data-shact]");
+                if (b) {
+                    const it = S.sh.items[Number(b.dataset.idx)];
+                    if (!it) return;
+                    const act = b.dataset.shact;
+                    if (act === "detail") {
+                        openShareDetailModal(it);
+                    } else if (act === "copy") {
+                        const txt = formatShareCopyText(it);
+                        if (txt) copyWithFeedback(txt, "复制分享链接成功", { modal: true });
+                    } else if (act === "cancel") {
+                        runShareUpdate([it.share_code], { action: "cancel" }, {
+                            confirmTitle: "取消分享链接",
+                            confirmHtml: `确定取消「<b>${esc(it.title || it.share_code)}</b>」的分享吗？<br><span class="hint">取消后该分享链接将立即失效，云盘中的原文件不会被删除。</span>`,
+                            confirmOk: "取消分享",
+                        });
+                    }
+                    return;
+                }
+                if (ev.target.closest(".vg-chk-wrap, input")) return;
+                const card = ev.target.closest(".vg-card[data-shcode]");
+                const sc = card && card.dataset.shcode;
+                if (sc) {
+                    if (S.sh.selected.has(sc)) S.sh.selected.delete(sc);
+                    else S.sh.selected.add(sc);
+                    renderShareTable();
+                }
+            });
+            if (window.HubViews) window.HubViews.bindWheelZoom(shGrid, { getSize: window.HubViews.getSpecialSize, setSize: setGridSize });
+        }
+
+        const rcGrid = $("#rcGridWrap");
+        if (rcGrid) {
+            rcGrid.addEventListener("change", (ev) => {
+                const chk = ev.target.closest("input[data-rcchk]");
+                if (!chk || !chk.dataset.rcchk) return;
+                if (chk.checked) S.rc.selected.add(chk.dataset.rcchk);
+                else S.rc.selected.delete(chk.dataset.rcchk);
+                renderReceivedTable();
+            });
+            rcGrid.addEventListener("click", (ev) => {
+                const b = ev.target.closest("button[data-rcact]");
+                if (b) {
+                    const it = S.rc.items[Number(b.dataset.idx)];
+                    if (!it) return;
+                    const act = b.dataset.rcact;
+                    if (act === "open") {
+                        const tcid = (it.is_dir && it.file_id && it.file_id !== "0") ? it.file_id : (it.parent_id || "");
+                        if (tcid) {
+                            closeReceivedInspector();
+                            jumpToAccountDir(tcid);
+                        }
+                    } else if (act === "loc") {
+                        if (it.parent_id && it.parent_id !== "0") {
+                            closeReceivedInspector();
+                            jumpToAccountDir(it.parent_id);
+                        }
+                    } else if (act === "info") {
+                        openReceivedInspector(it);
+                    } else if (act === "del") {
+                        removeReceivedItems([it]);
+                    }
+                    return;
+                }
+                if (ev.target.closest(".vg-chk-wrap, input")) return;
+                const card = ev.target.closest(".vg-card[data-rcrow]");
+                if (card) {
+                    const it = S.rc.items[Number(card.dataset.rcrow)];
+                    if (it) openReceivedInspector(it, { force: false });
+                }
+            });
+            if (window.HubViews) window.HubViews.bindWheelZoom(rcGrid, { getSize: window.HubViews.getSpecialSize, setSize: setGridSize });
+        }
     }
 
     bindEvents();
-    window.HubLinks = { open, close, isActive, activeMode, refresh, onLeave };
+    window.HubLinks = { open, close, isActive, activeMode, refresh, onLeave, setViewMode, setGridSize };
 })();

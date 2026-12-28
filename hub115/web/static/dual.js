@@ -227,6 +227,7 @@
             diffBtn.dataset.tipDesc = DS.diff ? "正在按文件名与大小实时高亮两栏目录差异" : "按文件名与大小实时高亮两栏独有、变更与相同项";
             diffBtn.dataset.tipNote = DS.diff ? "再次点击关闭目录对比" : "";
         }
+        if (B.syncViewChrome) B.syncViewChrome();
     }
 
     function dualSlotOf() { return DS.mainSlot === "a" ? "b" : "a"; }
@@ -384,6 +385,7 @@
         B.renderTabs();
         renderPaneTabStrips();
         recomputeAndApplyDiff();
+        if (B.rerenderMainTable) B.rerenderMainTable();
     }
 
     function cloneViewShallow(v) {
@@ -682,6 +684,13 @@
             if (seq !== DS.reqSeq) return;
             DS.loading = false;
             DS.errMsg = (err && err.message) || "加载对侧目录失败";
+            // 换目录 / 换账号加载失败：旧条目已不属于当前位置，清空以免误操作（静默刷新失败则保留）
+            if (!hydrated && !silent) {
+                view.items = [];
+                view.total = 0;
+                view.fetchedAt = 0;
+                view.selected = new Set();
+            }
             renderDualAll();
         } finally {
             if (seq === DS.reqSeq && DS.loading) {
@@ -892,6 +901,19 @@
     function renderDualSkeleton() {
         const tb = $("#dpTbody");
         if (!tb) return;
+        const view = getDualView();
+        const isGrid = !!(window.HubViews && view && view.viewMode === "grid");
+        const gridWrap = $("#dpGridWrap");
+        $("#dpTblWrap")?.classList.toggle("vm-grid", isGrid);
+        if (gridWrap) gridWrap.hidden = !isGrid;
+        if (isGrid) {
+            // 网格模式下骨架必须写进网格容器，避免旧目录卡片在加载期间仍可点击
+            tb.innerHTML = "";
+            const bar = $("#dpGridBar");
+            if (bar) bar.innerHTML = "";
+            window.HubViews.renderGridSkeleton($("#dpGridBody"));
+            return;
+        }
         let html = "";
         for (let i = 0; i < 8; i++) {
             html += `<tr class="drv-skel">
@@ -1113,20 +1135,56 @@
             statEl.textContent = rows.length ? `${view.flatMode ? "已展开" : "本页"} ${dCnt} 个文件夹, ${fCnt} 个文件` : "";
         }
 
-        if (!rows.length) {
-            const s = view.src || { kind: "115" };
-            let msg;
-            if (DS.loading) msg = "加载中…";
-            else if (DS.searchAutoPending) msg = s.kind === "mount" ? "当前页无匹配项，正在自动搜索当前目录…" : (view.treeCached ? "当前页无匹配项，正在子树缓存内自动搜索…" : "当前页无匹配项，正在自动发起云端搜索…");
-            else if (view.searchMode) msg = "未搜索到匹配的文件或文件夹";
-            else msg = view.localFilter ? "当前页无匹配项" : "此目录为空";
-            tb.innerHTML = `<tr><td colspan="6" class="empty" style="padding:36px 12px">${esc(msg)}</td></tr>`;
-            return;
-        }
-
         const s = view.src || { kind: "115" };
         const is115Like = s.kind === "115" || s.kind === "p115";
         const diffMap = (DS.diff && DS.lastDiff && DS.lastDiff.dualMap) ? DS.lastDiff.dualMap : null;
+
+        let emptyMsg = "";
+        if (!rows.length) {
+            if (DS.loading) emptyMsg = "加载中…";
+            else if (DS.errMsg) emptyMsg = "加载失败：" + DS.errMsg;
+            else if (DS.searchAutoPending) emptyMsg = s.kind === "mount" ? "当前页无匹配项，正在自动搜索当前目录…" : (view.treeCached ? "当前页无匹配项，正在子树缓存内自动搜索…" : "当前页无匹配项，正在自动发起云端搜索…");
+            else if (view.searchMode) emptyMsg = "未搜索到匹配的文件或文件夹";
+            else emptyMsg = view.localFilter ? "当前页无匹配项" : "此目录为空";
+        }
+
+        const vmode = (window.HubViews && view.viewMode === "grid") ? "grid" : "list";
+        const dpWrap = $("#dpTblWrap");
+        const dpGridWrap = $("#dpGridWrap");
+        if (dpWrap) dpWrap.classList.toggle("vm-grid", vmode === "grid");
+        if (dpGridWrap) dpGridWrap.hidden = vmode !== "grid";
+
+        if (vmode === "grid" && window.HubViews) {
+            tb.innerHTML = "";
+            window.HubViews.renderDriveGrid({
+                wrapEl: dpGridWrap,
+                barEl: $("#dpGridBar"),
+                bodyEl: $("#dpGridBody"),
+                tRows,
+                emptyTxt: emptyMsg,
+                selected: view.selected instanceof Set ? view.selected : new Set(),
+                focusFid: "",
+                size: view.gridSize || "md",
+                isDualPane: true,
+                is115Like,
+                isGD: s.kind === "gd",
+                isMount: s.kind === "mount",
+                isMountRO: !!s.mountReadOnly,
+                diffMap,
+                sysFolderFn: (it) => (B.isSysRootFolder ? B.isSysRootFolder(it, view) : false),
+                itemTypeLabel: B.itemTypeLabel,
+                flatMode: !!view.flatMode,
+                order: view.order || "file_name",
+                asc: view.asc !== false,
+                chkAllId: "dpGridChkAll",
+            });
+            return;
+        }
+
+        if (!rows.length) {
+            tb.innerHTML = `<tr><td colspan="6" class="empty" style="padding:36px 12px">${esc(emptyMsg)}</td></tr>`;
+            return;
+        }
 
         tb.innerHTML = tRows.map((r) => {
             if (r.stub) return dualStubRowHtml(r);
@@ -1436,11 +1494,19 @@
 
     function clearMainDiffMarkers() {
         const tb = $("#drvTbody");
-        if (!tb) return;
-        tb.querySelectorAll("tr").forEach((tr) => {
-            tr.classList.remove("dp-df-only", "dp-df-chg", "dp-df-same", "dp-df-same-weak", "dp-df-maybe");
-            tr.querySelectorAll(".dp-df-tag").forEach((el) => el.remove());
-        });
+        if (tb) {
+            tb.querySelectorAll("tr").forEach((tr) => {
+                tr.classList.remove("dp-df-only", "dp-df-chg", "dp-df-same", "dp-df-same-weak", "dp-df-maybe");
+                tr.querySelectorAll(".dp-df-tag").forEach((el) => el.remove());
+            });
+        }
+        const gb = $("#drvGridBody");
+        if (gb) {
+            gb.querySelectorAll(".vg-card").forEach((card) => {
+                card.classList.remove("dp-df-only", "dp-df-chg", "dp-df-same", "dp-df-same-weak", "dp-df-maybe");
+                card.querySelectorAll(".dp-df-tag").forEach((el) => el.remove());
+            });
+        }
     }
 
     function diffItemKey(it) {
@@ -1454,24 +1520,46 @@
         clearMainDiffMarkers();
         if (!mainMap) return;
         const tb = $("#drvTbody");
-        if (!tb) return;
-        const sel = includeNested ? 'tr[data-fid]' : 'tr[data-fid][data-depth="0"]';
-        tb.querySelectorAll(sel).forEach((tr) => {
-            const fid = tr.dataset.fid;
-            const info = mainMap.get(fid);
-            if (!info) return;
-            tr.classList.add(`dp-df-${info.cls}`);
-            if (info.badge) {
-                const cell = tr.querySelector(".drv-name-cell");
-                if (cell) {
+        if (tb) {
+            const sel = includeNested ? 'tr[data-fid]' : 'tr[data-fid][data-depth="0"]';
+            tb.querySelectorAll(sel).forEach((tr) => {
+                const fid = tr.dataset.fid;
+                const info = mainMap.get(fid);
+                if (!info) return;
+                tr.classList.add(`dp-df-${info.cls}`);
+                if (info.badge) {
+                    const cell = tr.querySelector(".drv-name-cell");
+                    if (cell) {
+                        const sp = document.createElement("span");
+                        sp.className = `dp-df-tag ${info.cls}`;
+                        sp.textContent = info.badge;
+                        if (info.tip) sp.title = info.tip;
+                        cell.appendChild(sp);
+                    }
+                }
+            });
+        }
+        const gb = $("#drvGridBody");
+        if (gb) {
+            gb.querySelectorAll(".vg-card[data-fid]").forEach((card) => {
+                const info = mainMap.get(card.dataset.fid);
+                if (!info) return;
+                card.classList.add(`dp-df-${info.cls}`);
+                if (info.badge) {
+                    let bBox = card.querySelector(".vg-badges");
+                    if (!bBox) {
+                        bBox = document.createElement("div");
+                        bBox.className = "vg-badges";
+                        card.appendChild(bBox);
+                    }
                     const sp = document.createElement("span");
                     sp.className = `dp-df-tag ${info.cls}`;
                     sp.textContent = info.badge;
                     if (info.tip) sp.title = info.tip;
-                    cell.appendChild(sp);
+                    bBox.appendChild(sp);
                 }
-            }
-        });
+            });
+        }
     }
 
     function scopeDesc(view, lim, complete) {
@@ -2492,23 +2580,142 @@
             });
         });
         $("#dpTblWrap")?.addEventListener("click", (ev) => {
-            if (ev.target.closest("tr[data-dpfid], th, button, input")) return;
+            if (ev.target.closest("tr[data-dpfid], .vg-card[data-dpfid], .vg-subbar, th, button, input")) return;
             activateDual();
         });
         $("#dpTblWrap")?.addEventListener("contextmenu", (ev) => {
             ev.preventDefault();
-            const tr = ev.target.closest("tr[data-dpfid]");
-            const fid = tr ? tr.dataset.dpfid : "";
+            const itemEl = ev.target.closest("[data-dpfid]");
+            const fid = itemEl ? itemEl.dataset.dpfid : "";
             const cx = ev.clientX, cy = ev.clientY;
             activateDual(() => {
                 const targetEl = fid
-                    ? $(`#drvTbody tr[data-fid="${CSS.escape(fid)}"]`)
+                    ? ($(`#drvTbody tr[data-fid="${CSS.escape(fid)}"]`) || $(`#drvGridBody .vg-card[data-fid="${CSS.escape(fid)}"]`))
                     : $("#drvTblWrap");
                 if (targetEl) {
                     targetEl.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: cx, clientY: cy, button: 2 }));
                 }
             });
         });
+
+        // 副栏网格视图交互（独立尺寸/排序、双击进入、点击激活并重放、快捷动作、Ctrl+滚轮）
+        const dpGridWrap = $("#dpGridWrap");
+        if (dpGridWrap) {
+            dpGridWrap.addEventListener("change", (ev) => {
+                if (ev.target && ev.target.hasAttribute("data-vgchkall")) {
+                    const checked = !!ev.target.checked;
+                    activateDual(() => {
+                        const mainChk = $("#drvGridChkAll") || $("#drvChkAll");
+                        if (mainChk) {
+                            mainChk.checked = checked;
+                            mainChk.dispatchEvent(new Event("change", { bubbles: true }));
+                        }
+                    });
+                }
+            });
+            dpGridWrap.addEventListener("click", (ev) => {
+                // 网格内点击在此处全部处理完，不再冒泡到 #dpTblWrap 触发二次激活并清空选择；
+                // 同时手动收起原本依赖 document 冒泡关闭的菜单
+                ev.stopPropagation();
+                if (B.closeMenus) B.closeMenus();
+                const view = getDualView();
+                if (!view) return;
+                const expRetry = ev.target.closest("[data-dpexpretry]");
+                if (expRetry) { loadDualKids(expRetry.dataset.dpexpretry, { force: true }); return; }
+                const szBtn = ev.target.closest("button[data-dpgsz]");
+                if (szBtn && window.HubViews) {
+                    view.gridSize = window.HubViews.normSize(szBtn.dataset.dpgsz);
+                    B.persistTabs();
+                    renderDualTable();
+                    return;
+                }
+                const sortBtn = ev.target.closest("button[data-dpgsort]");
+                if (sortBtn) {
+                    const o = sortBtn.dataset.dpgsort;
+                    const s = view.src || { kind: "115" };
+                    if (s.kind === "gd" && o === "file_type") return;
+                    if (view.order === o) view.asc = !view.asc;
+                    else { view.order = o; view.asc = o === "file_name"; }
+                    if (s.kind === "gd") { s.pageToken = ""; s.tokenStack = []; }
+                    else view.page = 1;
+                    fetchDualPage({ force: false });
+                    return;
+                }
+                const expEnt = ev.target.closest("[data-dpexpenter]");
+                if (expEnt) {
+                    const hit = dualFindItem(view, expEnt.dataset.dpexpenter);
+                    if (hit) dualEnterDir(hit);
+                    return;
+                }
+                const card = ev.target.closest(".vg-card[data-dpfid]");
+                if (!card) {
+                    if (!ev.target.closest(".vg-subbar")) activateDual();
+                    return;
+                }
+                const fid = card.dataset.dpfid;
+                const moreBtn = ev.target.closest("[data-dpmore]");
+                if (moreBtn) {
+                    ev.stopPropagation();
+                    const rect = moreBtn.getBoundingClientRect();
+                    activateDual(() => {
+                        const targetEl = $(`#drvGridBody .vg-card[data-fid="${CSS.escape(fid)}"]`) || $(`#drvTbody tr[data-fid="${CSS.escape(fid)}"]`);
+                        if (targetEl) {
+                            targetEl.dispatchEvent(new MouseEvent("contextmenu", {
+                                bubbles: true, cancelable: true,
+                                clientX: Math.max(8, rect.left - 160), clientY: rect.bottom + 4, button: 2,
+                            }));
+                        }
+                    });
+                    return;
+                }
+                const qBtn = ev.target.closest("button[data-dpqact]");
+                if (qBtn) {
+                    ev.stopPropagation();
+                    const act = qBtn.dataset.dpqact;
+                    activateDual(() => {
+                        B.selectFids([fid]);
+                        if (B.runActionById) B.runActionById(act);
+                    });
+                    return;
+                }
+                const clickedChk = !!ev.target.closest("input[data-dpchk]");
+                // 点在复选框外圈 label 上时浏览器会再补发一次 input 点击，此处忽略首个事件避免重复激活
+                if (!clickedChk && ev.target.closest(".vg-chk-wrap")) return;
+                const evtInit = { bubbles: true, cancelable: true, ctrlKey: ev.ctrlKey, metaKey: ev.metaKey, shiftKey: ev.shiftKey, button: ev.button };
+                activateDual(() => {
+                    const targetEl = $(`#drvGridBody .vg-card[data-fid="${CSS.escape(fid)}"]`) || $(`#drvTbody tr[data-fid="${CSS.escape(fid)}"]`);
+                    if (!targetEl) return;
+                    if (clickedChk) {
+                        const chk = targetEl.querySelector("input[data-drvchk]");
+                        if (chk) chk.dispatchEvent(new MouseEvent("click", evtInit));
+                    } else {
+                        targetEl.dispatchEvent(new MouseEvent("click", evtInit));
+                    }
+                });
+            });
+            dpGridWrap.addEventListener("dblclick", (ev) => {
+                if (ev.target.closest(".vg-hover-bar, .vg-chk-wrap, .vg-subbar")) return;
+                const card = ev.target.closest(".vg-card[data-dpfid]");
+                const view = getDualView();
+                if (!card || !view) return;
+                const it = dualFindItem(view, card.dataset.dpfid);
+                if (it && it.is_dir) dualEnterDir(it);
+            });
+            if (window.HubViews) {
+                window.HubViews.bindWheelZoom(dpGridWrap, {
+                    isEnabled: () => { const v = getDualView(); return !!v && v.viewMode === "grid"; },
+                    getSize: () => { const v = getDualView(); return (v && v.gridSize) || "md"; },
+                    setSize: (sz) => {
+                        const v = getDualView();
+                        if (!v) return;
+                        v.gridSize = sz;
+                        B.persistTabs();
+                        dpGridWrap.dataset.vsize = sz;
+                        if (!DS.loading) renderDualTable();
+                    },
+                });
+            }
+        }
 
         // 副栏分页
         $("#dpPages")?.addEventListener("click", (ev) => {

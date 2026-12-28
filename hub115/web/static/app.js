@@ -94,6 +94,11 @@
         pane_info: '<rect x="3" y="4" width="18" height="16" rx="2"/><line x1="3" x2="21" y1="8.5" y2="8.5"/><line x1="14.5" x2="14.5" y1="8.5" y2="20"/><line x1="17" x2="18.6" y1="12" y2="12"/><line x1="17" x2="18.6" y1="15.5" y2="15.5"/>',
         flat_view: '<rect x="3" y="4" width="18" height="16" rx="2"/><line x1="3" x2="21" y1="8.5" y2="8.5"/><rect x="6" y="11" width="4.6" height="3" rx="0.6"/><rect x="13.4" y="11" width="4.6" height="3" rx="0.6"/><rect x="6" y="15.6" width="4.6" height="2" rx="0.5"/><rect x="13.4" y="15.6" width="4.6" height="2" rx="0.5"/>',
         collapse_all: '<line x1="5" x2="19" y1="5.5" y2="5.5"/><polyline points="7 14 12 9 17 14"/><polyline points="7 19 12 14 17 19"/>',
+        view_list: '<line x1="8" x2="20" y1="6.5" y2="6.5"/><line x1="8" x2="20" y1="12" y2="12"/><line x1="8" x2="20" y1="17.5" y2="17.5"/><rect x="3.5" y="5.2" width="2.6" height="2.6" rx="0.6"/><rect x="3.5" y="10.7" width="2.6" height="2.6" rx="0.6"/><rect x="3.5" y="16.2" width="2.6" height="2.6" rx="0.6"/>',
+        view_grid: '<rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/>',
+        view_columns: '<rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" x2="9" y1="4" y2="20"/><line x1="15" x2="15" y1="4" y2="20"/>',
+        chev_down: '<polyline points="6 9 12 15 18 9"/>',
+        github: '<path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4"/><path d="M9 18c-4.51 2-5-2-7-2"/>',
         swap: '<path d="m16 3 4 4-4 4"/><path d="M20 7H4"/><path d="m8 21-4-4 4-4"/><path d="M4 17h16"/>',
         hdd: '<line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/>',
         inbox: '<polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/>',
@@ -205,8 +210,11 @@
         setTimeout(() => { el.style.opacity = "0"; el.style.transition = "opacity .25s"; setTimeout(() => el.remove(), 260); }, 3400);
     }
 
+    let cfDismiss = null;
     function confirmDlg(title, html, opt) {
         opt = opt || {};
+        // 新确认框会覆盖旧内容：先把尚未应答的上一个按「取消」结束，避免其调用方永远挂起
+        if (cfDismiss) cfDismiss();
         return new Promise((resolve) => {
             $("#cfTitle").textContent = title;
             $("#cfBody").innerHTML = html;
@@ -214,7 +222,8 @@
             yes.textContent = opt.ok || "确定";
             no.textContent = opt.cancel || "取消";
             yes.className = "btn " + (opt.danger ? "btn-danger" : "btn-primary");
-            const done = (v) => { m.classList.remove("show"); yes.onclick = no.onclick = null; resolve(v); };
+            const done = (v) => { m.classList.remove("show"); yes.onclick = no.onclick = null; cfDismiss = null; resolve(v); };
+            cfDismiss = () => done(false);
             yes.onclick = () => done(true);
             no.onclick = () => done(false);
             m.classList.add("show");
@@ -690,7 +699,7 @@
         S.embyLibs = libs;
         if (lf) S.life = lf;
         if (ov.master) syncMasterUI(ov.master);
-        $("#verText").textContent = "v" + (ov.version || "0.1.0");
+        showRunningVersion(ov.version);
         S.taskHistory = st.history || [];
         updateTask(st.current, true);
         renderLifeCard();
@@ -2558,9 +2567,14 @@
             const r = await fetch("/health", { cache: "no-store" });
             if (!r.ok) throw new Error();
             const d = await r.json().catch(() => null);
-            if (d && d.version) {
-                const ve = $("#verText");
-                if (ve) ve.textContent = "v" + d.version;
+            if (d) {
+                showRunningVersion(d.version);
+                // 重启等待期间由重启流程自行比对进程标识，心跳不得覆盖基准值
+                if (d.boot_id && !VUP.restarting) {
+                    const swapped = !!VUP.bootId && VUP.bootId !== d.boot_id;
+                    VUP.bootId = d.boot_id;
+                    if (swapped) fetchVersionStatus("local");
+                }
             }
             el.style.color = "var(--success)";
             el.innerHTML = '<span class="dot"></span>运行正常';
@@ -2704,11 +2718,558 @@
         syncPageSizeSelect, promptPageSize, renderPager, parseGoPage, saveLastRoute,
     };
 
+    // ============================================================ 版本检测、在线更新、重启与版本回退
+    const DOCKER_UPGRADE_CMD = "docker compose pull && docker compose up -d";
+    const RESTART_WAIT_MS = 90000;
+    const VUP = {
+        open: false,
+        checking: false,      // 正在检查 GitHub 最新版本
+        inFlight: "",         // 互斥锁：update | rollback | restart，从点击入口一直持有到流程结束
+        busyOp: false,        // 更新 / 回退请求已发出，等待后端完成
+        restarting: false,
+        rollbackOpen: false,
+        data: null,
+        bootId: "",           // 当前后端进程标识（来自 /health）
+        statusSeq: 0,         // 状态请求序号，只有最新一次的响应可以落地
+        pollSeq: 0,           // 轮询序号，递增即作废此前全部轮询
+        pollTimer: null,
+    };
+
+    function showRunningVersion(ver) {
+        const d = VUP.data;
+        const el = $("#brandVerText");
+        if (!el || !ver || (d && (d.pending_restart || d.has_update || d.interrupted_update))) return;
+        el.textContent = "v" + ver;
+    }
+
+    function syncVerBadgeUI() {
+        const btn = $("#brandVerBtn");
+        const txt = $("#brandVerText");
+        const dot = $("#brandVerDot");
+        const d = VUP.data;
+        if (!btn || !txt || !dot) return;
+        const curTag = curVerTag();
+        btn.classList.remove("has-upd", "need-restart");
+        dot.style.display = "";
+        if (d && d.interrupted_update) {
+            txt.textContent = `${curTag} · 更新中断`;
+            btn.classList.add("need-restart");
+            btn.title = "上次更新中途中断，点击查看恢复方式";
+        } else if (d && d.pending_restart) {
+            txt.textContent = `${curTag} · 待重启`;
+            btn.classList.add("need-restart");
+            btn.title = `已就绪 ${d.staged_tag || ""}，点击立即重启服务`;
+        } else if (d && d.has_update) {
+            txt.textContent = `${curTag} · 新版本`;
+            btn.classList.add("has-upd");
+            btn.title = `发现新版本 ${d.latest_tag || ""}，点击查看与一键更新`;
+        } else {
+            txt.textContent = curTag;
+            dot.style.display = "none";
+            btn.title = "点击检查版本更新或回退历史版本";
+        }
+    }
+
+    function curVerTag() {
+        const el = $("#brandVerText");
+        return (VUP.data && VUP.data.current_tag) || (el && el.textContent ? el.textContent.split(" ")[0] : "v—");
+    }
+
+    function fmtPubDate(iso) {
+        const m = String(iso || "").match(/^(\d{4}-\d{2}-\d{2})/);
+        return m ? m[1] : "";
+    }
+
+    function activeTasksOf(d) {
+        return (d && Array.isArray(d.active_tasks)) ? d.active_tasks : [];
+    }
+
+    function verTasksBoxHtml(tasks, title, cls) {
+        if (!tasks.length) return "";
+        return `<div class="${cls}"><div class="vp-busy-h">${title}</div><ul>${tasks.map((t) => `<li>${esc(t.label || "")}</li>`).join("")}</ul></div>`;
+    }
+
+    function dockerLayerHintHtml(d) {
+        if (!d || d.deploy_mode !== "docker") return "";
+        return `<div class="vp-docker-box">
+            <div class="vp-docker-h"><span>Docker 永久升级命令</span><button type="button" class="vp-copy-btn" id="vpCopyDockerBtn">复制</button></div>
+            <code class="vp-docker-cmd">${esc(DOCKER_UPGRADE_CMD)}</code>
+            <div class="vp-docker-note">面板内更新只写入容器可写层，重建容器会还原为镜像自带版本；需要永久升级请执行上方命令。</div>
+        </div>`;
+    }
+
+    function verBodyHtml(d) {
+        const curTag = curVerTag();
+        if (VUP.restarting) {
+            return `<div class="vp-hero">
+                <div class="vp-spin-lg">${ic("refresh")}</div>
+                <div class="vp-state-title">正在重启服务…</div>
+                <div class="vp-state-sub">等待新进程上线，确认后自动刷新页面</div>
+            </div>`;
+        }
+        if (VUP.busyOp || (d && d.updating)) {
+            return `<div class="vp-hero">
+                <div class="vp-spin-lg">${ic("refresh")}</div>
+                <div class="vp-state-title">正在应用版本变更</div>
+                <div class="vp-state-sub">${esc((d && d.progress) || "正在下载并校验更新包…")}</div>
+            </div>`;
+        }
+        if (!d) {
+            return `<div class="vp-hero">
+                <div class="vp-ver-big">${esc(curTag)}</div>
+                <div class="vp-state-sub">${VUP.checking ? "正在检查 GitHub 最新版本…" : "点击右上角刷新按钮检查版本"}</div>
+            </div>`;
+        }
+        const lock = VUP.inFlight ? "disabled" : "";
+        const active = activeTasksOf(d);
+        const lastErr = d.last_error ? `<div class="vp-err-note wrap">上次操作失败：${esc(d.last_error)}</div>` : "";
+
+        const broken = d.interrupted_update;
+        if (broken) {
+            const lbl = broken.action === "rollback" ? "回退" : "更新";
+            const retryTag = d.latest_tag || d.current_tag || "";
+            let act = "";
+            if (!d.can_self_update) act = `<div class="vp-ro-note">代码目录不可写，请手动恢复源码后重启服务</div>`;
+            else if (broken.backup_id) act = `<button type="button" class="btn btn-primary btn-sm vp-full-btn" id="vpRecoverBtn" ${lock}>${ic("history")}<span>恢复更新前快照 ${esc(broken.backup_tag || "")}</span></button>`;
+            else act = `<div class="vp-ro-note">未找到更新前的本地快照，可重新下载完整源码覆盖修复</div>
+                <button type="button" class="btn btn-primary btn-sm vp-full-btn" id="vpRepairBtn" data-vptag="${esc(retryTag)}" ${lock}>${ic("download")}<span>重新安装 ${esc(retryTag)}</span></button>`;
+            return `<div class="vp-hero">
+                <div class="vp-ver-big">${esc(curTag)}</div>
+                <div class="vp-state-title warn">上次${lbl}${broken.target_version ? `至 v${esc(broken.target_version)} ` : ""}中途中断</div>
+                <div class="vp-err-note wrap">${esc(broken.message || "源码可能新旧混杂，请先恢复快照再重启服务")}</div>
+                <div class="vp-acts">${act}</div>
+                ${dockerLayerHintHtml(d)}
+            </div>`;
+        }
+        if (d.pending_restart) {
+            const lbl = d.staged_action === "rollback" ? "回退" : "更新";
+            const undo = (d.rollback_releases || []).find((x) => x.is_undo && x.has_backup);
+            const restartHtml = d.can_restart
+                ? `<button type="button" class="btn ${active.length ? "btn-ghost" : "btn-primary"} btn-sm vp-full-btn" id="vpRestartBtn" ${lock}>${ic("refresh")}<span>${active.length ? "仍要立即重启服务" : "立即重启服务"}</span></button>`
+                : `<div class="vp-ro-note">当前环境不支持自动重启，请手动重启 hub115 服务</div>`;
+            const undoHtml = (undo && d.can_self_update)
+                ? `<button type="button" class="btn btn-ghost btn-sm vp-full-btn" data-vprb-tag="${esc(undo.tag)}" data-vprb-bk="${esc(undo.backup_id)}" ${lock}>${ic("history")}<span>撤销本次${lbl}（恢复 ${esc(undo.tag)}）</span></button>`
+                : "";
+            return `<div class="vp-hero">
+                <div class="vp-ver-diff">
+                    <span class="vp-ver-old">${esc(curTag)}</span>
+                    <span class="vp-ver-arr">→</span>
+                    <span class="vp-ver-new ok">${esc(d.staged_tag || "")}</span>
+                </div>
+                <div class="vp-state-title ok">${lbl}已就绪，请重启服务生效</div>
+                <div class="vp-state-sub">重启期间服务会短暂离线，新进程上线后自动刷新面板</div>
+                ${lastErr}
+                ${verTasksBoxHtml(active, `检测到 ${active.length} 项后台任务运行中（建议完成后再重启）：`, "vp-busy-box")}
+                <div class="vp-acts">${restartHtml}${undoHtml}</div>
+                ${dockerLayerHintHtml(d)}
+            </div>`;
+        }
+        if (d.has_update) {
+            const notes = String(d.release_notes || "").replace(/^#+\s*/gm, "").replace(/\*\*/g, "").trim();
+            const updHtml = d.can_self_update
+                ? `<button type="button" class="btn btn-primary btn-sm vp-full-btn" id="vpUpdateBtn" ${lock}>${ic("download")}<span>立即更新到 ${esc(d.latest_tag)}</span></button>`
+                : `<div class="vp-ro-note">${d.deploy_mode === "docker" ? "容器代码目录为只读，请使用下方 Docker 命令升级" : "代码目录不可写，请检查目录权限或手动升级"}</div>`;
+            return `<div class="vp-hero">
+                <div class="vp-ver-diff">
+                    <span class="vp-ver-old">${esc(curTag)}</span>
+                    <span class="vp-ver-arr">→</span>
+                    <span class="vp-ver-new">${esc(d.latest_tag)}</span>
+                </div>
+                <div class="vp-state-sub">发现新版本${d.published_at ? " · " + esc(fmtPubDate(d.published_at)) : ""}</div>
+                ${lastErr}
+                ${verTasksBoxHtml(active, `当前有 ${active.length} 项任务运行中（更新源码不会中断任务，请等结束后再重启）：`, "vp-busy-box")}
+                ${notes ? `<div class="vp-notes">${esc(notes)}</div>` : ""}
+                <div class="vp-acts">${updHtml}</div>
+                ${dockerLayerHintHtml(d)}
+                <a class="vp-gh-link" href="${esc(d.release_url)}" target="_blank" rel="noopener">${ic("github")}<span>查看发布说明</span></a>
+            </div>`;
+        }
+        const known = !d.check_error && Number(d.checked_at || 0) > 0;
+        let note = `<div class="vp-state-sub">${known ? "已是最新版本" : (VUP.checking ? "正在检查 GitHub 最新版本…" : "尚未检查更新，点击右上角刷新按钮检查")}</div>`;
+        if (d.check_error) note = `<div class="vp-err-note" title="${esc(d.check_error)}">检查失败：${esc(d.check_error)}</div>`;
+        return `<div class="vp-hero">
+            <div class="vp-ver-line">
+                <span class="vp-ver-big">${esc(curTag)}</span>
+                ${known ? `<span class="vp-ok-ic">${ic("check")}</span>` : ""}
+            </div>
+            ${note}
+            ${lastErr}
+            <a class="vp-gh-link" href="${esc(d.current_release_url || "https://github.com/blu-jeans/hub115/releases")}" target="_blank" rel="noopener">${ic("github")}<span>查看发布</span></a>
+        </div>`;
+    }
+
+    function verRollbackListHtml(d) {
+        const items = (d && Array.isArray(d.rollback_releases)) ? d.rollback_releases : [];
+        if (!items.length) return `<div class="vp-rb-empty">暂无可回退的历史版本记录</div>`;
+        const locked = !!(VUP.inFlight || VUP.busyOp || VUP.restarting || d.updating);
+        return `<div class="vp-rb-list">${items.map((it) => {
+            const tag = esc(it.tag || ("v" + it.version));
+            const meta = it.has_backup
+                ? `<span class="vp-rb-tag bk">${it.is_undo ? "撤销 · 本地备份" : "本地备份"}</span>`
+                : `<span class="vp-rb-date">${esc(fmtPubDate(it.published_at) || "GitHub")}</span>`;
+            const warn = it.lacks_updater ? `<span class="vp-rb-tag old" title="该版本没有内置更新器，回退后无法在面板内升级">无更新器</span>` : "";
+            const act = d.can_self_update
+                ? `<button type="button" class="btn btn-ghost btn-xs vp-rb-btn" data-vprb-tag="${tag}" data-vprb-bk="${esc(it.backup_id || "")}" ${locked ? "disabled" : ""}>${it.is_undo ? "撤销" : "回退"}</button>`
+                : `<a class="vp-rb-a" href="${esc(it.url)}" target="_blank" rel="noopener">查看</a>`;
+            return `<div class="vp-rb-row"><span class="vp-rb-ver mono">${tag}</span>${meta}${warn}${act}</div>`;
+        }).join("")}</div>`;
+    }
+
+    function renderVerPopover() {
+        const pop = $("#verPopover");
+        if (!pop || !VUP.open) return;
+        const d = VUP.data;
+        const locked = !!(VUP.checking || VUP.inFlight || VUP.busyOp || VUP.restarting || (d && d.updating));
+        const keep = [".vp-notes", ".vp-rb-list"].map((s) => { const el = $(s, pop); return el ? el.scrollTop : 0; });
+        pop.innerHTML = `
+            <div class="vp-head">
+                <span class="vp-head-t">当前版本</span>
+                <button type="button" class="icon-btn vp-ref-btn ${VUP.checking ? "spinning" : ""}" id="vpRefreshBtn" title="立即检查最新版本" ${locked ? "disabled" : ""}>${ic("refresh")}</button>
+            </div>
+            <div class="vp-body">${verBodyHtml(d)}</div>
+            <div class="vp-foot ${VUP.rollbackOpen ? "open" : ""}">
+                <button type="button" class="vp-rb-toggle" id="vpRollbackToggle">
+                    <span class="vp-rb-tl">${ic("history")}<span>版本回退</span></span>
+                    <span class="vp-rb-chev">${ic("chev_down")}</span>
+                </button>
+                ${VUP.rollbackOpen ? verRollbackListHtml(d) : ""}
+            </div>`;
+        [".vp-notes", ".vp-rb-list"].forEach((s, i) => { const el = $(s, pop); if (el && keep[i]) el.scrollTop = keep[i]; });
+        positionVerPopover();
+    }
+
+    function positionVerPopover() {
+        const pop = $("#verPopover");
+        const btn = $("#brandVerBtn");
+        if (!pop || !btn) return;
+        const r = btn.getBoundingClientRect();
+        const pw = pop.offsetWidth || 304;
+        const ph = pop.offsetHeight || 280;
+        const left = Math.max(12, Math.min(r.left - 8, window.innerWidth - pw - 12));
+        const top = Math.max(12, Math.min(r.bottom + 10, window.innerHeight - ph - 12));
+        pop.style.left = `${Math.round(left)}px`;
+        pop.style.top = `${Math.round(top)}px`;
+    }
+
+    function applyVerData(d) {
+        VUP.data = d;
+        syncVerBadgeUI();
+        renderVerPopover();
+        // 其他标签页发起、或刷新页面前就在执行的更新：接续显示进度
+        if (d.updating && !VUP.busyOp && !VUP.restarting && !VUP.pollTimer) startVerPoll();
+    }
+
+    // mode：local 只读本地状态（零外网请求）；check 使用后端 60 分钟缓存；force 仅由用户点刷新按钮触发
+    async function fetchVersionStatus(mode) {
+        const local = mode === "local";
+        if (!local) {
+            if (VUP.checking) return false;
+            VUP.checking = true;
+            renderVerPopover();
+        }
+        const my = ++VUP.statusSeq;
+        try {
+            const d = await api("/api/system/version" + (local ? "?local_only=1" : (mode === "force" ? "?force=1" : "")));
+            if (my === VUP.statusSeq) applyVerData(d);
+            // 检查 GitHub 期间本地状态已更新过：改为重读本地状态，避免用较早的运行态覆盖
+            else if (!local) await fetchVersionStatus("local");
+            return true;
+        } catch (e) {
+            if (mode === "force") toast("检查版本失败：" + e.message, "err");
+            return false;
+        } finally {
+            if (!local) {
+                VUP.checking = false;
+                renderVerPopover();
+            }
+        }
+    }
+
+    function openVerPopover() {
+        const pop = $("#verPopover");
+        if (!pop) return;
+        VUP.open = true;
+        pop.classList.add("show");
+        renderVerPopover();
+        fetchVersionStatus("local");
+    }
+
+    function closeVerPopover() {
+        const pop = $("#verPopover");
+        VUP.open = false;
+        if (pop) pop.classList.remove("show");
+    }
+
+    function stopVerPoll() {
+        VUP.pollSeq++;
+        if (VUP.pollTimer) clearTimeout(VUP.pollTimer);
+        VUP.pollTimer = null;
+    }
+
+    // 串行进度轮询：上一次响应返回后才安排下一次，只读本地状态
+    function startVerPoll() {
+        stopVerPoll();
+        const my = VUP.pollSeq;
+        const step = async () => {
+            const ok = await fetchVersionStatus("local");
+            if (my !== VUP.pollSeq) return;
+            if (!VUP.busyOp && !(VUP.data && VUP.data.updating)) { VUP.pollTimer = null; return; }
+            VUP.pollTimer = setTimeout(step, ok ? 800 : 3000);
+        };
+        VUP.pollTimer = setTimeout(step, 500);
+    }
+
+    // 更新 / 回退 / 重启共用的入口锁；同时收起弹窗，保证确认框不被遮挡
+    function beginVerOp(kind) {
+        if (VUP.inFlight || VUP.busyOp || VUP.restarting || (VUP.data && VUP.data.updating)) {
+            toast("已有更新、回退或重启操作正在进行，请稍候", "info");
+            return false;
+        }
+        VUP.inFlight = kind;
+        closeVerPopover();
+        return true;
+    }
+
+    function endVerOp() {
+        VUP.inFlight = "";
+        renderVerPopover();
+    }
+
+    async function liveActiveTasks() {
+        await fetchVersionStatus("local");
+        return activeTasksOf(VUP.data);
+    }
+
+    // 带忙碌确认的提交：用户已确认过任务清单则直接 force；否则遇到 409 且确有任务在跑时再问一次
+    async function postWithBusyConfirm(url, body, force, actLbl) {
+        try {
+            return await api(url, { body: force ? Object.assign({}, body, { force: true }) : body });
+        } catch (e) {
+            if (e.status !== 409 || force) throw e;
+            const tasks = await liveActiveTasks();
+            if (!tasks.length || VUP.data.updating || (VUP.data.interrupted_update && VUP.data.interrupted_update.backup_id && VUP.inFlight === "restart")) throw e;
+            const go = await confirmDlg(
+                `有任务运行中 · 仍要${actLbl}？`,
+                `${esc(e.message)}${verTasksBoxHtml(tasks, `正在运行的后台任务（${tasks.length} 项）：`, "vp-dlg-busy")}`,
+                { ok: `仍要${actLbl}`, danger: true }
+            );
+            return go ? api(url, { body: Object.assign({}, body, { force: true }) }) : null;
+        }
+    }
+
+    // 更新与回退的公共流程：确认 → 提交 → 串行轮询进度 → 展示结果
+    async function applyVersionChange(o) {
+        if (!beginVerOp(o.kind)) return;
+        const lbl = o.kind === "update" ? "更新" : (o.undo ? "撤销" : "回退");
+        let reopen = false;
+        try {
+            const active = await liveActiveTasks();
+            const d = VUP.data || {};
+            const busy = active.length
+                ? `${verTasksBoxHtml(active, `正在运行的后台任务（${active.length} 项）：`, "vp-dlg-busy")}<span class="vp-dlg-warn">写入源码阶段不会中断上述任务，但完成后请等待任务结束再重启服务。确认后将强制执行本次${lbl}。</span>`
+                : "";
+            const docker = d.deploy_mode === "docker"
+                ? `<div class="vp-dlg-note">当前为 Docker 部署：变更只写入容器可写层，重建容器会还原为镜像自带版本。永久升级请使用 <code>${esc(DOCKER_UPGRADE_CMD)}</code>。</div>`
+                : "";
+            const ok = await confirmDlg(o.title, `${o.html}${docker}${busy}`, {
+                ok: active.length ? `仍要${lbl}` : o.ok,
+                danger: o.kind !== "update" || active.length > 0,
+            });
+            if (!ok) return;
+            reopen = true;
+            VUP.busyOp = true;
+            if (VUP.data) VUP.data.progress = o.progress;
+            openVerPopover();
+            startVerPoll();
+            const res = await postWithBusyConfirm(o.url, o.body, active.length > 0, lbl);
+            if (!res) return;
+            const tag = res.staged_tag || o.tag;
+            toast(res.pending_restart === false ? `源码已恢复为当前运行版本 ${tag}，无需重启` : `${tag} 已就绪，请点击「立即重启服务」生效`, "ok");
+        } catch (e) {
+            // 连接中断或网关超时不代表后端已停止，以本地状态为准
+            VUP.busyOp = false;
+            await fetchVersionStatus("local");
+            if (VUP.data && VUP.data.updating) toast(`与服务的连接中断，${lbl}仍在后台执行`, "info");
+            else toast(`${lbl}失败：${e.message}`, "err");
+        } finally {
+            VUP.busyOp = false;
+            stopVerPoll();
+            endVerOp();
+            if (reopen) openVerPopover();
+            // 断线期间状态读不到时保持轮询，恢复后自动更新结果
+            if (VUP.data && VUP.data.updating) startVerPoll();
+        }
+    }
+
+    function doSystemUpdate(tag) {
+        return applyVersionChange({
+            kind: "update",
+            url: "/api/system/update",
+            body: { tag },
+            tag,
+            title: "在线更新 hub115",
+            html: `确定下载并更新到 <b>${esc(tag)}</b> 吗？<br><span class="hint">更新前会自动备份当前源码并预编译校验，不改动配置文件与数据库；完成后需重启服务生效。</span>`,
+            ok: "开始更新",
+            progress: `正在下载 ${tag} 源码包…`,
+        });
+    }
+
+    // 回退到没有内置更新器的旧版本后，面板内无法再升级，必须提前告知手动恢复方式
+    function legacyRollbackWarnHtml(tag) {
+        const d = VUP.data || {};
+        const diskTag = (d.pending_restart && d.staged_tag) || d.current_tag || "v当前版本";
+        const how = d.deploy_mode === "docker"
+            ? "在宿主机执行 <code>docker compose up -d --force-recreate</code>，重建容器即还原为镜像自带版本"
+            : `在源码目录解压回退前自动保存的快照：<code>tar -xzf 数据目录/update_backups/${esc(diskTag)}_*.tar.gz</code>，再手动重启服务`;
+        return `<div class="vp-dlg-danger"><b>${esc(tag)} 没有内置更新器。</b>回退并重启后，面板将不再提供版本更新与回退入口，无法从网页升回新版本。<br>如需恢复：${how}。</div>`;
+    }
+
+    function doSystemRollback(tag, backupId) {
+        const list = (VUP.data && VUP.data.rollback_releases) || [];
+        const item = list.find((x) => (backupId ? x.backup_id === backupId : x.tag === tag)) || {};
+        const src = backupId ? `本地快照 <code>${esc(backupId)}</code>（无需联网）` : `GitHub 历史发布 <b>${esc(tag)}</b>`;
+        return applyVersionChange({
+            kind: "rollback",
+            undo: !!item.is_undo,
+            url: "/api/system/rollback",
+            body: { backup_id: backupId || "", tag: tag || "" },
+            tag,
+            title: item.is_undo ? `撤销待重启的变更，恢复 ${tag}` : `版本回退至 ${tag}`,
+            html: `确定恢复到 ${src} 吗？<br><span class="hint">执行前会自动备份磁盘上的现有源码，不改动配置文件与数据库。若目标版本与当前数据库结构差异较大，请谨慎操作。</span>${item.lacks_updater ? legacyRollbackWarnHtml(tag) : ""}`,
+            ok: item.is_undo ? "确认撤销" : "确认回退",
+            progress: `正在恢复 ${tag}…`,
+        });
+    }
+
+    async function readHealth() {
+        const ac = new AbortController();
+        const t = setTimeout(() => ac.abort(), 4000);
+        try {
+            const r = await fetch("/health", { cache: "no-store", signal: ac.signal });
+            if (!r.ok) throw new Error("HTTP " + r.status);
+            return await r.json();
+        } finally { clearTimeout(t); }
+    }
+
+    // 等待新进程上线；返回新进程的 /health 数据，超时返回 null
+    async function waitForNewProcess(prevBootId, prevVer) {
+        stopVerPoll();
+        const my = VUP.pollSeq;
+        const deadline = Date.now() + RESTART_WAIT_MS;
+        let sawDown = false;
+        while (Date.now() < deadline) {
+            await new Promise((resolve) => { VUP.pollTimer = setTimeout(resolve, 1000); });
+            if (my !== VUP.pollSeq) return null;
+            let h = null;
+            try { h = await readHealth(); } catch (_) { sawDown = true; }
+            if (!h || h.status !== "ok") continue;
+            const verChanged = !!(prevVer && h.version && h.version !== prevVer);
+            if (prevBootId) {
+                // 旧版本的 /health 不带 boot_id：标识消失且版本已变，同样说明进程已更换
+                if (h.boot_id ? h.boot_id !== prevBootId : verChanged) return h;
+            } else if (sawDown && verChanged) {
+                return h;
+            }
+        }
+        return null;
+    }
+
+    async function doSystemRestart() {
+        if (!beginVerOp("restart")) return;
+        let reopen = false;
+        try {
+            const active = await liveActiveTasks();
+            const d = VUP.data || {};
+            if (d.interrupted_update && d.interrupted_update.backup_id) {
+                reopen = true;
+                toast("上次更新中途中断，请先恢复本地快照再重启", "warn");
+                return;
+            }
+            const busy = active.length > 0;
+            const ok = await confirmDlg(
+                busy ? "有任务运行中 · 确认强制重启？" : "重启 hub115 服务",
+                busy
+                    ? `<span class="vp-dlg-warn"><b>现在重启将中断以下任务的当前进度！</b></span>${verTasksBoxHtml(active, `正在运行的后台任务（${active.length} 项）：`, "vp-dlg-busy")}<span class="hint">建议先取消，等任务完成后再从左上角版本徽章重启；备份 / 秒传任务支持断点续跑，浏览器直传文件需重新上传。</span>`
+                    : `确定立即重启 hub115 服务以加载 <b>${esc(d.staged_tag || "新版本")}</b> 吗？<br><span class="hint">服务会短暂离线，确认新进程上线后自动刷新页面。</span>`,
+                { ok: busy ? "仍要强制重启" : "立即重启", danger: busy }
+            );
+            if (!ok) return;
+            reopen = true;
+            const before = await readHealth().catch(() => null);
+            const prevBootId = (before && before.boot_id) || VUP.bootId || "";
+            const prevVer = (before && before.version) || d.current_version || "";
+            try {
+                const res = await postWithBusyConfirm("/api/system/restart", {}, busy, "重启");
+                if (!res) return;
+            } catch (e) {
+                // 只有 fetch 自身的网络错误（没有任何 HTTP 响应）才视为服务已开始重启
+                if (e.status || !(e instanceof TypeError)) {
+                    toast("重启失败：" + e.message, "err");
+                    return;
+                }
+            }
+            VUP.restarting = true;
+            openVerPopover();
+            toast("正在重启服务，等待新进程上线…", "info");
+            const h = await waitForNewProcess(prevBootId, prevVer);
+            if (h) {
+                const want = d.staged_version || "";
+                if (want && h.version && h.version !== want) toast(`服务已重启，但运行版本为 v${h.version}，不是预期的 v${want}`, "warn");
+                else toast(`服务已重启上线（v${h.version || want}），即将刷新页面…`, "ok");
+                setTimeout(() => location.reload(), 800);
+                await new Promise(() => {});  // 保持锁定直到页面刷新
+            }
+            VUP.restarting = false;
+            toast("未能确认新进程已上线，请检查服务日志后手动刷新页面", "warn");
+        } finally {
+            VUP.restarting = false;
+            stopVerPoll();
+            endVerOp();
+            if (reopen) openVerPopover();
+        }
+    }
+
+    function bindVersionUpdater() {
+        const btn = $("#brandVerBtn");
+        const pop = $("#verPopover");
+        if (!btn || !pop) return;
+        btn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            if (VUP.open) closeVerPopover();
+            else openVerPopover();
+        });
+        pop.addEventListener("click", (ev) => {
+            const b = ev.target.closest("button");
+            if (!b || b.disabled) return;
+            if (b.id === "vpRefreshBtn") fetchVersionStatus("force");
+            else if (b.id === "vpRollbackToggle") { VUP.rollbackOpen = !VUP.rollbackOpen; renderVerPopover(); }
+            else if (b.id === "vpUpdateBtn") { if (VUP.data && VUP.data.latest_tag) doSystemUpdate(VUP.data.latest_tag); }
+            else if (b.id === "vpRepairBtn") { if (b.dataset.vptag) doSystemUpdate(b.dataset.vptag); }
+            else if (b.id === "vpRecoverBtn") {
+                const it = VUP.data && VUP.data.interrupted_update;
+                if (it && it.backup_id) doSystemRollback(it.backup_tag, it.backup_id);
+            }
+            else if (b.id === "vpRestartBtn") doSystemRestart();
+            else if (b.id === "vpCopyDockerBtn") copyText(DOCKER_UPGRADE_CMD).then((ok) => toast(ok ? "已复制 Docker 升级命令" : "复制失败，请手动选择命令复制", ok ? "ok" : "err"));
+            else if (b.dataset.vprbTag) doSystemRollback(b.dataset.vprbTag, b.dataset.vprbBk || "");
+        });
+        document.addEventListener("pointerdown", (ev) => {
+            if (!VUP.open || pop.contains(ev.target) || btn.contains(ev.target) || ev.target.closest("#confirmModal")) return;
+            closeVerPopover();
+        });
+        document.addEventListener("keydown", (ev) => {
+            if (ev.key === "Escape" && VUP.open) closeVerPopover();
+        });
+        window.addEventListener("resize", () => { if (VUP.open) positionVerPopover(); });
+    }
+
     // 启动（无显式 hash 时自动恢复上次最后停留的侧栏页面）
     hydrate(document);
     bind();
+    bindVersionUpdater();
     connectSSE();
     heartbeat();
+    setTimeout(() => fetchVersionStatus("check"), 800);
     const initHash = location.hash.slice(1).trim();
     let initSaved = "";
     if (!initHash) {
