@@ -20,6 +20,25 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
+from .errors import BatchError, BatchFatalError
+
+_NOT_FOUND_ERRNOS: frozenset[str] = frozenset({"20018", "50003", "50028", "50038"})
+
+
+def _is_not_found_err(exc: Exception) -> bool:
+    if isinstance(exc, FileNotFoundError):
+        return True
+    if isinstance(exc, BatchFatalError):
+        return False
+    if isinstance(exc, BatchError):
+        errno = str(getattr(exc, "errno", "") or "").strip()
+        if errno in _NOT_FOUND_ERRNOS:
+            return True
+        msg = str(exc)
+        if "20018" in msg or "文件不存在" in msg or "已删除" in msg:
+            return True
+    return False
+
 VROOT = os.path.join(os.path.abspath(os.sep), "__p115__")
 
 
@@ -249,12 +268,28 @@ class P115TreeLoader:
             for f in files_raw
             if f.get("parent_id") and str(f["parent_id"]) not in dir_map and str(f["parent_id"]) != "0"
         })
+        skipped_pids: set[str] = set()
         if missing_pids:
             self._log(f"[p115-tree] 发现 {len(missing_pids)} 个未命中子目录，按需回补祖先链...")
             for mpid in missing_pids:
                 if mpid in dir_map:
                     continue
-                anc = self.api.get_dir_ancestors(mpid)
+                try:
+                    anc = self.api.get_dir_ancestors(mpid)
+                except Exception as exc:
+                    if _is_not_found_err(exc):
+                        skipped_pids.add(mpid)
+                        self._log(f"[p115-tree] 警告：未命中子目录 cid={mpid} 在云端已不存在或被删除，跳过其归属文件 ({exc})")
+                        continue
+                    raise
+                if not anc:
+                    skipped_pids.add(mpid)
+                    self._log(f"[p115-tree] 警告：未命中子目录 cid={mpid} 祖先链为空（可能已删除），跳过其归属文件")
+                    continue
+                if scan_s != "0" and scan_s not in {acid for acid, _ in anc}:
+                    skipped_pids.add(mpid)
+                    self._log(f"[p115-tree] 警告：未命中子目录 cid={mpid} 已移出当前扫描根目录 (cid={scan_s})，跳过其归属文件")
+                    continue
                 p_prev = "0"
                 for acid, aname in anc:
                     extra_anc.setdefault(acid, (p_prev, aname))
@@ -267,8 +302,12 @@ class P115TreeLoader:
         ]
 
         files_out: list[dict[str, Any]] = []
+        skipped_orphan_files = 0
         for f in files_raw:
             fpid = str(f.get("parent_id") or scan_s)
+            if fpid in skipped_pids:
+                skipped_orphan_files += 1
+                continue
             p_info = dir_map.get(fpid)
             parent_cloud = p_info[2] if p_info else scan_path
             fname = f["name"]
@@ -293,9 +332,11 @@ class P115TreeLoader:
             out_path = "/".join(nm for _, nm in out_anc if nm)
             out_dirs = self._export_dir_index(out_s, out_path) if load_out_index else []
 
+        adj_reported = max(len(files_out), int(reported_cnt or 0) - skipped_orphan_files) if reported_cnt else 0
         self._log(
             f"[p115-tree] 目录树导出完成 ({time.time() - t0:.1f}s): "
             f"扫描根 /{scan_path or '(根目录)'} (cid={scan_s}) | 目录 {len(dirs_out)} | 文件 {len(files_out)}"
+            + (f" | 跳过已删/移出目录 {len(skipped_pids)} ({skipped_orphan_files} 文件)" if skipped_pids else "")
             + (f" | 输出库目录索引 {len(out_dirs)}" if out_s != scan_s else "")
         )
         return P115TreeSnapshot(
@@ -308,7 +349,7 @@ class P115TreeLoader:
             files=files_out,
             out_dirs=out_dirs,
             created_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            files_reported_count=int(reported_cnt or 0),
+            files_reported_count=adj_reported,
         )
 
 

@@ -30,6 +30,9 @@
   - 修复 SFTP `rename`/`move` 未查重名且优先 `posix_rename` 可能静默覆盖目标文件的问题，统一预检目标存在报 409（CLI 禁 shell 账号优雅回退 `list_dir` 检查）；跨存储传输入口与引擎精准拦截不同源顶层重名冲突（409），防止 `replace+move` 覆盖后清理双源。
 - **界面体验优化（`hub115/web/static/{index.html,app.css,app.js}`、`hub115/web/config_store.py`）**：
   - 顶栏图标工具条新增「显示 / 文件夹 / 窗口 / 联动」分组文字标签；精简新增/编辑映射表单，合并为单一「名称」并移除容易引起困惑的「Emby 容器路径」输入框（无损兼容已有自定义配置）。
+- **修复大库 STRM 全量扫描期间云端删目录导致 `code=20018` 中断与本机受保护目录兜底失效（`api115/tree.py`、`hub115/backup/endpoints.py`）**：
+  - `P115TreeLoader.export_tree()` 按需回补未命中子目录祖先链时，遇到云端已删除/不存在（`code=20018` / `FileNotFoundError`）或已移出扫描根的子目录改为记录告警并跳过该目录及孤儿文件（防止误落入根目录生成错误 STRM，同时保持鉴权/网络异常 fail-closed）。
+  - 修复 `LocalBrowseService._protected_roots()` 中 `cfg.account.cookie_path` 为 `str` 触发 `AttributeError` 导致 `config.json` / `db` / `vault.key` / `cookie` 受保护目录黑名单失效的安全隐患。
 - **修复 Linux CI 临时目录清理竞态与大目录截断缺陷（`hub115/web/server.py`、`hub115/drive/{service,subtree,emby_index}.py`、`hub115/storages/p115_upload.py`、`tests/`）**：
   - 新增幂等 `WebApp.close()` 收口后台线程，消除 `TemporaryDirectory.cleanup` 偶发 `Directory not empty`；修复 SQLite `cache_rev` 指纹滞后与子树 200 条隐式截断；增加超 500 项批量删除二次确认保护。
 

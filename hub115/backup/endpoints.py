@@ -226,16 +226,23 @@ class LocalBrowseService:
             roots.extend(_LINUX_BLOCKED_EXACT)
         try:
             cfg = self._cfg_getter()
-            for p in (
-                cfg.config_path.parent,
-                cfg.db_path.parent,
-                cfg.proxy.vault_key_path.parent,
-                cfg.account.cookie_path.parent,
-            ):
-                if p:
-                    rp = os.path.realpath(str(p))
+            raw_files = [
+                getattr(cfg, "config_path", None),
+                getattr(cfg, "db_path", None),
+                getattr(getattr(cfg, "proxy", None), "vault_key_path", None),
+                getattr(getattr(cfg, "account", None), "cookie_path", None),
+                getattr(getattr(cfg, "account", None), "auth_cookie_path", None),
+            ]
+            for item in raw_files:
+                if not item or isinstance(item, bool):
+                    continue
+                try:
+                    parent = Path(str(item)).parent
+                    rp = os.path.realpath(str(parent))
                     if rp and rp != os.sep and rp not in roots:
                         roots.append(rp)
+                except Exception:
+                    continue
         except Exception:
             pass
         return roots

@@ -599,7 +599,7 @@ class TestGDriveThumb(unittest.TestCase):
             client_id="cid",
             client_secret="sec",
             refresh_token="ref",
-            proxy=ProxySpec(kind="direct"),
+            proxy=ProxySpec(type="direct"),
         )
         self.addCleanup(cli.close)
         self.addCleanup(svc.close)
