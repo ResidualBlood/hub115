@@ -167,6 +167,8 @@ class P115SubtreeSnapshot:
         self.folder_stats: dict[str, tuple[int, int, int]] = {}
         # folder_mtime[cid] = 目录自身或子树内最新文件/子目录修改时间（0 API 补齐 list_dirs_flat 缺省时间戳）
         self.folder_mtime: dict[str, int] = {}
+        # 筛选有序 ID 缓存：key=(cid, spec.cache_key, order, asc) -> (rev, ordered_fids)，LRU 4，rev 变化即失效
+        self._filter_cache: OrderedDict[tuple[Any, ...], tuple[int, tuple[str, ...]]] = OrderedDict()
         self._compute_folder_stats()
 
     # ------------------------------------------------------------ 基础状态
@@ -186,6 +188,7 @@ class P115SubtreeSnapshot:
     def _touch_locked(self) -> None:
         self.rev += 1
         self.modified_at = time.time()
+        self._filter_cache.clear()
 
     def to_disk_dict(self) -> dict[str, Any]:
         with self._op_lock:
@@ -884,6 +887,7 @@ class P115SubtreeSnapshot:
             if changed:
                 self.rev += 1
                 self.modified_at = time.time()
+                self._filter_cache.clear()
         return changed
 
     def list_folder(
@@ -907,7 +911,7 @@ class P115SubtreeSnapshot:
         merged = self._sort_items(raw_items, order=order, asc=asc, folders_first=folders_first)
         total = len(merged)
         off = max(0, int(offset or 0))
-        lim = max(1, min(int(limit or 100), 200))
+        lim = max(1, int(limit or 100))
         return {
             "cid": cid_s,
             "count": total,
@@ -982,7 +986,7 @@ class P115SubtreeSnapshot:
         merged = self._sort_items(matched, order="file_name", asc=True, folders_first=True)
         total = len(merged)
         off = max(0, int(offset or 0))
-        lim = max(1, min(int(limit or 100), 200))
+        lim = max(1, int(limit or 100))
         return {
             "cid": cid_s,
             "count": total,
@@ -990,6 +994,85 @@ class P115SubtreeSnapshot:
             "items": merged[off : off + lim],
             "offset": off,
             "limit": lim,
+        }
+
+    def filter_files(
+        self,
+        cid: str,
+        spec: Any,
+        *,
+        offset: int = 0,
+        limit: int = 100,
+        order: str = "file_name",
+        asc: bool = True,
+    ) -> Optional[dict[str, Any]]:
+        """在已缓存的子树内存快照内做 0-API 递归文件筛选，带 rev 绑定的 LRU(4) 排序缓存与去重 rel_nodes。"""
+        cid_s = str(cid)
+        eff_order = str(order or "file_name").strip()
+        if eff_order not in ("file_name", "file_size", "user_utime", "file_type"):
+            eff_order = "file_name"
+        off = max(0, int(offset or 0))
+        lim = max(1, int(limit or 100))
+        cache_key = (cid_s, spec.cache_key, eff_order, bool(asc))
+
+        with self._op_lock:
+            if cid_s not in self.folder_ids:
+                return None
+            hit = self._filter_cache.get(cache_key)
+            if hit is not None and hit[0] == self.rev:
+                self._filter_cache.move_to_end(cache_key)
+                ordered_ids = hit[1]
+            else:
+                matched: list[dict[str, Any]] = []
+                queue: deque[str] = deque([cid_s])
+                visited: set[str] = {cid_s}
+                while queue:
+                    cur = queue.popleft()
+                    for child_id in self.children_by_parent.get(cur, ()):
+                        it = self.items_by_id.get(child_id)
+                        if it is None:
+                            continue
+                        if it.get("is_dir"):
+                            if child_id not in visited:
+                                visited.add(child_id)
+                                queue.append(child_id)
+                        elif spec.matches(it.get("name") or "", is_dir=False):
+                            matched.append(self._decorate_item(it))
+                sorted_items = self._sort_items(matched, order=eff_order, asc=bool(asc), folders_first=False)
+                ordered_ids = tuple(x["id"] for x in sorted_items)
+                self._filter_cache[cache_key] = (self.rev, ordered_ids)
+                self._filter_cache.move_to_end(cache_key)
+                while len(self._filter_cache) > 4:
+                    self._filter_cache.popitem(last=False)
+
+            anc = self.get_ancestors(cid_s)
+            total = len(ordered_ids)
+            page_ids = ordered_ids[off : off + lim]
+            rel_cache: dict[str, list[dict[str, str]]] = {cid_s: []}
+            page_items: list[dict[str, Any]] = []
+            for fid in page_ids:
+                it = self.items_by_id.get(fid)
+                if it is None:
+                    continue
+                dec = self._decorate_item(it)
+                pid = str(dec.get("parent_id") or cid_s)
+                if pid not in rel_cache:
+                    full_anc = self.get_ancestors(pid)
+                    idx_r = next((i for i, nd in enumerate(full_anc) if nd.get("cid") == cid_s), -1)
+                    rel_cache[pid] = [dict(nd) for nd in full_anc[idx_r + 1 :]] if idx_r >= 0 else []
+                dec["rel_nodes"] = [dict(nd) for nd in rel_cache[pid]]
+                page_items.append(dec)
+
+        next_off = off + len(page_items)
+        return {
+            "cid": cid_s,
+            "count": total,
+            "path": anc,
+            "items": page_items,
+            "offset": off,
+            "limit": lim,
+            "next_offset": next_off,
+            "has_more": next_off < total,
         }
 
 

@@ -473,11 +473,15 @@ class ConfigStore:
                 maps = []
             new_item: dict[str, Any] = {}
             idx_found = -1
+            prev_local = ""
+            prev_emby = ""
             if original_name:
                 for i, it in enumerate(maps):
                     if isinstance(it, dict) and str(it.get("name")) == original_name:
                         idx_found = i
                         new_item = dict(it)
+                        prev_local = str(it.get("local_root") or "").strip()
+                        prev_emby = str(it.get("emby_root") or "").strip()
                         break
                 if idx_found < 0:
                     raise ConfigError(f"未找到要编辑的 mapping: {original_name!r}")
@@ -487,6 +491,8 @@ class ConfigStore:
             name = str(new_item.get("name") or "").strip()
             if original_name and name != original_name:
                 raise ConfigError("mapping 名称与索引库绑定，创建后不可修改（如需改名请新建后删除旧映射）")
+            if "emby_root" not in data and prev_emby and prev_emby == prev_local:
+                new_item.pop("emby_root", None)
             for opt in ("label", "group", "emby_root"):
                 if opt in new_item and not str(new_item.get(opt) or "").strip():
                     new_item.pop(opt, None)

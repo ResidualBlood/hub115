@@ -36,7 +36,13 @@ _LIST_FIELDS = (
     "nextPageToken,"
     "files(id,name,mimeType,size,sha1Checksum,md5Checksum,modifiedTime,parents,driveId,shortcutDetails,trashed)"
 )
+_LIST_FIELDS_WITH_THUMBS = (
+    "nextPageToken,"
+    "files(id,name,mimeType,size,sha1Checksum,md5Checksum,modifiedTime,parents,driveId,shortcutDetails,trashed,thumbnailLink)"
+)
 _FILE_FIELDS = "id,name,mimeType,size,sha1Checksum,md5Checksum,modifiedTime,parents,driveId,shortcutDetails,trashed"
+_THUMB_LINK_HOST_RE = re.compile(r"^lh\d+\.googleusercontent\.com$", re.ASCII)
+_THUMB_SIZE_SUFFIX_RE = re.compile(r"=s\d+$")
 _CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.I)
 _GD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _GD_FOLDER_URL_RE = re.compile(r"/folders/([A-Za-z0-9_-]{4,128})")
@@ -184,6 +190,38 @@ def normalize_gd_item(raw: Mapping[str, Any]) -> dict[str, Any]:
         "no_rapid_reason": no_rapid_reason,
         "trashed": bool(raw.get("trashed")),
     }
+
+
+def validate_gd_thumb_url(url: str) -> str:
+    """校验 Google Drive 缩略图链接仅允许 HTTPS 443 且主机严格匹配 lh<N>.googleusercontent.com，并统一尺寸为 =s400。"""
+    s = str(url or "").strip()
+    if not s:
+        raise GDriveApiError("缩略图链接为空", status_code=400)
+    parsed = urllib.parse.urlsplit(s)
+    if parsed.scheme.lower() != "https":
+        raise GDriveApiError(f"非法缩略图协议: {parsed.scheme!r}", status_code=400)
+    if parsed.username or parsed.password:
+        raise GDriveApiError("缩略图链接不允许包含认证凭据", status_code=400)
+    host = (parsed.hostname or "").strip().lower()
+    if not host or not _THUMB_LINK_HOST_RE.match(host):
+        raise GDriveApiError(f"缩略图域名不在允许范围: {host!r}", status_code=400)
+    if parsed.port not in (None, 443):
+        raise GDriveApiError(f"缩略图端口不受支持: {parsed.port}", status_code=400)
+    return _THUMB_SIZE_SUFFIX_RE.sub("=s400", s)
+
+
+def _extract_raw_thumb_entry(raw: Mapping[str, Any]) -> tuple[str, int]:
+    mime = str(raw.get("mimeType") or "").strip()
+    mtime = _parse_rfc3339(str(raw.get("modifiedTime") or ""))
+    if mime == FOLDER_MIME or mime == SHORTCUT_MIME or mime.startswith(GOOGLE_APP_MIME_PREFIX):
+        return "", mtime
+    link = str(raw.get("thumbnailLink") or "").strip()
+    if not link:
+        return "", mtime
+    try:
+        return validate_gd_thumb_url(link), mtime
+    except GDriveApiError:
+        return "", mtime
 
 
 def _parse_google_api_error(body: bytes, status: int) -> tuple[str, str]:
@@ -404,6 +442,7 @@ class GDriveClient:
         page_token: str = "",
         page_size: int = 100,
         order_by: str = "folder,name_natural",
+        with_thumbs: bool = False,
     ) -> dict[str, Any]:
         ps = max(1, min(1000, int(page_size or 100)))
         fid = extract_gd_folder_id(folder_id)
@@ -411,7 +450,7 @@ class GDriveClient:
             "pageSize": ps,
             "supportsAllDrives": "true",
             "includeItemsFromAllDrives": "true",
-            "fields": _LIST_FIELDS,
+            "fields": _LIST_FIELDS_WITH_THUMBS if with_thumbs else _LIST_FIELDS,
         }
         if page_token:
             params["pageToken"] = str(page_token).strip()
@@ -431,11 +470,104 @@ class GDriveClient:
                 params["driveId"] = extract_gd_folder_id(drive_id)
 
         data = self._api_json("GET", DRIVE_FILES_URL, params=params)
-        items = [normalize_gd_item(it) for it in (data.get("files") or []) if isinstance(it, Mapping)]
-        return {
+        raw_files = [it for it in (data.get("files") or []) if isinstance(it, Mapping)]
+        items = [normalize_gd_item(it) for it in raw_files]
+        out: dict[str, Any] = {
             "items": items,
             "next_page_token": str(data.get("nextPageToken") or "").strip(),
         }
+        if with_thumbs:
+            thumbs: dict[str, tuple[str, int]] = {}
+            for raw_it in raw_files:
+                it_id = str(raw_it.get("id") or "").strip()
+                if not it_id:
+                    continue
+                mime = str(raw_it.get("mimeType") or "").strip()
+                if mime.startswith(("image/", "video/")) or raw_it.get("thumbnailLink"):
+                    thumbs[it_id] = _extract_raw_thumb_entry(raw_it)
+            out["thumbs"] = thumbs
+        return out
+
+    def list_thumb_links(
+        self,
+        parent_id: str,
+        *,
+        drive_id: str = "",
+        max_pages: int = 5,
+    ) -> dict[str, tuple[str, int]]:
+        """按父目录批量拉取图片/视频的 thumbnailLink 与 modifiedTime（最多 5 页 × 1000 项）。"""
+        pid = extract_gd_folder_id(parent_id)
+        if pid in ("__shared_with_me__", "__starred__"):
+            return {}
+        safe_pid = pid.replace("'", "")
+        base_params: dict[str, Any] = {
+            "pageSize": 1000,
+            "supportsAllDrives": "true",
+            "includeItemsFromAllDrives": "true",
+            "q": f"'{safe_pid}' in parents and trashed = false and (mimeType contains 'image/' or mimeType contains 'video/')",
+            "fields": "nextPageToken,files(id,mimeType,modifiedTime,thumbnailLink)",
+        }
+        if drive_id:
+            base_params["corpora"] = "drive"
+            base_params["driveId"] = extract_gd_folder_id(drive_id)
+
+        thumbs: dict[str, tuple[str, int]] = {}
+        ptok = ""
+        for _ in range(max(1, int(max_pages))):
+            params = dict(base_params)
+            if ptok:
+                params["pageToken"] = ptok
+            data = self._api_json("GET", DRIVE_FILES_URL, params=params, retry_max=1)
+            for raw_it in (data.get("files") or []):
+                if not isinstance(raw_it, Mapping):
+                    continue
+                it_id = str(raw_it.get("id") or "").strip()
+                if it_id:
+                    thumbs[it_id] = _extract_raw_thumb_entry(raw_it)
+            ptok = str(data.get("nextPageToken") or "").strip()
+            if not ptok:
+                break
+        return thumbs
+
+    def get_thumb_link(self, file_id: str) -> tuple[str, int]:
+        """单文件查询 thumbnailLink 与 modifiedTime（仅在父目录未知或目录超大时兜底）。"""
+        fid = extract_gd_folder_id(file_id)
+        data = self._api_json(
+            "GET",
+            f"{DRIVE_FILES_URL}/{urllib.parse.quote(fid, safe='')}",
+            params={"supportsAllDrives": "true", "fields": "id,mimeType,modifiedTime,thumbnailLink"},
+            retry_max=1,
+        )
+        return _extract_raw_thumb_entry(data)
+
+    def fetch_thumbnail(
+        self,
+        link: str,
+        *,
+        max_bytes: int = 1024 * 1024,
+        timeout: float = 8.0,
+    ) -> tuple[int, bytes]:
+        """经由账号隔离 ProxiedPool 拉取 Google 缩略图字节（不占 Drive API 令牌桶，401 刷新一次）。"""
+        clean_url = validate_gd_thumb_url(link)
+        refreshed_once = False
+        for _ in range(2):
+            tok = self.auth.get_token(force_refresh=refreshed_once)
+            resp = self.pool.request(
+                "GET",
+                clean_url,
+                headers={"Authorization": f"Bearer {tok}", "Accept": "image/*"},
+                timeout=timeout,
+                follow_redirects=True,
+                max_redirects=2,
+                max_bytes=max_bytes,
+            )
+            if resp.status == 401 and not refreshed_once:
+                refreshed_once = True
+                continue
+            if resp.status == 200:
+                validate_gd_thumb_url(resp.url)
+            return int(resp.status), resp.body
+        return 401, b""
 
     def list_drive_flat_page(
         self,
@@ -741,4 +873,5 @@ __all__ = [
     "GDriveClient",
     "extract_gd_folder_id",
     "normalize_gd_item",
+    "validate_gd_thumb_url",
 ]

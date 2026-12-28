@@ -320,6 +320,7 @@ class TestHealthRoute(_Base):
         log = logging.getLogger("test_health")
         log.addHandler(logging.NullHandler())
         app = WebApp(self.cfg, log)
+        self.addCleanup(app.close)
         srv = _Server(("127.0.0.1", 0), _make_handler(app, verbose=False))
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.server_close)

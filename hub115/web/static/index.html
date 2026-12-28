@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>hub115</title>
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-    <link rel="stylesheet" href="/static/app.css?v=20261228fix1">
+    <link rel="stylesheet" href="/static/app.css?v=20261228flt1">
     <script>
         (function () {
             var t = localStorage.getItem("hub115_theme") || "dark";
@@ -340,6 +340,7 @@
                     <div class="dp-bar-title" id="dpBarTitle" hidden></div>
                     <div class="dp-bar-tools dp-opus-bar" id="dpBarTools">
                         <div class="dp-opus-grp dp-view-grp" id="drvViewGrp" role="group" aria-label="视图模式">
+                            <span class="dp-opus-lbl">显示</span>
                             <button class="dp-opus-btn on" type="button" data-vmode="list" data-tip-title="列表视图" data-tip-key="Ctrl+Shift+1" data-tip-desc="以详细信息列表展示文件名、大小、类型与修改时间"><i data-ic="view_list"></i></button>
                             <button class="dp-opus-btn" type="button" data-vmode="grid" data-tip-title="网格视图" data-tip-key="Ctrl+Shift+2" data-tip-desc="大图标卡片网格浏览，支持小/中/大三档尺寸、框选与悬停快捷操作" data-tip-note="Ctrl+滚轮可实时缩放卡片大小"><i data-ic="view_grid"></i></button>
                             <button class="dp-opus-btn dp-view-opts-btn" id="drvViewOptsBtn" type="button" hidden data-tip-title="网格尺寸与排序" data-tip-desc="调整网格卡片尺寸（小/中/大）与当前排序方式"><i data-ic="chev_down"></i></button>
@@ -347,11 +348,13 @@
                         </div>
                         <span class="dp-opus-sep dp-view-sep" aria-hidden="true"></span>
                         <div class="dp-opus-grp dp-opus-view-grp" role="group" aria-label="视图展开">
+                            <span class="dp-opus-lbl">文件夹</span>
                             <button class="dp-opus-btn drv-flat-btn" id="drvFlatBtn" type="button" data-tip-title="平面显示" data-tip-key="Alt+F" data-tip-desc="显示当前活动栏的子文件夹中的所有内容" data-tip-note="点击一键展开，再次点击退出平面显示"><i data-ic="flat_view"></i></button>
                             <button class="dp-opus-btn drv-collapse-btn" id="drvCollapseAllBtn" type="button" style="display:none" data-tip-title="全部收起" data-tip-desc="一键折叠当前栏内所有已手动展开的子文件夹"><i data-ic="collapse_all"></i></button>
                         </div>
                         <span class="dp-opus-sep dp-opus-view-sep" aria-hidden="true"></span>
                         <div class="dp-opus-grp dp-layout-seg" id="dpLayoutSeg" role="group" aria-label="窗口布局">
+                            <span class="dp-opus-lbl">窗口</span>
                             <button class="dp-opus-btn dp-seg-btn on" type="button" data-dplay="single" data-tip-title="单栏视图" data-tip-desc="以单一文件列表窗口浏览当前目录" data-tip-note="点击可退出双栏对比模式"><i data-ic="pane_single"></i></button>
                             <button class="dp-opus-btn dp-seg-btn" type="button" data-dplay="v" data-tip-title="垂直双栏" data-tip-key="Alt+V" data-tip-desc="左右并排显示两个独立文件栏，方便对照与整理" data-tip-note="双栏同存储点移动/复制直接落到对侧目录，无需弹窗"><i data-ic="pane_v"></i></button>
                             <button class="dp-opus-btn dp-seg-btn" type="button" data-dplay="h" data-tip-title="水平双栏" data-tip-key="Alt+H" data-tip-desc="上下分栏显示两个独立文件栏，适合长文件名浏览" data-tip-note="双栏同存储点移动/复制直接落到对侧目录，无需弹窗"><i data-ic="pane_h"></i></button>
@@ -359,6 +362,7 @@
                         </div>
                         <span class="dp-opus-sep dp-dual-sep" id="dpDualSep" hidden aria-hidden="true"></span>
                         <div class="dp-opus-grp dp-dual-grp" id="dpDualGrp" hidden role="group" aria-label="双栏联动">
+                            <span class="dp-opus-lbl">联动</span>
                             <button class="dp-opus-btn dp-tool-btn" id="dpSwapBtn" type="button" hidden data-tip-title="互换两栏" data-tip-key="Alt+S" data-tip-desc="交换主栏与对侧栏的显示位置"><i data-ic="swap"></i></button>
                             <button class="dp-opus-btn dp-tool-btn" id="dpLockBtn" type="button" hidden data-tip-title="导航锁" data-tip-key="Alt+L" data-tip-desc="双栏同步进入或返回同名子文件夹"><i data-ic="link"></i></button>
                             <button class="dp-opus-btn dp-tool-btn" id="dpDiffBtn" type="button" hidden data-tip-title="目录差异对比" data-tip-key="Alt+X" data-tip-desc="按文件名与大小实时高亮两栏独有、变更与相同项"><i data-ic="compare"></i></button>
@@ -388,6 +392,8 @@
                             <button class="icon-btn dp-mini-btn dp-main-up" id="dpMainUpBtn" type="button" title="返回上级目录 (Backspace)"><i data-ic="up"></i></button>
                             <nav class="drv-crumb" id="drvCrumb" aria-label="目录路径"></nav>
                             <div class="drv-tools">
+                                <span class="drv-flt-pill" id="drvFilterPill" hidden><span class="drv-flt-pill-txt" id="drvFilterPillTxt"></span><button type="button" class="drv-flt-pill-x" id="drvFilterPillClr" title="清除筛选">✕</button></span>
+                                <button class="drv-flt-btn" id="drvFilterBtn" type="button" title="文件筛选 (Shift+F)" aria-haspopup="true" aria-expanded="false"><i data-ic="filter"></i><span class="drv-flt-btn-lbl">筛选</span></button>
                                 <div class="drv-search-box">
                                     <i data-ic="search"></i>
                                     <input class="drv-search-inp" id="drvSearchInp" placeholder="过滤当前页 · 无结果自动云搜…" autocomplete="off">
@@ -405,13 +411,13 @@
                             <table class="tbl drv-tbl">
                                 <thead>
                                     <tr>
-                                        <th class="drv-col-chk"><input type="checkbox" id="drvChkAll" title="全选当前页"></th>
-                                        <th class="drv-col-name drv-sort" data-sort="file_name">名称 <span class="drv-sort-ic" data-si="file_name">▲</span><span class="drv-head-stat" id="drvHeadStat"></span></th>
-                                        <th class="drv-col-rapid nowrap" title="是否具备 40 位 SHA-1 支持 115 纯秒传">秒传</th>
-                                        <th class="drv-col-size drv-sort num" data-sort="file_size">大小 <span class="drv-sort-ic" data-si="file_size"></span></th>
-                                        <th class="drv-col-type drv-sort nowrap" data-sort="file_type">类型 <span class="drv-sort-ic" data-si="file_type"></span></th>
-                                        <th class="drv-col-time drv-sort nowrap" data-sort="user_utime">修改时间 <span class="drv-sort-ic" data-si="user_utime"></span></th>
-                                        <th class="drv-col-act"></th>
+                                        <th class="drv-col-chk" data-col="chk"><input type="checkbox" id="drvChkAll" title="全选当前页"></th>
+                                        <th class="drv-col-name drv-sort" data-col="name" data-sort="file_name">名称 <span class="drv-sort-ic" data-si="file_name">▲</span><span class="drv-head-stat" id="drvHeadStat"></span></th>
+                                        <th class="drv-col-rapid nowrap" data-col="rapid" title="是否具备 40 位 SHA-1 支持 115 纯秒传">秒传</th>
+                                        <th class="drv-col-size drv-sort num" data-col="size" data-sort="file_size">大小 <span class="drv-sort-ic" data-si="file_size"></span></th>
+                                        <th class="drv-col-type drv-sort nowrap" data-col="type" data-sort="file_type">类型 <span class="drv-sort-ic" data-si="file_type"></span></th>
+                                        <th class="drv-col-time drv-sort nowrap" data-col="time" data-sort="user_utime">修改时间 <span class="drv-sort-ic" data-si="user_utime"></span></th>
+                                        <th class="drv-col-act" data-col="act"></th>
                                     </tr>
                                 </thead>
                                 <tbody id="drvTbody"></tbody>
@@ -426,6 +432,7 @@
                         </div>
 
                         <div class="lk-pager drv-lk-pager" id="drvPager">
+                            <div class="vs-status-l" id="drvScrollStatus" hidden></div>
                             <div class="lk-pager-btns" id="drvPages"></div>
                             <select class="input lk-psize" id="drvPageSize" title="每页显示条数（支持自定义）">
                                 <option value="50">每页 50 条</option>
@@ -434,6 +441,14 @@
                                 <option value="custom">自定义…</option>
                             </select>
                             <span class="lk-pager-tot" id="drvTotalText">共 0 项</span>
+                            <div class="vs-jump-grp" id="drvFloatNav" hidden role="group" aria-label="快速滚动">
+                                <button class="vs-jump-btn" id="drvTopBtn" type="button" title="回到顶部 (Home)"><i data-ic="up"></i></button>
+                                <button class="vs-jump-btn" id="drvBotBtn" type="button" title="跳到末尾 (End)"><i data-ic="chev_down"></i></button>
+                            </div>
+                            <div class="vs-mode-seg" id="drvScrollSeg" role="group" aria-label="列表翻页方式" title="切换连续滚动或传统分页">
+                                <button type="button" data-smode="scroll">滚动</button>
+                                <button type="button" data-smode="page">分页</button>
+                            </div>
                             <span class="drv-cache-tag lk-pager-tag" id="drvCacheTag"></span>
                         </div>
                     </div>
@@ -450,6 +465,8 @@
                             <button class="icon-btn dp-mini-btn" id="dpUpBtn" type="button" title="返回上级目录"><i data-ic="up"></i></button>
                             <nav class="dp-crumb" id="dpCrumb" aria-label="对侧目录路径"></nav>
                             <div class="dp-tools">
+                                <span class="drv-flt-pill is-dual" id="dpFilterPill" hidden><span class="drv-flt-pill-txt" id="dpFilterPillTxt"></span><button type="button" class="drv-flt-pill-x" id="dpFilterPillClr" title="清除筛选">✕</button></span>
+                                <button class="drv-flt-btn is-dual" id="dpFilterBtn" type="button" title="文件筛选" aria-haspopup="true" aria-expanded="false"><i data-ic="filter"></i></button>
                                 <div class="dp-search-box">
                                     <i data-ic="search"></i>
                                     <input class="dp-search-inp" id="dpSearchInp" placeholder="过滤当前页…" autocomplete="off">
@@ -463,12 +480,12 @@
                             <table class="tbl dp-tbl">
                                 <thead>
                                     <tr>
-                                        <th class="dp-col-chk"><input type="checkbox" id="dpChkAll" title="激活并全选此栏当前页"></th>
-                                        <th class="dp-col-name dp-sort" data-dpsort="file_name">名称 <span class="dp-sort-ic" data-dpsi="file_name">▲</span><span class="drv-head-stat" id="dpHeadStat"></span></th>
-                                        <th class="dp-col-size dp-sort num" data-dpsort="file_size">大小 <span class="dp-sort-ic" data-dpsi="file_size"></span></th>
-                                        <th class="dp-col-type dp-sort nowrap" data-dpsort="file_type">类型 <span class="dp-sort-ic" data-dpsi="file_type"></span></th>
-                                        <th class="dp-col-time dp-sort nowrap" data-dpsort="user_utime">修改时间 <span class="dp-sort-ic" data-dpsi="user_utime"></span></th>
-                                        <th class="dp-col-act"></th>
+                                        <th class="dp-col-chk" data-col="chk"><input type="checkbox" id="dpChkAll" title="激活并全选此栏当前页"></th>
+                                        <th class="dp-col-name dp-sort" data-col="name" data-dpsort="file_name">名称 <span class="dp-sort-ic" data-dpsi="file_name">▲</span><span class="drv-head-stat" id="dpHeadStat"></span></th>
+                                        <th class="dp-col-size dp-sort num" data-col="size" data-dpsort="file_size">大小 <span class="dp-sort-ic" data-dpsi="file_size"></span></th>
+                                        <th class="dp-col-type dp-sort nowrap" data-col="type" data-dpsort="file_type">类型 <span class="dp-sort-ic" data-dpsi="file_type"></span></th>
+                                        <th class="dp-col-time dp-sort nowrap" data-col="time" data-dpsort="user_utime">修改时间 <span class="dp-sort-ic" data-dpsi="user_utime"></span></th>
+                                        <th class="dp-col-act" data-col="act"></th>
                                     </tr>
                                 </thead>
                                 <tbody id="dpTbody"></tbody>
@@ -479,6 +496,7 @@
                             </div>
                         </div>
                         <div class="lk-pager dp-pager" id="dpPager">
+                            <div class="vs-status-l" id="dpScrollStatus" hidden></div>
                             <div class="lk-pager-btns" id="dpPages"></div>
                             <select class="input lk-psize" id="dpPageSize" title="每页显示条数（支持自定义）">
                                 <option value="50">每页 50 条</option>
@@ -487,6 +505,14 @@
                                 <option value="custom">自定义…</option>
                             </select>
                             <span class="lk-pager-tot" id="dpTotalText">共 0 项</span>
+                            <div class="vs-jump-grp" id="dpFloatNav" hidden role="group" aria-label="快速滚动">
+                                <button class="vs-jump-btn" id="dpTopBtn" type="button" title="回到顶部"><i data-ic="up"></i></button>
+                                <button class="vs-jump-btn" id="dpBotBtn" type="button" title="跳到末尾"><i data-ic="chev_down"></i></button>
+                            </div>
+                            <div class="vs-mode-seg" id="dpScrollSeg" role="group" aria-label="列表翻页方式" title="切换连续滚动或传统分页">
+                                <button type="button" data-smode="scroll">滚动</button>
+                                <button type="button" data-smode="page">分页</button>
+                            </div>
                             <span class="drv-cache-tag lk-pager-tag" id="dpCacheTag"></span>
                         </div>
                     </section>
@@ -764,6 +790,22 @@
 
         <!-- 右键 / 行尾统一上下文菜单 -->
         <div class="drv-menu" id="drvCtxMenu"></div>
+
+        <!-- 文件筛选 3×3 弹出面板（主栏 / 对侧栏共享） -->
+        <div class="drv-flt-pop" id="drvFilterPop" role="menu" aria-label="文件筛选">
+            <div class="drv-flt-pop-hd"><span>文件筛选</span><span class="drv-flt-pop-hint" id="drvFilterPopHint"></span></div>
+            <div class="drv-flt-grid" id="drvFilterGrid">
+                <button type="button" data-ft="all"><i data-ic="layers"></i><span>全部</span></button>
+                <button type="button" data-ft="video"><i data-ic="film"></i><span>视频</span></button>
+                <button type="button" data-ft="audio"><i data-ic="audio"></i><span>音频</span></button>
+                <button type="button" data-ft="image"><i data-ic="image"></i><span>图片</span></button>
+                <button type="button" data-ft="doc"><i data-ic="file"></i><span>文档</span></button>
+                <button type="button" data-ft="software"><i data-ic="software"></i><span>软件</span></button>
+                <button type="button" data-ft="archive"><i data-ic="archive"></i><span>压缩包</span></button>
+                <button type="button" data-ft="book"><i data-ic="book"></i><span>书籍</span></button>
+                <button type="button" data-ft="other"><i data-ic="grid"></i><span>其他</span></button>
+            </div>
+        </div>
     </section>
 
     <!-- ======== 2.5 备份计划（GD → 115 自动镜像备份 + 24h 非秒传实体上传 800GB 熔断保护） ======== -->
@@ -1535,8 +1577,7 @@
         <div class="modal-h"><h3 id="mapModalTitle">新增映射</h3><button class="icon-btn x" data-close><i data-ic="x"></i></button></div>
         <div class="modal-b">
             <div class="set-grid">
-                <div class="field"><label>唯一名称（推荐英文/数字，支持中文）</label><input class="input" id="mfName" placeholder="如 hot / movies_rss"></div>
-                <div class="field"><label>显示名称</label><input class="input" id="mfLabel" placeholder="如 近期热门"></div>
+                <div class="field full"><label>名称</label><input class="input" id="mfName" placeholder="如 近期热门 / 电影 / 动漫"></div>
                 <div class="field"><label>分组</label>
                     <select class="input" id="mfGroup">
                         <option value="">自动推断</option>
@@ -1556,7 +1597,6 @@
                 <div class="field full"><label>本地 STRM 根目录</label>
                     <div class="input-group"><input class="input" id="mfLocal" placeholder="/mnt/strm/movies"><button class="btn btn-ghost btn-sm" id="mfBrowseBtn" type="button">浏览</button></div>
                 </div>
-                <div class="field full"><label>Emby 容器路径（留空同本地路径）</label><input class="input" id="mfEmby" placeholder="/mnt/strm/movies"></div>
                 <div class="field"><label>字幕同步</label><select class="input" id="mfSubs"><option value="">继承全局</option><option value="true">开启</option><option value="false">关闭</option></select></div>
                 <div class="field"><label>元数据同步（.nfo / 图片）</label><select class="input" id="mfMeta"><option value="">继承全局</option><option value="true">开启</option><option value="false">关闭</option></select></div>
                 <div class="field"><label>接管旧 STRM</label><select class="input" id="mfAdopt"><option value="">继承全局</option><option value="true">接管升级 SHA-1</option><option value="false">仅补缺</option></select></div>
@@ -2061,6 +2101,7 @@
                 <div><span>列表 / 网格 / 分栏视图</span><kbd>Ctrl+Shift+1 / 2 / 3</kbd></div>
                 <div><span>网格卡片缩放</span><kbd>Ctrl+滚轮</kbd></div>
                 <div><span>切换平面显示</span><kbd>Alt+F</kbd></div>
+                <div><span>打开文件筛选面板</span><kbd>Shift+F</kbd></div>
                 <div><span>全选当前页</span><kbd>Ctrl+A</kbd></div>
                 <div><span>多选 / 范围连选</span><kbd>Ctrl / Shift+单击或勾选</kbd></div>
                 <div><span>键盘范围连选</span><kbd>Shift+↑ / ↓</kbd></div>
@@ -2081,6 +2122,24 @@
                 <div><span>复制 / 移动（双栏直传对侧）</span><kbd>Alt+C / Alt+M 或 F5 / F6</kbd></div>
                 <div><span>取消选择 / 关闭菜单</span><kbd>Esc</kbd></div>
             </div>
+        </div>
+    </div>
+</div>
+
+<!-- ================= 云盘：按后缀名筛选弹窗 ================= -->
+<div class="modal" id="drvSuffixModal">
+    <div class="modal-box" style="max-width:420px">
+        <div class="modal-h"><h3>按后缀名筛选</h3><button class="icon-btn x" data-close><i data-ic="x"></i></button></div>
+        <div class="modal-b">
+            <div class="field" style="margin-bottom:0">
+                <input class="input" id="drvSuffixInp" placeholder="输入文件后缀名（支持大小写）" autocomplete="off" spellcheck="false">
+                <div class="drv-suffix-err" id="drvSuffixErr" hidden></div>
+                <div class="hint" style="margin-top:7px;font-size:12px">支持单个扩展名，如 <code>mkv</code>、<code>.SRT</code>、<code>nfo</code>、<code>iso</code>（自动忽略前导点与大小写）</div>
+            </div>
+        </div>
+        <div class="modal-f">
+            <button class="btn btn-ghost" data-close type="button">取消</button>
+            <button class="btn btn-primary" id="drvSuffixSubmit" type="button">确定</button>
         </div>
     </div>
 </div>
@@ -3584,18 +3643,19 @@
 <div class="drv-menu drv-ctx vg-view-pop" id="drvViewPop" role="menu"></div>
 <div class="drv-upload-pop" id="drvUploadPop" style="display:none"></div>
 <div class="toasts" id="toasts"></div>
-<script src="/static/app.js?v=20261228fix1"></script>
+<script src="/static/app.js?v=20261228flt1"></script>
 <script src="/static/clouds.js?v=20261221p115r5"></script>
 <script src="/static/rapid.js?v=20261228fix1"></script>
 <script src="/static/media.js?v=20261216m1"></script>
 <script src="/static/tidy.js?v=20261224mdb1"></script>
 <script src="/static/merge.js?v=20261222rb2"></script>
 <script src="/static/reidentify.js?v=20261218r1"></script>
-<script src="/static/views.js?v=20261228fix1"></script>
+<script src="/static/vscroll.js?v=20261228flt2"></script>
+<script src="/static/views.js?v=20261228vs2"></script>
 <script src="/static/recycle.js?v=20261228fix1"></script>
 <script src="/static/links.js?v=20261228fix1"></script>
-<script src="/static/drive.js?v=20261228fix1"></script>
-<script src="/static/dual.js?v=20261228fix1"></script>
+<script src="/static/drive.js?v=20261228flt2"></script>
+<script src="/static/dual.js?v=20261228flt2"></script>
 <script src="/static/backup.js?v=20261224ver1"></script>
 <script src="/static/tasks.js?v=20261228fix1"></script>
 <script src="/static/embydelete.js?v=20261225ed1"></script>

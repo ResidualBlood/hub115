@@ -84,8 +84,9 @@ from ..core.config import telegram_view, webhook_problem
 from ..core.cronexpr import CronError, parse_cron
 from ..core.db import connect, fs_ops_has_pending, get_status_summary, get_subtree_stats, life_set_state, transaction, utc_now_iso
 from ..core.locks import AccountLockBusyError, LifeSingletonBusyError, WriteLockBusyError
-from ..drive import DirCachePolicyStore, DriveApplier, DriveError, DriveService
+from ..drive import DirCachePolicyStore, DriveApplier, DriveError, DriveService, ThumbBusyError, ThumbError, ThumbService
 from ..drive.embydelete import EmbyDeleteService, parse_payload
+from ..drive.filetypes import parse_file_filter
 from ..drive.scope import load_mapping_scopes
 from ..media import MediaProbeError, MediaProbeService
 from ..playback.accounts import AccountManager, mask_uid
@@ -391,6 +392,13 @@ class WebApp:
             logger=self.log.info,
             known_hosts_dir=str(cfg.db_path.parent / "ssh_known_hosts"),
         )
+        # 缩略图服务刻意不持有 DriveService，从结构上保证 115 侧严格 0 次 API 请求
+        self.thumbs = ThumbService(
+            lambda: self.cfg,
+            self.gdrive,
+            self.storage,
+            logger=self.log.info,
+        )
         self._media_log_lock = threading.Lock()
         self.media = MediaProbeService(
             lambda: self.cfg,
@@ -423,6 +431,8 @@ class WebApp:
             active_tasks_fn=self._list_active_tasks_for_restart,
         )
         self.started_at = time.time()
+        self._closing = threading.Event()
+        self._ipgeo_warm_thread: Optional[threading.Thread] = None
         self._prewarm_ipgeo_async()
 
     def _active_playback_count(self) -> int:
@@ -499,7 +509,7 @@ class WebApp:
     def _prewarm_ipgeo_async(self) -> None:
         """后台静默预热近期播放记录中的公网 IP 归属地，让首次打开用户管理页面即毫秒命中具体地名。"""
         def _run() -> None:
-            if not self.cfg.db_path.is_file():
+            if self._closing.is_set() or not self.cfg.db_path.is_file():
                 return
             try:
                 conn = connect(self.cfg.db_path, readonly=True)
@@ -510,12 +520,53 @@ class WebApp:
                 finally:
                     conn.close()
                 ips = [str(r[0]) for r in rows if r[0]]
-                if ips:
+                if ips and not self._closing.is_set():
                     self.ipgeo.prewarm_ips(ips)
             except Exception:
                 pass
 
-        threading.Thread(target=_run, name="hub115-ipgeo-warm", daemon=True).start()
+        t = threading.Thread(target=_run, name="hub115-ipgeo-warm", daemon=True)
+        self._ipgeo_warm_thread = t
+        t.start()
+
+    def close(self) -> None:
+        """优雅关闭 WebApp 全部后台线程、子进程管理器与底层连接（幂等，便于服务停机与测试回收）。"""
+        self._closing.set()
+        t_ipgeo = self._ipgeo_warm_thread
+        if t_ipgeo is not None and t_ipgeo is not threading.current_thread() and t_ipgeo.is_alive():
+            t_ipgeo.join(timeout=5.0)
+        for fn in (
+            self.media.close,
+            self.close_p115_drives,
+            self.p115_extra.close,
+            self.storage.close,
+            self.p115_uploads.close,
+            self.backup_scheduler.stop,
+            self.tidy_runner.stop,
+            self.rapid_runner.stop,
+            self.gdrive.close,
+            self.emby_delete.stop,
+            self.drive_applier.stop,
+            self.drive.close,
+            self.life_runner.stop,
+            self.meta_upload.stop,
+            self.scheduler.stop,
+            self.webhook.stop,
+            self.telegram.stop,
+            self.telegram_bot.stop,
+            self.tasks.shutdown,
+            self.accounts.close_all,
+            self.ipgeo.shutdown,
+        ):
+            try:
+                fn()
+            except Exception as exc:
+                self.log.warning(
+                    "[hub115-web] 关闭子组件失败 (%s): %s: %s",
+                    getattr(fn, "__qualname__", fn),
+                    type(exc).__name__,
+                    exc,
+                )
 
     def _log_media(self, msg: str) -> None:
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -770,6 +821,29 @@ class WebApp:
             )
         if not clean_items:
             raise ValueError("未找到有效的源条目")
+
+        # W6 防静默覆盖：跨子目录多选时顶层落入同一目标目录，重名文件/文件夹一律 409 拦下（防止 replace+move 覆盖后清理双源）
+        seen_top_names: dict[str, str] = {}
+        dup_top_names: list[str] = []
+        for it in clean_items:
+            nm = str(it.get("name") or "").strip()
+            if not nm and src_ep["kind"] not in ("115", "gdrive"):
+                nm = str(it.get("id") or "").strip("/").rsplit("/", 1)[-1]
+            if not nm:
+                continue
+            nk = nm.casefold()
+            if nk in seen_top_names:
+                if nm not in dup_top_names:
+                    dup_top_names.append(nm)
+            else:
+                seen_top_names[nk] = nm
+        if dup_top_names:
+            sample = "、".join(dup_top_names[:5])
+            more = f" 等 {len(dup_top_names)} 项" if len(dup_top_names) > 5 else ""
+            raise BackupRuleError(
+                f"所选条目存在同名顶层项（{sample}{more}），跨目录传输会落入同一目标目录导致冲突或覆盖，请取消重名项或分批传输",
+                status=409,
+            )
 
         # 源为 115 主账号跨存储移动时，拦截受保护 Emby 映射根目录
         if mode == "move" and src_ep["kind"] == "115" and int(src_ep.get("account_id") or 0) == 0:
@@ -3405,6 +3479,58 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
             if self.command != "HEAD":
                 self.wfile.write(data)
 
+        def _send_empty(
+            self,
+            code: int,
+            *,
+            cache: str = "no-store",
+            extra: Optional[dict[str, str]] = None,
+        ) -> None:
+            """用于 204 / 304 等无响应体状态码，不发送 Content-Length 与消息体。"""
+            self.send_response(code)
+            self.send_header("Cache-Control", cache)
+            self._common_headers()
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+
+        def _drive_thumb(self, qs: dict[str, list[str]]) -> None:
+            # 仅提取受控白名单参数，彻底忽略任何 url / link / abs / root 参数
+            src = (qs.get("src") or [""])[0]
+            cid = (qs.get("cid") or [""])[0]
+            drive_id = (qs.get("drive") or [""])[0]
+            file_id = (qs.get("id") or [""])[0]
+            mount_id = (qs.get("mount") or [""])[0]
+            rel_path = (qs.get("path") or [""])[0]
+            client_v = (qs.get("v") or [""])[0]
+            inm = str(self.headers.get("If-None-Match") or "")
+
+            res = app.thumbs.get(
+                src=src,
+                cid=cid,
+                drive_id=drive_id,
+                file_id=file_id,
+                mount_id=mount_id,
+                rel_path=rel_path,
+                client_v=client_v,
+                if_none_match=inm,
+            )
+            if res.status == 204:
+                self._send_empty(204, cache=res.cache_control)
+                return
+            if res.status == 304:
+                extra_304 = {"ETag": res.etag} if res.etag else None
+                self._send_empty(304, cache=res.cache_control, extra=extra_304)
+                return
+            hdrs = {
+                "Content-Security-Policy": "default-src 'none'; sandbox",
+                "Cross-Origin-Resource-Policy": "same-origin",
+                "Content-Disposition": "inline",
+            }
+            if res.etag:
+                hdrs["ETag"] = res.etag
+            self._send_bytes(200, res.data, res.content_type, cache=res.cache_control, extra=hdrs)
+
         def _json(self, code: int, payload: Any, *, extra: Optional[dict[str, str]] = None) -> None:
             raw = json.dumps(payload, ensure_ascii=False, default=_json_default, separators=(",", ":")).encode("utf-8")
             hdrs = dict(extra or {})
@@ -3480,6 +3606,10 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 pass
             except DriveError as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc), **exc.extra})
+            except ThumbBusyError as exc:
+                self._json(503, {"ok": False, "error": str(exc)}, extra={"Retry-After": str(exc.retry_after)})
+            except ThumbError as exc:
+                self._err(exc.status, str(exc))
             except RecyclePinError as exc:
                 hdrs = {"Retry-After": str(int(exc.extra["retry_after"]))} if (exc.status == 429 and exc.extra.get("retry_after")) else None
                 self._json(exc.status, exc.to_payload(), extra=hdrs)
@@ -3490,7 +3620,7 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
             except (BackupRuleError, LocalBrowseError) as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc)})
             except StorageError as exc:
-                self._json(exc.status, {"ok": False, "error": str(exc)})
+                self._json(exc.status, {"ok": False, "error": str(exc), **exc.extra})
             except P115ExtraError as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc)})
             except MediaProbeError as exc:
@@ -3511,6 +3641,10 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 pass
             except DriveError as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc), **exc.extra})
+            except ThumbBusyError as exc:
+                self._json(503, {"ok": False, "error": str(exc)}, extra={"Retry-After": str(exc.retry_after)})
+            except ThumbError as exc:
+                self._err(exc.status, str(exc))
             except RecyclePinError as exc:
                 hdrs = {"Retry-After": str(int(exc.extra["retry_after"]))} if (exc.status == 429 and exc.extra.get("retry_after")) else None
                 self._json(exc.status, exc.to_payload(), extra=hdrs)
@@ -3521,7 +3655,7 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
             except (BackupRuleError, LocalBrowseError) as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc)})
             except StorageError as exc:
-                self._json(exc.status, {"ok": False, "error": str(exc)})
+                self._json(exc.status, {"ok": False, "error": str(exc), **exc.extra})
             except P115ExtraError as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc)})
             except MediaProbeError as exc:
@@ -3612,12 +3746,16 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 pass
             except DriveError as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc), **exc.extra})
+            except ThumbBusyError as exc:
+                self._json(503, {"ok": False, "error": str(exc)}, extra={"Retry-After": str(exc.retry_after)})
+            except ThumbError as exc:
+                self._err(exc.status, str(exc))
             except (BackupRuleError, LocalBrowseError) as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc)})
             except CloudRegistryError as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc)})
             except StorageError as exc:
-                self._json(exc.status, {"ok": False, "error": str(exc)})
+                self._json(exc.status, {"ok": False, "error": str(exc), **exc.extra})
             except P115ExtraError as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc)})
             except GDriveServiceError as exc:
@@ -3645,6 +3783,10 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 pass
             except DriveError as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc), **exc.extra})
+            except ThumbBusyError as exc:
+                self._json(503, {"ok": False, "error": str(exc)}, extra={"Retry-After": str(exc.retry_after)})
+            except ThumbError as exc:
+                self._err(exc.status, str(exc))
             except (BackupRuleError, LocalBrowseError) as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc)})
             except ConfigError as exc:
@@ -3794,12 +3936,16 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 pass
             except DriveError as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc), **exc.extra})
+            except ThumbBusyError as exc:
+                self._json(503, {"ok": False, "error": str(exc)}, extra={"Retry-After": str(exc.retry_after)})
+            except ThumbError as exc:
+                self._err(exc.status, str(exc))
             except (BackupRuleError, LocalBrowseError) as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc)})
             except CloudRegistryError as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc)})
             except StorageError as exc:
-                self._json(exc.status, {"ok": False, "error": str(exc)})
+                self._json(exc.status, {"ok": False, "error": str(exc), **exc.extra})
             except P115ExtraError as exc:
                 self._json(exc.status, {"ok": False, "error": str(exc)})
             except ValueError as exc:
@@ -3924,6 +4070,12 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                         order = (qs.get("order") or ["name"])[0]
                         asc = (qs.get("asc") or ["1"])[0].lower() not in ("0", "false", "no")
                         rf = (qs.get("refresh") or ["0"])[0].lower() in ("1", "true", "yes")
+                        lo = (qs.get("local_only") or ["0"])[0].lower() in ("1", "true", "yes")
+                        do_g = (qs.get("dirs_only") or ["0"])[0].lower() in ("1", "true", "yes")
+                        ff_g = parse_file_filter((qs.get("file_type") or [""])[0], (qs.get("suffix") or [""])[0])
+                        if ff_g is not None and do_g:
+                            self._err(400, "文件筛选与 dirs_only 不能同时启用")
+                            return
                         self._json(
                             200,
                             {
@@ -3938,6 +4090,8 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                                     order=order,
                                     asc=asc,
                                     refresh=rf,
+                                    local_only=lo,
+                                    file_filter=ff_g,
                                 ),
                             },
                         )
@@ -3986,9 +4140,34 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                         do_p = (qs.get("dirs_only") or ["0"])[0].lower() in ("1", "true", "yes")
                         qk_p = (qs.get("q") or [""])[0]
                         rf_p = (qs.get("force") or qs.get("refresh") or ["0"])[0].lower() in ("1", "true", "yes")
+                        lo_p = (qs.get("local_only") or ["0"])[0].lower() in ("1", "true", "yes")
+                        ff_p = parse_file_filter((qs.get("file_type") or [""])[0], (qs.get("suffix") or [""])[0])
                         drv_p = app.get_p115_drive(aid)
-                        if qk_p:
-                            self._json(200, {"ok": True, **drv_p.search(cid_p, qk_p, offset=off_p, limit=lim_p, force=rf_p)})
+                        if ff_p is not None:
+                            if do_p:
+                                self._err(400, "文件筛选与 dirs_only 不能同时启用")
+                                return
+                            if qk_p:
+                                self._err(400, "115 文件筛选与云端搜索不能同时启用")
+                                return
+                            self._json(
+                                200,
+                                {
+                                    "ok": True,
+                                    **drv_p.list_filtered(
+                                        cid_p,
+                                        ff_p,
+                                        offset=off_p,
+                                        limit=lim_p,
+                                        order=ord_p,
+                                        asc=asc_p,
+                                        force=rf_p,
+                                        local_only=lo_p,
+                                    ),
+                                },
+                            )
+                        elif qk_p:
+                            self._json(200, {"ok": True, **drv_p.search(cid_p, qk_p, offset=off_p, limit=lim_p, force=rf_p, local_only=lo_p)})
                         else:
                             self._json(
                                 200,
@@ -4002,6 +4181,7 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                                         asc=asc_p,
                                         dirs_only=do_p,
                                         force=rf_p,
+                                        local_only=lo_p,
                                     ),
                                 },
                             )
@@ -4031,7 +4211,8 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                         off_p = int((qs.get("offset") or ["0"])[0] or 0)
                         lim_p = int((qs.get("limit") or ["100"])[0] or 100)
                         rf_p = (qs.get("force") or qs.get("refresh") or ["0"])[0].lower() in ("1", "true", "yes")
-                        self._json(200, {"ok": True, **app.get_p115_drive(aid).search(cid_p, qk_p, offset=off_p, limit=lim_p, force=rf_p)})
+                        lo_p = (qs.get("local_only") or ["0"])[0].lower() in ("1", "true", "yes")
+                        self._json(200, {"ok": True, **app.get_p115_drive(aid).search(cid_p, qk_p, offset=off_p, limit=lim_p, force=rf_p, local_only=lo_p)})
                         return
                     if sub_p == "info":
                         fid_p = (qs.get("fid") or [""])[0]
@@ -4065,6 +4246,8 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                         do = (qs.get("dirs_only") or ["0"])[0].lower() in ("1", "true", "yes")
                         qk = (qs.get("q") or [""])[0]
                         rf_m = (qs.get("refresh") or ["0"])[0].lower() in ("1", "true", "yes")
+                        lo_m = (qs.get("local_only") or ["0"])[0].lower() in ("1", "true", "yes")
+                        ff_m = parse_file_filter((qs.get("file_type") or [""])[0], (qs.get("suffix") or [""])[0])
                         self._json(
                             200,
                             {
@@ -4079,6 +4262,8 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                                     dirs_only=do,
                                     q=qk,
                                     refresh=rf_m,
+                                    local_only=lo_m,
+                                    file_filter=ff_m,
                                 ),
                             },
                         )
@@ -4166,6 +4351,8 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                         )
                         return
                 self._err(404, "unknown rapid api")
+            elif path == "/api/drive/thumb":
+                self._drive_thumb(qs)
             elif path == "/api/drive/pins":
                 self._json(200, {"ok": True, "pins": app.media.pins.list_pins()})
             elif path.startswith("/api/drive/dl/"):
@@ -4286,11 +4473,23 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 order = (qs.get("o") or ["file_name"])[0]
                 asc_raw = (qs.get("asc") or ["1"])[0].lower()
                 asc = asc_raw not in ("0", "false", "no")
+                do_d = (qs.get("dirs_only") or ["0"])[0].lower() in ("1", "true", "yes")
                 force = (qs.get("force") or ["0"])[0].lower() in ("1", "true", "yes")
-                self._json(
-                    200,
-                    {"ok": True, **app.drive.list_dir(cid, offset=off, limit=lim, order=order, asc=asc, dirs_only=False, force=force)},
-                )
+                local_only = (qs.get("local_only") or ["0"])[0].lower() in ("1", "true", "yes")
+                ff_d = parse_file_filter((qs.get("file_type") or [""])[0], (qs.get("suffix") or [""])[0])
+                if ff_d is not None:
+                    if do_d:
+                        self._err(400, "文件筛选与 dirs_only 不能同时启用")
+                        return
+                    self._json(
+                        200,
+                        {"ok": True, **app.drive.list_filtered(cid, ff_d, offset=off, limit=lim, order=order, asc=asc, force=force, local_only=local_only)},
+                    )
+                else:
+                    self._json(
+                        200,
+                        {"ok": True, **app.drive.list_dir(cid, offset=off, limit=lim, order=order, asc=asc, dirs_only=do_d, force=force, local_only=local_only)},
+                    )
             elif path == "/api/drive/flat":
                 cid = (qs.get("cid") or ["0"])[0]
                 order = (qs.get("o") or ["file_name"])[0]
@@ -4318,7 +4517,8 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 off = int((qs.get("offset") or ["0"])[0] or 0)
                 lim = int((qs.get("limit") or ["100"])[0] or 100)
                 force = (qs.get("force") or ["0"])[0].lower() in ("1", "true", "yes")
-                self._json(200, {"ok": True, **app.drive.search(cid, q, offset=off, limit=lim, force=force)})
+                local_only = (qs.get("local_only") or ["0"])[0].lower() in ("1", "true", "yes")
+                self._json(200, {"ok": True, **app.drive.search(cid, q, offset=off, limit=lim, force=force, local_only=local_only)})
             elif path == "/api/drive/info":
                 fid = (qs.get("fid") or [""])[0]
                 force = (qs.get("force") or ["0"])[0].lower() in ("1", "true", "yes")
@@ -5901,27 +6101,7 @@ def serve_web(cfg: HubConfig, *, host: Optional[str] = None, port: Optional[int]
     try:
         httpd.serve_forever(poll_interval=0.5)
     finally:
-        app.media.close()
-        app.close_p115_drives()
-        app.p115_extra.close()
-        app.storage.close()
-        app.p115_uploads.close()
-        app.backup_scheduler.stop()
-        app.tidy_runner.stop()
-        app.rapid_runner.stop()
-        app.gdrive.close()
-        app.emby_delete.stop()
-        app.drive_applier.stop()
-        app.drive.close()
-        app.life_runner.stop()
-        app.meta_upload.stop()
-        app.scheduler.stop()
-        app.webhook.stop()
-        app.telegram.stop()
-        app.telegram_bot.stop()
-        app.tasks.shutdown()
-        app.accounts.close_all()
-        app.ipgeo.shutdown()
+        app.close()
         httpd.server_close()
         logger.info("[hub115-web] 管理面板已停止")
     return 0

@@ -88,9 +88,8 @@ class _Case(_Base):
         return urls
 
     def app(self) -> WebApp:
-        with patch.object(WebApp, "_prewarm_ipgeo_async"):  # 后台读库线程会和临时目录清理抢文件
-            app = WebApp(self.cfg, logging.getLogger("test_login_unconfirmed"))
-        self.addCleanup(app.drive.close)  # 先停目录树线程，再删临时目录
+        app = WebApp(self.cfg, logging.getLogger("test_login_unconfirmed"))
+        self.addCleanup(app.close)  # 先停 WebApp 全部后台线程，再删临时目录
         return app
 
     def tick(self):

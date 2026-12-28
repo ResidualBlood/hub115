@@ -170,15 +170,40 @@ def decorate_page_items(
         base_path = ""
 
     out: list[dict[str, Any]] = []
+    rel_scope_cache: dict[str, dict[str, Any]] = {}
     for it in items:
         fid = str(it.get("id") or "")
         name = str(it.get("name") or "")
         is_dir = bool(it.get("is_dir"))
-        # 搜索结果条目位于任意深度子树，不按搜索根拼接假路径，仅以 cid 检查根目录（写前后端再按真实父路径严格复检）
-        item_path = "" if is_search else (f"{base_path}/{name}" if name else base_path)
+        eff_pid = str(it.get("parent_id") or parent_cid or "0")
+        raw_rel = it.get("rel_nodes")
+        rel_nodes = (
+            [{"cid": str(n.get("cid") or ""), "name": str(n.get("name") or "")} for n in raw_rel if n.get("name")]
+            if isinstance(raw_rel, Sequence) and not isinstance(raw_rel, (str, bytes))
+            else None
+        )
+        # 搜索/筛选结果条目位于任意深度子树：仅在拥有可信 rel_nodes（0-API 子树命中）时拼精确路径与精确 ctrl，否则不拼假路径
+        if rel_nodes is not None:
+            rel_base = "/" + "/".join(
+                [*(str(n.get("name") or "") for n in path_nodes if n.get("name")), *(n["name"] for n in rel_nodes)]
+            )
+            item_path = f"{rel_base.rstrip('/')}/{name}" if name else rel_base
+        else:
+            item_path = "" if is_search else (f"{base_path}/{name}" if name else base_path)
         lock_reason = check_protected_node(scopes, cid=fid, full_path=item_path, is_dir=is_dir)
         if is_dir and fid in enabled_root_cids:
             ctrl = "root"
+        elif is_search and rel_nodes is not None:
+            if eff_pid not in rel_scope_cache:
+                eff_nodes = [*path_nodes, *rel_nodes]
+                rel_scope_cache[eff_pid] = resolve_dir_scope(scopes, cfg, eff_pid, eff_nodes)
+            item_sc = rel_scope_cache[eff_pid]
+            if item_sc["controlled"]:
+                ctrl = "in"
+                if is_dir and dir_parts_excluded([*item_sc["rel_parts"], name], cfg):
+                    ctrl = "-"
+            else:
+                ctrl = "-"
         elif dir_scope["controlled"]:
             ctrl = "in"
             if not is_search and is_dir and dir_parts_excluded([*dir_scope["rel_parts"], name], cfg):
@@ -187,7 +212,7 @@ def decorate_page_items(
             ctrl = "-"
         row: dict[str, Any] = {
             "id": fid,
-            "parent_id": str(it.get("parent_id") or parent_cid or "0"),
+            "parent_id": eff_pid,
             "name": name,
             "is_dir": is_dir,
             "size": int(it.get("size") or 0),
@@ -200,6 +225,8 @@ def decorate_page_items(
             "locked": bool(lock_reason),
             "lock_reason": lock_reason or "",
         }
+        if rel_nodes is not None:
+            row["rel_nodes"] = rel_nodes
         if is_dir and it.get("size_ready"):
             row["size_ready"] = True
             row["file_count"] = int(it.get("file_count") or 0)

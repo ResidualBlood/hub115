@@ -128,6 +128,12 @@
         keyboard: '<rect width="20" height="16" x="2" y="4" rx="2"/><path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M8 12h.01M12 12h.01M16 12h.01M7 16h10"/>',
         external: '<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
         restore: '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>',
+        filter: '<polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/>',
+        audio: '<path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/>',
+        software: '<path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/>',
+        book: '<path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/>',
+        layers: '<polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>',
+        locate: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/>',
     };
     const ic = (name, extra) => `<svg class="ic ${extra || ""}" viewBox="0 0 24 24">${ICONS[name] || ""}</svg>`;
     function hydrate(root) {
@@ -904,7 +910,7 @@
                         <div class="ld-row-top">
                             <b>${esc(m.display)}</b>
                             <span class="badge b-blue">${esc(groupLabel(m.effective_group))}</span>
-                            <span class="hint mono" style="font-size:11px">${esc(m.name)}</span>
+                            ${m.display !== m.name ? `<span class="hint mono" style="font-size:11px">${esc(m.name)}</span>` : ""}
                         </div>
                         <div class="ld-row-path" title="${esc(m.cloud)} → ${esc(m.local_root)}">${esc(m.cloud)} → ${esc(m.local_root)}</div>
                         <div class="ld-row-stat">
@@ -1820,13 +1826,10 @@
         const m = name && S.ov ? S.ov.mappings.find((x) => x.name === name) : null;
         const p = preset || {};
         $("#mapModalTitle").textContent = m ? `编辑映射 · ${m.display}` : "新增映射";
-        $("#mfName").value = m ? m.name : "";
-        $("#mfName").disabled = !!m;
-        $("#mfLabel").value = m ? m.label : (p.label || "");
+        $("#mfName").value = m ? (m.display || m.name) : (p.name || p.label || "");
         $("#mfGroup").value = m ? m.group : (p.group || "");
         $("#mfCloud").value = m ? m.cloud : "";
         $("#mfLocal").value = m ? m.local_root : (p.local_root || "");
-        $("#mfEmby").value = m ? m.emby_root : (p.emby_root || "");
         $("#mfSubs").value = m ? tri(m.subtitles) : "";
         $("#mfMeta").value = m ? tri(m.metadata) : "";
         $("#mfMetaUp").checked = !!(m && m.metadata_upload);
@@ -1972,7 +1975,7 @@
             const lb = ((S.embyLibs && S.embyLibs.libraries) || []).find((x) => x.id === S.openLibId);
             const loc = lb && lb.locations && lb.locations[0] ? lb.locations[0] : "";
             const g = lb ? (lb.collection_type === "movies" ? "movies" : lb.collection_type === "tvshows" ? "series" : "others") : "";
-            openMapModal(null, { local_root: loc, emby_root: loc, group: g });
+            openMapModal(null, { local_root: loc, group: g });
         };
         $("#libWallWrap").addEventListener("change", async (ev) => {
             const card = ev.target.closest(".map-card"); if (!card) return;
@@ -2102,14 +2105,17 @@
         $("#dirGoBtn").onclick = () => browseDir($("#dirCur").value.trim() || "/");
         $("#dirPickBtn").onclick = () => { $("#mfLocal").value = $("#dirCur").value.trim(); $("#dirModal").classList.remove("show"); };
         $("#mfSaveBtn").onclick = async () => {
+            const inputName = $("#mfName").value.trim();
             const m = {
-                name: $("#mfName").value.trim(), label: $("#mfLabel").value.trim(), group: $("#mfGroup").value,
-                cloud: $("#mfCloud").value.trim(), local_root: $("#mfLocal").value.trim(), emby_root: $("#mfEmby").value.trim(),
+                name: editingName || inputName,
+                label: editingName && inputName !== editingName ? inputName : "",
+                group: $("#mfGroup").value,
+                cloud: $("#mfCloud").value.trim(), local_root: $("#mfLocal").value.trim(),
                 subtitles: triV($("#mfSubs").value), metadata: triV($("#mfMeta").value), metadata_upload: $("#mfMetaUp").checked, adopt_existing_strm: triV($("#mfAdopt").value),
                 files_type_filter: Number($("#mfType").value || 0), enabled: $("#mfEnabled").checked,
                 emby_delete: $("#mfEmbyDelete").checked,
             };
-            if (!m.name || !m.cloud || !m.local_root) { toast("名称、云端目录与本地目录不能为空", "err"); return; }
+            if (!inputName || !m.cloud || !m.local_root) { toast("名称、云端目录与本地目录不能为空", "err"); return; }
             try { await api("/api/mappings/save", { body: { original_name: editingName, mapping: m } }); $("#mapModal").classList.remove("show"); toast("映射已保存", "ok"); loadSyncPage(true); }
             catch (e) { toast(e.message, "err"); }
         };

@@ -111,7 +111,8 @@ class P115UploadManager:
         self._closed = threading.Event()
         self._worker = threading.Thread(target=self._loop, name="hub115-web-upload", daemon=True)
         self._worker.start()
-        threading.Thread(target=self._cleanup_stale_tmp, name="hub115-web-upload-gc", daemon=True).start()
+        self._gc_thread = threading.Thread(target=self._cleanup_stale_tmp, name="hub115-web-upload-gc", daemon=True)
+        self._gc_thread.start()
 
     # ------------------------------------------------------------------ 基础设施
     def _log(self, msg: str) -> None:
@@ -121,17 +122,26 @@ class P115UploadManager:
             except Exception:
                 pass
 
-    def tmp_dir(self) -> str:
+    def _tmp_dir_path(self) -> str:
         env_dir = str(os.environ.get("HUB115_UPLOAD_TMP_DIR") or "").strip()
-        d = env_dir or str(self._cfg_getter().db_path.parent / "tmp_uploads")
+        return env_dir or str(self._cfg_getter().db_path.parent / "tmp_uploads")
+
+    def tmp_dir(self) -> str:
+        d = self._tmp_dir_path()
         os.makedirs(d, exist_ok=True)
         return d
 
     def _cleanup_stale_tmp(self) -> None:
+        if self._closed.is_set():
+            return
         try:
-            d = self.tmp_dir()
+            d = self._tmp_dir_path()
+            if not os.path.isdir(d):
+                return
             now = time.time()
             for nm in os.listdir(d):
+                if self._closed.is_set():
+                    return
                 if not nm.startswith("hub115_up_"):
                     continue
                 p = os.path.join(d, nm)
@@ -201,6 +211,10 @@ class P115UploadManager:
             for ev in self._stops.values():
                 ev.set()
         self._queue.put(None)
+        cur = threading.current_thread()
+        for t in (self._gc_thread, self._worker):
+            if t is not None and t is not cur and t.is_alive():
+                t.join(timeout=5.0)
 
     def receive(
         self,

@@ -970,10 +970,12 @@ class UniversalTransferEngine:
         """按云盘多选条目（文件与文件夹混合）精准扫描源文件，单文件零额外列举。"""
         sk = self._src_ep["kind"]
         files: list[dict[str, Any]] = []
+        file_sel_owners: list[int] = []
         orig_dir_mode = self._dir_mode
         self._dir_mode = "keep_root"
         try:
-            for sel in self._selected_items:
+            for sel_idx, sel in enumerate(self._selected_items):
+                before_n = len(files)
                 ctrl = self._read_control()
                 if ctrl in ("pause", "cancel"):
                     return ("cancelled" if ctrl == "cancel" else "paused"), files
@@ -1108,8 +1110,31 @@ class UniversalTransferEngine:
                         )
                 else:
                     raise ValueError(f"暂不支持该源类型的多选跨存储传输: {sk!r}")
+                if len(files) > before_n:
+                    file_sel_owners.extend([sel_idx] * (len(files) - before_n))
         finally:
             self._dir_mode = orig_dir_mode
+        # W6 纵深兜底（M12 精准范围）：仅拦截来自「不同顶层选择项」落入同一目标 (rel_dir, name) 的重名冲突，
+        # 不误杀单个 GD/115 目录内部合法共存的同名或仅大小写不同的文件
+        seen_dst_keys: dict[tuple[str, str], int] = {}
+        dup_dst_names: list[str] = []
+        for idx_f, f in enumerate(files):
+            if f.get("state") == "filtered":
+                continue
+            dk = (str(f.get("rel_dir") or "").strip("/").casefold(), str(f.get("name") or "").casefold())
+            if not dk[1]:
+                continue
+            owner = file_sel_owners[idx_f] if idx_f < len(file_sel_owners) else idx_f
+            prev_owner = seen_dst_keys.get(dk)
+            if prev_owner is not None and prev_owner != owner:
+                disp = f"{f.get('rel_dir')}/{f.get('name')}" if f.get("rel_dir") else str(f.get("name"))
+                if disp not in dup_dst_names:
+                    dup_dst_names.append(disp)
+            elif prev_owner is None:
+                seen_dst_keys[dk] = owner
+        if dup_dst_names:
+            sample = "、".join(dup_dst_names[:5])
+            raise RuntimeError(f"跨目录多选存在重名目标文件（{sample}），已中止以防覆盖或误删源文件")
         return "done", files
 
     def _scan_mount_source(self, *, override_root_rel: Optional[str] = None) -> tuple[str, list[dict[str, Any]]]:

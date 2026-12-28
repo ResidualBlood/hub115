@@ -81,6 +81,8 @@ class SubtreeSnapshot:
                     self.children_by_parent.setdefault(ps, []).append(fid)
 
         self.folder_stats: dict[str, tuple[int, int, int]] = {}
+        self._filter_lock = threading.Lock()
+        self._filter_cache: OrderedDict[tuple[Any, ...], tuple[str, ...]] = OrderedDict()
         self._compute_folder_stats()
 
     def is_expired(self, now: Optional[float] = None) -> bool:
@@ -237,7 +239,7 @@ class SubtreeSnapshot:
         merged = dirs + files
         total = len(merged)
         off = max(0, int(offset or 0))
-        lim = max(20, min(200, int(limit or 100)))
+        lim = max(1, int(limit or 100))
         page_items = merged[off : off + lim]
         next_off = off + len(page_items)
         next_tok = f"mem:{next_off}" if next_off < total else ""
@@ -245,6 +247,112 @@ class SubtreeSnapshot:
             "items": page_items,
             "total": total,
             "next_page_token": next_tok,
+            "path": self.get_ancestors(fid),
+        }
+
+    def filter_files(
+        self,
+        folder_id: str,
+        spec: Any,
+        *,
+        offset: int = 0,
+        limit: int = 100,
+        order: str = "name",
+        asc: bool = True,
+    ) -> Optional[dict[str, Any]]:
+        """在已缓存的 GD 子树快照内做 0-API 递归文件筛选，复用 mem:N 游标并附带去重 rel_nodes。"""
+        fid = str(folder_id)
+        if fid not in self.folder_ids:
+            return None
+        ord_key = str(order or "name").strip().lower()
+        if ord_key not in ("name", "size", "time"):
+            ord_key = "name"
+        cache_key = (fid, spec.cache_key, ord_key, bool(asc))
+
+        with self._filter_lock:
+            ordered_ids = self._filter_cache.get(cache_key)
+            if ordered_ids is not None:
+                self._filter_cache.move_to_end(cache_key)
+
+        if ordered_ids is None:
+            matched: list[dict[str, Any]] = []
+            seen_files: set[str] = set()
+            visited_dirs: set[str] = {fid}
+            queue: deque[str] = deque([fid])
+            while queue:
+                cur = queue.popleft()
+                for cid in self.children_by_parent.get(cur, ()):
+                    it = self.items_by_id.get(cid)
+                    if it is None:
+                        continue
+                    if it.get("is_dir"):
+                        if cid not in visited_dirs:
+                            visited_dirs.add(cid)
+                            queue.append(cid)
+                    else:
+                        if cid in seen_files:
+                            continue
+                        seen_files.add(cid)
+                        if spec.matches(
+                            it.get("name") or "",
+                            is_dir=False,
+                            mime=str(it.get("mime") or ""),
+                            shortcut_target_mime=str(it.get("shortcut_target_mime") or ""),
+                        ):
+                            matched.append(it)
+
+            def _sort_key(item: dict[str, Any]) -> Any:
+                nm = str(item.get("name") or "").casefold()
+                if ord_key == "size":
+                    return (int(item.get("size") or 0), nm)
+                if ord_key == "time":
+                    return (int(item.get("mtime") or 0), nm)
+                return nm
+
+            matched.sort(key=_sort_key, reverse=not asc)
+            ordered_ids = tuple(str(x["id"]) for x in matched)
+            with self._filter_lock:
+                self._filter_cache[cache_key] = ordered_ids
+                self._filter_cache.move_to_end(cache_key)
+                while len(self._filter_cache) > 4:
+                    self._filter_cache.popitem(last=False)
+
+        total = len(ordered_ids)
+        off = max(0, int(offset or 0))
+        lim = max(1, int(limit or 100))
+        page_ids = ordered_ids[off : off + lim]
+        rel_cache: dict[str, list[dict[str, str]]] = {fid: []}
+        page_items: list[dict[str, Any]] = []
+        for item_id in page_ids:
+            it = self.items_by_id.get(item_id)
+            if it is None:
+                continue
+            dec = self._decorate_item(it)
+            parents = dec.get("parents") or []
+            pid = str(dec.get("parent_id") or (parents[0] if parents else "") or fid)
+            dec["parent_id"] = pid
+            if pid not in rel_cache:
+                full_anc = self.get_ancestors(pid)
+                idx_r = next((i for i, nd in enumerate(full_anc) if str(nd.get("id") or "") == fid), -1)
+                if idx_r >= 0:
+                    rel_cache[pid] = [
+                        {"cid": str(nd.get("id") or ""), "id": str(nd.get("id") or ""), "name": str(nd.get("name") or "")}
+                        for nd in full_anc[idx_r + 1 :]
+                        if nd.get("name")
+                    ]
+                else:
+                    rel_cache[pid] = []
+            dec["rel_nodes"] = [dict(nd) for nd in rel_cache[pid]]
+            page_items.append(dec)
+
+        next_off = off + len(page_items)
+        next_tok = f"mem:{next_off}" if next_off < total else ""
+        return {
+            "items": page_items,
+            "total": total,
+            "next_page_token": next_tok,
+            "next_offset": next_off,
+            "has_more": next_off < total,
             "path": self.get_ancestors(fid),
         }
 

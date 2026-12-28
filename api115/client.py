@@ -790,6 +790,136 @@ class P115ApiClient:
             "limit": lim,
         }
 
+    def list_filter_page(
+        self,
+        cid: str,
+        *,
+        file_type: int = 0,
+        suffix: str = "",
+        offset: int = 0,
+        limit: int = 200,
+        order: str = "file_name",
+        asc: bool = True,
+        page_cap: int = 200,
+        other_category_exts: Optional[frozenset[str]] = None,
+    ) -> dict[str, Any]:
+        """
+        单页按需递归筛选指定非根目录下的全部目标文件（严格 1 次 API 请求，cur=0, show_dir=0, stdir=0）：
+          - 优先走官方 OpenAPI fs_files_open，无 OpenAPI 时回退 Cookie fs_files_app；
+          - 禁止 cid="0" 全盘递归筛选；
+          - 校验 verify_resp_cid 与服务端筛选回显/返回扩展名，防止接口忽略参数返回未筛选结果（违例抛 502）；
+          - next_offset 严格按服务端原始返回条数推进。
+        """
+        cid_s = str(cid or "0").strip() or "0"
+        if cid_s == "0":
+            raise ValueError("115 根目录不允许全盘递归筛选，请先进入子目录")
+        ft = int(file_type or 0)
+        sf = str(suffix or "").strip().lower().lstrip(".")
+        if bool(ft) == bool(sf):
+            raise ValueError("list_filter_page 必须在 file_type (1..7) 与 suffix 中二选一")
+        if ft and not (1 <= ft <= 7):
+            raise ValueError(f"无效的 115 文件分类编号: {ft}")
+
+        lim = max(1, min(int(limit or 200), page_cap))
+        off = max(0, int(offset or 0))
+        eff_order = str(order or "file_name").strip()
+        if eff_order not in ("file_name", "file_size", "user_utime", "file_type"):
+            eff_order = "file_name"
+
+        payload: dict[str, Any] = {
+            "cid": cid_s,
+            "limit": lim,
+            "offset": off,
+            "cur": 0,
+            "show_dir": 0,
+            "stdir": 0,
+            "o": eff_order,
+            "asc": 1 if asc else 0,
+            "record_open_time": 0,
+        }
+        if ft:
+            payload["type"] = ft
+        else:
+            payload["suffix"] = sf
+
+        if self.has_open:
+            resp = self._call_open("fs_files_open_filter", lambda c: c.fs_files_open, payload)
+        else:
+            resp = self._call_cookie("fs_files_app_filter", lambda c: c.fs_files_app, payload)
+        verify_resp_cid(resp, cid_s, "list_filter_page")
+
+        # 防止服务端忽略筛选参数静默返回未筛选列表
+        echo_type_present = "type" in resp and resp.get("type") not in (None, "")
+        if ft and echo_type_present:
+            if parse_int_safe(resp.get("type"), -1) != ft:
+                raise HttpApiError(
+                    f"115 筛选接口未按请求分类返回结果（期望 type={ft}，实际 {resp.get('type')!r}）",
+                    status_code=502,
+                )
+        if sf and "suffix" in resp and resp.get("suffix") is not None:
+            echo_sf = str(resp.get("suffix") or "").strip().lower().lstrip(".")
+            if echo_sf != sf:
+                raise HttpApiError(
+                    f"115 筛选接口未按请求后缀返回结果（期望 suffix={sf!r}，实际 {echo_sf!r}）",
+                    status_code=502,
+                )
+
+        path_out: list[dict[str, str]] = []
+        for node in (resp.get("path") or []):
+            if not isinstance(node, Mapping):
+                continue
+            ncid = str(node.get("cid") or node.get("id") or node.get("file_id") or "").strip()
+            nname = str(node.get("name") or node.get("n") or "").strip()
+            if ncid and ncid != "0":
+                path_out.append({"cid": ncid, "name": nname})
+
+        raw_batch = resp.get("data") or []
+        raw_count = len(raw_batch)
+        items: list[dict[str, Any]] = []
+        for raw in raw_batch:
+            if not isinstance(raw, Mapping):
+                continue
+            it = normalize_115_item(raw, self._normalize_attr)
+            if it["is_dir"] or not it["id"] or not it["name"]:
+                continue
+            if it["pickcode"] and not self.cookie_client._stable_point:
+                self.cookie_client.seed_stable_point(it["pickcode"])
+            items.append(it)
+
+        if sf:
+            for it in items:
+                ext_i = extract_file_ext(it["name"]).lstrip(".").lower()
+                is_dot_exact = str(it["name"] or "").strip().lower() == f".{sf}"
+                if ext_i != sf and not is_dot_exact:
+                    raise HttpApiError(
+                        f"115 后缀筛选返回了不匹配文件「{it['name']}」（期望 .{sf}），疑似接口忽略参数",
+                        status_code=502,
+                    )
+        elif ft and not echo_type_present and other_category_exts and len(items) >= 2:
+            wrong = sum(
+                1 for it in items if extract_file_ext(it["name"]).lstrip(".").lower() in other_category_exts
+            )
+            if wrong * 2 > len(items):
+                raise HttpApiError(
+                    f"115 分类筛选疑似未生效（{wrong}/{len(items)} 条属于其他分类）",
+                    status_code=502,
+                )
+
+        total = parse_int_safe(resp.get("count"), len(items))
+        next_off = off + raw_count
+        has_more = raw_count > 0 and ((next_off < total) if total > 0 else (raw_count >= lim))
+        return {
+            "cid": cid_s,
+            "count": total,
+            "raw_count": raw_count,
+            "path": path_out,
+            "items": items,
+            "offset": off,
+            "limit": lim,
+            "next_offset": next_off,
+            "has_more": has_more,
+        }
+
     export_poll_sec = 10.0
     export_timeout_sec = 1800.0  # 实测 63 万文件约 3 分钟、55 万文件约 13 分钟
 

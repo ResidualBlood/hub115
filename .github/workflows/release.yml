@@ -30,6 +30,61 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Verify tag matches hub115.__version__
+        shell: python3 {0}
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          import ast, os, subprocess
+
+          tag = (os.environ.get("INPUT_TAG") or os.environ.get("REF_NAME") or "").strip()
+          if not tag:
+              raise SystemExit("Missing tag name")
+          if not tag.startswith("v") or len(tag) <= 1 or tag.startswith("vv"):
+              raise SystemExit(f"Invalid release tag {tag!r}: expected format 'v<version>' (e.g. v0.12.8)")
+          expected_ver = tag[1:]
+
+          try:
+              subprocess.check_output(
+                  ["git", "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}"],
+                  text=True,
+                  encoding="utf-8",
+              )
+          except subprocess.CalledProcessError as exc:
+              raise SystemExit(f"Tag refs/tags/{tag} does not exist or does not point to a commit") from exc
+
+          try:
+              src = subprocess.check_output(
+                  ["git", "show", f"refs/tags/{tag}:hub115/__init__.py"],
+                  text=True,
+                  encoding="utf-8",
+              )
+          except subprocess.CalledProcessError as exc:
+              raise SystemExit(f"Failed to read hub115/__init__.py at refs/tags/{tag}") from exc
+
+          tree = ast.parse(src, filename=f"{tag}:hub115/__init__.py")
+          actual_ver = None
+          for node in tree.body:
+              if isinstance(node, ast.Assign):
+                  for target in node.targets:
+                      if isinstance(target, ast.Name) and target.id == "__version__":
+                          if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                              actual_ver = node.value.value.strip()
+              elif isinstance(node, ast.AnnAssign):
+                  if isinstance(node.target, ast.Name) and node.target.id == "__version__":
+                      if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                          actual_ver = node.value.value.strip()
+
+          if not actual_ver:
+              raise SystemExit(f"Could not find string literal __version__ in hub115/__init__.py at {tag}")
+          if actual_ver != expected_ver:
+              raise SystemExit(
+                  f"Version mismatch for tag {tag}: expected hub115.__version__ == {expected_ver!r}, "
+                  f"got {actual_ver!r}. Please bump hub115/__init__.py before tagging."
+              )
+          print(f"Verified: tag {tag} matches hub115.__version__ == {actual_ver!r}")
+
       - name: Extract release notes from CHANGELOG.md
         id: notes
         shell: python3 {0}
@@ -43,7 +98,7 @@ jobs:
           tag = (os.environ.get("INPUT_TAG") or os.environ.get("REF_NAME") or "").strip()
           if not tag:
               raise SystemExit("Missing tag name")
-          ver = tag.lstrip("v")
+          ver = tag[1:] if tag.startswith("v") else tag
           repo = os.environ["REPO"]
 
           cl = pathlib.Path("CHANGELOG.md")

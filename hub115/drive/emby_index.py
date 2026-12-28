@@ -234,6 +234,7 @@ class EmbyLocalIndex:
         cid: str,
         *,
         root_ancestors_fn: Callable[[str], Optional[list[dict[str, str]]]],
+        strict: bool = False,
     ) -> list[dict[str, str]]:
         root_name = ms.cloud_path.strip("/").rsplit("/", 1)[-1] if ms.cloud_path.strip("/") else (ms.label or ms.name)
         known_root_path = root_ancestors_fn(ms.cloud_cid)
@@ -262,6 +263,9 @@ class EmbyLocalIndex:
                 break
             rel_chain.append({"cid": str(r["cid"]), "name": str(r["name"] or cur)})
             cur = str(r["parent_cid"] or "")
+        if strict and cur != ms.cloud_cid:
+            # 写操作路径校验模式下，若 SQLite 父链断裂未到达映射根，返回空列表触发 live 补查
+            return []
         rel_chain.reverse()
         return base + rel_chain
 
@@ -364,8 +368,20 @@ class EmbyLocalIndex:
 
         total = len(merged)
         off = max(0, int(offset or 0))
-        lim = max(1, min(int(limit or 100), 200))
+        lim = max(1, int(limit or 100))
         path_nodes = self._build_path_nodes(conn, ms, cid, root_ancestors_fn=root_ancestors_fn)
+        # 计算当前映射自身的 SQLite 指纹（不含全局 life_state，避免其他映射生活事件引发无关目录重刷）
+        rev_parts = [str(ms.db_id or 0), str(total)]
+        try:
+            mr = conn.execute(
+                "SELECT COALESCE(last_run_id, 0), COALESCE(updated_at, '') FROM mappings WHERE id = ?",
+                (ms.db_id,),
+            ).fetchone()
+            if mr is not None:
+                rev_parts.append(str(mr[0]))
+                rev_parts.append(str(mr[1]))
+        except Exception:
+            pass
         return {
             "cid": cid,
             "count": total,
@@ -374,6 +390,7 @@ class EmbyLocalIndex:
             "offset": off,
             "limit": lim,
             "mapping_label": ms.label or ms.name,
+            "cache_rev": "s:" + ":".join(rev_parts),
         }
 
     def get_item_info(

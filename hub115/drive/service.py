@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any, Iterator, Optional
 
 from api115 import (
@@ -29,7 +29,7 @@ from api115 import (
     PartialBatchError,
     create_client,
 )
-from api115.errors import CookieUnconfirmedError
+from api115.errors import CookieUnconfirmedError, HttpApiError
 from api115.utils import RISK_PAT
 
 from ..core.config import HubConfig
@@ -38,6 +38,7 @@ from ..core.locks import AccountLockBusyError, acquire_lock_with_wait
 from ..sync.remote import _peek_cookie_uid
 from .cache import ItemRegistry, PageCache
 from .emby_index import EmbyLocalIndex
+from .filetypes import FileFilter
 from .policy import DirCachePolicyStore
 from .recycle import RecycleMixin
 from .subtree import P115SubtreeCache, P115SubtreeSnapshot
@@ -243,14 +244,18 @@ class DriveService(RecycleMixin):
         # 整理/合并作业运行中由本服务新增的脏标记：job_key -> {root_cid: {cid,...}}
         self._job_marks_lock = threading.Lock()
         self._job_marks: dict[str, dict[str, set[str]]] = {}
+        self._closing = threading.Event()
+        self._idx_warm_thread: Optional[threading.Thread] = None
         # 启动后台预热磁盘快照轻量索引（仅主账号实例启动一次，避免多个实例重复扫描）
         if self._is_master and hasattr(self.policies, "ensure_index_loaded"):
             try:
-                threading.Thread(
+                t_idx = threading.Thread(
                     target=self.policies.ensure_index_loaded, name="hub115-dircache-idx", daemon=True
-                ).start()
+                )
+                self._idx_warm_thread = t_idx
+                t_idx.start()
             except Exception:
-                pass
+                self._idx_warm_thread = None
 
     def _account_cfg(self) -> dict[str, Any]:
         if self._account_cfg_getter is not None:
@@ -623,8 +628,12 @@ class DriveService(RecycleMixin):
         t.start()
 
     def _schedule_persist(self, trees: Iterable[P115SubtreeSnapshot], *, delay: float = _PERSIST_DEBOUNCE_SEC) -> None:
+        if self._closing.is_set():
+            return
         now = time.monotonic()
         with self._persist_cv:
+            if self._closing.is_set():
+                return
             for t in trees:
                 if t is None:
                     continue
@@ -638,11 +647,13 @@ class DriveService(RecycleMixin):
             self._persist_cv.notify_all()
 
     def _persist_loop(self) -> None:
-        while True:
+        while not self._closing.is_set():
             due: list[P115SubtreeSnapshot] = []
             with self._persist_cv:
-                while not self._persist_pending:
+                while not self._persist_pending and not self._closing.is_set():
                     self._persist_cv.wait(timeout=60.0)
+                if self._closing.is_set():
+                    return
                 now = time.monotonic()
                 nxt = min(ent[1] for ent in self._persist_pending.values())
                 if nxt > now:
@@ -1021,10 +1032,12 @@ class DriveService(RecycleMixin):
         source: str = "",
     ) -> None:
         r = str(root_cid or "").strip()
-        if not r or r == "0":
+        if not r or r == "0" or self._closing.is_set():
             return
         now = time.monotonic()
         with self._recon_cv:
+            if self._closing.is_set():
+                return
             t = self._recon_tasks.get(r)
             if t is None:
                 t = {
@@ -1066,10 +1079,12 @@ class DriveService(RecycleMixin):
             return r in self._recon_tasks or self._recon_running_root == r
 
     def _recon_loop(self) -> None:
-        while True:
+        while not self._closing.is_set():
             with self._recon_cv:
-                while not self._recon_tasks:
+                while not self._recon_tasks and not self._closing.is_set():
                     self._recon_cv.wait(timeout=60.0)
+                if self._closing.is_set():
+                    return
                 now = time.monotonic()
                 root, task = min(self._recon_tasks.items(), key=lambda kv: kv[1]["due"])
                 if task["due"] > now:
@@ -1488,7 +1503,24 @@ class DriveService(RecycleMixin):
         return pol
 
     def close(self) -> None:
-        """服务关闭：先把防抖中的修补快照立即落盘，再关闭客户端（不清缓存、不删盘）。"""
+        """服务关闭：停止后台线程、先把防抖中的修补快照立即落盘，再关闭客户端（不清缓存、不删盘）。"""
+        self._closing.set()
+        with self._persist_cv:
+            self._persist_cv.notify_all()
+        with self._recon_cv:
+            self._recon_tasks.clear()
+            self._recon_cv.notify_all()
+        cur = threading.current_thread()
+        for t in (self._idx_warm_thread, self._persist_thread, self._recon_thread):
+            if t is not None and t is not cur and t.is_alive():
+                t.join(timeout=5.0)
+        with self._persist_cv:
+            if self._persist_thread is not None and not self._persist_thread.is_alive():
+                self._persist_thread = None
+        with self._recon_cv:
+            if self._recon_thread is not None and not self._recon_thread.is_alive():
+                self._recon_thread = None
+        self._closing.clear()
         self.flush_pending_persists()
         self.reset_clients_only()
 
@@ -1553,6 +1585,8 @@ class DriveService(RecycleMixin):
             return exc
         if isinstance(exc, FileNotFoundError):
             return DriveNotFoundError(str(exc) or "目标目录在云端已不存在")
+        if isinstance(exc, HttpApiError) and exc.status_code >= 500:
+            return DriveError(str(exc), status=exc.status_code)
         if isinstance(exc, CookieUnconfirmedError):
             return DriveError(str(exc), status=503)
         if isinstance(exc, BatchFatalError):
@@ -1837,10 +1871,14 @@ class DriveService(RecycleMixin):
         folders_first: bool = True,
         dirs_only: bool = False,
         force: bool = False,
+        local_only: bool = False,
     ) -> dict[str, Any]:
+        if local_only and force:
+            raise DriveError("local_only 与 force 不能同时启用", status=400)
         cid_s = _validate_cid(cid, field="cid", allow_root=True)
         off = max(0, int(offset or 0))
-        lim = max(1, min(int(limit or 100), 200))
+        max_lim = 2000 if local_only else 200
+        lim = max(1, min(int(limit or 100), max_lim))
         eff_order = str(order or "file_name").strip()
         if eff_order not in ("file_name", "file_size", "user_utime", "file_type"):
             eff_order = "file_name"
@@ -1890,7 +1928,7 @@ class DriveService(RecycleMixin):
                 rebuilding = force_rebuilding or self.subtree_cache.is_warming(t_root)
                 with hit_tree._op_lock:
                     dir_dirty = cid_s in hit_tree.dirty_cids or hit_tree.needs_full_rebuild
-                if dir_dirty and not self.is_reconcile_pending(t_root) and not rebuilding:
+                if dir_dirty and not local_only and not self.is_reconcile_pending(t_root) and not rebuilding:
                     self._enqueue_reconcile(t_root, delay=1.0, source="read-dirty")
                 return {
                     "cid": cid_s,
@@ -1949,10 +1987,14 @@ class DriveService(RecycleMixin):
                             "tree_cached": False,
                             "tree_warming": False,
                             "sqlite_index": True,
-                            "cache_rev": f"s:{int(getattr(self.emby_index, '_gen', 0) or 0)}",
+                            "cache_rev": str(sq_page.get("cache_rev") or "s:0"),
                             "cache_policy": pol,
                             "cooldown": self._cooldown_seconds(),
                         }
+
+        # local_only 硬守卫：未命中子树缓存与 Emby SQLite 索引时，绝不回源打 115 云端 API
+        if local_only:
+            raise DriveError("本地目录树缓存或索引未命中，已跳过 115 云端回源", status=409, extra={"local_miss": True})
 
         _SYS_ROOT_ORDER = {"手机相册": 0, "云下载": 1, "最近接收": 2}
 
@@ -2211,6 +2253,7 @@ class DriveService(RecycleMixin):
             "from_cache": from_cache,
             "tree_cached": tree_cached,
             "tree_warming": tree_warming,
+            "tree_oversized": bool((not tree_warming) and (not tree_cached) and cid_s != "0" and self.subtree_cache.is_oversized(cid_s)),
             "sqlite_index": False,
             "cache_rev": self._cache_rev_token(self.subtree_cache.find_tree(cid_s) if tree_cached else None),
             "cache_policy": pol,
@@ -2234,13 +2277,17 @@ class DriveService(RecycleMixin):
         offset: int = 0,
         limit: int = 100,
         force: bool = False,
+        local_only: bool = False,
     ) -> dict[str, Any]:
+        if local_only and force:
+            raise DriveError("local_only 与 force 不能同时启用", status=400)
         cid_s = _validate_cid(cid, field="cid", allow_root=True)
         kw = str(keyword or "").strip()
         if not kw:
             raise DriveError("请输入搜索关键词", status=400)
         off = max(0, int(offset or 0))
-        lim = max(1, min(int(limit or 100), 200))
+        max_lim = 2000 if local_only else 200
+        lim = max(1, min(int(limit or 100), max_lim))
 
         # 优先在已就绪的子树内存快照内做 0-API 递归秒搜（免消耗 115 搜索接口额度与风控风险）
         tree_cached = False
@@ -2255,6 +2302,9 @@ class DriveService(RecycleMixin):
             from_cache = True
             tree_cached = True
             path_nodes = sub_res.get("path") or self.registry.get_dir_path(cid_s) or []
+            self.registry.remember_items(raw_res.get("items") or [], fallback_pid=cid_s)
+        elif local_only:
+            raise DriveError("本地子树缓存未命中，已跳过 115 云端搜索", status=409, extra={"local_miss": True})
         else:
             key = ("s", cid_s, kw, off, lim)
 
@@ -2296,6 +2346,141 @@ class DriveService(RecycleMixin):
             "scope": dir_scope,
             "from_cache": from_cache,
             "tree_cached": tree_cached,
+            "cooldown": self._cooldown_seconds(),
+        }
+
+    def list_filtered(
+        self,
+        cid: str,
+        spec: FileFilter,
+        *,
+        offset: int = 0,
+        limit: int = 200,
+        order: str = "file_name",
+        asc: bool = True,
+        force: bool = False,
+        local_only: bool = False,
+    ) -> dict[str, Any]:
+        """
+        非根目录递归文件筛选（绝不修改 list_dir 主流程、不使用 SQLite 作为结果源、不主动触发建树）：
+          - 禁止 cid="0" 全盘递归筛选（400）；
+          - 非 force 且命中未脏子树 -> filter_source="tree" (0 API，local_only 允许单块最高 2000)；
+          - 否则 local_only=True -> 409 local_miss；
+          - 否则 -> filter_source="live"（115 原生单页递归筛选，严格 1 次 API/页，缓存沿用 search_ttl，不套永久策略/不落盘）。
+        """
+        if local_only and force:
+            raise DriveError("local_only 与 force 不能同时启用", status=400)
+        cid_s = _validate_cid(cid, field="cid", allow_root=True)
+        if cid_s == "0":
+            raise DriveError("115 根目录不允许全盘递归筛选，请先进入子目录", status=400)
+        off = max(0, int(offset or 0))
+        eff_order = str(order or "file_name").strip()
+        if eff_order not in ("file_name", "file_size", "user_utime", "file_type"):
+            eff_order = "file_name"
+
+        tree_cached = False
+        filter_source = "live"
+        cache_rev = ""
+        sub_res: Optional[dict[str, Any]] = None
+        sub_tree: Optional[P115SubtreeSnapshot] = None
+
+        if not force:
+            pol = self._resolve_cache_policy(cid_s, self.registry.get_dir_path(cid_s) or [])
+            sub_tree = self._find_tree_or_disk(cid_s, pol)
+            if sub_tree is not None and not sub_tree.is_dirty_within(cid_s):
+                lim_tree = max(1, min(int(limit or 200), 2000 if local_only else 200))
+                sub_res = sub_tree.filter_files(
+                    cid_s,
+                    spec,
+                    offset=off,
+                    limit=lim_tree,
+                    order=eff_order,
+                    asc=bool(asc),
+                )
+
+        if sub_res is not None:
+            raw_res = sub_res
+            lim = int(sub_res.get("limit") or limit or 200)
+            from_cache = True
+            tree_cached = True
+            filter_source = "tree"
+            path_nodes = sub_res.get("path") or self.registry.get_dir_path(cid_s) or []
+            if path_nodes:
+                self.registry.remember_dir_path(cid_s, path_nodes)
+            self.registry.remember_items(raw_res.get("items") or [], fallback_pid=cid_s)
+            cache_rev = self._cache_rev_token(sub_tree)
+        elif local_only:
+            raise DriveError("本地子树缓存未命中，已跳过 115 云端筛选", status=409, extra={"local_miss": True})
+        else:
+            lim = max(1, min(int(limit or 200), 200))
+            key = ("f", cid_s, spec.file_type, spec.suffix, eff_order, bool(asc), off, lim)
+
+            def _fetch() -> dict[str, Any]:
+                self._raise_if_cooldown()
+                with self._read_lane.acquire():
+                    self._raise_if_cooldown()
+                    try:
+                        api, _ = self._ensure_client("read")
+                        return api.list_filter_page(
+                            cid_s,
+                            file_type=spec.type_id,
+                            suffix=spec.suffix,
+                            offset=off,
+                            limit=lim,
+                            order=eff_order,
+                            asc=bool(asc),
+                            page_cap=200,
+                            other_category_exts=spec.other_category_exts,
+                        )
+                    except Exception as exc:
+                        raise self._wrap_api_exc(exc) from exc
+
+            raw_res, from_cache = self.cache.get_or_fetch(
+                key,
+                ttl=self.cache.search_ttl,
+                force=bool(force),
+                owner_cid=cid_s,
+                fetch_fn=_fetch,
+                ancestors_fn=lambda d: [n.get("cid", "") for n in (d.get("path") or [])],
+            )
+            path_nodes = raw_res.get("path") or self.registry.get_dir_path(cid_s) or []
+            if path_nodes:
+                self.registry.remember_dir_path(cid_s, path_nodes)
+            self.registry.remember_items(raw_res.get("items") or [], fallback_pid=cid_s)
+
+        cfg = self._cfg_getter()
+        with self._ro_conn() as conn:
+            scopes = self._load_scopes(conn, cfg)
+            dir_scope, decorated = decorate_page_items(
+                scopes, cfg, cid_s, path_nodes, raw_res.get("items") or [], is_search=True
+            )
+
+        next_off = int(
+            raw_res.get("next_offset")
+            if raw_res.get("next_offset") is not None
+            else (off + len(decorated))
+        )
+        return {
+            "cid": cid_s,
+            "path": path_nodes,
+            "filter": spec.to_dict(),
+            "recursive": True,
+            "filter_source": filter_source,
+            "count": int(raw_res.get("count") or 0),
+            "offset": off,
+            "limit": lim,
+            "next_offset": next_off,
+            "has_more": bool(raw_res.get("has_more")),
+            "partial": False,
+            "partial_reason": "",
+            "scanning": False,
+            "scan": {"dirs": 0, "entries": 0},
+            "items": decorated,
+            "scope": dir_scope,
+            "from_cache": from_cache,
+            "tree_cached": tree_cached,
+            "tree_warming": False,
+            "cache_rev": cache_rev,
             "cooldown": self._cooldown_seconds(),
         }
 
@@ -2442,14 +2627,54 @@ class DriveService(RecycleMixin):
         except Exception:
             pass
 
-    def _ensure_dir_path(self, cid: str) -> list[dict[str, str]]:
-        """获取目录完整祖先链（优先命中 ItemRegistry 0 API；未命中再发 1 次 get_dir_ancestors）。"""
+    _MAX_LIVE_PARENT_PATH_LOOKUPS = 20
+
+    def _resolve_dir_path_local(
+        self,
+        cid: str,
+        *,
+        conn: Any = None,
+        scopes: Optional[Sequence[Any]] = None,
+    ) -> Optional[list[dict[str, str]]]:
+        """0-API 尝试从 ItemRegistry / 内存子树 / Emby SQLite（映射根路径已知时）解析目录完整祖先链。"""
         cid_s = _validate_cid(cid, field="cid", allow_root=True)
         if cid_s == "0":
             return []
         cached = self.registry.get_dir_path(cid_s)
         if cached is not None:
             return cached
+        hit_tree = self.subtree_cache.find_tree(cid_s)
+        if hit_tree is not None:
+            with hit_tree._op_lock:
+                nodes = hit_tree.get_ancestors(cid_s)
+            if nodes:
+                self.registry.remember_dir_path(cid_s, nodes)
+                return nodes
+        if self._is_master and conn is not None and scopes is not None:
+            ms = self.emby_index._resolve_dir_mapping(conn, scopes, cid_s)
+            if ms is not None and ms.db_id is not None:
+                root_nodes = self.registry.get_dir_path(ms.cloud_cid)
+                if root_nodes is None:
+                    rt_tree = self.subtree_cache.find_tree(ms.cloud_cid)
+                    if rt_tree is not None:
+                        with rt_tree._op_lock:
+                            root_nodes = rt_tree.get_ancestors(ms.cloud_cid)
+                        if root_nodes:
+                            self.registry.remember_dir_path(ms.cloud_cid, root_nodes)
+                if root_nodes:
+                    nodes = self.emby_index._build_path_nodes(
+                        conn,
+                        ms,
+                        cid_s,
+                        root_ancestors_fn=lambda _c, _rn=root_nodes: _rn,
+                        strict=True,
+                    )
+                    if nodes:
+                        self.registry.remember_dir_path(cid_s, nodes)
+                        return nodes
+        return None
+
+    def _fetch_dir_path_live(self, cid_s: str) -> list[dict[str, str]]:
         self._raise_if_cooldown()
         with self._read_lane.acquire():
             try:
@@ -2461,41 +2686,215 @@ class DriveService(RecycleMixin):
         self.registry.remember_dir_path(cid_s, nodes)
         return nodes
 
+    def _ensure_dir_path(self, cid: str) -> list[dict[str, str]]:
+        """获取目录完整祖先链（依次命中 ItemRegistry -> 内存子树 -> SQLite 祖先链 -> 1 次 live get_dir_ancestors）。"""
+        cid_s = _validate_cid(cid, field="cid", allow_root=True)
+        if cid_s == "0":
+            return []
+        local = self._resolve_dir_path_local(cid_s)
+        if local is not None:
+            return local
+        if self._is_master:
+            cfg = self._cfg_getter()
+            with self._ro_conn() as conn:
+                if conn is not None:
+                    scopes = self._load_scopes(conn, cfg)
+                    local = self._resolve_dir_path_local(cid_s, conn=conn, scopes=scopes)
+                    if local is not None:
+                        return local
+                    ms = self.emby_index._resolve_dir_mapping(conn, scopes, cid_s)
+                    if ms is not None and ms.db_id is not None and ms.cloud_cid and ms.cloud_cid != cid_s:
+                        root_nodes = self._fetch_dir_path_live(ms.cloud_cid)
+                        nodes = self.emby_index._build_path_nodes(
+                            conn,
+                            ms,
+                            cid_s,
+                            root_ancestors_fn=lambda _c, _rn=root_nodes: _rn,
+                            strict=True,
+                        )
+                        if nodes:
+                            self.registry.remember_dir_path(cid_s, nodes)
+                            return nodes
+        return self._fetch_dir_path_live(cid_s)
+
     def _resolve_item_parent_paths(
         self,
         items: Sequence[Mapping[str, Any]],
         fallback_cid: str,
     ) -> dict[str, list[dict[str, str]]]:
-        """按每个条目真实的 parent_id 去重获取完整祖先链（常规浏览仅 1 个父目录 0 API；搜索结果精准逐父补查）。"""
+        """按每个条目真实的 parent_id 去重获取完整祖先链；单次操作预检 live 补查上限（<=20），超限直接 409。"""
         pids = {str(it.get("parent_id") or fallback_cid or "0") for it in items}
         pids.add(str(fallback_cid or "0"))
         out: dict[str, list[dict[str, str]]] = {}
-        for pid in sorted(pids):
-            out[pid] = self._ensure_dir_path(pid)
+        unresolved: list[str] = []
+        sqlite_pending: list[tuple[str, Any]] = []  # (pid, MappingScopeInfo)
+        sqlite_roots_needed: set[str] = set()
+
+        cfg = self._cfg_getter() if self._is_master else None
+        with (self._ro_conn() if self._is_master else nullcontext(None)) as conn:
+            scopes = self._load_scopes(conn, cfg) if (conn is not None and cfg is not None) else None
+            for pid in sorted(pids):
+                hit = self._resolve_dir_path_local(pid, conn=conn, scopes=scopes)
+                if hit is not None:
+                    out[pid] = hit
+                    continue
+                if conn is not None and scopes is not None:
+                    ms = self.emby_index._resolve_dir_mapping(conn, scopes, pid)
+                    if ms is not None and ms.db_id is not None and ms.cloud_cid:
+                        sqlite_pending.append((pid, ms))
+                        sqlite_roots_needed.add(ms.cloud_cid)
+                        continue
+                unresolved.append(pid)
+
+            live_targets = set(unresolved) | sqlite_roots_needed
+            if len(live_targets) > self._MAX_LIVE_PARENT_PATH_LOOKUPS:
+                raise DriveConflictError(
+                    f"选中条目横跨 {len(live_targets)} 个未缓存文件夹（单次最多实时补查 {self._MAX_LIVE_PARENT_PATH_LOOKUPS} 个父目录），请分批操作"
+                )
+
+            if sqlite_roots_needed and conn is not None:
+                root_map: dict[str, list[dict[str, str]]] = {}
+                for rcid in sorted(sqlite_roots_needed):
+                    root_map[rcid] = self._fetch_dir_path_live(rcid)
+                for pid, ms in sqlite_pending:
+                    rnodes = root_map.get(ms.cloud_cid) or []
+                    nodes = self.emby_index._build_path_nodes(
+                        conn,
+                        ms,
+                        pid,
+                        root_ancestors_fn=lambda _c, _rn=rnodes: _rn,
+                        strict=True,
+                    )
+                    if nodes:
+                        self.registry.remember_dir_path(pid, nodes)
+                        out[pid] = nodes
+                    else:
+                        unresolved.append(pid)
+
+        for pid in unresolved:
+            out[pid] = self._fetch_dir_path_live(pid)
         return out
+
+    def _rehydrate_item_from_info(self, info: Mapping[str, Any], *, fallback_pid: str, trust_paths: bool) -> None:
+        fid = str(info.get("id") or "").strip()
+        if not fid:
+            return
+        paths = info.get("paths") or []
+        pid = str(paths[-1]["cid"]) if paths and paths[-1].get("cid") else (fallback_pid or "0")
+        node = {
+            "id": fid,
+            "parent_id": pid,
+            "name": str(info.get("name") or ""),
+            "is_dir": bool(info.get("is_dir")),
+            "size": int(info.get("size") or 0),
+            "sha1": str(info.get("sha1") or "").strip().upper(),
+            "pickcode": str(info.get("pickcode") or "").strip(),
+            "mtime": int(info.get("mtime") or 0),
+        }
+        self.registry.remember_items(
+            [node],
+            fallback_pid=pid,
+            parent_path_nodes=paths if trust_paths else None,
+        )
 
     def _get_items_or_rehydrate(
         self,
         fid_list: list[str],
         from_cid: str,
     ) -> tuple[list[dict[str, Any]], list[str]]:
-        """从内存注册表读取条目；若因服务重启或 LRU 淘汰缺失，按当前目录（优先磁盘/子树/Emby 索引，0 API）回填一次。"""
+        """从内存注册表读取条目；若因服务重启或 LRU 淘汰缺失，依次按内存子树、磁盘子树、SQLite（按 fid）与直接子项回填。"""
         items, missing = self.registry.get_many(fid_list)
-        if not missing or not from_cid:
+        if not missing:
             return items, missing
         try:
-            pol = self._resolve_cache_policy(from_cid, self.registry.get_dir_path(from_cid) or [])
-            hit_tree = self._find_tree_or_disk(from_cid, pol)
-            if hit_tree is not None:
-                raw_page = hit_tree.list_folder(from_cid, offset=0, limit=10000)
-                pnodes = raw_page.get("path") or []
-                self.registry.remember_dir_path(from_cid, pnodes)
-                self.registry.remember_items(raw_page.get("items") or [], fallback_pid=from_cid, parent_path_nodes=pnodes)
+            # 1) 内存子树按任意深度 fid 零 API 精准查找（支持跨子目录筛选/搜索结果）
+            for mfid in list(missing):
+                sub_info = self.subtree_cache.find_item(mfid)
+                if sub_info is not None:
+                    self._rehydrate_item_from_info(sub_info, fallback_pid=from_cid or "0", trust_paths=True)
+            items, missing = self.registry.get_many(fid_list)
+            if not missing:
+                return items, missing
+
+            # 2) from_cid 对应磁盘子树（任意深度按 fid 查找，不只看直接子项）
+            if from_cid:
+                pol = self._resolve_cache_policy(from_cid, self.registry.get_dir_path(from_cid) or [])
+                hit_tree = self._find_tree_or_disk(from_cid, pol)
+                if hit_tree is not None:
+                    with hit_tree._op_lock:
+                        pnodes = hit_tree.get_ancestors(from_cid)
+                    if pnodes:
+                        self.registry.remember_dir_path(from_cid, pnodes)
+                    for mfid in list(missing):
+                        sub_info = hit_tree.get_item_info(mfid)
+                        if sub_info is not None:
+                            self._rehydrate_item_from_info(sub_info, fallback_pid=from_cid, trust_paths=True)
+                    items, missing = self.registry.get_many(fid_list)
+                    if not missing:
+                        return items, missing
+
+            # 3) Emby SQLite 按 fid/cid 直接查表回填（任意深度，不限于 from_cid 直接子项，只登记缺失条目）
+            if self._is_master and missing:
+                cfg = self._cfg_getter()
+                with self._ro_conn() as conn:
+                    if conn is not None:
+                        scopes = self._load_scopes(conn, cfg)
+                        enabled_mids = {s.db_id for s in scopes if s.enabled and s.has_baseline and s.db_id is not None}
+                        if enabled_mids:
+                            need_list = list(missing)
+                            ph = ",".join("?" for _ in need_list)
+                            found_nodes: list[dict[str, Any]] = []
+                            for r in conn.execute(
+                                f"SELECT fid, mapping_id, parent_cid, name, size, mtime, pickcode, sha1 "
+                                f"FROM master_files WHERE fid IN ({ph})",
+                                need_list,
+                            ).fetchall():
+                                if int(r["mapping_id"]) not in enabled_mids:
+                                    continue
+                                found_nodes.append(
+                                    {
+                                        "id": str(r["fid"]),
+                                        "parent_id": str(r["parent_cid"] or from_cid or "0"),
+                                        "name": str(r["name"] or ""),
+                                        "is_dir": False,
+                                        "size": max(0, int(r["size"] or 0)),
+                                        "mtime": max(0, int(r["mtime"] or 0)),
+                                        "pickcode": str(r["pickcode"] or ""),
+                                        "sha1": str(r["sha1"] or "").strip().upper(),
+                                    }
+                                )
+                            got_ids = {x["id"] for x in found_nodes}
+                            rem_dirs = [x for x in need_list if x not in got_ids]
+                            if rem_dirs:
+                                ph_d = ",".join("?" for _ in rem_dirs)
+                                for r in conn.execute(
+                                    f"SELECT cid, mapping_id, parent_cid, name FROM master_dirs WHERE cid IN ({ph_d})",
+                                    rem_dirs,
+                                ).fetchall():
+                                    if int(r["mapping_id"]) not in enabled_mids:
+                                        continue
+                                    found_nodes.append(
+                                        {
+                                            "id": str(r["cid"]),
+                                            "parent_id": str(r["parent_cid"] or from_cid or "0"),
+                                            "name": str(r["name"] or ""),
+                                            "is_dir": True,
+                                            "size": 0,
+                                            "mtime": 0,
+                                            "pickcode": "",
+                                            "sha1": "",
+                                        }
+                                    )
+                            if found_nodes:
+                                self.registry.remember_items(found_nodes, fallback_pid=from_cid or "0")
                 items, missing = self.registry.get_many(fid_list)
                 if not missing:
                     return items, missing
-            self.list_dir(from_cid, offset=0, limit=200)
-            items, missing = self.registry.get_many(fid_list)
+
+            # 4) 兜底：回源拉取 from_cid 首页直接子项
+            if from_cid:
+                self.list_dir(from_cid, offset=0, limit=200)
+                items, missing = self.registry.get_many(fid_list)
         except Exception:
             pass
         return items, missing
@@ -2853,7 +3252,7 @@ class DriveService(RecycleMixin):
         if missing:
             raise DriveConflictError("部分文件信息已过期，请刷新当前目录后再移动")
 
-        # 逐项过滤已在目标目录中的条目（支持从搜索结果移动到搜索根目录）
+        # 逐项过滤已在目标目录中的条目（支持从搜索/筛选结果移动到根目录）
         movable_items = [it for it in items if str(it.get("parent_id") or from_s or "0") != dst_s]
         if not movable_items:
             return {
@@ -2862,6 +3261,21 @@ class DriveService(RecycleMixin):
                 "cloud": {"done": [], "skipped_conflicts": [], "failed": []},
                 "local": {"state": "skipped_outside"},
             }
+        # 记录批内重名去重前的数量（S2：与前端多选确认词 "DELETE" 保持一致）
+        orig_movable_count = len(movable_items)
+        # 批内同名去重（W4）：跨子目录多选同名文件/文件夹时仅移动首个，其余计入 skipped_conflicts 且不进入同名目录合并分支
+        seen_move_names: set[str] = set()
+        dedup_movable: list[dict[str, Any]] = []
+        batch_dup_names: list[str] = []
+        for it in movable_items:
+            nk = str(it.get("name") or "").casefold()
+            if nk and nk in seen_move_names:
+                batch_dup_names.append(str(it["name"]))
+            else:
+                if nk:
+                    seen_move_names.add(nk)
+                dedup_movable.append(it)
+        movable_items = dedup_movable
         movable_fids = [it["id"] for it in movable_items]
 
         path_by_pid = self._resolve_item_parent_paths(movable_items, from_s)
@@ -2908,7 +3322,7 @@ class DriveService(RecycleMixin):
                 )
                 srv_strm = int((impact.get("local") or {}).get("strm") or 0)
                 if impact.get("need_typed"):
-                    expect = movable_items[0]["name"] if len(movable_items) == 1 else "DELETE"
+                    expect = movable_items[0]["name"] if orig_movable_count == 1 else "DELETE"
                     if str(confirm_text or "").strip() != expect:
                         raise DriveError(
                             f"移出受控目录将同步删除 {srv_strm} 个本地 STRM（超过安全阈值），请输入「{expect}」确认后再执行",
@@ -2925,7 +3339,7 @@ class DriveService(RecycleMixin):
         partial_err = ""
         merged_top_dirs: list[str] = []
         merged_moved_items: list[dict[str, Any]] = []
-        merged_file_conflicts: list[str] = []
+        merged_file_conflicts: list[str] = list(batch_dup_names)
         emptied_src_parents: dict[str, str] = {}  # emptied_cid -> parent_cid
 
         all_move_inv = {from_s, dst_s}
@@ -3501,14 +3915,17 @@ class DriveService(RecycleMixin):
                             existing_names = {str(x["name"]).casefold() for x in pg_d.get("items") or []}
                         except Exception:
                             existing_names = set()
-                    if existing_names:
-                        kept: list[dict[str, Any]] = []
-                        for it in items:
-                            if str(it["name"]).casefold() in existing_names:
-                                skipped_names.append(str(it["name"]))
-                            else:
-                                kept.append(it)
-                        to_copy_items = kept
+                    seen_copy_names: set[str] = set(existing_names)
+                    kept: list[dict[str, Any]] = []
+                    for it in items:
+                        nk = str(it["name"]).casefold()
+                        if nk and nk in seen_copy_names:
+                            skipped_names.append(str(it["name"]))
+                        else:
+                            if nk:
+                                seen_copy_names.add(nk)
+                            kept.append(it)
+                    to_copy_items = kept
                     if not to_copy_items:
                         return {
                             "ok": True,

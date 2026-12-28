@@ -51,6 +51,7 @@
         searchBaseSnap: null,
         searchComposing: false,
         mountServerFiltered: false,
+        filterPollTimer: null,
         dropTimer: 0,
         copyFollowTimer: 0,
         pendingCopyTarget: null, // { prov, cid, until }
@@ -67,6 +68,212 @@
         const n = Number(v);
         if (!Number.isFinite(n)) return 0.5;
         return Math.max(MIN_RATIO, Math.min(MAX_RATIO, n));
+    }
+
+    function dualIsFilterOn(v) {
+        return !!(B.isFilterOn && B.isFilterOn(v));
+    }
+
+    function dualIsVirtual(v) {
+        return !!(B.isVirtualList && B.isVirtualList(v));
+    }
+
+    function dualFilterKey(v) {
+        return B.filterKeyOf ? B.filterKeyOf(v) : "";
+    }
+
+    function dualFilterBlockedRoot(v) {
+        return !!(B.isFilterBlockedRoot && B.isFilterBlockedRoot(v));
+    }
+
+    function cancelDualFilterPoll() {
+        if (DS.filterPollTimer) {
+            clearTimeout(DS.filterPollTimer);
+            DS.filterPollTimer = null;
+        }
+    }
+
+    function clearDualFilterState(view) {
+        cancelDualFilterPoll();
+        if (!view) return;
+        view.fileFilter = null;
+        view.filterBaseSnap = null;
+        view.filterMeta = null;
+        view.filterLiveDirty = false;
+    }
+
+    function renderDualFilterUi(view) {
+        const pill = $("#dpFilterPill");
+        const pillTxt = $("#dpFilterPillTxt");
+        const btn = $("#dpFilterBtn");
+        const blocked = dualFilterBlockedRoot(view);
+        const on = dualIsFilterOn(view);
+        if (pill) {
+            pill.hidden = !on;
+            if (on && pillTxt) {
+                pillTxt.textContent = view.fileFilter.label;
+                pill.title = `当前筛选：${view.fileFilter.label}（点击 × 清除）`;
+            }
+        }
+        if (btn) {
+            btn.classList.toggle("on", on);
+            btn.classList.toggle("is-disabled", blocked);
+            btn.disabled = blocked;
+            btn.title = blocked
+                ? "115 根目录不支持全盘递归筛选，请先进入子目录"
+                : (on ? `文件筛选：${view.fileFilter.label}` : "文件筛选");
+        }
+    }
+
+    function dualFilterPollKey(v) {
+        if (!v) return "";
+        const s = v.src || { kind: "115" };
+        return `${B.provKeyOf(s)}:${B.folderIdOfView(v)}:${v.order || "file_name"}:${v.asc !== false ? 1 : 0}:${dualFilterKey(v)}`;
+    }
+
+    function captureDualFilterBaseSnap(view) {
+        if (!view || view.filterBaseSnap) return;
+        // M5：仅在当前目录已完成加载时记录基线，避免加载中把旧目录错存为当前目录基线
+        if (DS.loading || !view.fetchedAt) return;
+        const wrap = $("#dpTblWrap");
+        view.filterBaseSnap = {
+            provKey: B.provKeyOf(view.src || { kind: "115" }),
+            cid: B.folderIdOfView(view),
+            order: view.order || "file_name",
+            asc: view.asc !== false,
+            page: Math.max(1, Number(view.page || 1)),
+            items: Array.isArray(view.items) ? view.items.slice() : [],
+            total: Number(view.total || 0),
+            path: Array.isArray(view.path) ? view.path.map((n) => ({ cid: n.cid, name: n.name })) : [],
+            scope: view.scope || null,
+            fromCache: !!view.fromCache,
+            treeCached: !!view.treeCached,
+            treeOversized: !!view.treeOversized,
+            sqliteIndex: !!view.sqliteIndex,
+            cacheRev: view.cacheRev || "",
+            cachePolicy: view.cachePolicy || null,
+            cacheExpiresAt: Number(view.cacheExpiresAt || 0),
+            expanded: view.expanded instanceof Set ? new Set(view.expanded) : new Set(),
+            expKids: view.expKids instanceof Map ? new Map(view.expKids) : new Map(),
+            expKey: view.expKey || "",
+            flatMode: !!view.flatMode,
+            scrollTop: wrap ? wrap.scrollTop : 0,
+            win: window.HubScroll ? window.HubScroll.cloneWin(view.win) : null,
+            dirty: false,
+        };
+    }
+
+    function applyDualFilter(spec) {
+        const view = getDualView();
+        if (!view) return;
+        if (!spec || (!spec.type && !spec.suffix)) {
+            clearDualFilter();
+            return;
+        }
+        if (dualFilterBlockedRoot(view)) {
+            toast("115 根目录不支持全盘递归筛选，请先进入子目录", "info");
+            return;
+        }
+        cancelDualFilterPoll();
+        cancelDualSearchAutoTimer();
+        if (view.searchMode) {
+            view.searchMode = false;
+            view.searchQ = "";
+            DS.searchAutoTriggered = false;
+            if (DS.searchBaseSnap && !view.filterBaseSnap) {
+                view.filterBaseSnap = Object.assign({
+                    provKey: B.provKeyOf(view.src || { kind: "115" }),
+                    cid: B.folderIdOfView(view),
+                    order: view.order || "file_name",
+                    asc: view.asc !== false,
+                    dirty: false,
+                    scrollTop: 0,
+                }, DS.searchBaseSnap);
+            }
+            DS.searchBaseSnap = null;
+            view.localFilter = "";
+            const dpSearch = $("#dpSearchInp");
+            const dpClr = $("#dpSearchClr");
+            if (dpSearch) dpSearch.value = "";
+            if (dpClr) dpClr.style.display = "none";
+        }
+        if (!view.filterBaseSnap) captureDualFilterBaseSnap(view);
+        view.expanded = new Set();
+        view.expKids = new Map();
+        view.flatMode = false;
+        view.fileFilter = B.cloneFileFilter ? B.cloneFileFilter(spec) : spec;
+        view.filterMeta = null;
+        view.page = 1;
+        if (view.src && view.src.kind === "gd") {
+            view.src.pageToken = "";
+            view.src.tokenStack = [];
+            view.src.nextPageToken = "";
+        }
+        view.selected = new Set();
+        renderDualFilterUi(view);
+        fetchDualPage({ force: false });
+    }
+
+    function clearDualFilter() {
+        const view = getDualView();
+        if (!view || !dualIsFilterOn(view)) return;
+        cancelDualFilterPoll();
+        // M4：先作废并中止在途筛选请求，避免在途报错抹掉刚恢复的目录
+        DS.reqSeq++;
+        DS.loading = false;
+        DS.errMsg = "";
+        if (DS.abortCtrl) { try { DS.abortCtrl.abort(); } catch (_) {} DS.abortCtrl = null; }
+        abortDualAppend();
+        view.fileFilter = null;
+        view.filterMeta = null;
+        view.selected = new Set();
+        renderDualFilterUi(view);
+        const snap = view.filterBaseSnap;
+        const curProv = B.provKeyOf(view.src || { kind: "115" });
+        const curCid = B.folderIdOfView(view);
+        const curOrd = view.order || "file_name";
+        const curAsc = view.asc !== false;
+        // M2/M3：与主栏统一 provKey/cid/order/asc 字段，跨焦点切换后仍可 0-API 恢复并保留排序一致
+        if (snap && !snap.dirty && !view.filterLiveDirty && snap.provKey === curProv && snap.cid === curCid && snap.order === curOrd && snap.asc === curAsc) {
+            view.page = snap.page;
+            view.items = snap.items.slice();
+            view.total = snap.total;
+            view.path = snap.path.map((n) => ({ cid: n.cid, name: n.name }));
+            view.scope = snap.scope;
+            view.fromCache = snap.fromCache;
+            view.treeCached = snap.treeCached;
+            view.treeOversized = !!snap.treeOversized;
+            view.sqliteIndex = snap.sqliteIndex;
+            view.cacheRev = snap.cacheRev;
+            view.cachePolicy = snap.cachePolicy;
+            view.cacheExpiresAt = snap.cacheExpiresAt;
+            view.expanded = new Set(snap.expanded);
+            view.expKids = new Map(snap.expKids);
+            view.expKey = snap.expKey;
+            view.flatMode = snap.flatMode;
+            if (snap.win && window.HubScroll) view.win = window.HubScroll.cloneWin(snap.win);
+            const savedTop = Number(snap.scrollTop || 0);
+            view.filterBaseSnap = null;
+            view.filterLiveDirty = false;
+            renderDualAll();
+            recomputeAndApplyDiff();
+            const wrap = $("#dpTblWrap");
+            if (wrap) {
+                wrap.scrollTop = savedTop;
+                if (DS.vlist) DS.vlist.refresh();
+                requestAnimationFrame(syncDualFloatNav);
+            }
+            return;
+        }
+        view.filterBaseSnap = null;
+        view.filterLiveDirty = false;
+        view.page = 1;
+        if (view.src && view.src.kind === "gd") {
+            view.src.pageToken = "";
+            view.src.tokenStack = [];
+            view.src.nextPageToken = "";
+        }
+        fetchDualPage({ force: false });
     }
 
     function savePref() {
@@ -137,11 +344,312 @@
 
     // ============================================================ 布局测量与自适应
     function measureTopOffset() {
+        if (B.measureViewport) {
+            B.measureViewport();
+            return;
+        }
         const panes = $("#drvPanes");
         if (!panes || !isDualEffective()) return;
         const rect = panes.getBoundingClientRect();
         if (rect.top > 0) {
-            panes.style.setProperty("--dp-top", `${Math.ceil(rect.top + 18)}px`);
+            panes.style.setProperty("--dp-top", `${Math.ceil(rect.top + (window.scrollY || 0) + 18)}px`);
+        }
+    }
+
+    function isDualScroll(view) {
+        return Boolean(window.HubScroll && window.HubScroll.isScrollMode((view && view.viewMode) || "list"));
+    }
+
+    function ensureDualWin(view) {
+        if (!view) return null;
+        if (!view.win) view.win = window.HubScroll ? window.HubScroll.createWin() : { nextOffset: 0, nextToken: "", hasMore: false, origin: "live", rev: "", state: "idle", err: "", autoPages: 0, dirty: false, seq: 0, lastFetchAt: 0, treeOversized: false, revRestarts: 0, filling: false };
+        return view.win;
+    }
+
+    function abortDualAppend() {
+        DS.appendSeq = (DS.appendSeq || 0) + 1;
+        if (DS.appendAbort) {
+            try { DS.appendAbort.abort(); } catch (_) {}
+            DS.appendAbort = null;
+        }
+        const v = getDualView();
+        if (v && v.win) v.win.filling = false;
+    }
+
+    function syncDualFloatNav() {
+        const nav = $("#dpFloatNav");
+        const topBtn = $("#dpTopBtn");
+        const botBtn = $("#dpBotBtn");
+        if (!nav || !topBtn || !botBtn) return;
+        const wrap = $("#dpTblWrap");
+        if (!isDualEffective() || !wrap) {
+            nav.hidden = true;
+            return;
+        }
+        const canScroll = wrap.scrollHeight > wrap.clientHeight + 48;
+        nav.hidden = !canScroll;
+        if (canScroll) {
+            topBtn.disabled = wrap.scrollTop <= 8;
+            botBtn.disabled = (wrap.scrollHeight - wrap.scrollTop - wrap.clientHeight) <= 8;
+        }
+    }
+
+    function destroyDualVList() {
+        if (DS.vlist) {
+            DS.vlist.destroy();
+            DS.vlist = null;
+        }
+    }
+
+    function scheduleDualDiffThrottled() {
+        if (!DS.diff) return;
+        if (DS.diffThrottleTimer) return;
+        DS.diffThrottleTimer = setTimeout(() => {
+            DS.diffThrottleTimer = null;
+            recomputeAndApplyDiff();
+        }, 300);
+    }
+
+    async function startDualLocalFill(dualId, opts) {
+        opts = opts || {};
+        if (!window.HubScroll || !isDualEffective()) return;
+        const view = getDualView();
+        if (!view || !isDualScroll(view) || B.state().dualTabId !== dualId) return;
+        const w = ensureDualWin(view);
+        if (w.origin !== "local" || !w.hasMore || w.filling) return;
+        const cap = Number(opts.cap || window.HubScroll.LOCAL_AUTO_CAP);
+        if (!opts.manual && view.items.length >= cap) return;
+
+        const dirSeq = DS.reqSeq;
+        const vKey = dualViewKey(view);
+        const aSeq = ++DS.appendSeq;
+        if (DS.appendAbort) { try { DS.appendAbort.abort(); } catch (_) {} }
+        const ctrl = new AbortController();
+        DS.appendAbort = ctrl;
+        w.filling = true;
+        w.state = "loading";
+        renderDualPager();
+
+        const seen = new Set(view.items.map((x) => x && x.id).filter(Boolean));
+        const s = view.src || { kind: "115" };
+        try {
+            while (w.hasMore && view.items.length < cap) {
+                if (!isDualEffective() || dirSeq !== DS.reqSeq || aSeq !== DS.appendSeq || B.state().dualTabId !== dualId || dualViewKey(view) !== vKey || !isDualScroll(view)) return;
+                if (document.hidden && !opts.ignoreHidden) {
+                    w.state = "idle";
+                    renderDualPager();
+                    return;
+                }
+                const plan = window.HubScroll.planNext(w, s.kind);
+                if (!plan) { w.hasMore = false; break; }
+                const url = B.buildListUrl(view, { offset: plan.offset, pageToken: plan.pageToken, limit: plan.limit, localOnly: plan.localOnly });
+                const resp = await fetch(url, { credentials: "same-origin", signal: ctrl.signal });
+                if (dirSeq !== DS.reqSeq || aSeq !== DS.appendSeq || B.state().dualTabId !== dualId) return;
+                const data = await resp.json().catch(() => ({}));
+                if (resp.status === 409 && data && data.local_miss) {
+                    // M3：保留 hasMore，避免差异对比把未加载完的目录误判为完整
+                    w.state = "stale";
+                    w.err = "本地缓存已更新，请重新加载";
+                    renderDualTable();
+                    renderDualPager();
+                    return;
+                }
+                if (!resp.ok || data.ok === false) {
+                    w.state = "error";
+                    w.err = data.error || ("HTTP " + resp.status);
+                    renderDualTable();
+                    renderDualPager();
+                    return;
+                }
+                view.total = Number((s.kind === "gd" ? data.total : data.count) || Math.max(view.total, view.items.length));
+                const acc = window.HubScroll.acceptChunk(w, view.items, seen, s.kind, data, plan.limit);
+                if (acc.action === "scanning") {
+                    if (dualIsFilterOn(view)) {
+                        view.filterMeta = {
+                            recursive: data.recursive !== false,
+                            source: String(data.filter_source || "scan"),
+                            partial: !!data.partial,
+                            partialReason: String(data.partial_reason || ""),
+                            scanning: true,
+                            scan: data.scan || { dirs: 0, entries: 0 },
+                        };
+                    }
+                    renderDualBanner();
+                    renderDualTable();
+                    renderDualPager();
+                    const snapPoll = dualFilterPollKey(view);
+                    cancelDualFilterPoll();
+                    DS.filterPollTimer = setTimeout(() => {
+                        DS.filterPollTimer = null;
+                        const v2 = getDualView();
+                        if (v2 && dualFilterPollKey(v2) === snapPoll && dualIsFilterOn(v2)) {
+                            startDualLocalFill(B.state().dualTabId, { manual: true });
+                        }
+                    }, 1000);
+                    return;
+                }
+                if (acc.action === "restart" || acc.action === "stale") {
+                    w.state = "stale";
+                    w.err = "目录内容已变更，请重新加载";
+                    renderDualTable();
+                    renderDualPager();
+                    return;
+                }
+                renderDualTable();
+                renderDualPager();
+                scheduleDualDiffThrottled();
+                if (acc.action === "done" || !w.hasMore) break;
+                await new Promise((resolve) => requestAnimationFrame(resolve));
+            }
+            if (dirSeq === DS.reqSeq && aSeq === DS.appendSeq && B.state().dualTabId === dualId) {
+                w.state = "idle";
+                renderDualTable();
+                renderDualPager();
+                recomputeAndApplyDiff();
+            }
+        } catch (err) {
+            if (err && err.name === "AbortError") return;
+            if (dirSeq !== DS.reqSeq || aSeq !== DS.appendSeq) return;
+            w.state = "error";
+            w.err = (err && err.message) || "加载失败";
+            renderDualTable();
+            renderDualPager();
+        } finally {
+            w.filling = false;
+            if (DS.appendAbort === ctrl) DS.appendAbort = null;
+        }
+    }
+
+    async function appendDualNextPage(opts) {
+        opts = opts || {};
+        const manual = !!opts.manual;
+        if (!window.HubScroll || !isDualEffective()) return;
+        const st = B.state();
+        const dualId = st.dualTabId;
+        const view = getDualView();
+        if (!view || !isDualScroll(view)) return;
+        const w = ensureDualWin(view);
+        if (!w.hasMore || w.state === "loading" || w.filling || DS.loading) return;
+        // S4：失败、冷却、过期或软停状态绝不随滚动自动重试
+        if (!manual && (w.state === "error" || w.state === "cooldown" || w.state === "stale" || w.state === "paused")) {
+            return;
+        }
+        const s = view.src || { kind: "115" };
+        const is115 = s.kind === "115" || s.kind === "p115";
+
+        if (w.origin === "local") {
+            return startDualLocalFill(dualId, { manual: true, cap: view.items.length + window.HubScroll.LOCAL_LIMIT * 4 });
+        }
+        if (is115 && st.cooldownUntil > Date.now()) {
+            w.state = "cooldown";
+            w.err = "115 接口冷却中";
+            renderDualTable();
+            renderDualPager();
+            return;
+        }
+        if (!manual) {
+            if (view.localFilter) return;
+            if (!(DS.userGestureUntil > Date.now())) return;
+            DS.userGestureUntil = 0;
+            if (w.autoPages >= window.HubScroll.LIVE_AUTO_PAGES) {
+                w.state = "paused";
+                renderDualTable();
+                renderDualPager();
+                return;
+            }
+            if ((Date.now() - (w.lastFetchAt || 0)) < window.HubScroll.LIVE_MIN_GAP_MS) return;
+        } else {
+            w.autoPages = 0;
+        }
+        if (is115 && window._hub115LiveBusy) return;
+
+        const plan = window.HubScroll.planNext(w, s.kind);
+        if (!plan) { w.hasMore = false; renderDualPager(); return; }
+
+        const dirSeq = DS.reqSeq;
+        const aSeq = ++DS.appendSeq;
+        if (DS.appendAbort) { try { DS.appendAbort.abort(); } catch (_) {} }
+        const ctrl = new AbortController();
+        DS.appendAbort = ctrl;
+        if (is115) window._hub115LiveBusy = true;
+        w.lastFetchAt = Date.now();
+        w.state = "loading";
+        renderDualTable();
+        renderDualPager();
+
+        try {
+            const url = B.buildListUrl(view, { offset: plan.offset, pageToken: plan.pageToken, limit: plan.limit, localOnly: false });
+            const resp = await fetch(url, { credentials: "same-origin", signal: ctrl.signal });
+            if (dirSeq !== DS.reqSeq || aSeq !== DS.appendSeq || B.state().dualTabId !== dualId) return;
+            const data = await resp.json().catch(() => ({}));
+            if (data && Number(data.cooldown || 0) > 0) B.setCooldown(Number(data.cooldown));
+            if (!resp.ok || data.ok === false) {
+                w.state = (resp.status === 429 || (data && data.cooldown > 0)) ? "cooldown" : "error";
+                w.err = data.error || ("HTTP " + resp.status);
+                renderDualTable();
+                renderDualPager();
+                return;
+            }
+            if (s.kind === "gd") {
+                s.nextPageToken = data.next_page_token || "";
+                view.total = Number(data.total || Math.max(view.total, view.items.length));
+            } else {
+                view.total = Number(data.count || Math.max(view.total, view.items.length));
+            }
+            const seen = new Set(view.items.map((x) => x && x.id).filter(Boolean));
+            const acc = window.HubScroll.acceptChunk(w, view.items, seen, s.kind, data, plan.limit);
+            if (!manual) w.autoPages = (w.autoPages || 0) + 1;
+            if (dualIsFilterOn(view) && data.filter_source) {
+                view.filterMeta = {
+                    recursive: data.recursive !== false,
+                    source: String(data.filter_source || ""),
+                    partial: !!data.partial,
+                    partialReason: String(data.partial_reason || ""),
+                    scanning: !!data.scanning,
+                    scan: data.scan || { dirs: 0, entries: 0 },
+                };
+            }
+            if (acc.action === "scanning") {
+                renderDualBanner();
+                renderDualTable();
+                renderDualPager();
+                const snapPoll = dualFilterPollKey(view);
+                cancelDualFilterPoll();
+                DS.filterPollTimer = setTimeout(() => {
+                    DS.filterPollTimer = null;
+                    const v2 = getDualView();
+                    if (v2 && dualFilterPollKey(v2) === snapPoll && dualIsFilterOn(v2)) {
+                        appendDualNextPage({ manual: true });
+                    }
+                }, 1000);
+                return;
+            }
+            if (acc.action === "switch") {
+                fetchDualPage({ silent: true });
+                return;
+            }
+            if (acc.action === "stale" || acc.action === "restart") {
+                w.state = "stale";
+                w.err = "目录索引已更新，请点击重新加载";
+                renderDualBanner();
+                renderDualTable();
+                renderDualPager();
+                return;
+            }
+            renderDualBanner();
+            renderDualTable();
+            renderDualPager();
+            scheduleDualDiffThrottled();
+        } catch (err) {
+            if (err && err.name === "AbortError") return;
+            if (dirSeq !== DS.reqSeq || aSeq !== DS.appendSeq) return;
+            w.state = "error";
+            w.err = (err && err.message) || "加载失败";
+            renderDualTable();
+            renderDualPager();
+        } finally {
+            if (is115) window._hub115LiveBusy = false;
+            if (DS.appendAbort === ctrl) DS.appendAbort = null;
         }
     }
 
@@ -403,6 +911,10 @@
             expKids: new Map(),
             expKey: "",
             flatMode: false,
+            fileFilter: B.cloneFileFilter ? B.cloneFileFilter(v.fileFilter) : null,
+            filterBaseSnap: null,
+            filterMeta: v.filterMeta ? Object.assign({}, v.filterMeta) : null,
+            filterLiveDirty: false,
         };
     }
 
@@ -529,10 +1041,22 @@
     // ============================================================ 副栏数据拉取与归一化
     function normalizeDualData(view, data) {
         const s = view.src || { kind: "115" };
+        if (dualIsFilterOn(view)) {
+            view.filterMeta = {
+                recursive: data.recursive !== false,
+                source: String(data.filter_source || ""),
+                partial: !!data.partial,
+                partialReason: String(data.partial_reason || ""),
+                scanning: !!data.scanning,
+                scan: data.scan || { dirs: 0, entries: 0 },
+            };
+        } else {
+            view.filterMeta = null;
+        }
         if (s.kind === "gd") {
             view.path = Array.isArray(data.path) ? data.path.map((n) => ({ cid: n.id || n.cid, name: n.name })) : (view.path || []);
             view.items = Array.isArray(data.items) ? data.items : [];
-            view.total = Number(data.total != null ? data.total : view.items.length);
+            view.total = Number(data.total != null ? data.total : (data.count != null ? data.count : view.items.length));
             s.nextPageToken = String(data.next_page_token || "");
             view.treeCached = !!data.tree_cached;
             view.sqliteIndex = false;
@@ -577,8 +1101,12 @@
         if (!view) return;
         const force = !!opts.force;
         const silent = !!opts.silent;
+        const skipMem = !!opts.skipMem;
 
         const seq = ++DS.reqSeq;
+        DS.userGestureUntil = 0;
+        cancelDualFilterPoll();
+        abortDualAppend();
         if (DS.abortCtrl) { try { DS.abortCtrl.abort(); } catch (_) {} DS.abortCtrl = null; }
         const ctrl = new AbortController();
         DS.abortCtrl = ctrl;
@@ -589,9 +1117,15 @@
         const prov = B.provKeyOf(s);
         const fid = B.folderIdOfView(view);
         const lim = dualLimitOf(view);
+        const scrollOn = isDualScroll(view);
+        const prevRev = view.cacheRev || "";
+        if (scrollOn || (force && dualIsFilterOn(view))) {
+            view.page = 1;
+            if (s.kind === "gd") { s.pageToken = ""; s.tokenStack = []; }
+        }
 
         let hydrated = false;
-        if (!force) {
+        if (!force && !skipMem && !dualIsVirtual(view)) {
             const m = B.memGet(view, lim);
             if (m && Array.isArray(m.items)) {
                 const nowSec = Math.floor(Date.now() / 1000);
@@ -608,11 +1142,21 @@
                 view.cachePolicy = m.cachePolicy || null;
                 view.cacheExpiresAt = Number(m.cacheExpiresAt || 0);
                 view.fetchedAt = m.ts;
+                if (window.HubScroll) {
+                    view.win = m.win ? window.HubScroll.cloneWin(m.win) : window.HubScroll.initWinFromFirst(ensureDualWin(view), s.kind, {
+                        items: view.items, count: view.total, total: view.total,
+                        tree_cached: view.treeCached, sqlite_index: view.sqliteIndex,
+                        tree_oversized: view.treeOversized, cache_rev: view.cacheRev, next_page_token: "",
+                    }, lim);
+                }
                 hydrated = true;
                 renderDualAll();
                 recomputeAndApplyDiff();
-                if (fresh && !silent) return;
-            } else if (s.kind !== "mount" && !view.searchMode && !view.localFilter && (s.kind === "gd" ? (!s.pageToken && view.order === "file_name" && view.asc !== false) : (view.page === 1 && view.order === "file_name" && view.asc !== false))) {
+                if (fresh && !silent) {
+                    if (scrollOn && view.win && view.win.origin === "local" && view.win.hasMore) startDualLocalFill(dualId);
+                    return;
+                }
+            } else if (s.kind !== "mount" && !dualIsVirtual(view) && !view.localFilter && (s.kind === "gd" ? (!s.pageToken && view.order === "file_name" && view.asc !== false) : (view.page === 1 && view.order === "file_name" && view.asc !== false))) {
                 const snap = B.readPermSnap(prov, fid);
                 if (snap && Array.isArray(snap.items) && (!snap.expiresAt || Date.now() < snap.expiresAt)) {
                     view.path = (snap.path || view.path || []).slice();
@@ -623,6 +1167,14 @@
                     view.cachePolicy = snap.cachePolicy || null;
                     view.cacheExpiresAt = snap.expiresAt ? Math.floor(snap.expiresAt / 1000) : 0;
                     view.fromCache = true;
+                    if (window.HubScroll) {
+                        view.win = window.HubScroll.createWin();
+                        window.HubScroll.initWinFromFirst(view.win, s.kind, {
+                            items: view.items, count: view.total, total: view.total,
+                            tree_cached: view.treeCached, sqlite_index: view.sqliteIndex,
+                            cache_rev: view.cacheRev || "", next_page_token: "",
+                        }, lim);
+                    }
                     hydrated = true;
                     renderDualAll();
                     recomputeAndApplyDiff();
@@ -630,10 +1182,17 @@
             }
         }
 
-        // 115 冷却中：不发请求
-        if ((s.kind === "115" || s.kind === "p115") && st.cooldownUntil > Date.now()) {
+        // 115 冷却中：若命中本地子树筛选则允许 0-API 放行；否则拦截并在筛选态先清空旧列表防误删未筛选文件夹（M6）
+        if ((s.kind === "115" || s.kind === "p115") && st.cooldownUntil > Date.now() && !(dualIsFilterOn(view) && view.treeCached)) {
             const left = Math.max(1, Math.ceil((st.cooldownUntil - Date.now()) / 1000));
             DS.errMsg = `115 接口冷却中（剩 ${left}s），已暂停刷新`;
+            if (dualIsFilterOn(view) && !hydrated && !silent) {
+                view.items = [];
+                view.total = 0;
+                view.selected = new Set();
+                renderDualAll();
+                return;
+            }
             renderDualBanner();
             renderDualPager();
             return;
@@ -644,20 +1203,43 @@
         renderDualBanner();
         renderDualPager();
 
-        const url = B.buildListUrl(view, { force, limit: lim });
+        const reqFltKey = dualFilterKey(view);
+        const url = B.buildListUrl(view, { force: opts.isScanPoll ? false : force, limit: lim });
         try {
             const resp = await fetch(url, { credentials: "same-origin", signal: ctrl.signal });
-            if (seq !== DS.reqSeq || B.state().dualTabId !== dualId) return;
+            if (seq !== DS.reqSeq || B.state().dualTabId !== dualId || reqFltKey !== dualFilterKey(view)) return;
             const data = await resp.json().catch(() => ({}));
             if (data && Number(data.cooldown || 0) > 0) B.setCooldown(Number(data.cooldown));
+            if (resp.status === 409 && data && data.local_miss && s.kind === "gd" && s.pageToken) {
+                s.pageToken = "";
+                s.tokenStack = [];
+                return fetchDualPage({ force: false, silent });
+            }
             if (!resp.ok || data.ok === false) {
                 throw new Error(data.error || data.message || `加载失败 (${resp.status})`);
             }
+            // S5：静默校验且 rev 未变化时，保留副栏已加载全量 items 与 win，绝不截断回首批
+            const nextRev = String(data.cache_rev || "");
+            if (silent && !force && prevRev && nextRev && prevRev === nextRev && view.items.length > 0) {
+                view.fetchedAt = Date.now();
+                DS.loading = false;
+                DS.errMsg = "";
+                renderDualPager();
+                if (scrollOn && view.win && view.win.origin === "local" && view.win.hasMore && !view.win.filling) {
+                    startDualLocalFill(dualId);
+                }
+                return;
+            }
+            // M1：覆盖新数据前作废快照展示期间的在途追加
+            abortDualAppend();
             normalizeDualData(view, data);
+            if (window.HubScroll) {
+                window.HubScroll.initWinFromFirst(ensureDualWin(view), s.kind, data, lim);
+            }
             view.fetchedAt = Date.now();
             DS.loading = false;
             DS.errMsg = "";
-            if (s.kind !== "mount" && !view.searchMode && !view.localFilter && (s.kind !== "gd" || !s.pageToken)) {
+            if (s.kind !== "mount" && !dualIsVirtual(view) && !view.localFilter && (s.kind !== "gd" || !s.pageToken)) {
                 const isPerm = !!(view.sqliteIndex || (view.cachePolicy && view.cachePolicy.is_permanent));
                 B.memPut(view, {
                     ts: view.fetchedAt,
@@ -672,6 +1254,7 @@
                     cacheRev: view.cacheRev,
                     cachePolicy: view.cachePolicy,
                     cacheExpiresAt: view.cacheExpiresAt,
+                    win: window.HubScroll ? window.HubScroll.cloneWin(view.win) : null,
                 }, lim);
             }
             B.persistTabs();
@@ -679,6 +1262,20 @@
             renderPaneTabStrips();
             renderDualAll();
             recomputeAndApplyDiff();
+            if (s.kind === "mount" && dualIsFilterOn(view) && data.scanning) {
+                const snapPoll = dualFilterPollKey(view);
+                DS.filterPollTimer = setTimeout(() => {
+                    DS.filterPollTimer = null;
+                    const v2 = getDualView();
+                    if (v2 && dualFilterPollKey(v2) === snapPoll && dualIsFilterOn(v2)) {
+                        fetchDualPage({ silent: true, isScanPoll: true });
+                    }
+                }, 1000);
+                return;
+            }
+            if (scrollOn && !data.scanning && view.win && view.win.origin === "local" && view.win.hasMore) {
+                startDualLocalFill(dualId);
+            }
         } catch (err) {
             if (err && err.name === "AbortError") return;
             if (seq !== DS.reqSeq) return;
@@ -754,7 +1351,7 @@
     function dualViewKey(view) {
         if (!view) return "";
         const s = view.src || { kind: "115" };
-        return `${B.provKeyOf(s)}:${B.folderIdOfView(view)}`;
+        return `${B.provKeyOf(s)}:${B.folderIdOfView(view)}:${dualFilterKey(view)}`;
     }
 
     function captureDualSearchBaseSnap(view) {
@@ -856,6 +1453,30 @@
             ban.textContent = DS.errMsg;
             return;
         }
+        if (view && dualIsFilterOn(view)) {
+            const fm = view.filterMeta || {};
+            const s = view.src || { kind: "115" };
+            const lbl = esc(view.fileFilter.label || "");
+            let msg = "";
+            if (fm.scanning) {
+                msg = `正在扫描子目录…（已扫描 <b>${fmtNum((fm.scan && fm.scan.dirs) || 0)}</b> 个文件夹）`;
+            } else if (fm.partial) {
+                msg = `结果不完整：${esc(fm.partialReason || "已达扫描上限")}，请进入子目录后重试`;
+            } else if (s.kind === "gd" && fm.source === "dir") {
+                const fid = String(s.folderId || "root");
+                const isVR = ["root", "__shared_with_me__", "__starred__"].includes(fid) || (!!s.sharedDriveId && fid === s.sharedDriveId);
+                msg = isVR ? `筛选「<b>${lbl}</b>」：此位置仅支持筛选当前文件夹` : `筛选「<b>${lbl}</b>」：仅当前文件夹；索引就绪后自动扩展`;
+            } else if (view.localFilter && view.win && view.win.hasMore && fm.source !== "tree" && fm.source !== "scan") {
+                msg = `筛选「<b>${lbl}</b>」：仅过滤已加载项`;
+            }
+            if (msg) {
+                ban.hidden = false;
+                ban.innerHTML = `<span>${msg}</span> <button class="btn btn-ghost btn-xs" id="dpExitFilterBtn" type="button" style="margin-left:8px">清除筛选</button>`;
+                const ex = $("#dpExitFilterBtn");
+                if (ex) ex.onclick = clearDualFilter;
+                return;
+            }
+        }
         if (view && view.searchMode && view.searchQ) {
             ban.hidden = false;
             const srcLbl = view.treeCached ? "子树缓存搜索" : "云端搜索";
@@ -899,6 +1520,8 @@
     }
 
     function renderDualSkeleton() {
+        destroyDualVList();
+        if (window.HubViews && window.HubViews.destroyGridVirtual) window.HubViews.destroyGridVirtual($("#dpGridBody"));
         const tb = $("#dpTbody");
         if (!tb) return;
         const view = getDualView();
@@ -937,7 +1560,7 @@
         const loc = s.kind === "gd"
             ? `${s.folderId || "root"}:${s.pageToken || ""}`
             : `${B.folderIdOfView(view)}:${view.page || 1}`;
-        return `${prov}:${loc}${view && view.searchMode ? ":s:" + (view.searchQ || "") : ""}`;
+        return `${prov}:${loc}${view && view.searchMode ? ":s:" + (view.searchQ || "") : ""}${dualIsFilterOn(view) ? ":f:" + dualFilterKey(view) : ""}`;
     }
 
     function ensureDualExpState(view) {
@@ -1143,27 +1766,60 @@
         if (!rows.length) {
             if (DS.loading) emptyMsg = "加载中…";
             else if (DS.errMsg) emptyMsg = "加载失败：" + DS.errMsg;
+            else if (dualIsFilterOn(view)) {
+                const fm = view.filterMeta || {};
+                const lbl = view.fileFilter.label || "";
+                if (fm.scanning) emptyMsg = `正在扫描子目录…（已扫描 ${fmtNum((fm.scan && fm.scan.dirs) || 0)} 个文件夹）`;
+                else if (view.localFilter) emptyMsg = `当前已加载的「${lbl}」结果中无匹配项`;
+                else if (s.kind === "gd" && fm.source === "dir") emptyMsg = `当前文件夹中没有「${lbl}」文件`;
+                else emptyMsg = `当前目录及子目录中没有「${lbl}」文件`;
+            }
             else if (DS.searchAutoPending) emptyMsg = s.kind === "mount" ? "当前页无匹配项，正在自动搜索当前目录…" : (view.treeCached ? "当前页无匹配项，正在子树缓存内自动搜索…" : "当前页无匹配项，正在自动发起云端搜索…");
             else if (view.searchMode) emptyMsg = "未搜索到匹配的文件或文件夹";
             else emptyMsg = view.localFilter ? "当前页无匹配项" : "此目录为空";
         }
 
         const vmode = (window.HubViews && view.viewMode === "grid") ? "grid" : "list";
+        const scrollOn = isDualScroll(view);
         const dpWrap = $("#dpTblWrap");
         const dpGridWrap = $("#dpGridWrap");
         if (dpWrap) dpWrap.classList.toggle("vm-grid", vmode === "grid");
         if (dpGridWrap) dpGridWrap.hidden = vmode !== "grid";
 
+        const w = ensureDualWin(view);
+        const dualTailSpec = () => {
+            if (!scrollOn || !w) return null;
+            if (w.state === "loading") return { key: "dtail:loading", html: `<div class="vs-tail-box"><span>${w.origin === "local" ? `正在本地加载（已载 ${fmtNum(view.items.length)} 项）…` : "正在加载更多…"}</span></div>` };
+            if (w.state === "stale") return { key: "dtail:stale", html: `<div class="vs-tail-box"><span>${esc(w.err || "缓存已更新")}</span><button type="button" class="btn btn-ghost btn-xs" data-dpvstail="reload">重新加载</button></div>` };
+            if (w.state === "cooldown") return { key: "dtail:cd", html: `<div class="vs-tail-box"><span>115 冷却中</span><button type="button" class="btn btn-ghost btn-xs" data-dpvstail="more">继续加载</button></div>` };
+            if (w.state === "error") return { key: "dtail:err", html: `<div class="vs-tail-box"><span>加载失败</span><button type="button" class="btn btn-ghost btn-xs" data-dpvstail="more">重试</button></div>` };
+            if (w.state === "paused" && w.hasMore) return { key: "dtail:paused", html: `<div class="vs-tail-box"><span>已加载 ${fmtNum(view.items.length)} 项</span><button type="button" class="btn btn-ghost btn-xs" data-dpvstail="more">继续加载</button></div>` };
+            if (w.hasMore) return { key: "dtail:more", html: `<div class="vs-tail-box"><span>滚动加载更多</span><button type="button" class="btn btn-ghost btn-xs" data-dpvstail="more">加载更多</button></div>` };
+            return null;
+        };
+
+        // 仅看差异模式：在虚拟行模型中过滤相同项，不依赖 CSS display:none 破坏虚拟高度
+        const effRows = (DS.diff && DS.diffOnly && diffMap)
+            ? tRows.filter((r) => {
+                if (r.stub) return true;
+                const df = diffMap.get(r.it.id);
+                return !df || (df.cls !== "same" && df.cls !== "same-weak");
+            })
+            : tRows;
+
         if (vmode === "grid" && window.HubViews) {
+            destroyDualVList();
             tb.innerHTML = "";
             window.HubViews.renderDriveGrid({
                 wrapEl: dpGridWrap,
+                scrollEl: dpWrap,
                 barEl: $("#dpGridBar"),
                 bodyEl: $("#dpGridBody"),
-                tRows,
+                tRows: effRows,
                 emptyTxt: emptyMsg,
                 selected: view.selected instanceof Set ? view.selected : new Set(),
                 focusFid: "",
+                getSelection: () => ({ selected: view.selected instanceof Set ? view.selected : new Set(), focusFid: "" }),
                 size: view.gridSize || "md",
                 isDualPane: true,
                 is115Like,
@@ -1177,16 +1833,20 @@
                 order: view.order || "file_name",
                 asc: view.asc !== false,
                 chkAllId: "dpGridChkAll",
+                thumbFn: (it) => window.HubViews.thumbUrlOf(s, it),
+                scrollMode: scrollOn,
+                tailSpec: dualTailSpec(),
+                onNearEnd: () => { if (isDualScroll(view) && w && w.hasMore) appendDualNextPage({ manual: false }); },
+                onScrollTop: () => { syncDualFloatNav(); },
             });
+            requestAnimationFrame(syncDualFloatNav);
             return;
         }
 
-        if (!rows.length) {
-            tb.innerHTML = `<tr><td colspan="6" class="empty" style="padding:36px 12px">${esc(emptyMsg)}</td></tr>`;
-            return;
-        }
+        // M9：进入副栏列表视图前先销毁副栏网格虚拟实例
+        if (window.HubViews && window.HubViews.destroyGridVirtual) window.HubViews.destroyGridVirtual($("#dpGridBody"));
 
-        tb.innerHTML = tRows.map((r) => {
+        const buildDualRowHtml = (r) => {
             if (r.stub) return dualStubRowHtml(r);
             const it = r.it;
             const depth = r.depth || 0;
@@ -1220,10 +1880,69 @@
                 <td class="dp-col-time mono nowrap hint">${fmtShortTs(it.mtime)}</td>
                 <td class="dp-col-act"><button class="drv-row-btn" type="button" data-dpmore title="操作菜单">${ic("more")}</button></td>
             </tr>`;
-        }).join("");
+        };
+
+        if (!rows.length && !effRows.length) {
+            destroyDualVList();
+            const cols = window.HubScroll ? window.HubScroll.visibleTableCols(tb, 5) : 5;
+            // M7：GD 未建树首几页 0 匹配但仍有下一页 token 时，提供「继续加载下一页」按钮
+            if (dualIsFilterOn(view) && w && w.hasMore && !(view.filterMeta && view.filterMeta.scanning) && !view.localFilter && !DS.loading && !DS.errMsg) {
+                const lbl = esc(view.fileFilter.label || "");
+                const loadingMore = w.state === "loading";
+                tb.innerHTML = `<tr><td colspan="${cols}" class="empty" style="padding:36px 12px"><span>已检查的前几页中没有「${lbl}」文件，当前文件夹还有更多内容</span><button type="button" class="btn btn-primary btn-xs" data-dpvstail="more" style="margin-left:8px" ${loadingMore ? "disabled" : ""}>${loadingMore ? "加载中…" : "继续加载下一页"}</button></td></tr>`;
+            } else {
+                tb.innerHTML = `<tr><td colspan="${cols}" class="empty" style="padding:36px 12px">${esc(emptyMsg)}</td></tr>`;
+            }
+            return;
+        }
+
+        if (scrollOn && window.HubScroll && dpWrap) {
+            if (DS.colResizer) DS.colResizer.autoFitName(rows);
+            if (!DS.vlist) {
+                DS.vlist = window.HubScroll.createVList({
+                    scrollEl: dpWrap,
+                    bodyEl: tb,
+                    kind: "table",
+                    cols: 6,
+                    overscan: 10,
+                    renderLine: (line) => {
+                        if (line.type === "tail") {
+                            const cols = window.HubScroll.visibleTableCols(tb, 5);
+                            return `<tr class="vs-tail-tr"><td colspan="${cols}">${line.html}</td></tr>`;
+                        }
+                        return line.render(line.row);
+                    },
+                    onNearEnd: () => {
+                        const v2 = getDualView();
+                        if (v2 && isDualScroll(v2) && v2.win && v2.win.hasMore) appendDualNextPage({ manual: false });
+                    },
+                    onScrollTop: () => {
+                        syncDualFloatNav();
+                    },
+                });
+            }
+            const h = window.HubScroll.ROW_H_LIST;
+            const lines = [];
+            for (let i = 0; i < effRows.length; i++) {
+                const r = effRows[i];
+                if (r.stub) lines.push({ key: `dstub:${r.pid}:${r.stub}:${i}`, h, type: "stub", row: r, render: buildDualRowHtml });
+                else lines.push({ key: `ditem:${r.it.id}:${r.depth || 0}`, h, type: "item", row: r, render: buildDualRowHtml });
+            }
+            const tSpec = dualTailSpec();
+            if (tSpec) lines.push({ key: tSpec.key, h, type: "tail", html: tSpec.html });
+            DS.vlist.setLines(lines);
+            requestAnimationFrame(syncDualFloatNav);
+            return;
+        }
+
+        destroyDualVList();
+        if (DS.colResizer) DS.colResizer.autoFitName(rows);
+        tb.innerHTML = effRows.map(buildDualRowHtml).join("");
+        requestAnimationFrame(syncDualFloatNav);
     }
 
     function dualLimitOf(view) {
+        if (isDualScroll(view) && window.HubScroll) return window.HubScroll.LIVE_LIMIT;
         const n = Math.floor(Number(view && view.limit || 0));
         if (Number.isFinite(n) && n >= 1 && n <= 200) return n;
         const stLim = Math.floor(Number((B.state() && B.state().limit) || 100));
@@ -1231,12 +1950,46 @@
     }
 
     function renderDualPager() {
+        const pager = $("#dpPager");
         const pagesEl = $("#dpPages");
         const totEl = $("#dpTotalText");
         const tagEl = $("#dpCacheTag");
         const dpPs = $("#dpPageSize");
         const view = getDualView();
         if (!pagesEl || !view) return;
+        const scrollOn = isDualScroll(view);
+        if (pager) pager.classList.toggle("is-scroll", scrollOn);
+        const pref = window.HubScroll ? window.HubScroll.getScrollPref() : "page";
+        $$("#dpScrollSeg button[data-smode]").forEach((b) => { b.classList.toggle("on", b.dataset.smode === pref); });
+
+        if (tagEl) {
+            if (DS.loading) tagEl.textContent = "加载中…";
+            else if (view.sqliteIndex) tagEl.textContent = "Emby 索引";
+            else if (view.treeCached) tagEl.textContent = "子树缓存";
+            else if (view.fromCache) tagEl.textContent = "缓存";
+            else tagEl.textContent = "";
+        }
+
+        if (scrollOn) {
+            const stEl = $("#dpScrollStatus");
+            if (stEl) {
+                const w = ensureDualWin(view);
+                const loaded = (view.items || []).length;
+                const tot = Math.max(loaded, Number(view.total || 0));
+                const txt = (!w || (!w.hasMore && w.state !== "stale"))
+                    ? `共 <b>${fmtNum(loaded)}</b> 项`
+                    : `已加载 <b>${fmtNum(loaded)}</b>${tot > loaded ? ` / <b>${fmtNum(tot)}</b>` : ""} 项`;
+                let hint = "";
+                if (w && w.state === "loading") hint = `<span class="vs-st-hint">· 加载中…</span>`;
+                else if (w && w.state === "stale") hint = `<button type="button" class="vs-st-btn" data-dpvstail="reload">重新加载</button>`;
+                else if (w && w.state === "error") hint = `<button type="button" class="vs-st-btn" data-dpvstail="more">重试</button>`;
+                else if (w && w.state === "paused" && w.hasMore) hint = `<button type="button" class="vs-st-btn" data-dpvstail="more">继续加载</button>`;
+                else if (w && w.hasMore && w.origin === "live") hint = `<span class="vs-st-hint">，滚动加载更多</span>`;
+                stEl.innerHTML = `<span>${txt}</span>${hint}`;
+            }
+            return;
+        }
+
         const lim = dualLimitOf(view);
         if (dpPs && H.syncPageSizeSelect) H.syncPageSizeSelect(dpPs, lim, (n) => `每页 ${n} 条`);
         else if (dpPs) dpPs.value = String(lim);
@@ -1255,13 +2008,6 @@
             const tp = Math.max(1, Math.ceil(Number(view.total || 0) / lim));
             renderPager(pagesEl, view.page || 1, tp, "data-dpg", "dpGoInp", { disabled: DS.loading });
             if (totEl) totEl.textContent = `共 ${fmtNum(view.total || 0)} 项`;
-        }
-        if (tagEl) {
-            if (DS.loading) tagEl.textContent = "加载中…";
-            else if (view.sqliteIndex) tagEl.textContent = "Emby 索引";
-            else if (view.treeCached) tagEl.textContent = "子树缓存";
-            else if (view.fromCache) tagEl.textContent = "缓存";
-            else tagEl.textContent = "";
         }
     }
 
@@ -1287,6 +2033,7 @@
         }
         if (sClr) sClr.style.display = (sInp ? sInp.value : dispQ) ? "" : "none";
         renderDualCrumb();
+        renderDualFilterUi(view);
         renderDualSortIcons();
         renderDualBanner();
         renderDualTable();
@@ -1321,6 +2068,7 @@
         view.localFilter = "";
         view.searchMode = false;
         view.searchQ = "";
+        clearDualFilterState(view);
         cancelDualSearchAutoTimer();
         DS.searchAutoTriggered = false;
         DS.searchBaseSnap = null;
@@ -1375,6 +2123,7 @@
         view.localFilter = "";
         view.searchMode = false;
         view.searchQ = "";
+        clearDualFilterState(view);
         cancelDualSearchAutoTimer();
         DS.searchAutoTriggered = false;
         DS.searchBaseSnap = null;
@@ -1437,7 +2186,14 @@
             }
             renderPaneTabStrips();
             renderDualAll();
-            if (dpWrap && newDualView) dpWrap.scrollTop = Number(newDualView.scrollTop || 0);
+            if (dpWrap && newDualView) {
+                dpWrap.scrollTop = Number(newDualView.scrollTop || 0);
+                if (DS.vlist) DS.vlist.refresh();
+                requestAnimationFrame(syncDualFloatNav);
+                if (isDualScroll(newDualView) && newDualView.win && newDualView.win.origin === "local" && newDualView.win.hasMore && !newDualView.win.filling) {
+                    startDualLocalFill(newSt.dualTabId);
+                }
+            }
 
             // 4. 更新状态与差异标记
             savePref();
@@ -1462,7 +2218,13 @@
 
     function isViewComplete(view, limit) {
         if (!view) return false;
-        if (view.searchMode || view.localFilter) return false;
+        if (dualIsVirtual(view) || view.localFilter) return false;
+        if (isDualScroll(view)) {
+            if (!view.win || !view.win.initialized) return false;
+            if (view.win.hasMore) return false;
+            if (view.win.state === "stale" || view.win.state === "error" || view.win.state === "cooldown") return false;
+            return true;
+        }
         const s = view.src || { kind: "115" };
         if (s.kind === "gd") {
             return !s.pageToken && !s.nextPageToken && !(s.tokenStack && s.tokenStack.length);
@@ -1567,6 +2329,9 @@
         const n = (view && view.items) ? view.items.length : 0;
         const tot = Number((view && view.total) || n);
         if (complete) return `全部 ${fmtNum(n)} 项`;
+        if (isDualScroll(view)) {
+            return tot > n ? `已加载 ${fmtNum(n)} / ${fmtNum(tot)}` : `已加载 ${fmtNum(n)} 项`;
+        }
         if (s.kind === "gd") {
             const pNum = (s.tokenStack ? s.tokenStack.length : 0) + 1;
             return `第 ${pNum} 页（已载 ${fmtNum(n)}）`;
@@ -1576,9 +2341,21 @@
     }
 
     function recomputeAndApplyDiff() {
+        // S1：重入防线，杜绝与 hubdrive:rows 事件互相触发导致栈溢出
+        if (DS.diffRunning) return;
+        DS.diffRunning = true;
+        try {
+            _recomputeAndApplyDiffInner();
+        } finally {
+            DS.diffRunning = false;
+        }
+    }
+
+    function _recomputeAndApplyDiffInner() {
         const dbar = $("#dpDiffBar");
         if (!isDualEffective() || !DS.diff) {
             DS.lastDiff = null;
+            if (B.setMainDiffMap) B.setMainDiffMap(null, false);
             clearMainDiffMarkers();
             if (dbar) dbar.hidden = true;
             const sh = $("#drvShell");
@@ -1595,12 +2372,12 @@
         const sh = $("#drvShell");
         if (sh) sh.classList.toggle("dp-diff-only", DS.diffOnly);
 
-        if (st.searchMode || dualView.searchMode) {
+        if ((B.isVirtualList && B.isVirtualList(st)) || dualIsVirtual(dualView)) {
             DS.lastDiff = null;
             clearMainDiffMarkers();
             renderDualTable();
             if (dbar) {
-                dbar.innerHTML = `<div class="dp-diff-stats"><span class="dp-diff-scope warn">当前处于云端搜索模式，目录对比已自动暂停</span></div>
+                dbar.innerHTML = `<div class="dp-diff-stats"><span class="dp-diff-scope warn">当前处于搜索或文件筛选模式，目录对比已自动暂停</span></div>
                     <div class="dp-diff-acts"><button class="btn btn-ghost btn-xs" type="button" data-dpdiff="close">关闭对比</button></div>`;
             }
             return;
@@ -1666,7 +2443,8 @@
         }
 
         DS.lastDiff = { mainMap, dualMap, mainOnlyIds, mainChgIds };
-        applyMainDiffMarkers(mainMap, anyFlat);
+        if (B.setMainDiffMap) B.setMainDiffMap(mainMap, anyFlat);
+        if (!B.isScrollMode || !B.isScrollMode()) applyMainDiffMarkers(mainMap, anyFlat);
         renderDualTable();
 
         const isV = DS.eff === "v";
@@ -1674,8 +2452,9 @@
         const slotBName = isV ? "右" : "下";
         const aOnly = DS.mainSlot === "a" ? mOnly : dOnly;
         const bOnly = DS.mainSlot === "a" ? dOnly : mOnly;
-        const aScope = DS.mainSlot === "a" ? scopeDesc(st, lim, mainComplete) : scopeDesc(dualView, lim, dualComplete);
-        const bScope = DS.mainSlot === "a" ? scopeDesc(dualView, lim, dualComplete) : scopeDesc(st, lim, mainComplete);
+        // 修复 B1：使用各自正确的 mainLim / dualLim（而非未定义的 lim）
+        const aScope = DS.mainSlot === "a" ? scopeDesc(st, mainLim, mainComplete) : scopeDesc(dualView, dualLim, dualComplete);
+        const bScope = DS.mainSlot === "a" ? scopeDesc(dualView, dualLim, dualComplete) : scopeDesc(st, mainLim, mainComplete);
         const partialWarn = (!mainComplete || !dualComplete)
             ? ` <span class="dp-diff-scope warn">· 未完整加载，「未定」项可能位于其他页</span>`
             : "";
@@ -1836,7 +2615,7 @@
         if (!isDualEffective()) return { ok: false, reason: "仅双栏模式可用" };
         const dualView = getDualView();
         if (!dualView) return { ok: false, reason: "对侧栏未就绪" };
-        if (dualView.searchMode) return { ok: false, reason: "对侧栏处于搜索结果，无法作为目标目录" };
+        if (dualIsVirtual(dualView)) return { ok: false, reason: "对侧栏处于搜索或文件筛选结果，无法作为目标目录" };
         if (!ctx || !ctx.n) return { ok: false, reason: "请先在活动栏勾选或聚焦项目" };
         if (ctx.cooldown) return { ok: false, reason: "115 接口冷却中，请稍候" };
 
@@ -1950,6 +2729,10 @@
         v.searchMode = false;
         v.searchQ = "";
         v.localFilter = "";
+        v.fileFilter = null;
+        v.filterBaseSnap = null;
+        v.filterMeta = null;
+        v.filterLiveDirty = false;
         const tid = B.addBackgroundTab(v, dualSlotOf());
         if (!tid) {
             toast("已达最大标签页上限，无法在对侧栏打开", "info");
@@ -2085,7 +2868,7 @@
         const dProv = B.provKeyOf(dualView.src);
         const mCid = B.folderIdOfView(st);
         const dCid = B.folderIdOfView(dualView);
-        if (mProv !== dProv || mCid !== dCid || st.searchMode || dualView.searchMode) return;
+        if (mProv !== dProv || mCid !== dCid || (B.isVirtualList && B.isVirtualList(st)) || dualIsVirtual(dualView)) return;
         if (st.page === dualView.page && st.order === dualView.order && st.asc === dualView.asc) {
             dualView.items = (st.items || []).slice();
             dualView.total = Number(st.total || dualView.items.length);
@@ -2299,7 +3082,69 @@
 
         $("#dpMainUpBtn")?.addEventListener("click", () => B.goParentDir());
         $("#dpUpBtn")?.addEventListener("click", () => dualGoUp(1));
-        $("#dpRefreshBtn")?.addEventListener("click", () => fetchDualPage({ force: true }));
+        $("#dpScrollSeg")?.addEventListener("click", (ev) => {
+            const b = ev.target.closest("button[data-smode]");
+            if (b && B.setScrollMode) B.setScrollMode(b.dataset.smode);
+        });
+        $("#dpTopBtn")?.addEventListener("click", () => {
+            const wEl = $("#dpTblWrap");
+            if (wEl) wEl.scrollTo({ top: 0, behavior: "smooth" });
+        });
+        $("#dpBotBtn")?.addEventListener("click", () => {
+            const wEl = $("#dpTblWrap");
+            if (wEl) wEl.scrollTo({ top: wEl.scrollHeight, behavior: "smooth" });
+        });
+        const _dpWrapEl = $("#dpTblWrap");
+        if (_dpWrapEl) {
+            let _dpNavRaf = 0;
+            _dpWrapEl.addEventListener("scroll", () => {
+                if (_dpNavRaf) return;
+                _dpNavRaf = requestAnimationFrame(() => { _dpNavRaf = 0; syncDualFloatNav(); });
+            }, { passive: true });
+            const _markDpGesture = () => { DS.userGestureUntil = Date.now() + 1000; };
+            _dpWrapEl.addEventListener("wheel", _markDpGesture, { passive: true });
+            _dpWrapEl.addEventListener("touchmove", _markDpGesture, { passive: true });
+            _dpWrapEl.addEventListener("pointerdown", (ev) => {
+                if (_dpWrapEl.clientWidth > 0 && ev.offsetX >= _dpWrapEl.clientWidth - 20) DS.userGestureUntil = Date.now() + 1000;
+            }, { passive: true });
+        }
+        const _handleDpTail = (ev) => {
+            const tb = ev.target.closest("button[data-dpvstail]");
+            if (!tb) return;
+            ev.stopPropagation();
+            if (tb.dataset.dpvstail === "reload") fetchDualPage({ silent: false, skipMem: true });
+            else if (tb.dataset.dpvstail === "more") appendDualNextPage({ manual: true });
+        };
+        document.addEventListener("visibilitychange", () => {
+            if (!document.hidden && isDualEffective()) {
+                const v = getDualView();
+                if (v && isDualScroll(v) && v.win && v.win.origin === "local" && v.win.hasMore && !v.win.filling && v.win.state === "idle") {
+                    startDualLocalFill(B.state().dualTabId);
+                }
+            }
+        });
+        $("#dpTbody")?.addEventListener("click", _handleDpTail);
+        $("#dpGridBody")?.addEventListener("click", _handleDpTail);
+        $("#dpScrollStatus")?.addEventListener("click", _handleDpTail);
+        document.addEventListener("hubdrive:scrollmode", () => {
+            if (!isDualEffective()) return;
+            abortDualAppend();
+            destroyDualVList();
+            fetchDualPage();
+        });
+        if (window.HubScroll && window.HubScroll.createColResizer) {
+            DS.colResizer = window.HubScroll.createColResizer({
+                tableEl: $("#dpTblWrap .dp-tbl"),
+                wrapEl: $("#dpTblWrap"),
+                storageKey: "hub115_drv_cols_dual_v1",
+                defaults: { chk: 32, name: 0, size: 96, type: 84, time: 120, act: 38 },
+                onResetNotice: (msg) => toast(msg, "info"),
+            });
+        }
+        $("#dpRefreshBtn")?.addEventListener("click", () => {
+            if (window.HubViews && window.HubViews.resetThumbs) window.HubViews.resetThumbs();
+            fetchDualPage({ force: true });
+        });
         $("#dpChkAll")?.addEventListener("change", (ev) => {
             const on = !!ev.target.checked;
             activateDual(() => {
@@ -2331,7 +3176,7 @@
 
             if (!q) {
                 if (view.searchMode) { exitDualCloudSearch(); return; }
-                if (isMt && DS.mountServerFiltered) {
+                if (isMt && DS.mountServerFiltered && !dualIsFilterOn(view)) {
                     view.localFilter = "";
                     DS.mountServerFiltered = false;
                     if (restoreDualSearchBaseSnap(view, "")) { renderDualAll(); recomputeAndApplyDiff(); }
@@ -2339,8 +3184,16 @@
                     return;
                 }
                 view.localFilter = "";
+                renderDualBanner();
                 renderDualTable();
                 recomputeAndApplyDiff();
+                return;
+            }
+
+            if (dualIsFilterOn(view)) {
+                view.localFilter = raw;
+                renderDualBanner();
+                renderDualTable();
                 return;
             }
 
@@ -2455,6 +3308,12 @@
             const view = getDualView();
             if (!view) return;
             cancelDualSearchAutoTimer();
+            if (dualIsFilterOn(view)) {
+                view.localFilter = dpSearch.value;
+                renderDualBanner();
+                renderDualTable();
+                return;
+            }
             const s = view.src || { kind: "115" };
             const q = dpSearch.value.trim();
             if (s.kind === "115" || s.kind === "p115") {
@@ -2497,8 +3356,31 @@
             view.localFilter = "";
             if (dpSearch) dpSearch.value = "";
             dpClr.style.display = "none";
+            renderDualBanner();
             renderDualTable();
             recomputeAndApplyDiff();
+        });
+        $("#dpFilterBtn")?.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            const view = getDualView();
+            if (!view) return;
+            if (dualFilterBlockedRoot(view)) {
+                toast("115 根目录不支持全盘递归筛选，请先进入子目录", "info");
+                return;
+            }
+            if (B.openFilterPopover) {
+                const s = view.src || { kind: "115" };
+                B.openFilterPopover(ev.currentTarget, {
+                    currentFilter: view.fileFilter,
+                    hint: (s.kind === "gd" && !view.treeCached) ? "仅当前文件夹" : "当前目录及子目录",
+                    onPick: applyDualFilter,
+                });
+            }
+        });
+        $("#dpFilterPillClr")?.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            if (B.closeFilterPop) B.closeFilterPop();
+            clearDualFilter();
         });
         // 点击副栏栏头空白处：激活副栏
         $("#dpHead")?.addEventListener("click", (ev) => {
@@ -2552,6 +3434,7 @@
                 ev.stopPropagation();
                 const rect = moreBtn.getBoundingClientRect();
                 activateDual(() => {
+                    if (B.ensureRowRendered) B.ensureRowRendered(fid);
                     const mainTr = $(`#drvTbody tr[data-fid="${CSS.escape(fid)}"]`);
                     if (mainTr) {
                         mainTr.dispatchEvent(new MouseEvent("contextmenu", {
@@ -2569,6 +3452,7 @@
             const clickedChk = !!ev.target.closest("input[data-dpchk]");
             const evtInit = { bubbles: true, cancelable: true, ctrlKey: ev.ctrlKey, metaKey: ev.metaKey, shiftKey: ev.shiftKey, button: ev.button };
             activateDual(() => {
+                if (B.ensureRowRendered) B.ensureRowRendered(fid);
                 const mainTr = $(`#drvTbody tr[data-fid="${CSS.escape(fid)}"]`);
                 if (!mainTr) return;
                 if (clickedChk) {
@@ -2589,6 +3473,7 @@
             const fid = itemEl ? itemEl.dataset.dpfid : "";
             const cx = ev.clientX, cy = ev.clientY;
             activateDual(() => {
+                if (fid && B.ensureRowRendered) B.ensureRowRendered(fid);
                 const targetEl = fid
                     ? ($(`#drvTbody tr[data-fid="${CSS.escape(fid)}"]`) || $(`#drvGridBody .vg-card[data-fid="${CSS.escape(fid)}"]`))
                     : $("#drvTblWrap");
@@ -2658,6 +3543,7 @@
                     ev.stopPropagation();
                     const rect = moreBtn.getBoundingClientRect();
                     activateDual(() => {
+                        if (B.ensureRowRendered) B.ensureRowRendered(fid);
                         const targetEl = $(`#drvGridBody .vg-card[data-fid="${CSS.escape(fid)}"]`) || $(`#drvTbody tr[data-fid="${CSS.escape(fid)}"]`);
                         if (targetEl) {
                             targetEl.dispatchEvent(new MouseEvent("contextmenu", {
@@ -2683,6 +3569,7 @@
                 if (!clickedChk && ev.target.closest(".vg-chk-wrap")) return;
                 const evtInit = { bubbles: true, cancelable: true, ctrlKey: ev.ctrlKey, metaKey: ev.metaKey, shiftKey: ev.shiftKey, button: ev.button };
                 activateDual(() => {
+                    if (B.ensureRowRendered) B.ensureRowRendered(fid);
                     const targetEl = $(`#drvGridBody .vg-card[data-fid="${CSS.escape(fid)}"]`) || $(`#drvTbody tr[data-fid="${CSS.escape(fid)}"]`);
                     if (!targetEl) return;
                     if (clickedChk) {
@@ -2932,7 +3819,7 @@
     function getDualTarget() {
         if (!isDualEffective()) return null;
         const view = getDualView();
-        if (!view || view.searchMode) return null;
+        if (!view || dualIsVirtual(view)) return null;
         const s = view.src || { kind: "115" };
         const cid = B.folderIdOfView(view);
         const nodes = Array.isArray(view.path) ? view.path.slice() : [];
@@ -2972,7 +3859,15 @@
         moveTabToOtherPane,
         activateDual,
         refresh: () => fetchDualPage({ force: true }),
-        refreshSilent: () => fetchDualPage({ force: true, silent: true }),
+        refreshSilent: () => {
+            const v = getDualView();
+            if (v) {
+                v.filterLiveDirty = true;
+                if (v.filterBaseSnap) v.filterBaseSnap.dirty = true;
+            }
+            // M10：筛选态下写后静默刷新不强传 force=true，避免 115 子树退回 live 或挂载丢弃快照重扫
+            return fetchDualPage({ force: !dualIsFilterOn(v), silent: true });
+        },
     };
 
     init();

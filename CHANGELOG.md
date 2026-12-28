@@ -4,6 +4,39 @@
 
 ---
 
+## [v0.12.9] - 2026-12-28
+
+### 核心亮点：云盘全面支持「文件筛选」（7 大官方分类 + 自定义后缀名）、默认窗口内连续虚拟滚动与可拖拽满宽表头、网格视图 0-API 本地海报墙与 GD/挂载缩略图代理、跨子目录写操作安全加固与发布 CI 校验
+
+### 新增 (Added)
+
+- **云盘「文件筛选」全存储统一支持（`hub115/drive/{filetypes,subtree,cache,scope,service}.py`、`api115/client.py`、`hub115/clouds/gdrive/{tree_cache,service}.py`、`hub115/storages/{filter_scan,service}.py`、`hub115/web/server.py`、`hub115/web/static/{vscroll,drive,dual,app}.js`、`index.html`、`app.css`）**：
+  - **统一分类与后缀规范**：新增唯一真源 `hub115/drive/filetypes.py`，与 115 官方 7 大分类（视频 / 音频 / 图片 / 文档 / 软件 / 压缩包 / 书籍）严格互斥对齐并按真机实测校准（`.iso` 归属视频 `type=4`），支持单个扩展名 NFKC 规范化与大小写不敏感筛选。
+  - **115 主/副账号零浪费筛选**：禁止 `cid=0` 根目录全盘递归筛选（前后端统一拦阻）；非根目录未脏子树走 0-API 瞬筛（LRU 4 排序缓存、`rev` 失效、`rel_nodes` 精准标注 Emby 受控态），未建树时走 115 原生分页递归筛选（`cur=0, show_dir=0, stdir=0`，严格 1 页 1 API，内置 502 防忽略参数护栏，绝不用 SQLite 充当结果源，深层写失效无条件淘汰筛选缓存）。
+  - **Google Drive 与挂载盘支持**：GD 已建树目录支持递归筛选，未建树目录仅筛当前文件夹（最多消费 5 个上游页、修复空页翻页 `next_page_token` 截断）；本地 / SMB / SFTP 挂载新增独立 2 线程有界后台单飞扫描器 `filter_scan.py`（HTTP 最多等 1.2s 返回 `scanning=true` 供 1s 轮询，槽满 429，15s 无轮询中止，60s 全量文件快照绑定 `_ls_gen` 写后即失效）。
+  - **前后端交互打磨**：主栏与对侧栏搜索框左侧新增 `[筛选]` 按钮与胶囊、3×3 官方同款弹出面板 +「按后缀名筛选」弹窗、`Shift+F` 快捷键、排序与本地搜索叠加、分栏视图临时回退列表、右键「定位所在目录」、删除/移动弹窗「来自 N 个文件夹」提示，重开浏览器不自动恢复筛选。
+- **云盘文件列表默认连续滚动浏览、表头自由拖拽列宽与底部快跳导航（`hub115/web/static/{vscroll,views,drive,dual}.js`、`index.html`、`app.css`、`hub115/drive/{service,subtree,emby_index}.py`、`hub115/clouds/gdrive/{service,tree_cache}.py`）**：
+  - 新增虚拟滚动内核 `vscroll.js` 与后端 `local_only=1` 零回源硬守卫（2,000 条/块）；单栏与双栏统一固定视口、吸顶表头、紧凑行高与底栏 `[滚动|分页]` 切换 + `∧/∨` 快速回到顶部/末尾按钮；已缓存目录树 / Emby 本地 SQLite 索引 / 挂载盘自动 0-API 填满全目录畅滚万级文件，115 实时翻页严守用户手势触底 / 单飞 / 1.2s 节流 / 10 页软停 / 429 不自动重试。
+  - 列表表头采用满宽均衡布局（名称列弹性铺满，属性列稳贴右缘，消除右侧留白）并支持每列右缘手柄自由拖拽宽度与双击复位，持久化列宽偏好。
+- **网格视图 0-API 本地海报墙直读与 GD / 挂载存储统一缩略图代理（`hub115/drive/thumbs.py`、`hub115/clouds/gdrive/{api,service}.py`、`hub115/storages/service.py`、`hub115/web/server.py`、`hub115/web/static/{views,drive,dual}.js`）**：
+  - 新增零 115 API 依赖的 `ThumbService` 与 `/api/drive/thumb` 统一代理（`ETag`/`304`/`204`、魔数校验、分级并发限流）：115 网格视图直读本地 `local_root` 落盘的 `poster`/`folder`/`cover`/`fanart` 渲染 2:3 海报墙，GD 按父目录单飞采集 `thumbnailLink` 经账号代理拉取，挂载存储复用列表缓存并做根目录越界与符号链接防护。
+- **工程文档与 CI 校验（`.github/workflows/release.yml`、`ROADMAP.md`、`docs/ARCHITECTURE.md`）**：
+  - 发布工作流新增 `Verify tag matches hub115.__version__` 校验步骤，防止发版 Tag 与代码版本号不一致；新增长期协作文档 `ROADMAP.md` 与 `docs/ARCHITECTURE.md`。
+
+### 修复与优化 (Fixed & Improved)
+
+- **跨子目录多选写操作安全加固（`hub115/drive/{service,emby_index}.py`、`hub115/storages/sftp_driver.py`、`hub115/backup/transfer_engine.py`、`hub115/web/server.py`）**：
+  - 补全深层条目 0-API 写前回填与子树搜索/筛选注册，避免 LRU 淘汰后误报「已过期」；父路径 live 补查设硬上限 20（超限 409「请分批操作」），SQLite 写前祖先链断裂自动回退 live；115 `move`/`copy` 批内按 `casefold(name)` 去重入 `skipped_conflicts`（重复目录不进入合并分支，且确认词按去重前数量判定）。
+  - 修复 SFTP `rename`/`move` 未查重名且优先 `posix_rename` 可能静默覆盖目标文件的问题，统一预检目标存在报 409（CLI 禁 shell 账号优雅回退 `list_dir` 检查）；跨存储传输入口与引擎精准拦截不同源顶层重名冲突（409），防止 `replace+move` 覆盖后清理双源。
+- **界面体验优化（`hub115/web/static/{index.html,app.css,app.js}`、`hub115/web/config_store.py`）**：
+  - 顶栏图标工具条新增「显示 / 文件夹 / 窗口 / 联动」分组文字标签；精简新增/编辑映射表单，合并为单一「名称」并移除容易引起困惑的「Emby 容器路径」输入框（无损兼容已有自定义配置）。
+- **修复 Linux CI 临时目录清理竞态与大目录截断缺陷（`hub115/web/server.py`、`hub115/drive/{service,subtree,emby_index}.py`、`hub115/storages/p115_upload.py`、`tests/`）**：
+  - 新增幂等 `WebApp.close()` 收口后台线程，消除 `TemporaryDirectory.cleanup` 偶发 `Directory not empty`；修复 SQLite `cache_rev` 指纹滞后与子树 200 条隐式截断；增加超 500 项批量删除二次确认保护。
+
+> **测试覆盖**：新增 `tests/test_drive_thumb.py`、`tests/test_drive_local_only.py` 与 `tests/test_drive_filter.py` 三套全离线单元测试，零 SQLite Schema 变更（保持 `v10`）。
+
+---
+
 ## [v0.12.8] - 2026-12-28
 
 ### 核心亮点：云盘全面新增网格视图与 Finder 多级分栏视图（覆盖回收站/云下载/分享/最近接收）、侧边栏在线版本检测/一键更新/版本回退/防任务中断重启系统、修复 `proxy.fast_digit_search` 设置回显

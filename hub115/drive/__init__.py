@@ -14,6 +14,7 @@ from .service import (
     DriveNotFoundError,
     DriveService,
 )
+from .thumbs import ThumbBusyError, ThumbError, ThumbResult, ThumbService
 
 __all__ = [
     "DriveApplier",
@@ -29,4 +30,8 @@ __all__ = [
     "DriveForbiddenError",
     "DriveNotFoundError",
     "DriveService",
+    "ThumbError",
+    "ThumbBusyError",
+    "ThumbResult",
+    "ThumbService",
 ]

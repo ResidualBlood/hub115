@@ -125,7 +125,7 @@ class PageCache:
             self._gen += 1
             for k in list(self._store.keys()):
                 _, _, owner_cid, anc = self._store[k]
-                if k[0] == "s" or owner_cid in targets or bool(anc & targets):
+                if k[0] in ("s", "f") or owner_cid in targets or bool(anc & targets):
                     self._store.pop(k, None)
                     removed += 1
         return removed

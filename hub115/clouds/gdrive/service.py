@@ -16,6 +16,7 @@ from collections.abc import Callable, Mapping
 from typing import Any, Optional
 
 from ...drive.cache import PageCache
+from ...drive.filetypes import FileFilter
 from ...drive.policy import DirCachePolicyStore
 from ..net.proxy import ProxyError
 from ..registry import CloudRegistry, CloudRegistryError, DriveRuntimeConfig
@@ -82,6 +83,17 @@ class GDriveBrowseService:
         self._path_hint_max = 4000
         # 磁盘快照读盘单飞：(drive_id, root_id) -> Lock，避免同一大快照被并发重复解压
         self._disk_load_locks: dict[tuple[int, str], threading.Lock] = {}
+        # 缩略图短效链接缓存：(drive_id, file_id) -> (link, mtime, expire_mono)
+        self._thumb_links: OrderedDict[tuple[int, str], tuple[str, int, float]] = OrderedDict()
+        self._thumb_links_max = 20000
+        self._thumb_parent_checked: OrderedDict[tuple[int, str], float] = OrderedDict()
+        self._thumb_parent_checked_max = 4000
+        self._thumb_batch_inflight: dict[tuple[int, str], threading.Event] = {}
+        # 缩略图字节 LRU：(drive_id, file_id, mtime) -> (data_bytes, expire_mono)，总计 <= 24 MB
+        self._thumb_bytes: OrderedDict[tuple[int, str, int], tuple[bytes, float]] = OrderedDict()
+        self._thumb_bytes_total = 0
+        self._thumb_bytes_max = 24 * 1024 * 1024
+        self._thumb_cooldown: dict[int, float] = {}
         self.oauth_pkce = OAuthPKCEStore()
 
     def _log(self, msg: str) -> None:
@@ -113,6 +125,15 @@ class GDriveBrowseService:
                 self._item_cache.pop(k, None)
             for k in [k for k in self._folder_stat_cache if k[0] == did]:
                 self._folder_stat_cache.pop(k, None)
+            for k in [k for k in self._thumb_links if k[0] == did]:
+                self._thumb_links.pop(k, None)
+            for k in [k for k in self._thumb_parent_checked if k[0] == did]:
+                self._thumb_parent_checked.pop(k, None)
+            for k in [k for k in self._thumb_bytes if k[0] == did]:
+                ent = self._thumb_bytes.pop(k, None)
+                if ent is not None:
+                    self._thumb_bytes_total = max(0, self._thumb_bytes_total - len(ent[0]))
+            self._thumb_cooldown.pop(did, None)
         if pair is not None:
             try:
                 pair[0].close()
@@ -319,6 +340,11 @@ class GDriveBrowseService:
             self._drive_name_cache.clear()
             self._item_cache.clear()
             self._folder_stat_cache.clear()
+            self._thumb_links.clear()
+            self._thumb_parent_checked.clear()
+            self._thumb_bytes.clear()
+            self._thumb_bytes_total = 0
+            self._thumb_cooldown.clear()
         for cli, _ in pairs:
             try:
                 cli.close()
@@ -415,6 +441,258 @@ class GDriveBrowseService:
             cur = str(parents[0])
         chain.reverse()
         return chain
+
+    def _remember_thumb_links(self, did: int, thumbs: Mapping[str, tuple[str, int]]) -> None:
+        if not thumbs:
+            return
+        now = time.monotonic()
+        with self._lock:
+            for fid, pair in thumbs.items():
+                fid_s = str(fid or "").strip()
+                if not fid_s:
+                    continue
+                link = str(pair[0] or "").strip()
+                mtime = max(0, int(pair[1] or 0))
+                exp = now + (7200.0 if link else 600.0)
+                key = (int(did), fid_s)
+                self._thumb_links[key] = (link, mtime, exp)
+                self._thumb_links.move_to_end(key)
+            while len(self._thumb_links) > self._thumb_links_max:
+                self._thumb_links.popitem(last=False)
+
+    def _get_cached_thumb_link(self, did: int, fid: str) -> Optional[tuple[str, int]]:
+        key = (int(did), str(fid))
+        now = time.monotonic()
+        with self._lock:
+            hit = self._thumb_links.get(key)
+            if hit is None:
+                return None
+            link, mtime, exp = hit
+            if now >= exp:
+                self._thumb_links.pop(key, None)
+                return None
+            self._thumb_links.move_to_end(key)
+            return link, mtime
+
+    def _get_cached_thumb_bytes(self, did: int, fid: str, mtime: int) -> Optional[bytes]:
+        if mtime <= 0:
+            return None
+        key = (int(did), str(fid), int(mtime))
+        now = time.monotonic()
+        with self._lock:
+            hit = self._thumb_bytes.get(key)
+            if hit is None:
+                return None
+            data, exp = hit
+            if now >= exp:
+                self._thumb_bytes.pop(key, None)
+                self._thumb_bytes_total = max(0, self._thumb_bytes_total - len(data))
+                return None
+            self._thumb_bytes.move_to_end(key)
+            return data
+
+    def _put_cached_thumb_bytes(self, did: int, fid: str, mtime: int, data: bytes) -> None:
+        if mtime <= 0 or not data or len(data) > self._thumb_bytes_max // 2:
+            return
+        key = (int(did), str(fid), int(mtime))
+        exp = time.monotonic() + 7200.0
+        with self._lock:
+            old = self._thumb_bytes.pop(key, None)
+            if old is not None:
+                self._thumb_bytes_total = max(0, self._thumb_bytes_total - len(old[0]))
+            self._thumb_bytes[key] = (data, exp)
+            self._thumb_bytes_total += len(data)
+            self._thumb_bytes.move_to_end(key)
+            while self._thumb_bytes_total > self._thumb_bytes_max and self._thumb_bytes:
+                _, (ev_data, _) = self._thumb_bytes.popitem(last=False)
+                self._thumb_bytes_total = max(0, self._thumb_bytes_total - len(ev_data))
+
+    def _mark_parent_checked(self, did: int, parent_id: str, ttl: float) -> None:
+        key = (int(did), str(parent_id))
+        exp = time.monotonic() + max(10.0, float(ttl))
+        with self._lock:
+            self._thumb_parent_checked[key] = exp
+            self._thumb_parent_checked.move_to_end(key)
+            while len(self._thumb_parent_checked) > self._thumb_parent_checked_max:
+                self._thumb_parent_checked.popitem(last=False)
+
+    def _is_parent_checked_locked(self, did: int, parent_id: str, now: float) -> bool:
+        key = (int(did), str(parent_id))
+        exp = self._thumb_parent_checked.get(key)
+        if exp is None:
+            return False
+        if now >= exp:
+            self._thumb_parent_checked.pop(key, None)
+            return False
+        self._thumb_parent_checked.move_to_end(key)
+        return True
+
+    def _batch_fill_parent_thumbs(self, did: int, fid: str, cli: GDriveClient, parent_id: str, shared_drive_id: str) -> None:
+        key = (int(did), str(parent_id))
+        fkey = (int(did), str(fid))
+        now = time.monotonic()
+        with self._lock:
+            hit_f = self._thumb_links.get(fkey)
+            if hit_f is not None and now < hit_f[2]:
+                return
+            if self._is_parent_checked_locked(did, parent_id, now):
+                return
+            ev = self._thumb_batch_inflight.get(key)
+            is_leader = ev is None
+            if is_leader:
+                ev = threading.Event()
+                self._thumb_batch_inflight[key] = ev
+        if not is_leader:
+            ev.wait(timeout=15.0)
+            return
+        try:
+            thumbs = cli.list_thumb_links(parent_id, drive_id=shared_drive_id, max_pages=5)
+            self._remember_thumb_links(did, thumbs)
+            self._mark_parent_checked(did, parent_id, 600.0)
+        except Exception:
+            self._mark_parent_checked(did, parent_id, 120.0)
+            raise
+        finally:
+            with self._lock:
+                self._thumb_batch_inflight.pop(key, None)
+            ev.set()
+
+    def fetch_thumb(
+        self,
+        drive_id: int,
+        file_id: str,
+        *,
+        if_none_match: str = "",
+        etag_matches_fn: Optional[Callable[[str, str], bool]] = None,
+        max_bytes: int = 1024 * 1024,
+        timeout: float = 8.0,
+    ) -> dict[str, Any]:
+        """获取 GD 图片/视频缩略图：优先 304 / 内存 LRU / 父目录批量链接缓存，走账号独立 ProxiedPool。"""
+        did = int(drive_id)
+        fid = str(file_id or "").strip()
+        now = time.monotonic()
+        with self._lock:
+            cd = self._thumb_cooldown.get(did, 0.0)
+        if cd > now:
+            return {"status": 503, "retry_after": max(1, int(cd - now))}
+
+        meta = self.tree_cache.find_item(did, fid) or self._get_cached_item(did, fid)
+        if meta is not None:
+            if meta.get("is_dir") or meta.get("is_native_doc") or meta.get("is_shortcut"):
+                return {"status": 204}
+            mime_m = str(meta.get("mime") or "").strip().lower()
+            if mime_m and (mime_m == "image/svg+xml" or not mime_m.startswith(("image/", "video/"))):
+                return {"status": 204}
+            known_mtime = max(0, int(meta.get("mtime") or 0))
+            parent_id = str(meta.get("parent_id") or "").strip()
+            if not parent_id and isinstance(meta.get("parents"), list) and meta["parents"]:
+                parent_id = str(meta["parents"][0] or "").strip()
+            shared_drive_id = str(meta.get("drive_id") or "").strip()
+        else:
+            known_mtime = 0
+            parent_id = ""
+            shared_drive_id = ""
+
+        # 已知修改时间且命中客户端 ETag：零网络返回 304
+        if known_mtime > 0:
+            etag_pre = f'"{did}:{fid}:{known_mtime}"'
+            if if_none_match and etag_matches_fn is not None and etag_matches_fn(if_none_match, etag_pre):
+                return {"status": 304, "etag": etag_pre, "mtime": known_mtime}
+            mem_hit = self._get_cached_thumb_bytes(did, fid, known_mtime)
+            if mem_hit is not None:
+                return {"status": 200, "data": mem_hit, "etag": etag_pre, "mtime": known_mtime}
+
+        try:
+            cli, _ = self._get_client(did)
+        except Exception:
+            return {"status": 204}
+
+        link_hit = self._get_cached_thumb_link(did, fid)
+        if link_hit is None:
+            if parent_id and parent_id not in ("__shared_with_me__", "__starred__"):
+                try:
+                    self._batch_fill_parent_thumbs(did, fid, cli, parent_id, shared_drive_id)
+                except GDriveApiError as exc:
+                    if exc.status_code == 429 or exc.retryable:
+                        with self._lock:
+                            self._thumb_cooldown[did] = time.monotonic() + 30.0
+                        return {"status": 503, "retry_after": 2}
+                except Exception:
+                    pass
+                link_hit = self._get_cached_thumb_link(did, fid)
+                if link_hit is None:
+                    # 该父目录刚完成批量拉取但未返回此文件，记入短时无图负缓存防反复单查
+                    with self._lock:
+                        already = self._is_parent_checked_locked(did, parent_id, time.monotonic())
+                    if already:
+                        self._remember_thumb_links(did, {fid: ("", known_mtime)})
+                        return {"status": 204, "mtime": known_mtime}
+            if link_hit is None:
+                try:
+                    link_pair = cli.get_thumb_link(fid)
+                    self._remember_thumb_links(did, {fid: link_pair})
+                    link_hit = link_pair
+                except GDriveApiError as exc:
+                    if exc.status_code == 429 or exc.retryable:
+                        with self._lock:
+                            self._thumb_cooldown[did] = time.monotonic() + 30.0
+                        return {"status": 503, "retry_after": 2}
+                    return {"status": 204}
+                except Exception:
+                    return {"status": 204}
+
+        link, link_mtime = link_hit
+        eff_mtime = link_mtime or known_mtime
+        etag = f'"{did}:{fid}:{eff_mtime}"' if eff_mtime > 0 else f'"{did}:{fid}:0"'
+        if eff_mtime > 0 and if_none_match and etag_matches_fn is not None and etag_matches_fn(if_none_match, etag):
+            return {"status": 304, "etag": etag, "mtime": eff_mtime}
+        if not link:
+            return {"status": 204, "mtime": eff_mtime}
+
+        mem_hit2 = self._get_cached_thumb_bytes(did, fid, eff_mtime)
+        if mem_hit2 is not None:
+            return {"status": 200, "data": mem_hit2, "etag": etag, "mtime": eff_mtime}
+
+        for attempt in range(2):
+            try:
+                status_c, body = cli.fetch_thumbnail(link, max_bytes=max_bytes, timeout=timeout)
+            except (GDriveApiError, GDriveAuthError, ProxyError):
+                return {"status": 204, "mtime": eff_mtime}
+            except Exception:
+                return {"status": 204, "mtime": eff_mtime}
+
+            if status_c == 200 and body:
+                if eff_mtime > 0:
+                    self._put_cached_thumb_bytes(did, fid, eff_mtime, body)
+                return {"status": 200, "data": body, "etag": etag, "mtime": eff_mtime}
+
+            if status_c == 429:
+                with self._lock:
+                    self._thumb_cooldown[did] = time.monotonic() + 30.0
+                return {"status": 503, "retry_after": 2}
+
+            if status_c in (403, 404) and attempt == 0:
+                # 短效链接可能过期：单次重取链接并重试一次
+                try:
+                    new_link, new_mtime = cli.get_thumb_link(fid)
+                    self._remember_thumb_links(did, {fid: (new_link, new_mtime)})
+                except GDriveApiError as exc:
+                    if exc.status_code == 429 or exc.retryable:
+                        with self._lock:
+                            self._thumb_cooldown[did] = time.monotonic() + 30.0
+                        return {"status": 503, "retry_after": 2}
+                    return {"status": 204, "mtime": eff_mtime}
+                except Exception:
+                    return {"status": 204, "mtime": eff_mtime}
+                if not new_link:
+                    return {"status": 204, "mtime": new_mtime or eff_mtime}
+                link = new_link
+                eff_mtime = new_mtime or eff_mtime
+                etag = f'"{did}:{fid}:{eff_mtime}"' if eff_mtime > 0 else f'"{did}:{fid}:0"'
+                continue
+            return {"status": 204, "mtime": eff_mtime}
+
+        return {"status": 204, "mtime": eff_mtime}
 
     def _get_client(self, drive_id: int) -> tuple[GDriveClient, DriveRuntimeConfig]:
         did = int(drive_id)
@@ -682,7 +960,11 @@ class GDriveBrowseService:
         order: str = "name",
         asc: bool = True,
         refresh: bool = False,
+        local_only: bool = False,
+        file_filter: Optional[FileFilter] = None,
     ) -> dict[str, Any]:
+        if local_only and refresh:
+            raise GDriveServiceError("local_only 与 refresh 不能同时启用", status=400)
         did = int(drive_id)
         try:
             fid = extract_gd_folder_id(folder_id)
@@ -700,7 +982,8 @@ class GDriveBrowseService:
         elif ck == "shared_drive" and not sdid and fid != "root":
             sdid = fid
 
-        lim = max(20, min(200, int(limit or 100)))
+        max_lim = 2000 if local_only else 200
+        lim = max(1 if local_only else 20, min(max_lim, int(limit or 100)))
         ord_key = str(order or "name").strip().lower()
         order_by = _ORDER_MAP.get((ord_key, bool(asc)), "folder,name_natural")
         ptok = str(page_token or "").strip()
@@ -757,14 +1040,19 @@ class GDriveBrowseService:
             mem_off = 0
             if ptok.startswith("mem:") and ptok[4:].isdigit():
                 mem_off = int(ptok[4:])
-            pg = hit_tree.list_folder(fid, offset=mem_off, limit=lim, order=ord_key, asc=bool(asc))
+            if file_filter is not None:
+                pg = hit_tree.filter_files(fid, file_filter, offset=mem_off, limit=lim, order=ord_key, asc=bool(asc))
+                if pg is None:
+                    pg = {"items": [], "total": 0, "next_page_token": "", "next_offset": mem_off, "has_more": False, "path": hit_tree.get_ancestors(fid)}
+            else:
+                pg = hit_tree.list_folder(fid, offset=mem_off, limit=lim, order=ord_key, asc=bool(asc))
             pol = self._resolve_cache_policy(did, fid, pg["path"])
             self._remember_path(did, fid, pg["path"])
             rem_tree = hit_tree.remaining_ttl()
             exp_ts = int(time.time() + rem_tree) if rem_tree > 0.0 else 0
             t_root = hit_tree.root_folder_id
             grafting = self.tree_cache.is_grafting(did, t_root)
-            return {
+            res_tree: dict[str, Any] = {
                 "drive_id": did,
                 "drive_name": rt.name,
                 "corpus_kind": "shared_drive" if hit_tree.shared_drive_id else ck,
@@ -786,6 +1074,47 @@ class GDriveBrowseService:
                 "cache_policy": pol,
                 "cache_expires_at": exp_ts,
             }
+            if file_filter is not None:
+                res_tree.update(
+                    {
+                        "filter": file_filter.to_dict(),
+                        "recursive": True,
+                        "filter_source": "tree",
+                        "count": int(pg["total"]),
+                        "next_offset": int(pg.get("next_offset") or (mem_off + len(pg["items"]))),
+                        "has_more": bool(pg.get("has_more")),
+                        "partial": False,
+                        "partial_reason": "",
+                        "scanning": False,
+                        "scan": {"dirs": 0, "entries": 0},
+                    }
+                )
+            return res_tree
+
+        # local_only 或携带内存树游标 mem: 但树已失效时，绝不回源打 Google API
+        if local_only or ptok.startswith("mem:"):
+            raise GDriveServiceError(
+                "Google Drive 本地子树缓存未命中，已跳过云端回源",
+                status=409,
+                extra={"local_miss": True},
+            )
+
+        if file_filter is not None:
+            return self._list_dir_filtered_live(
+                did,
+                cli,
+                rt,
+                fid=fid,
+                ck=ck,
+                sdid=sdid,
+                ptok=ptok,
+                lim=lim,
+                order_by=order_by,
+                refresh=refresh,
+                pol=pol,
+                graft_started=graft_started,
+                file_filter=file_filter,
+            )
 
         cache_cid = f"gd:{did}:{ck}:{sdid}:{fid}"
         key = ("gd_list", did, ck, sdid, fid, ptok, lim, order_by)
@@ -814,8 +1143,10 @@ class GDriveBrowseService:
                     page_token=ptok,
                     page_size=lim,
                     order_by=order_by,
+                    with_thumbs=True,
                 )
                 self._remember_items(did, page["items"])
+                self._remember_thumb_links(did, page.get("thumbs") or {})
                 sd_name = self._resolve_shared_drive_name(did, cli, eff_sdid) if eff_sdid else ""
                 path = self._build_ancestors_fast(
                     did,
@@ -925,6 +1256,134 @@ class GDriveBrowseService:
         res["tree_oversized"] = (not warming) and self.tree_cache.is_oversized(did, fid, eff_sdid_out)
         res["cache_policy"] = pol
         res["cache_expires_at"] = int(time.time() + rem_pg) if (rem_pg is not None and rem_pg > 0.0 and not pol["is_permanent"]) else 0
+        return res
+
+    def _list_dir_filtered_live(
+        self,
+        did: int,
+        cli: GDriveClient,
+        rt: DriveRuntimeConfig,
+        *,
+        fid: str,
+        ck: str,
+        sdid: str,
+        ptok: str,
+        lim: int,
+        order_by: str,
+        refresh: bool,
+        pol: dict[str, Any],
+        graft_started: bool,
+        file_filter: FileFilter,
+    ) -> dict[str, Any]:
+        """GD 未建树（或根目录/虚拟目录）时的当前文件夹逐页筛选：单次最多消费 5 个上游页，不截断已消费页。"""
+        cache_cid = f"gd:{did}:{ck}:{sdid}:{fid}"
+        key = ("gd_filter_dir", did, ck, sdid, fid, file_filter.file_type, file_filter.suffix, ptok, lim, order_by)
+
+        def _fetch() -> dict[str, Any]:
+            try:
+                eff_ck = ck
+                eff_sdid = sdid
+                if ck == "folder" and fid not in ("root", "__shared_with_me__", "__starred__") and not eff_sdid:
+                    fmeta = self._get_cached_item(did, fid)
+                    if fmeta is None:
+                        try:
+                            fmeta = cli.get_file(fid)
+                            self._remember_items(did, [fmeta])
+                        except Exception:
+                            fmeta = None
+                    if fmeta and fmeta.get("drive_id"):
+                        eff_sdid = str(fmeta["drive_id"])
+                        eff_ck = "shared_drive"
+
+                matched: list[dict[str, Any]] = []
+                cur_tok = ptok
+                upstream_size = max(100, min(lim, 200))
+                for _ in range(5):
+                    page = cli.list_folder(
+                        fid,
+                        drive_id=eff_sdid,
+                        corpus_kind=eff_ck,
+                        page_token=cur_tok,
+                        page_size=upstream_size,
+                        order_by=order_by,
+                        with_thumbs=True,
+                    )
+                    raw_items = page.get("items") or []
+                    self._remember_items(did, raw_items)
+                    self._remember_thumb_links(did, page.get("thumbs") or {})
+                    for it in raw_items:
+                        if file_filter.matches(
+                            it.get("name") or "",
+                            is_dir=bool(it.get("is_dir")),
+                            mime=str(it.get("mime") or ""),
+                            shortcut_target_mime=str(it.get("shortcut_target_mime") or ""),
+                        ):
+                            matched.append(it)
+                    cur_tok = str(page.get("next_page_token") or "")
+                    if not cur_tok or len(matched) >= lim:
+                        break
+
+                sd_name = self._resolve_shared_drive_name(did, cli, eff_sdid) if eff_sdid else ""
+                path = self._build_ancestors_fast(
+                    did,
+                    cli,
+                    fid,
+                    corpus_kind=eff_ck,
+                    drive_id=eff_sdid,
+                    drive_name=sd_name,
+                )
+                return {
+                    "drive_id": did,
+                    "drive_name": rt.name,
+                    "corpus_kind": eff_ck,
+                    "shared_drive_id": eff_sdid,
+                    "folder_id": fid,
+                    "path": path,
+                    "items": matched,
+                    "next_page_token": cur_tok,
+                    "limit": lim,
+                }
+            except Exception as exc:
+                raise self._wrap_exc(exc) from exc
+
+        res, cached = self.cache.get_or_fetch(
+            key,
+            ttl=self.cache.search_ttl,
+            force=bool(refresh),
+            owner_cid=cache_cid,
+            fetch_fn=_fetch,
+        )
+        path_out = res.get("path") or []
+        pol_out = self._resolve_cache_policy(did, fid, path_out)
+        self._remember_path(did, fid, path_out)
+        eff_sdid_out = str(res.get("shared_drive_id") or "")
+        next_tok = str(res.get("next_page_token") or "")
+        warming = bool(graft_started or self.tree_cache.is_refreshing(did, fid))
+        res.update(
+            {
+                "filter": file_filter.to_dict(),
+                "recursive": False,
+                "filter_source": "dir",
+                "count": None,
+                "total": None,
+                "next_offset": 0,
+                "has_more": bool(next_tok),
+                "partial": False,
+                "partial_reason": "",
+                "scanning": False,
+                "scan": {"dirs": 0, "entries": 0},
+                "cached": cached,
+                "tree_cached": False,
+                "tree_warming": warming,
+                "tree_reconciling": bool(graft_started),
+                "tree_dirty": False,
+                "tree_root": "",
+                "cache_rev": f"p:{int(getattr(self.cache, '_gen', 0) or 0)}",
+                "tree_oversized": (not warming) and self.tree_cache.is_oversized(did, fid, eff_sdid_out),
+                "cache_policy": pol_out,
+                "cache_expires_at": 0,
+            }
+        )
         return res
 
     def _compute_folder_stats_bounded(

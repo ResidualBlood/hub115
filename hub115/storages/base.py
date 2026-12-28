@@ -24,10 +24,12 @@ MOUNT_LABELS: dict[str, str] = {
 
 class StorageError(RuntimeError):
     status: int = 400
+    extra: dict[str, Any]
 
-    def __init__(self, msg: str, *, status: int = 400):
+    def __init__(self, msg: str, *, status: int = 400, extra: Optional[dict[str, Any]] = None):
         super().__init__(msg)
         self.status = int(status)
+        self.extra = dict(extra or {})
 
 
 @dataclass(frozen=True, slots=True)

@@ -722,6 +722,44 @@ class SftpStorageDriver:
         else:
             self._sftp_batch([f"-mkdir {self._sftp_quote(rp)}"])
 
+    def _assert_target_absent(self, dst_rel: str, dst_rp: str, *, sftp: Any = None) -> None:
+        """移动/重命名前预检目标是否存在（W5 防静默覆盖）；存在报 409，无法确认时拒绝执行报 502。"""
+        if self.backend == "paramiko":
+            if sftp is None:
+                _, sftp = self._get_sftp()
+            try:
+                sftp.lstat(dst_rp)
+            except FileNotFoundError:
+                return
+            except Exception as exc:
+                raise StorageError(f"无法确认 SFTP 目标路径状态 /{dst_rel}，已中止防覆盖: {exc}", status=502) from exc
+            raise StorageError(f"目标路径已存在同名条目: /{dst_rel}", status=409)
+
+        if self._ssh_bin:
+            try:
+                out = self._ssh_exec_bytes(
+                    f"if [ -e {shlex.quote(dst_rp)} ] || [ -L {shlex.quote(dst_rp)} ]; then echo EXISTS; else echo FREE; fi",
+                    timeout=15,
+                ).decode("utf-8", errors="replace").strip()
+            except Exception:
+                out = ""
+            if out == "EXISTS":
+                raise StorageError(f"目标路径已存在同名条目: /{dst_rel}", status=409)
+            if out == "FREE":
+                return
+            # 远端为 internal-sftp 禁 shell 账号时 SSH 检测会失败，优雅回退至下方 SFTP list_dir 预检
+
+        dst_parent = posixpath.dirname(dst_rel) if "/" in dst_rel else ""
+        dst_leaf = posixpath.basename(dst_rel)
+        try:
+            entries = self.list_dir(dst_parent)
+        except StorageError:
+            raise
+        except Exception as exc:
+            raise StorageError(f"无法列举 SFTP 目标目录确认重名 /{dst_parent}，已中止防覆盖: {exc}", status=502) from exc
+        if any(e.name == dst_leaf for e in entries):
+            raise StorageError(f"目标路径已存在同名条目: /{dst_rel}", status=409)
+
     def rename(self, rel_path: str, new_name: str) -> str:
         self._assert_writable()
         rel = normalize_rel_path(rel_path)
@@ -736,11 +774,15 @@ class SftpStorageDriver:
         dst_rp = self._remote_path(dst_rel)
         if self.backend == "paramiko":
             _, sftp = self._get_sftp()
+            self._assert_target_absent(dst_rel, dst_rp, sftp=sftp)
             try:
-                sftp.posix_rename(src_rp, dst_rp)
-            except Exception:
                 sftp.rename(src_rp, dst_rp)
+            except StorageError:
+                raise
+            except Exception as exc:
+                raise StorageError(f"SFTP 重命名失败 /{rel} -> /{dst_rel}: {exc}", status=502) from exc
             return dst_rel
+        self._assert_target_absent(dst_rel, dst_rp)
         self._sftp_batch([f"rename {self._sftp_quote(src_rp)} {self._sftp_quote(dst_rp)}"])
         return dst_rel
 
@@ -760,11 +802,15 @@ class SftpStorageDriver:
         dst_rp = self._remote_path(new_rel)
         if self.backend == "paramiko":
             _, sftp = self._get_sftp()
+            self._assert_target_absent(new_rel, dst_rp, sftp=sftp)
             try:
-                sftp.posix_rename(src_rp, dst_rp)
-            except Exception:
                 sftp.rename(src_rp, dst_rp)
+            except StorageError:
+                raise
+            except Exception as exc:
+                raise StorageError(f"SFTP 移动失败 /{srel} -> /{new_rel}: {exc}", status=502) from exc
             return new_rel
+        self._assert_target_absent(new_rel, dst_rp)
         self._sftp_batch([f"rename {self._sftp_quote(src_rp)} {self._sftp_quote(dst_rp)}"])
         return new_rel
 

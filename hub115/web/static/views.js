@@ -8,9 +8,27 @@
     const VID_EXTS = new Set([".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".webm", ".ts", ".m2ts", ".iso", ".rmvb", ".m4v", ".mpg", ".mpeg"]);
     const SUB_EXTS = new Set([".srt", ".ass", ".ssa", ".vtt", ".sub", ".sup", ".idx"]);
     const IMG_EXTS = new Set([".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".svg", ".heic"]);
+    const THUMB_EXTS = new Set([".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"]);
     const ARC_EXTS = new Set([".zip", ".rar", ".7z", ".tar", ".gz", ".xz", ".tgz"]);
     const AUD_EXTS = new Set([".flac", ".mp3", ".aac", ".wav", ".m4a", ".ogg", ".opus", ".ape", ".dsf", ".dff"]);
     const DOC_EXTS = new Set([".nfo", ".txt", ".pdf", ".md", ".doc", ".docx", ".xls", ".xlsx", ".json", ".xml"]);
+
+    const MOUNT_THUMB_MAX_LOCAL = 12 * 1024 * 1024;
+    const MOUNT_THUMB_MAX_REMOTE = 6 * 1024 * 1024;
+    const THUMB_CONCURRENCY = 3;
+    const THUMB_NODE_CACHE_MAX = 300;
+    const THUMB_FAIL_TTL_MS = 5 * 60 * 1000;
+    const THUMB_LOAD_TIMEOUT_MS = 20000;
+
+    let _thumbGen = 0;
+    let _thumbEpoch = 0;
+    let _thumbActive = 0;
+    const _thumbQueue = [];
+    const _thumbNodeCache = new Map(); // url -> { img, isPoster }
+    const _thumbFailCache = new Map(); // url -> expireMs
+    const _thumbObservers = new WeakMap(); // bodyEl -> IntersectionObserver
+    const _thumbActiveTasks = new Set(); // { stage, cancel }
+    const _gridVStates = new WeakMap(); // bodyEl -> virtual grid state
 
     const GRID_SIZES = ["sm", "md", "lg"];
     const SIZE_LABELS = { sm: "小图标", md: "中图标", lg: "大图标" };
@@ -122,11 +140,272 @@
                 <div class="vg-thumb-fb" style="display:none">${fallback}</div>
             </div>`;
         }
+        const thAttr = opts.lazyThumb
+            ? ` data-th="${esc(opts.lazyThumb)}" data-th-dir="${it.is_dir ? "1" : "0"}"`
+            : "";
         if (it.is_dir || opts.multiDir) {
-            return `<div class="vg-ic-stage">${folderSvg(opts.sysName, !!opts.multiDir)}</div>`;
+            return `<div class="vg-ic-stage"${thAttr}>${folderSvg(opts.sysName, !!opts.multiDir)}</div>`;
         }
         const dur = fmtDuration(it.play_long);
-        return `<div class="vg-ic-stage">${fileSvg(extOfName(it.name, it.ext))}${dur ? `<span class="vg-dur">${esc(dur)}</span>` : ""}</div>`;
+        return `<div class="vg-ic-stage"${thAttr}>${fileSvg(extOfName(it.name, it.ext))}${dur ? `<span class="vg-dur">${esc(dur)}</span>` : ""}</div>`;
+    }
+
+    // ============================================================ 网格海报与统一缩略图懒加载
+    function thumbUrlOf(src, it) {
+        if (!src || !it || !it.id) return "";
+        const kind = String(src.kind || "115");
+        if (kind === "115") {
+            if (!it.is_dir || it.id === "0") return "";
+            if (it.ctrl !== "in" && it.ctrl !== "root") return "";
+            return `/api/drive/thumb?src=115&cid=${encodeURIComponent(it.id)}${_thumbGen ? `&g=${_thumbGen}` : ""}`;
+        }
+        if (kind === "gd") {
+            if (it.is_dir || it.is_native_doc || it.is_shortcut) return "";
+            const did = Number(src.driveId || 0);
+            if (!did) return "";
+            const mime = String(it.mime || "").toLowerCase();
+            const ext = extOfName(it.name, it.ext);
+            if (mime === "image/svg+xml" || ext === ".svg" || ext === ".heic") return "";
+            // 条目带有 MIME 时严格以 MIME 为准（避免 .iso 等非媒体触发无意义的批量查询）；无 MIME 时回退扩展名
+            const isMedia = mime
+                ? (mime.startsWith("image/") || mime.startsWith("video/"))
+                : (THUMB_EXTS.has(ext) || (VID_EXTS.has(ext) && ext !== ".iso"));
+            if (!isMedia) return "";
+            const mtime = Number(it.mtime || 0);
+            const v = mtime > 0 ? `&v=${mtime}` : "";
+            return `/api/drive/thumb?src=gd&drive=${did}&id=${encodeURIComponent(it.id)}${v}`;
+        }
+        if (kind === "mount") {
+            if (it.is_dir) return "";
+            const mid = Number(src.mountId || 0);
+            if (!mid) return "";
+            const ext = extOfName(it.name, it.ext);
+            if (!THUMB_EXTS.has(ext)) return "";
+            const sz = Number(it.size || 0);
+            const mt = (window.HubClouds && window.HubClouds.getMount) ? window.HubClouds.getMount(mid) : null;
+            const mk = String((mt && mt.kind) || src.mountKind || "local").toLowerCase();
+            const cap = mk === "local" ? MOUNT_THUMB_MAX_LOCAL : MOUNT_THUMB_MAX_REMOTE;
+            if (sz <= 0 || sz > cap) return "";
+            const mtime = Number(it.mtime || 0);
+            const v = (mtime > 0 && sz > 0) ? `&v=${mtime}-${sz}` : "";
+            return `/api/drive/thumb?src=mount&mount=${mid}&path=${encodeURIComponent(it.id)}${v}`;
+        }
+        // p115 副账号与其余来源永不请求缩略图
+        return "";
+    }
+
+    function _thumbCachePut(url, img, isPoster) {
+        if (_thumbNodeCache.has(url)) _thumbNodeCache.delete(url);
+        _thumbNodeCache.set(url, { img, isPoster });
+        while (_thumbNodeCache.size > THUMB_NODE_CACHE_MAX) {
+            const oldest = _thumbNodeCache.keys().next().value;
+            _thumbNodeCache.delete(oldest);
+        }
+    }
+
+    function _thumbApply(stage, cached, wrapEl) {
+        if (!stage || !stage.isConnected) return;
+        const oldImg = stage.querySelector(".vg-th-img");
+        if (oldImg) oldImg.remove();
+        const node = cached.img.isConnected ? cached.img.cloneNode(false) : cached.img;
+        node.className = "vg-th-img" + (cached.isPoster ? " poster" : "");
+        node.draggable = false;
+        node.alt = "";
+        stage.insertBefore(node, stage.firstChild);
+        stage.classList.add("th-on");
+        if (wrapEl && wrapEl.isConnected && !wrapEl.classList.contains("has-thumbs")) {
+            wrapEl.classList.add("has-thumbs");
+            const bodyEl = wrapEl.querySelector(".vg-body");
+            if (bodyEl) _recalibrateVirtualGrid(bodyEl);
+        }
+    }
+
+    function _thumbMarkFail(url) {
+        _thumbFailCache.set(url, Date.now() + THUMB_FAIL_TTL_MS);
+        if (_thumbFailCache.size > 1500) {
+            const now = Date.now();
+            for (const [k, exp] of _thumbFailCache) {
+                if (exp <= now || _thumbFailCache.size > 1000) _thumbFailCache.delete(k);
+                else break;
+            }
+        }
+    }
+
+    function _thumbIsFailed(url) {
+        const exp = _thumbFailCache.get(url);
+        if (!exp) return false;
+        if (Date.now() >= exp) {
+            _thumbFailCache.delete(url);
+            return false;
+        }
+        return true;
+    }
+
+    function _thumbPump() {
+        while (_thumbActive < THUMB_CONCURRENCY && _thumbQueue.length) {
+            const task = _thumbQueue.shift();
+            if (!task || !task.stage || !task.stage.isConnected) continue;
+            if (task.stage.dataset.th !== task.url || task.stage.classList.contains("th-on")) continue;
+            const hit = _thumbNodeCache.get(task.url);
+            if (hit) {
+                _thumbNodeCache.delete(task.url);
+                _thumbNodeCache.set(task.url, hit);
+                _thumbApply(task.stage, hit, task.wrapEl);
+                continue;
+            }
+            if (_thumbIsFailed(task.url)) continue;
+
+            _thumbActive++;
+            const img = new Image();
+            img.decoding = "async";
+            img.draggable = false;
+            img.alt = "";
+            let finished = false;
+            const taskEpoch = _thumbEpoch;
+            const timer = setTimeout(() => finish(false), THUMB_LOAD_TIMEOUT_MS);
+            const activeEntry = { stage: task.stage, cancel: () => finish(false, true) };
+
+            const finish = (ok, cancelled) => {
+                if (finished) return;
+                finished = true;
+                clearTimeout(timer);
+                img.onload = null;
+                img.onerror = null;
+                if (!ok) {
+                    try { img.src = ""; } catch (_) {}
+                }
+                _thumbActiveTasks.delete(activeEntry);
+                _thumbActive = Math.max(0, _thumbActive - 1);
+
+                if (ok && img.naturalWidth > 0 && img.naturalHeight > 0) {
+                    const isPoster = !!(task.isDir && (img.naturalWidth / img.naturalHeight) < 0.8);
+                    _thumbCachePut(task.url, img, isPoster);
+                    if (task.stage.isConnected && task.stage.dataset.th === task.url) {
+                        _thumbApply(task.stage, { img, isPoster }, task.wrapEl);
+                    }
+                } else if (!ok && !cancelled && taskEpoch === _thumbEpoch) {
+                    // GD / 挂载遇 503 并发限流时允许 3 秒后重试一次；115 海报 204 为常态直接记入短时跳过表
+                    const canRetry = !task.retried && !task.url.includes("src=115&");
+                    if (canRetry && task.stage.isConnected) {
+                        setTimeout(() => {
+                            if (taskEpoch !== _thumbEpoch) return;
+                            if (!task.stage.isConnected || task.stage.dataset.th !== task.url) return;
+                            if (task.stage.classList.contains("th-on") || _thumbIsFailed(task.url)) return;
+                            _thumbQueue.push({
+                                stage: task.stage,
+                                url: task.url,
+                                isDir: task.isDir,
+                                wrapEl: task.wrapEl,
+                                retried: true,
+                            });
+                            _thumbPump();
+                        }, 3000);
+                    } else {
+                        _thumbMarkFail(task.url);
+                    }
+                }
+                _thumbPump();
+            };
+
+            _thumbActiveTasks.add(activeEntry);
+            img.onload = () => finish(true, false);
+            img.onerror = () => finish(false, false);
+            img.src = task.url;
+        }
+    }
+
+    function mountThumbs(bodyEl, wrapEl) {
+        if (!bodyEl) return;
+        const prevObs = _thumbObservers.get(bodyEl);
+        if (prevObs) {
+            try { prevObs.disconnect(); } catch (_) {}
+            _thumbObservers.delete(bodyEl);
+        }
+        // 清理已离屏 / 已重绘的失效排队与在途任务，避免旧页积压阻塞新页
+        for (let i = _thumbQueue.length - 1; i >= 0; i--) {
+            if (!_thumbQueue[i].stage || !_thumbQueue[i].stage.isConnected) {
+                _thumbQueue.splice(i, 1);
+            }
+        }
+        for (const ent of Array.from(_thumbActiveTasks)) {
+            if (!ent.stage || !ent.stage.isConnected) ent.cancel();
+        }
+        const stages = $$(".vg-ic-stage[data-th]", bodyEl);
+        if (!stages.length) return;
+
+        const enqueue = (stage) => {
+            if (!stage || !stage.isConnected || stage.classList.contains("th-on")) return;
+            const url = stage.dataset.th || "";
+            if (!url || _thumbIsFailed(url)) return;
+            const hit = _thumbNodeCache.get(url);
+            if (hit) {
+                _thumbNodeCache.delete(url);
+                _thumbNodeCache.set(url, hit);
+                _thumbApply(stage, hit, wrapEl);
+                return;
+            }
+            if (stage.dataset.thQueued === "1") return;
+            stage.dataset.thQueued = "1";
+            _thumbQueue.push({
+                stage,
+                url,
+                isDir: stage.dataset.thDir === "1",
+                wrapEl,
+                retried: false,
+            });
+            _thumbPump();
+        };
+
+        const toObserve = [];
+        for (const st of stages) {
+            if (st.classList.contains("th-on")) continue;
+            const url = st.dataset.th || "";
+            if (!url) continue;
+            const hit = _thumbNodeCache.get(url);
+            if (hit) {
+                _thumbNodeCache.delete(url);
+                _thumbNodeCache.set(url, hit);
+                _thumbApply(st, hit, wrapEl);
+                continue;
+            }
+            if (!_thumbIsFailed(url)) toObserve.push(st);
+        }
+        if (!toObserve.length) return;
+
+        if (typeof IntersectionObserver !== "function") {
+            toObserve.forEach(enqueue);
+            return;
+        }
+        // 查找实际内层滚动容器作为观察 root，确保 rootMargin 预加载在内层滚动时也生效
+        let scrollRoot = null;
+        let curEl = bodyEl.parentElement;
+        while (curEl && curEl !== document.body && curEl !== document.documentElement) {
+            try {
+                const oy = getComputedStyle(curEl).overflowY;
+                if (oy === "auto" || oy === "scroll" || oy === "overlay") {
+                    scrollRoot = curEl;
+                    break;
+                }
+            } catch (_) { break; }
+            curEl = curEl.parentElement;
+        }
+        const obs = new IntersectionObserver((entries) => {
+            for (const entry of entries) {
+                if (entry.isIntersecting) {
+                    obs.unobserve(entry.target);
+                    enqueue(entry.target);
+                }
+            }
+        }, { root: scrollRoot, rootMargin: "300px" });
+        _thumbObservers.set(bodyEl, obs);
+        for (const st of toObserve) obs.observe(st);
+    }
+
+    function resetThumbs() {
+        _thumbGen = Date.now();
+        _thumbEpoch += 1;
+        _thumbFailCache.clear();
+        _thumbNodeCache.clear();
     }
 
     // ============================================================ 网格尺寸与排序配置
@@ -348,12 +627,86 @@
         }, { passive: false });
     }
 
+    function _destroyVirtualGrid(bodyEl) {
+        const st = bodyEl ? _gridVStates.get(bodyEl) : null;
+        if (!st) return;
+        if (st.vlist) st.vlist.destroy();
+        if (st.ro) { try { st.ro.disconnect(); } catch (_) {} }
+        if (st.thumbTimer) clearTimeout(st.thumbTimer);
+        _gridVStates.delete(bodyEl);
+    }
+
+    function _gridMinWidth(sz) {
+        return sz === "sm" ? 102 : (sz === "lg" ? 186 : 136);
+    }
+
+    function _estimateGridRowH(sz, hasThumbs) {
+        if (hasThumbs) return sz === "sm" ? 188 : (sz === "lg" ? 316 : 246);
+        return sz === "sm" ? 124 : (sz === "lg" ? 186 : 154);
+    }
+
+    function _calcGridCols(bodyEl, scrollEl, sz) {
+        const minW = _gridMinWidth(sz);
+        const w = Math.max(180, ((bodyEl && bodyEl.clientWidth) || (scrollEl && scrollEl.clientWidth) || 720) - 28);
+        return Math.max(1, Math.floor((w + 10) / (minW + 10)));
+    }
+
+    function _recalibrateVirtualGrid(bodyEl) {
+        const st = bodyEl ? _gridVStates.get(bodyEl) : null;
+        if (!st || !st.vlist || !st.lastOpts) return;
+        const anchor = st.vlist.getAnchor();
+        const firstRow = bodyEl.querySelector(".vg-grid-vrow");
+        const measured = firstRow ? Math.round(firstRow.getBoundingClientRect().height) : 0;
+        const hasTh = !!(st.wrapEl && st.wrapEl.classList.contains("has-thumbs"));
+        const nextH = measured > 60 ? measured : _estimateGridRowH(st.sz, hasTh);
+        if (Math.abs(nextH - st.rowH) >= 4) {
+            st.rowH = nextH;
+            const lines = st.vlist.getLines().map((ln) => (ln.type === "row" ? Object.assign({}, ln, { h: nextH }) : ln));
+            st.vlist.setLines(lines);
+            if (anchor) st.vlist.restoreAnchor(anchor);
+        }
+    }
+
+    function scrollGridToFid(bodyEl, fid) {
+        const st = bodyEl ? _gridVStates.get(bodyEl) : null;
+        if (st && st.vlist && st.fidToLine) {
+            const loc = st.fidToLine.get(String(fid));
+            if (loc) {
+                const subH = (st.wrapEl && st.wrapEl.querySelector(".vg-subbar"))
+                    ? Math.ceil(st.wrapEl.querySelector(".vg-subbar").getBoundingClientRect().height)
+                    : 44;
+                st.vlist.scrollToIndex(loc.lineIdx, "nearest", subH);
+                return;
+            }
+        }
+        const el = bodyEl ? bodyEl.querySelector(`.vg-card[data-fid="${CSS.escape(String(fid))}"]`) : null;
+        if (el) el.scrollIntoView({ block: "nearest" });
+    }
+
+    function destroyGridVirtual(bodyEl) {
+        _destroyVirtualGrid(bodyEl);
+        const wrap = bodyEl ? bodyEl.closest(".vg-wrap") : null;
+        if (wrap) wrap.classList.remove("vs-grid");
+    }
+
+    function syncGridSelection(bodyEl, selected, focusFid) {
+        const st = bodyEl ? _gridVStates.get(bodyEl) : null;
+        if (st && st.vlist && st.lastOpts) {
+            st.lastOpts.selected = selected;
+            st.lastOpts.focusFid = focusFid;
+            st.vlist.refreshStateOnly();
+            return true;
+        }
+        return false;
+    }
+
     function renderDriveGrid(opts) {
         const {
-            wrapEl, barEl, bodyEl, tRows, emptyTxt, selected, focusFid,
+            wrapEl, scrollEl, barEl, bodyEl, tRows, emptyTxt, selected, focusFid,
             size, isDualPane, is115Like, isGD, isMount, isMountRO,
             diffMap, dirSizes, dirSizeKey, sysFolderFn, itemTypeLabel,
-            flatMode, order, asc, chkAllId,
+            flatMode, order, asc, chkAllId, thumbFn,
+            scrollMode, tailSpec, onNearEnd, onScrollTop,
         } = opts;
         if (!wrapEl || !bodyEl) return;
         const sz = normSize(size);
@@ -390,6 +743,8 @@
         }
 
         if (!items.length && !layout.groups.some((g) => g.stubs.length)) {
+            _destroyVirtualGrid(bodyEl);
+            wrapEl.classList.remove("has-thumbs", "vs-grid");
             bodyEl.innerHTML = `<div class="vg-empty">${esc(emptyTxt || "当前目录为空")}</div>`;
             return;
         }
@@ -398,10 +753,11 @@
         const chkAttr = isDualPane ? "data-dpchk" : "data-drvchk";
         const moreAttr = isDualPane ? "data-dpmore" : "data-drvmore";
         const selCls = isDualPane ? "dp-sel" : "sel";
+        let hasThumbCandidate = false;
 
-        const cardHtml = (it) => {
-            const isSel = !!(selected && selected.has(it.id));
-            const isFoc = !isDualPane && focusFid === it.id;
+        const cardHtml = (it, withSelState) => {
+            const isSel = !!(withSelState && selected && selected.has(it.id));
+            const isFoc = !!(withSelState && !isDualPane && focusFid === it.id);
             const isTop = !!(is115Like && Number(it.is_top || 0) === 1);
             const isEmby = !!(is115Like && it.ctrl === "root");
             const isLock = !!(is115Like && it.locked);
@@ -421,7 +777,6 @@
                 if (dsz && dsz.size > 0) subTxt = `${fmtBytes(dsz.size)}${dsz.partial ? "+" : ""} · ${dateStr}`;
             }
 
-            // 右上角徽标
             const badges = [];
             if (isTop) badges.push('<span class="vg-badge top" title="已在 115 云端置顶">↑</span>');
             if (isEmby) badges.push('<span class="vg-badge emby" title="Emby 映射根目录">EMBY</span>');
@@ -429,7 +784,6 @@
             if (isGD && !it.is_dir && it.can_rapid) badges.push('<span class="vg-badge rapid" title="支持 115 秒传">秒传</span>');
             if (df && df.badge) badges.push(`<span class="dp-df-tag ${df.cls}" title="${esc(df.tip || "")}">${esc(df.badge)}</span>`);
 
-            // 悬停快捷操作栏（对齐 115 官方卡片底部浮条）
             const canDl = !it.is_native_doc;
             const canMv = is115Like || (isMount && !isMountRO);
             const canCp = !it.is_native_doc;
@@ -441,11 +795,13 @@
                 <button type="button" class="vg-qbtn" ${moreAttr} title="更多操作">${ic("more")}</button>
             </div>`;
 
+            const lazyThumb = typeof thumbFn === "function" ? (thumbFn(it) || "") : "";
+            if (lazyThumb) hasThumbCandidate = true;
             const tipStr = `${it.name}\n${itemTypeLabel ? itemTypeLabel(it) : ""}${!it.is_dir && it.size > 0 ? " · " + fmtBytes(it.size) : ""} · ${fmtShortTs(it.mtime)}`;
             return `<div class="vg-card ${isSel ? selCls : ""} ${isFoc ? "focus" : ""} ${isTop ? "vg-top" : ""} ${dfCls}" ${fidAttr}="${esc(it.id)}" title="${esc(tipStr)}">
                 <label class="vg-chk-wrap"><input type="checkbox" ${chkAttr} ${isSel ? "checked" : ""}></label>
                 ${badges.length ? `<div class="vg-badges">${badges.join("")}</div>` : ""}
-                ${bigIconHtml(it, { sysName })}
+                ${bigIconHtml(it, { sysName, lazyThumb })}
                 <div class="vg-name">${esc(it.name)}</div>
                 <div class="vg-meta">${esc(subTxt)}</div>
                 ${hoverBar}
@@ -454,9 +810,176 @@
 
         const openGrpAttr = isDualPane ? "data-dpexpenter" : "data-drvexpenter";
         const retryAttr = isDualPane ? "data-dpexpretry" : "data-drvexpretry";
-        const groupBody = (g) => (g.items.length ? `<div class="vg-grid">${g.items.map(cardHtml).join("")}</div>` : "")
+
+        // 虚拟网格模式（滚动模式）：按行虚拟化，万级目录 4ms 重绘、追加不闪海报
+        if (scrollMode && scrollEl && window.HubScroll) {
+            wrapEl.classList.add("vs-grid");
+            let st = _gridVStates.get(bodyEl);
+            const cols = _calcGridCols(bodyEl, scrollEl, sz);
+            bodyEl.style.setProperty("--vg-cols", String(cols));
+
+            // 预扫描候选缩略图（不拼 HTML，仅判定 hasThumbCandidate）
+            if (typeof thumbFn === "function") {
+                for (let i = 0; i < items.length; i++) {
+                    if (thumbFn(items[i])) { hasThumbCandidate = true; break; }
+                }
+            }
+            const keep115Thumbs = !!(is115Like && hasThumbCandidate && wrapEl.classList.contains("has-thumbs"));
+            wrapEl.classList.toggle("has-thumbs", Boolean((!is115Like && hasThumbCandidate) || keep115Thumbs));
+            const hasTh = wrapEl.classList.contains("has-thumbs");
+
+            if (!st) {
+                st = {
+                    wrapEl,
+                    scrollEl,
+                    sz,
+                    cols,
+                    rowH: _estimateGridRowH(sz, hasTh),
+                    lastOpts: opts,
+                    fidToLine: new Map(),
+                    rowLines: [],
+                    thumbTimer: null,
+                    vlist: null,
+                    ro: null,
+                };
+                st.vlist = window.HubScroll.createVList({
+                    scrollEl,
+                    bodyEl,
+                    kind: "grid",
+                    overscan: 4,
+                    renderLine: (line) => {
+                        if (line.type === "grp") {
+                            const g = line.group;
+                            return `<div class="vg-group-h"><span class="vg-group-ic">${ic("folder")}</span>${g.cid ? `<button type="button" class="vg-group-link" ${openGrpAttr}="${esc(g.cid)}" title="进入此子目录">${esc(g.title)}</button>` : `<span class="vg-group-lbl">${esc(g.title)}</span>`}<span class="vg-group-cnt">${fmtNum(g.items.length)} 项</span></div>`;
+                        }
+                        if (line.type === "stub") {
+                            return `<div class="vg-vstub">${gridStubHtml(line.stub, retryAttr, openGrpAttr)}</div>`;
+                        }
+                        if (line.type === "tail") {
+                            return `<div class="vg-vstub">${line.html}</div>`;
+                        }
+                        return `<div class="vg-grid-vrow">${line.items.map((it) => st.cardHtmlFn(it, false)).join("")}</div>`;
+                    },
+                    applyState: (el, line) => {
+                        if (line.type !== "row") return;
+                        const liveSel = typeof st.lastOpts.getSelection === "function"
+                            ? st.lastOpts.getSelection()
+                            : { selected: st.lastOpts.selected, focusFid: st.lastOpts.focusFid };
+                        const curSel = liveSel && liveSel.selected;
+                        const curFoc = liveSel ? liveSel.focusFid : "";
+                        const cards = el.querySelectorAll(".vg-card");
+                        for (let i = 0; i < cards.length; i++) {
+                            const c = cards[i];
+                            const fid = c.getAttribute(fidAttr);
+                            const sel = !!(curSel && curSel.has(fid));
+                            const foc = !isDualPane && curFoc === fid;
+                            c.classList.toggle(selCls, sel);
+                            c.classList.toggle("focus", foc);
+                            const chk = c.querySelector(`input[${chkAttr}]`);
+                            if (chk && chk.checked !== sel) chk.checked = sel;
+                        }
+                    },
+                    onNearEnd: () => { if (typeof st.lastOpts.onNearEnd === "function") st.lastOpts.onNearEnd(); },
+                    onScrollTop: (sTop) => { if (typeof st.lastOpts.onScrollTop === "function") st.lastOpts.onScrollTop(sTop); },
+                    onPaint: () => {
+                        // 先同步应用已缓存海报（零闪烁），滚动停顿 80ms 后再批量挂载可视区新图请求
+                        if (st.hasThumbCandidate) {
+                            const stages = $$(".vg-ic-stage[data-th]:not(.th-on)", bodyEl);
+                            for (const sg of stages) {
+                                const hit = _thumbNodeCache.get(sg.dataset.th || "");
+                                if (hit) _thumbApply(sg, hit, wrapEl);
+                            }
+                            if (st.thumbTimer) clearTimeout(st.thumbTimer);
+                            st.thumbTimer = setTimeout(() => {
+                                st.thumbTimer = null;
+                                mountThumbs(bodyEl, wrapEl);
+                            }, 80);
+                        }
+                    },
+                });
+                if (typeof ResizeObserver === "function") {
+                    st.ro = new ResizeObserver(() => {
+                        if (!bodyEl.isConnected || wrapEl.hidden) return;
+                        const nc = _calcGridCols(bodyEl, scrollEl, st.sz);
+                        if (nc !== st.cols && st.lastOpts) {
+                            // M11：按首可见条目的 fid 恢复位置（列数变化后行 key 必然变化，不能靠旧行号恢复）
+                            let anchorFid = "";
+                            const anc = st.vlist.getAnchor();
+                            if (anc) {
+                                const oldLines = st.vlist.getLines();
+                                for (let i = Math.max(0, anc.index); i < oldLines.length; i++) {
+                                    if (oldLines[i].type === "row" && oldLines[i].items && oldLines[i].items.length) {
+                                        anchorFid = String(oldLines[i].items[0].id);
+                                        break;
+                                    }
+                                }
+                            }
+                            renderDriveGrid(st.lastOpts);
+                            if (anchorFid) {
+                                const loc = st.fidToLine && st.fidToLine.get(anchorFid);
+                                if (loc) st.vlist.scrollToIndex(loc.lineIdx, "top", 0);
+                            }
+                        }
+                    });
+                    st.ro.observe(bodyEl);
+                }
+                _gridVStates.set(bodyEl, st);
+            }
+
+            const szChanged = st.sz !== sz;
+            st.sz = sz;
+            st.cols = cols;
+            st.lastOpts = opts;
+            st.cardHtmlFn = cardHtml;
+            st.hasThumbCandidate = hasThumbCandidate;
+            if (szChanged) st.rowH = _estimateGridRowH(sz, hasTh);
+
+            const lines = [];
+            const fidToLine = new Map();
+            const rowLines = [];
+            let flatIdx = 0;
+            for (let gi = 0; gi < layout.groups.length; gi++) {
+                const g = layout.groups[gi];
+                if (layout.grouped) {
+                    lines.push({ key: `grp:${g.cid || gi}:${g.title}`, h: 42, type: "grp", group: g });
+                }
+                for (let i = 0; i < g.items.length; i += cols) {
+                    const slice = g.items.slice(i, i + cols);
+                    const lineIdx = lines.length;
+                    const rowOrder = rowLines.length;
+                    for (let ci = 0; ci < slice.length; ci++) {
+                        fidToLine.set(String(slice[ci].id), { lineIdx, rowOrder, colIdx: ci, flatIdx });
+                        flatIdx++;
+                    }
+                    const ln = {
+                        key: `row:${sz}:${cols}:${slice.map((x) => x.id).join(",")}`,
+                        h: st.rowH,
+                        type: "row",
+                        items: slice,
+                    };
+                    lines.push(ln);
+                    rowLines.push(ln);
+                }
+                for (let si = 0; si < g.stubs.length; si++) {
+                    const sb = g.stubs[si];
+                    lines.push({ key: `stub:${sb.pid}:${sb.stub}:${si}`, h: 38, type: "stub", stub: sb });
+                }
+            }
+            if (tailSpec) {
+                lines.push({ key: tailSpec.key, h: 42, type: "tail", html: tailSpec.html });
+            }
+            st.fidToLine = fidToLine;
+            st.rowLines = rowLines;
+            st.vlist.setLines(lines);
+            requestAnimationFrame(() => _recalibrateVirtualGrid(bodyEl));
+            return;
+        }
+
+        // 分页模式：保持原传统网格渲染
+        _destroyVirtualGrid(bodyEl);
+        wrapEl.classList.remove("vs-grid");
+        const groupBody = (g) => (g.items.length ? `<div class="vg-grid">${g.items.map((it) => cardHtml(it, true)).join("")}</div>` : "")
             + g.stubs.map((st) => gridStubHtml(st, retryAttr, openGrpAttr)).join("");
-        // 平面显示模式下按子文件夹分组展示
         if (layout.grouped) {
             bodyEl.innerHTML = layout.groups.map((g) => `
                 <div class="vg-group">
@@ -470,10 +993,33 @@
         } else {
             bodyEl.innerHTML = groupBody(layout.groups[0]);
         }
+        wrapEl.classList.toggle("has-thumbs", Boolean(!is115Like && hasThumbCandidate));
+        if (hasThumbCandidate) {
+            mountThumbs(bodyEl, wrapEl);
+        }
     }
 
-    // ↑/↓ 二维导航：按屏幕位置取相邻一行中水平距离最近的卡片（兼容分组与不满行），返回卡片序号
+    // ↑/↓ 二维导航：虚拟网格直接按数据模型定位相邻行同列，分页网格按屏幕位置定位
     function gridVerticalIndex(bodyEl, curIdx, dir) {
+        const st = bodyEl ? _gridVStates.get(bodyEl) : null;
+        if (st && st.rowLines && st.rowLines.length) {
+            let acc = 0;
+            let curRow = -1, curCol = 0;
+            for (let r = 0; r < st.rowLines.length; r++) {
+                const len = st.rowLines[r].items.length;
+                if (curIdx >= acc && curIdx < acc + len) {
+                    curRow = r;
+                    curCol = curIdx - acc;
+                    break;
+                }
+                acc += len;
+            }
+            if (curRow < 0) return curIdx;
+            const nextRow = Math.max(0, Math.min(st.rowLines.length - 1, curRow + (dir > 0 ? 1 : -1)));
+            let nextBase = 0;
+            for (let r = 0; r < nextRow; r++) nextBase += st.rowLines[r].items.length;
+            return nextBase + Math.min(curCol, st.rowLines[nextRow].items.length - 1);
+        }
         const rects = bodyEl ? $$(".vg-card", bodyEl).map((c) => c.getBoundingClientRect()) : [];
         const cur = rects[curIdx];
         if (!cur) return -1;
@@ -501,13 +1047,23 @@
         let moved = false;
         let startX = 0;
         let startY = 0;
+        let startScrollY = 0;
         let baseSel = new Set();
         let additive = false;
 
+        const scrollHostOf = () => {
+            const bodyEl = wrapEl.querySelector(".vg-body");
+            const st = bodyEl ? _gridVStates.get(bodyEl) : null;
+            return (st && st.scrollEl) ? st.scrollEl : wrapEl.closest("#drvTblWrap, #dpTblWrap");
+        };
+
         const onMove = (ev) => {
             if (!active) return;
+            const scEl = scrollHostOf();
+            const curScrollY = scEl ? scEl.scrollTop : 0;
+            const anchorY = startY - (curScrollY - startScrollY);
             const dx = ev.clientX - startX;
-            const dy = ev.clientY - startY;
+            const dy = ev.clientY - anchorY;
             if (!moved && Math.hypot(dx, dy) < 6) return;
             if (!moved) {
                 moved = true;
@@ -517,7 +1073,7 @@
                 document.body.classList.add("vg-selecting");
             }
             const left = Math.min(startX, ev.clientX);
-            const top = Math.min(startY, ev.clientY);
+            const top = Math.min(anchorY, ev.clientY);
             const width = Math.abs(dx);
             const height = Math.abs(dy);
             box.style.left = `${left}px`;
@@ -528,12 +1084,41 @@
             const right = left + width;
             const bottom = top + height;
             const hit = new Set(additive ? baseSel : []);
-            const cards = $$(opts.cardSelector || ".vg-card", wrapEl);
-            for (const c of cards) {
-                const r = c.getBoundingClientRect();
-                if (r.right >= left && r.left <= right && r.bottom >= top && r.top <= bottom) {
-                    const id = c.getAttribute(opts.idAttr || "data-fid");
-                    if (id) hit.add(id);
+            const bodyEl = wrapEl.querySelector(".vg-body");
+            const vst = bodyEl ? _gridVStates.get(bodyEl) : null;
+            if (vst && vst.vlist && scEl && bodyEl) {
+                // 虚拟网格：按内容坐标系精准计算命中（扣除 .vg-body 14px 上下内边距），滚出视口的卡片也能稳定框选
+                const bodyRect = bodyEl.getBoundingClientRect();
+                const padTop = 14;
+                const contentTop = top - bodyRect.top - padTop;
+                const contentBot = bottom - bodyRect.top - padTop;
+                const padX = 14;
+                const innerW = Math.max(1, bodyRect.width - padX * 2);
+                const cols = Math.max(1, vst.cols || 1);
+                const cellW = (innerW - (cols - 1) * 10) / cols;
+                const lines = vst.vlist.getLines();
+                for (let li = 0; li < lines.length; li++) {
+                    const ln = lines[li];
+                    if (ln.type !== "row") continue;
+                    const y0 = vst.vlist.getLineTop(li);
+                    const y1 = y0 + Math.max(1, vst.vlist.getLineHeight(li) - 10);
+                    if (y1 < contentTop || y0 > contentBot) continue;
+                    for (let ci = 0; ci < ln.items.length; ci++) {
+                        const x0 = bodyRect.left + padX + ci * (cellW + 10);
+                        const x1 = x0 + cellW;
+                        if (x1 >= left && x0 <= right) {
+                            hit.add(String(ln.items[ci].id));
+                        }
+                    }
+                }
+            } else {
+                const cards = $$(opts.cardSelector || ".vg-card", wrapEl);
+                for (const c of cards) {
+                    const r = c.getBoundingClientRect();
+                    if (r.right >= left && r.left <= right && r.bottom >= top && r.top <= bottom) {
+                        const id = c.getAttribute(opts.idAttr || "data-fid");
+                        if (id) hit.add(id);
+                    }
                 }
             }
             if (typeof opts.onSelection === "function") opts.onSelection(hit, false);
@@ -572,6 +1157,8 @@
             moved = false;
             startX = ev.clientX;
             startY = ev.clientY;
+            const scEl = scrollHostOf();
+            startScrollY = scEl ? scEl.scrollTop : 0;
             additive = !!(ev.ctrlKey || ev.metaKey);
             baseSel = new Set((typeof opts.getSelected === "function" ? opts.getSelected() : []) || []);
             window.addEventListener("pointermove", onMove);
@@ -1229,6 +1816,9 @@
         stepGridSize,
         fmtGridDate,
         bigIconHtml,
+        thumbUrlOf,
+        mountThumbs,
+        resetThumbs,
         getSpecialMode,
         setSpecialMode,
         getSpecialSize,
@@ -1241,6 +1831,9 @@
         gridStatText,
         renderGridSkeleton,
         gridVerticalIndex,
+        scrollGridToFid,
+        destroyGridVirtual,
+        syncGridSelection,
         bindWheelZoom,
         bindMarquee,
         syncColumnsRoot,
