@@ -10,10 +10,16 @@ import sqlite3
 import struct
 import tempfile
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from hub115.backup.rules import backup_rule_create, backup_rule_list
 from hub115.clouds.registry import CloudRegistry
+from hub115.cli import main as cli_main
+from hub115.configpack import applier, snapshots
 from hub115.configpack import (
     MAGIC,
     ImportOptions,
@@ -43,10 +49,13 @@ from hub115.configpack.codec import DEFAULT_SCRYPT_R, _pack_container
 from hub115.configpack.remap import IdMaps
 from hub115.core.config import load_config
 from hub115.core.db import connect, transaction
+from hub115.core.locks import hub_write_lock
 from hub115.drive.policy import DirCachePolicyStore
 from hub115.storages.registry import StorageMountRegistry
+from hub115.sync.remote import tree_cache_path
 from hub115.vault import Vault
 from hub115.web.config_store import ConfigStore
+from hub115.web.config_transfer_api import _hot_reload_after_import
 
 
 def _make_env(root: Path, *, uid: str = "111111", strm_dir: Path | None = None) -> tuple[Path, Vault]:
@@ -351,6 +360,156 @@ class ConfigPackMigrationTests(unittest.TestCase):
         self.assertEqual(remap_provider("p115:2_page", maps), "p115:20_page")
         self.assertEqual(remap_provider("smb:3", maps), "smb:30")
         self.assertIsNone(remap_provider("gd:99", maps))
+
+
+class ConfigPackRecoveryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.cfg_path, self.vault = _make_env(self.root)
+        self.cfg = load_config(self.cfg_path)
+        self.journal = applier._journal_path(self.cfg.db_path)
+
+    def _leave_pending_import(self, *, committed: bool = False) -> Path:
+        path = self.root / "sample.txt"
+        path.write_bytes(b"before")
+        files = applier._snapshot_files_for_journal([path])
+        path.write_bytes(b"after")
+        self.journal.write_text(json.dumps({"import_id": "sample", "state": "applying", "files": files}), encoding="utf-8")
+        if committed:
+            conn = connect(self.cfg.db_path)
+            try:
+                conn.execute(applier._CREATE_IMPORTS_TABLE_SQL)
+                conn.execute("INSERT INTO config_imports VALUES ('sample', 'now', '{}')")
+            finally:
+                conn.close()
+        return path
+
+    def test_failed_apply_rollback_keeps_journal_and_blocks_next_apply(self) -> None:
+        cookie = Path(self.cfg.account.cookie_path)
+        before = cookie.read_bytes()
+        store = Mock(spec=ConfigStore)
+        store.replace_raw.side_effect = OSError("disk full")
+        plan = SimpleNamespace(
+            ops={"master_cred": {"cookie": "UID=222222_A1_1700000000; CID=new; SEID=new"}, "candidate_config_raw": {}},
+            state_fingerprint="",
+            preview={},
+        )
+        write = applier._write_bytes_atomic_0600
+
+        def fail_cookie_restore(path: Path, data: bytes) -> None:
+            if path == cookie:
+                raise OSError("disk full")
+            write(path, data)
+
+        with patch.object(applier, "_write_bytes_atomic_0600", side_effect=fail_cookie_restore):
+            with self.assertRaisesRegex(RuntimeError, "恢复未完成"):
+                apply_plan(self.cfg, self.vault, store, plan, create_auto_snapshot=False)
+            self.assertNotEqual(cookie.read_bytes(), before)
+            pending = self.journal.read_bytes()
+            with self.assertRaisesRegex(RuntimeError, "恢复未完成"):
+                apply_plan(self.cfg, self.vault, store, plan, create_auto_snapshot=False)
+            self.assertEqual(self.journal.read_bytes(), pending)
+            store.replace_raw.assert_called_once()
+
+        self.assertEqual(recover_pending(self.cfg_path), "rolled_back")
+        self.assertEqual(cookie.read_bytes(), before)
+        self.assertFalse(self.journal.exists())
+
+    def test_startup_rollback_failure_blocks_cli_until_retry_succeeds(self) -> None:
+        path = self._leave_pending_import()
+        with patch.object(applier, "_write_bytes_atomic_0600", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(RuntimeError, "恢复未完成"):
+                recover_pending(self.cfg_path)
+            cases = [(["-c", str(self.cfg_path)], {}), ([], {"HUB115_CONFIG": str(self.cfg_path)})]
+            with patch("hub115.cli._cmd_config") as command:
+                for args, env in cases:
+                    with self.subTest(args=args), patch.dict(os.environ, env), redirect_stderr(StringIO()) as stderr:
+                        self.assertEqual(cli_main([*args, "config", "snapshots", "list"]), 1)
+                        self.assertIn("恢复未完成", stderr.getvalue())
+                        self.assertNotIn("已自动回滚", stderr.getvalue())
+                command.assert_not_called()
+        self.assertEqual(path.read_bytes(), b"after")
+        self.assertTrue(self.journal.exists())
+
+        with patch("hub115.cli._cmd_config", return_value=0) as command, redirect_stderr(StringIO()) as stderr:
+            self.assertEqual(cli_main(["-c", str(self.cfg_path), "config", "snapshots", "list"]), 0)
+            self.assertIn("已自动回滚", stderr.getvalue())
+            command.assert_called_once()
+        self.assertEqual(path.read_bytes(), b"before")
+        self.assertFalse(self.journal.exists())
+
+    def test_locked_database_leaves_committed_files_and_journal_unchanged(self) -> None:
+        path = self._leave_pending_import(committed=True)
+        pending = self.journal.read_bytes()
+        conn = Mock()
+        conn.execute.side_effect = sqlite3.OperationalError("database is locked")
+        for options in ({"return_value": conn}, {"side_effect": sqlite3.OperationalError("database is locked")}):
+            with self.subTest(options=options), patch.object(applier, "connect", **options):
+                with self.assertRaisesRegex(RuntimeError, "无法判断.*重试"):
+                    recover_pending(self.cfg_path)
+                self.assertEqual(path.read_bytes(), b"after")
+                self.assertEqual(self.journal.read_bytes(), pending)
+        conn.close.assert_called_once()
+        self.assertEqual(recover_pending(self.cfg_path), "committed")
+        self.assertEqual(path.read_bytes(), b"after")
+        self.assertFalse(self.journal.exists())
+
+    def test_corrupt_journal_is_reported_and_preserved(self) -> None:
+        path = self._leave_pending_import()
+        job = json.loads(self.journal.read_bytes())
+        job["files"][0]["content_b64"] = "!"
+        for pending in (b'{"state":"applying",', b'{"state":"applying","import_id":"sample"}', json.dumps(job).encode()):
+            with self.subTest(pending=pending):
+                self.journal.write_bytes(pending)
+                with self.assertRaisesRegex(RuntimeError, "恢复日志.*损坏"):
+                    recover_pending(self.cfg_path)
+                self.assertEqual(self.journal.read_bytes(), pending)
+                self.assertEqual(path.read_bytes(), b"after")
+
+    def test_active_import_blocks_startup_recovery_until_write_lock_is_released(self) -> None:
+        path = self._leave_pending_import()
+        pending = self.journal.read_bytes()
+        with hub_write_lock(self.cfg):
+            with self.assertRaisesRegex(RuntimeError, "恢复未完成.*本地写锁"):
+                recover_pending(self.cfg_path)
+            self.assertEqual(path.read_bytes(), b"after")
+            self.assertEqual(self.journal.read_bytes(), pending)
+        self.assertEqual(recover_pending(self.cfg_path), "rolled_back")
+        self.assertEqual(path.read_bytes(), b"before")
+
+    def test_atomic_writers_complete_short_writes_and_preserve_original_on_error(self) -> None:
+        original_write = os.write
+        data = b"a" * 4096 + b"b" * 4096
+
+        def short_write(fd: int, remaining: bytes) -> int:
+            return original_write(fd, remaining[:4096])
+
+        def stalled_write(fd: int, remaining: bytes) -> int:
+            return short_write(fd, remaining) if len(remaining) == 8192 else 0
+
+        for name, writer in (("journal", applier._write_bytes_atomic_0600), ("snapshot", snapshots._write_atomic_0600)):
+            with self.subTest(name=name):
+                path = self.root / name
+                with patch.object(os, "write", side_effect=short_write) as write:
+                    writer(path, data)
+                    self.assertEqual(path.read_bytes(), data)
+                    self.assertEqual(write.call_count, 2)
+                with patch.object(os, "write", side_effect=stalled_write):
+                    with self.assertRaises(OSError):
+                        writer(path, b"c" * 8192)
+                self.assertEqual(path.read_bytes(), data)
+                self.assertEqual(list(self.root.glob(f".{name}.*.tmp")), [])
+
+    def test_hot_reload_removes_only_changed_mapping_caches(self) -> None:
+        app = Mock(cfg=self.cfg)
+        cache_paths = [tree_cache_path(self.cfg, name) for name in ("电影", "TV", "TV.Kids")]
+        cache_paths[0].parent.mkdir()
+        for path in cache_paths:
+            path.write_bytes(b"cache")
+        _hot_reload_after_import(app, {"reload_hints": {"new_cfg": self.cfg, "changed_mapping_names": ["电影", "TV"]}})
+        self.assertEqual([path.exists() for path in cache_paths], [False, False, True])
 
 
 if __name__ == "__main__":

@@ -33,6 +33,7 @@ from ..configpack import (
     PackageError,
     PackageTooLargeError,
     PassphraseError,
+    RecoveryPendingError,
     StateChangedError,
     UnsupportedFormatError,
     apply_plan,
@@ -50,6 +51,7 @@ from ..configpack import (
 from ..configpack.remap import extract_local_paths
 from ..core.db import connect, transaction
 from ..core.locks import AccountLockBusyError, LifeSingletonBusyError, WriteLockBusyError
+from ..sync.remote import delete_tree_cache
 
 SESSION_TTL_SEC = 900.0         # 解密会话 15 分钟过期
 INSPECT_MAX_JSON_BYTES = 6 * 1024 * 1024  # 6 MiB Base64 上传上限（覆盖 4 MiB 二进制包）
@@ -294,14 +296,8 @@ def _hot_reload_after_import(app: Any, report: dict[str, Any]) -> None:
     # 变更的映射清理对应 tree_cache，若 life 开启则标记 needs_full
     changed_maps = hints.get("changed_mapping_names") or []
     if changed_maps:
-        tc_dir = app.cfg.db_path.parent / "tree_cache"
-        if tc_dir.is_dir():
-            for mn in changed_maps:
-                for p in tc_dir.glob(f"{mn}.*"):
-                    try:
-                        p.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+        for mn in changed_maps:
+            delete_tree_cache(app.cfg, mn)
         if app.cfg.life.enabled and app.cfg.db_path.is_file():
             try:
                 conn = connect(app.cfg.db_path, readonly=False)
@@ -608,6 +604,8 @@ def handle_config_transfer_post(app: Any, handler: Any, sub_path: str) -> None:
         handler._json(409, {"ok": False, "code": "state_changed", "error": str(exc)})
     except (AccountLockBusyError, WriteLockBusyError, LifeSingletonBusyError) as exc:
         handler._json(409, {"ok": False, "code": "lock_busy", "error": f"系统进程锁正忙，请稍候重试：{exc}"})
+    except RecoveryPendingError as exc:
+        handler._json(503, {"ok": False, "code": "recovery_pending", "error": str(exc)})
     except ApplyFailedError as exc:
         handler._json(400, {"ok": False, "code": "apply_failed", "error": str(exc)})
     except FileNotFoundError as exc:

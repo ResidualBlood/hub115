@@ -1165,18 +1165,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         ap.print_help()
         return 2
 
-    # 进程启动加载配置前先检查是否有未完成的配置迁移日志，自动收尾或回滚文件
-    if getattr(args, "config", None):
-        try:
-            from .configpack.applier import recover_pending
-
-            rec_st = recover_pending(Path(args.config))
-            if rec_st == "rolled_back":
-                print("[hub115] 检测到上次配置导入中途中断，已自动回滚并恢复原配置文件", file=sys.stderr)
-        except Exception:
-            pass
+    from .configpack.applier import RecoveryPendingError, recover_pending
 
     try:
+        rec_st = recover_pending(args.config)
+        if rec_st == "rolled_back":
+            print("[hub115] 检测到上次配置导入中途中断，已自动回滚并恢复原配置文件", file=sys.stderr)
         return int(args.func(args))
     except KeyboardInterrupt:
         print("\n[hub115] 已中断", file=sys.stderr)
@@ -1184,6 +1178,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     except ConfigError as exc:
         print(f"[hub115 配置错误] {exc}", file=sys.stderr)
         return 2
+    except RecoveryPendingError as exc:
+        print(f"[hub115] {exc}", file=sys.stderr)
+        return 1
     except (AccountLockBusyError, WriteLockBusyError, LifeSingletonBusyError) as exc:
         print(f"[hub115 进程锁忙碌] {exc}", file=sys.stderr)
         return 75

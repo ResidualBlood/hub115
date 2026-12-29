@@ -7,8 +7,8 @@ hub115 配置迁移单事务原子执行器与崩溃恢复（applier.py）：
   - 写操作日志（config_transfer_journal.json）备份待替换文件；
   - 单 SQLite 事务写入全部表与 Vault 密文（SAVEPOINT 嵌套安全）、PRAGMA foreign_key_check、
     写入 config_imports 标记表（不升级 SCHEMA_VERSION）；
-  - 事务提交前原子替换文件，任何一步出错自动回滚事务并完整还原全部磁盘文件；
-  - 进程中途崩溃重启前由 recover_pending() 检查提交标记自动收尾或完整还原。
+  - 事务提交前原子替换文件，出错时回滚事务并还原磁盘文件；恢复未完成时保留日志；
+  - 重启前由 recover_pending() 检查提交标记自动收尾或重试恢复。
 """
 
 from __future__ import annotations
@@ -16,7 +16,6 @@ from __future__ import annotations
 import base64
 import copy
 import json
-import os
 import secrets
 import sqlite3
 import time
@@ -28,12 +27,13 @@ from typing import Any, Optional
 from api115 import write_cookie_atomic, write_open_token_atomic
 
 from ..backup.rules import _insert_rule_row, _update_rule_row, backup_rule_toggle
-from ..core.config import HubConfig, load_config
+from ..core.config import ConfigError, HubConfig, _resolve_rel_path, load_config, resolve_config_path
 from ..core.db import connect, transaction
 from ..core.locks import WriteLockBusyError, acquire_lock_with_wait, hub_write_lock, life_singleton_lock
 from ..tidy.settings import get_tidy_paths, save_overrides_rules
 from ..vault import Vault
 from ..web.config_store import ConfigStore
+from ._files import write_atomic_0600 as _write_bytes_atomic_0600
 from .planner import ImportPlan, compute_state_fingerprint
 from .snapshots import create_snapshot
 
@@ -54,6 +54,10 @@ class ApplyFailedError(RuntimeError):
     """执行导入失败（已自动回滚数据库与磁盘文件）。"""
 
 
+class RecoveryPendingError(RuntimeError):
+    pass
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -69,17 +73,14 @@ def _journal_path(db_path: Path) -> Path:
     return db_path.parent / "config_transfer_journal.json"
 
 
-def _write_bytes_atomic_0600(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
-    fd = os.open(str(tmp), flags, 0o600)
+def _journal_exists(path: Path) -> bool:
     try:
-        os.write(fd, data)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp, path)
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise RecoveryPendingError(f"配置导入恢复未完成，无法检查恢复日志 {path}，请修复后重试") from exc
+    return True
 
 
 def _snapshot_files_for_journal(paths: list[Path]) -> list[dict[str, Any]]:
@@ -101,39 +102,77 @@ def _snapshot_files_for_journal(paths: list[Path]) -> list[dict[str, Any]]:
 def _restore_files_from_journal(records: list[Mapping[str, Any]]) -> bool:
     all_ok = True
     for rec in reversed(records):
-        p = Path(str(rec["path"]))
+        p = Path(rec["path"])
         try:
-            if rec.get("existed"):
-                raw = base64.b64decode(str(rec.get("content_b64") or "").encode("ascii"))
+            if rec["existed"]:
+                raw = base64.b64decode(rec["content_b64"])
                 _write_bytes_atomic_0600(p, raw)
             else:
                 p.unlink(missing_ok=True)
-        except Exception:
+        except OSError:
             all_ok = False
     return all_ok
 
 
-def recover_pending(config_path: Path) -> str:
-    """
-    服务/CLI 启动加载配置之前调用的崩溃恢复钩子：
-      - 先非阻塞获取本地写锁（若另一进程正执行配置迁移则直接让行，绝不误滚在途导入）；
-      - 若 SQLite config_imports 已有对应 import_id（事务已提交），清理日志返回 'committed'；
-      - 若事务未提交（进程在文件替换后、COMMIT 前崩溃），完整还原磁盘文件（仅全部还原成功才删日志）。
-    """
-    cfg_p = Path(config_path)
-    if not cfg_p.is_file():
-        return "clean"
+def _read_recovery_journal(path: Path) -> tuple[str, list[dict[str, Any]]]:
+    try:
+        job = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(job, dict) or job.get("state") != "applying":
+            raise ValueError("invalid journal state")
+        import_id, files = job.get("import_id"), job.get("files")
+        if not isinstance(import_id, str) or not import_id.strip() or not isinstance(files, list):
+            raise ValueError("invalid journal metadata")
+        for rec in files:
+            if (
+                not isinstance(rec, dict)
+                or not isinstance(rec.get("path"), str)
+                or not rec["path"]
+                or "\x00" in rec["path"]
+                or not isinstance(rec.get("existed"), bool)
+                or not isinstance(rec.get("content_b64"), str)
+                or (not rec["existed"] and rec["content_b64"])
+            ):
+                raise ValueError("invalid journal file record")
+            base64.b64decode(rec["content_b64"], validate=True)
+    except OSError as exc:
+        raise RecoveryPendingError(f"配置导入恢复未完成，无法读取恢复日志 {path}，请修复后重试") from exc
+    except ValueError as exc:
+        raise RecoveryPendingError(f"配置导入恢复未完成，恢复日志 {path} 已损坏，请修复后重试") from exc
+    return import_id, files
+
+
+def _clear_recovery_journal(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        raise RecoveryPendingError(f"配置导入恢复未完成，无法清理恢复日志 {path}，请修复后重试") from exc
+
+
+def _restore_and_clear_journal(path: Path, files: list[dict[str, Any]]) -> None:
+    if not _restore_files_from_journal(files):
+        raise RecoveryPendingError(f"配置导入恢复未完成，无法还原原配置文件，已保留恢复日志 {path}，请修复后重试")
+    _clear_recovery_journal(path)
+
+
+def _require_clean_journal(path: Path) -> None:
+    if _journal_exists(path):
+        raise RecoveryPendingError(f"配置导入恢复未完成，已保留恢复日志 {path}，请重启 Hub115 重试恢复")
+
+
+def recover_pending(config_path: str | Path) -> str:
+    cfg_p = resolve_config_path(str(config_path))
     try:
         raw = json.loads(cfg_p.read_text(encoding="utf-8"))
-        db_raw = str(raw.get("db_path") or "data/hub115.db")
-        db_p = Path(db_raw)
-        if not db_p.is_absolute():
-            db_p = (cfg_p.parent / db_p).resolve()
-    except Exception:
-        db_p = (cfg_p.parent / "data" / "hub115.db").resolve()
+    except FileNotFoundError:
+        return "clean"
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"配置文件 JSON 解析失败 ({cfg_p}): {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ConfigError(f"配置文件顶层必须为 JSON 对象: {cfg_p}")
+    db_p = _resolve_rel_path(str(raw.get("db_path") or "data/hub115.db"), cfg_p.parent)
 
     jp = _journal_path(db_p)
-    if not jp.is_file():
+    if not _journal_exists(jp):
         return "clean"
 
     # 非阻塞抢占与 hub_write_lock 同一把文件锁，避免并发 CLI 进程误滚正在进行中的导入
@@ -145,47 +184,32 @@ def recover_pending(config_path: Path) -> str:
             busy_exc_cls=WriteLockBusyError,
             label="本地写锁",
         )
-    except WriteLockBusyError:
-        return "busy_skipped"
+    except WriteLockBusyError as exc:
+        raise RecoveryPendingError("配置导入恢复未完成，本地写锁正忙，请稍候重试") from exc
 
     try:
-        if not jp.is_file():
+        if not _journal_exists(jp):
             return "clean"
+        import_id, files = _read_recovery_journal(jp)
         try:
-            jobj = json.loads(jp.read_text(encoding="utf-8"))
-        except Exception:
-            jp.unlink(missing_ok=True)
-            return "clean"
-        if not isinstance(jobj, dict) or jobj.get("state") != "applying":
-            jp.unlink(missing_ok=True)
-            return "clean"
-
-        imp_id = str(jobj.get("import_id") or "")
-        committed = False
-        if imp_id and db_p.is_file():
+            conn = connect(db_p, readonly=True)
             try:
-                conn = connect(db_p, readonly=True)
-                try:
-                    row = conn.execute("SELECT 1 FROM config_imports WHERE id = ?", (imp_id,)).fetchone()
-                    committed = row is not None
-                except sqlite3.Error:
-                    committed = False
-                finally:
-                    conn.close()
-            except Exception:
-                committed = False
+                table = conn.execute("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'config_imports'").fetchone()
+                committed = table is not None and conn.execute(
+                    "SELECT 1 FROM main.config_imports WHERE id = ?", (import_id,)
+                ).fetchone() is not None
+            finally:
+                conn.close()
+        except Exception as exc:
+            raise RecoveryPendingError(f"配置导入恢复未完成，无法判断数据库是否已提交，已保留恢复日志 {jp}，请修复后重试") from exc
 
-        if not committed:
-            if _restore_files_from_journal(jobj.get("files") or []):
-                jp.unlink(missing_ok=True)
-            return "rolled_back"
-        jp.unlink(missing_ok=True)
-        return "committed"
+        if committed:
+            _clear_recovery_journal(jp)
+            return "committed"
+        _restore_and_clear_journal(jp, files)
+        return "rolled_back"
     finally:
-        try:
-            proc_lock.__exit__(None, None, None)
-        except Exception:
-            pass
+        proc_lock.__exit__(None, None, None)
 
 
 def _apply_db_ops(
@@ -529,7 +553,7 @@ def apply_plan(
 ) -> dict[str, Any]:
     """
     在跨进程锁保护下原子执行已预演的导入计划。
-    任何异常均自动回滚 SQLite 事务并恢复所有磁盘文件。
+    回滚未完成时保留恢复日志供重启后重试。
     """
     ops = plan.ops
     if ops.get("blocking_errors"):
@@ -537,6 +561,8 @@ def apply_plan(
 
     cfg.db_path.parent.mkdir(parents=True, exist_ok=True)
     with life_singleton_lock(cfg, wait_seconds=5.0), hub_write_lock(cfg, wait_seconds=5.0):
+        jp = _journal_path(cfg.db_path)
+        _require_clean_journal(jp)
         # 1) 再次验证本机指纹，防止 /plan 与 /apply 之间发生并发修改
         live_fp = compute_state_fingerprint(cfg)
         if plan.state_fingerprint and live_fp != plan.state_fingerprint:
@@ -589,19 +615,17 @@ def apply_plan(
 
         import_id = f"imp_{int(time.time())}_{secrets.token_hex(6)}"
         journal_files = _snapshot_files_for_journal(files_to_guard)
-        jp = _journal_path(cfg.db_path)
-        _write_bytes_atomic_0600(
-            jp,
-            json.dumps(
-                {"import_id": import_id, "state": "applying", "created_at": _utc_now(), "files": journal_files},
-                ensure_ascii=False,
-            ).encode("utf-8"),
-        )
-
-        # 4) 开启单个 SQLite 事务，提交前完成所有文件写入；任何异常均完整回滚
         conn = connect(cfg.db_path, readonly=False)
         try:
             conn.execute("BEGIN IMMEDIATE")
+            _write_bytes_atomic_0600(
+                jp,
+                json.dumps(
+                    {"import_id": import_id, "state": "applying", "created_at": _utc_now(), "files": journal_files},
+                    ensure_ascii=False,
+                ).encode("utf-8"),
+            )
+            committing = False
             try:
                 touched_db = _apply_db_ops(conn, vault, ops, import_id, plan.preview.get("summary") or {})
 
@@ -650,16 +674,18 @@ def apply_plan(
                 else:
                     new_cfg = load_config(cfg.config_path)
 
+                committing = True
                 conn.execute("COMMIT")
             except BaseException as exc:
+                vault.clear_dek_cache()
+                if committing and not conn.in_transaction:
+                    raise RecoveryPendingError(f"配置导入恢复未完成，无法判断数据库是否已提交，已保留恢复日志 {jp}，请重启后重试") from exc
                 try:
                     if conn.in_transaction:
                         conn.execute("ROLLBACK")
-                except Exception:
-                    pass
-                vault.clear_dek_cache()
-                _restore_files_from_journal(journal_files)
-                jp.unlink(missing_ok=True)
+                except sqlite3.Error as exc_rollback:
+                    raise RecoveryPendingError(f"配置导入恢复未完成，无法回滚数据库，已保留恢复日志 {jp}，请重启后重试") from exc_rollback
+                _restore_and_clear_journal(jp, journal_files)
                 if isinstance(exc, (ApplyFailedError, StateChangedError)):
                     raise
                 raise ApplyFailedError(f"写入配置失败，已完整回滚：{exc}") from exc
@@ -667,7 +693,7 @@ def apply_plan(
             conn.close()
 
         # 提交成功，移除恢复日志
-        jp.unlink(missing_ok=True)
+        _clear_recovery_journal(jp)
 
         # 若主账号 UID 发生切换，清理旧 OpenToken 与缓存摘要文件（避免旧号缓存污染新号）
         if ops.get("master_uid_changed"):
@@ -721,6 +747,7 @@ def resume_paused_automation(
     resumed_rules: list[str] = []
 
     with life_singleton_lock(cfg, wait_seconds=5.0), hub_write_lock(cfg, wait_seconds=5.0):
+        _require_clean_journal(_journal_path(cfg.db_path))
         if sched_names or want_life or want_ed or want_mu or want_tg:
             def _patch(raw: dict[str, Any]) -> dict[str, Any]:
                 if sched_names and isinstance(raw.get("web"), dict):
@@ -768,6 +795,7 @@ def resume_paused_automation(
 __all__ = [
     "StateChangedError",
     "ApplyFailedError",
+    "RecoveryPendingError",
     "recover_pending",
     "apply_plan",
     "resume_paused_automation",

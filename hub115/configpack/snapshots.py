@@ -19,6 +19,7 @@ from typing import Any
 from .. import __version__ as APP_VERSION
 from ..core.config import HubConfig
 from ..vault import Vault
+from ._files import write_atomic_0600 as _write_atomic_0600
 from .codec import decode_with_key, encode_with_key, inspect_header
 from .exporter import build_payload
 from .schema import MODULE_ORDER, validate_payload
@@ -42,18 +43,6 @@ def _ensure_dir(d: Path) -> None:
         os.chmod(d, 0o700)
     except OSError:
         pass
-
-
-def _write_atomic_0600(path: Path, data: bytes) -> None:
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
-    fd = os.open(str(tmp), flags, 0o600)
-    try:
-        os.write(fd, data)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp, path)
 
 
 def _prune_old_snapshots(d: Path, keep: int = MAX_SNAPSHOTS) -> None:

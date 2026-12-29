@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from .applier import (
     ApplyFailedError,
+    RecoveryPendingError,
     StateChangedError,
     apply_plan,
     recover_pending,
@@ -78,6 +79,7 @@ __all__ = [
     "build_plan",
     "StateChangedError",
     "ApplyFailedError",
+    "RecoveryPendingError",
     "recover_pending",
     "apply_plan",
     "resume_paused_automation",
