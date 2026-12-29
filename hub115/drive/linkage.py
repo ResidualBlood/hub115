@@ -415,7 +415,7 @@ def apply_pending_fs_ops(cfg: HubConfig, *, logger: Optional[LogFn] = None) -> d
                             continue
 
                         # 任务结束统一 Emby 刷新信号：无需重复加载全量目录树，直接放行持久化 emby_pending 队列合并提交
-                        if op_kind == "emby_flush":
+                        if op_kind == "emby_flush" or (op_kind == "upload" and payload.get("emby_flush")):
                             fs_ops_finish(
                                 conn,
                                 op_id,

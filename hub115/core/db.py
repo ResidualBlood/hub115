@@ -15,7 +15,7 @@ import sqlite3
 import time
 import urllib.parse
 from collections.abc import Iterable, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -2166,10 +2166,11 @@ def fs_ops_add(
     cloud_state: str = "done",
     cloud_detail: Any = "",
     local_state: str = "queued",
+    in_tx: bool = False,
 ) -> int:
     now = int(time.time())
     detail_s = cloud_detail if isinstance(cloud_detail, str) else json.dumps(cloud_detail, ensure_ascii=False)
-    with transaction(conn):
+    with (nullcontext() if in_tx else transaction(conn)):
         cur = conn.execute(
             "INSERT INTO fs_ops(created_at, op, uid, payload, cloud_state, cloud_detail, local_state) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",

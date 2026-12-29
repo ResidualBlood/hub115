@@ -56,6 +56,7 @@ from ..core.db import connect, fs_ops_add, transaction
 from ..core.locks import AccountLockBusyError, acquire_lock_with_wait
 from ..rapid.budget import ByteRateLimiter, TransferBudget
 from ..rapid.dao import parse_job_row, rapid_job_get, rapid_job_recount
+from ..rapid.fs_ops import enqueue_job_fs_op, report_job_fs_ops_failure
 from ..rapid.quota import FileExceedsDailyLimitError, QuotaLedger, resolve_master_uid
 from ..rapid.scanner import sanitize_115_name
 from ..rapid.telemetry import TransferTelemetry
@@ -544,59 +545,57 @@ class UniversalTransferEngine:
         if flush_all_emby:
             payload["flush_all_emby"] = True
         try:
-            with self._db_lock:
-                fs_ops_add(
-                    self._conn,
-                    op="upload",
-                    uid=self._uid,
-                    payload=payload,
-                    cloud_state="done",
-                    cloud_detail={"job_id": self._job_id, "count": len(batch)},
-                    local_state="queued",
-                )
-                if bump_seq:
-                    with transaction(self._conn):
-                        self._conn.execute("UPDATE rapid_jobs SET fs_ops_seq = fs_ops_seq + 1 WHERE id = ?", (self._job_id,))
-            if defer_emby:
-                self._fs_emby_deferred = True
-            return True
+            enqueue_job_fs_op(
+                self._conn,
+                self._db_lock,
+                uid=self._uid,
+                payload=payload,
+                cloud_detail={"job_id": self._job_id, "count": len(batch)},
+                bump_seq=bump_seq,
+            )
         except Exception as exc:
             with self._meta_lock:
                 self._fs_ops_buf = batch + self._fs_ops_buf
-            self._log(f"[hub115-backup] 写入 Emby 联动批次失败（已回退待重试）: {exc}")
+            if flush_all_emby:
+                raise
+            self._log(f"[hub115-backup] 写入 Emby 联动批次失败: {exc}")
             return False
+        if defer_emby:
+            self._fs_emby_deferred = True
+        return True
 
     def _finalize_fs_ops(self) -> None:
-        """任务状态收敛后统一落盘剩余变更并触发一次合并 Emby 刷新。"""
         if not self._target_mappings or self._conn is None or int(self._dst_ep.get("account_id") or 0) != 0:
             return
-        flushed = self._flush_fs_ops(force=True, defer_emby=False, flush_all_emby=True, bump_seq=True)
-        if flushed:
-            self._fs_emby_deferred = False
-            return
-        if not self._fs_emby_deferred:
-            return
         try:
-            with self._db_lock:
-                fs_ops_add(
+            flushed = self._flush_fs_ops(force=True, defer_emby=False, flush_all_emby=True, bump_seq=True)
+            if not flushed and self._fs_emby_deferred:
+                enqueue_job_fs_op(
                     self._conn,
-                    op="emby_flush",
+                    self._db_lock,
                     uid=self._uid,
                     payload={
                         "target_mappings": list(self._target_mappings),
                         "job_id": self._job_id,
                         "flush_all_emby": True,
+                        "emby_flush": True,
                         "items": [],
                     },
-                    cloud_state="done",
                     cloud_detail={"job_id": self._job_id, "emby_flush": True},
-                    local_state="queued",
+                    bump_seq=True,
                 )
-                with transaction(self._conn):
-                    self._conn.execute("UPDATE rapid_jobs SET fs_ops_seq = fs_ops_seq + 1 WHERE id = ?", (self._job_id,))
-            self._fs_emby_deferred = False
         except Exception as exc:
-            self._log(f"[hub115-backup] 写入任务结束 Emby 统一刷新信号失败: {exc}")
+            report_job_fs_ops_failure(
+                self._conn,
+                self._db_lock,
+                job_id=self._job_id,
+                pending_count=len(self._fs_ops_buf),
+                exc=exc,
+                log=self._logger,
+                log_prefix="[hub115-backup]",
+            )
+        else:
+            self._fs_emby_deferred = False
 
     def _maybe_hot_reload_limits(self) -> None:
         cfg_p = getattr(self._cfg, "config_path", None)
@@ -4636,10 +4635,7 @@ class UniversalTransferEngine:
             hb_stop.set()
             if hb_thread is not None:
                 hb_thread.join(timeout=2.0)
-            try:
-                self._finalize_fs_ops()
-            except Exception:
-                pass
+            self._finalize_fs_ops()
             if self._telemetry is not None:
                 try:
                     self._telemetry.close()

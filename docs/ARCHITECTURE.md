@@ -50,7 +50,7 @@
 ## 4. 关键运行不变量（改代码必看）
 
 1. **三服务进程分离**：`web` (`:8115`)、`proxy` (`:8097`)、`gateway` (`:8098`) 共享同一份 `config.json` 与 SQLite `hub115.db`；长时重任务（同步 / 生活事件 / 秒传备份 / 整理 / `drive-apply`）全部以短生命周期子进程隔离运行，退出即释放大树内存。
-2. **备份任务结束后统一推 Emby**：`RapidEngine` 与 `UniversalTransferEngine` 任务期间对 `fs_ops` 标记 `defer_emby=True` 并在任务终态后于 `finally` 一次性 `flush_all_emby=True`；`LifeEngine` 通过 `emby_active_backup_mapping_ids()` 跳过正在被备份写入的映射，防止中途刷屏推 Emby。
+2. **备份任务结束后统一推 Emby**：`RapidEngine` 与 `UniversalTransferEngine` 任务期间对 `fs_ops` 标记 `defer_emby=True`；`LifeEngine` 通过 `emby_active_backup_mapping_ids()` 跳过正在写入的映射。两套引擎在任务收尾时由 `_finalize_fs_ops()` 提交带 `flush_all_emby=True` 的尾批，只有尾批为空且有延迟推送时才提交带 `emby_flush=True` 的空 `upload` 批次，`apply_pending_fs_ops()` 会直接放行已有的 Emby 队列。`enqueue_job_fs_op()` 将收尾记录与 `fs_ops_seq` 放在同一事务，遇 SQLite 写锁最多短退避重试两次。仍无法入库时，`report_job_fs_ops_failure()` 将受影响的范围和原因写入任务告警及日志，数据库无法写入告警时仍输出日志。修复数据库后可重新同步受影响的映射。
 3. **非 ASCII 映射缓存隔离**：`tree_cache_path()` 对含中文或特殊字符的映射名附加 16 位 SHA-256 哈希，所有读写入口均校验缓存头部 `mapping` 归属与显式 `scan_cid`。
 4. **在线自更新事务安全**：`SystemUpdater` 严格白名单同步源码、按磁盘真实版本生成备份快照、事务写盘失败自动回滚、按已管理文件清单差集清理、全量 7 类活跃任务 fail-closed 拦截、`/health` 返回唯一 `boot_id` 防重启误报。
 5. **Linux TCP 吞吐红线**：严禁对 115 / OSS / Google Drive 的 socket 手动 `setsockopt(SO_RCVBUF / SO_SNDBUF)`，保持 Linux 内核 TCP 动态窗口自动调优。
