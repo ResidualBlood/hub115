@@ -2710,7 +2710,8 @@ class UniversalTransferEngine:
             if prod_err:
                 raise prod_err[0]
             if self._stop_event.is_set() or self._read_control() in ("pause", "cancel"):
-                self._oss.abort(bucket, obj_key, upload_id)
+                if upload_id and not self._risk_hit():
+                    self._oss.abort(bucket, obj_key, upload_id)
                 raise InterruptedError(self._read_control() or "pause")
 
             if telem is not None:
@@ -2727,7 +2728,7 @@ class UniversalTransferEngine:
             self._save_item_state(item_id, state="ok", via="upload", reason=f"实体分片上传完成 ({len(parts_done)} 片)", fid=fid, pickcode=pc, dst_cid=dst_cid, bytes_sent=bytes_sent_tot, sha1=sha1)
             self._record_115_fs_op(dst_cid, fid, pc, final_name, sha1, size)
         except OssCancelledError:
-            if upload_id:
+            if upload_id and not self._risk_hit():
                 self._oss.abort(bucket, obj_key, upload_id)
             raise InterruptedError(self._read_control() or "pause")
         except OssError as exc:  # OssError 是 RuntimeError 的子类，须排在前面
