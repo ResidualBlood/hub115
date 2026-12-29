@@ -204,6 +204,9 @@ class DriveService(RecycleMixin):
         self.cache = PageCache(max_entries=240, list_ttl=900.0, search_ttl=20.0)
         self.registry = ItemRegistry(max_items=20000, max_paths=2000)
         self.star_index = StarIndex(cfg_getter, provider=self._provider, logger=self._logger)
+        self._star_warm_lock = threading.Lock()
+        self._star_warm_timer: Optional[threading.Timer] = None
+        self._star_warm_thread: Optional[threading.Thread] = None
         # 非根目录子文件夹按需内存子树缓存（15 分钟 TTL，<=2.5 万文件自动平铺成树，0ms 瞬开 + 文件夹大小）
         self.subtree_cache = P115SubtreeCache(
             ttl=900.0,
@@ -332,6 +335,14 @@ class DriveService(RecycleMixin):
             self._recon_tasks.clear()
         self.cache.clear()
         self.registry.clear()
+        with self._star_warm_lock:
+            sw_tm = self._star_warm_timer
+            self._star_warm_timer = None
+        if sw_tm is not None:
+            try:
+                sw_tm.cancel()
+            except Exception:
+                pass
         self.star_index.reset(delete_disk=uid_changed)
         self.subtree_cache.clear()
         self.emby_index.invalidate()
@@ -1509,13 +1520,24 @@ class DriveService(RecycleMixin):
     def close(self) -> None:
         """服务关闭：停止后台线程、先把防抖中的修补快照立即落盘，再关闭客户端（不清缓存、不删盘）。"""
         self._closing.set()
+        with self._star_warm_lock:
+            sw_tm = self._star_warm_timer
+            self._star_warm_timer = None
+            sw_th = self._star_warm_thread
+        if sw_tm is not None:
+            try:
+                sw_tm.cancel()
+            except Exception:
+                pass
+        cur = threading.current_thread()
+        if sw_th is not None and sw_th is not cur and sw_th.is_alive():
+            sw_th.join(timeout=3.0)
         self.star_index.close()
         with self._persist_cv:
             self._persist_cv.notify_all()
         with self._recon_cv:
             self._recon_tasks.clear()
             self._recon_cv.notify_all()
-        cur = threading.current_thread()
         for t in (self._idx_warm_thread, self._persist_thread, self._recon_thread):
             if t is not None and t is not cur and t.is_alive():
                 t.join(timeout=5.0)
@@ -2536,24 +2558,43 @@ class DriveService(RecycleMixin):
         return self.star_index.refresh(_fetch_page, force=force)
 
     def _maybe_bg_warm_stars(self) -> None:
-        """首次浏览目录或超过 6 小时未同步时，在后台低优先级拉取一次星标索引（绝不阻塞目录响应）。"""
+        """首次浏览目录或超过 6 小时未同步时，延迟 2s 在后台低优先级拉取一次星标索引（不与首屏目录争抢通道，关服可取消）。"""
         if self._closing.is_set() or self._cooldown_seconds() > 0:
             return
-        if not self.star_index.should_bg_warm():
-            return
+        with self._star_warm_lock:
+            if self._star_warm_timer is not None:
+                return
+            if not self.star_index.should_bg_warm():
+                return
 
-        def _bg() -> None:
+            def _bg() -> None:
+                with self._star_warm_lock:
+                    self._star_warm_timer = None
+                    self._star_warm_thread = threading.current_thread()
+                try:
+                    if self._closing.is_set() or self._cooldown_seconds() > 0:
+                        return
+                    try:
+                        if not self._cfg_getter().db_path.parent.exists():
+                            return
+                    except Exception:
+                        return
+                    self._refresh_star_index(force=False)
+                except Exception:
+                    pass
+                finally:
+                    with self._star_warm_lock:
+                        if self._star_warm_thread is threading.current_thread():
+                            self._star_warm_thread = None
+
             try:
-                if self._closing.is_set() or self._cooldown_seconds() > 0:
-                    return
-                self._refresh_star_index(force=False)
+                tm = threading.Timer(2.0, _bg)
+                tm.name = f"hub115-star-warm-{self._provider}"
+                tm.daemon = True
+                self._star_warm_timer = tm
+                tm.start()
             except Exception:
-                pass
-
-        try:
-            threading.Thread(target=_bg, name=f"hub115-star-warm-{self._provider}", daemon=True).start()
-        except Exception:
-            pass
+                self._star_warm_timer = None
 
     def _lookup_item_for_star(self, fid: str) -> Optional[dict[str, Any]]:
         it = self.registry.get(fid)

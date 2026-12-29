@@ -368,6 +368,7 @@ class StarIndexAndServiceTests(unittest.TestCase):
 
         fake_app = SimpleNamespace(
             auth=SimpleNamespace(verify_token=lambda _tok: True),
+            is_maintenance=lambda: False,
             log=logging.getLogger("test_drive_star"),
             drive=master_drv,
             get_p115_drive=lambda aid: p115_drv if aid == 2 else None,
@@ -386,11 +387,12 @@ class StarIndexAndServiceTests(unittest.TestCase):
                 self.assertEqual(d["items"][0]["id"], "11")
             master_drv.list_starred.assert_called_once()
 
+            post_hdrs = {"Content-Type": "application/json", "X-Hub115": "1"}
             # POST /api/drive/star 非法非布尔 star="true" -> 400
             req_bad = urllib.request.Request(
                 f"{base}/api/drive/star",
                 data=json.dumps({"fids": ["11"], "star": "true"}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers=post_hdrs,
                 method="POST",
             )
             with self.assertRaises(urllib.error.HTTPError) as ctx_400:
@@ -401,7 +403,7 @@ class StarIndexAndServiceTests(unittest.TestCase):
             req_ok = urllib.request.Request(
                 f"{base}/api/drive/star",
                 data=json.dumps({"fids": ["11"], "star": True}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers=post_hdrs,
                 method="POST",
             )
             with urllib.request.urlopen(req_ok) as resp:
@@ -420,7 +422,7 @@ class StarIndexAndServiceTests(unittest.TestCase):
             req_p_bad = urllib.request.Request(
                 f"{base}/api/p115/2/star",
                 data=json.dumps({"fids": ["22"], "star": 1}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers=post_hdrs,
                 method="POST",
             )
             with self.assertRaises(urllib.error.HTTPError) as ctx_p400:
@@ -430,7 +432,7 @@ class StarIndexAndServiceTests(unittest.TestCase):
             req_p_ok = urllib.request.Request(
                 f"{base}/api/p115/2/star",
                 data=json.dumps({"fids": ["22"], "star": False}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers=post_hdrs,
                 method="POST",
             )
             with urllib.request.urlopen(req_p_ok) as resp:
