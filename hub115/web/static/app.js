@@ -1773,7 +1773,7 @@
     }
 
     function applySettingsTab(tab, updateHash) {
-        const valid = ["play", "sync", "tidy", "merge", "security"];
+        const valid = ["play", "sync", "tidy", "merge", "security", "transfer"];
         const t = valid.includes(tab) ? tab : "play";
         S.setTab = t;
         localStorage.setItem("hub115_set_tab", t);
@@ -1781,6 +1781,9 @@
         $$("#settingsForm [data-stab-pane]").forEach((el) => {
             el.style.display = el.dataset.stabPane === t ? "" : "none";
         });
+        if (t === "transfer" && window.HubConfigTransfer && typeof window.HubConfigTransfer.load === "function") {
+            window.HubConfigTransfer.load();
+        }
         if (updateHash && S.page === "settings") {
             const h = `#settings/${t}`;
             if (location.hash !== h) history.replaceState(null, "", h);

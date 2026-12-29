@@ -23,6 +23,7 @@ from typing import Any, Optional
 
 from api115 import (
     SIMPLE_PUT_THRESHOLD,
+    OssCancelledError,
     OssError,
     OssMultipartClient,
     P115ApiClient,
@@ -126,6 +127,13 @@ class StreamingUploader:
         if self._stop.is_set():
             return "pause"
         return ""
+
+    def _low_speed_guards(self) -> tuple[float, float, float]:
+        """未开启低速手动限速时返回劣化连接自愈参数 (min_speed_bps, max_elapsed, recycle_slow_bps)。"""
+        lim_bps = float(getattr(self._rate, "bps", 0.0) or 0.0)
+        if 0.0 < lim_bps < 2 * 1024 * 1024:
+            return 0.0, 0.0, 0.0
+        return 128 * 1024.0, 240.0, 512 * 1024.0
 
     def _read_exact_from_gd(
         self,
@@ -548,6 +556,14 @@ class StreamingUploader:
                         before_send=_before_send_quota,
                         on_progress=(lambda nb: telem.on_up_bytes(item_id, 1, nb)) if telem is not None else None,
                         on_attempt_start=(lambda: telem.on_part_attempt_start(item_id, 1)) if telem is not None else None,
+                        stop_check=lambda: bool(self._check_stop()),
+                    )
+                except OssCancelledError:
+                    st_c = self._check_stop() or "pause"
+                    return TransferOutcome(
+                        status="cancelled" if st_c == "cancel" else "paused",
+                        bytes_sent=bytes_sent_this_run,
+                        reason="任务已取消" if st_c == "cancel" else "任务已暂停",
                     )
                 except _QuotaGateStop as qs_exc:
                     return TransferOutcome(
@@ -662,6 +678,7 @@ class StreamingUploader:
                         try:
                             if pipe_stop.is_set():
                                 continue
+                            min_bps, max_el, rec_bps = self._low_speed_guards()
                             etag = self._oss.upload_part(
                                 bucket,
                                 obj_key,
@@ -680,12 +697,18 @@ class StreamingUploader:
                                     if telem is not None
                                     else None
                                 ),
+                                stop_check=lambda: pipe_stop.is_set() or bool(self._check_stop()),
+                                min_speed_bps=min_bps,
+                                max_elapsed=max_el,
+                                recycle_slow_bps=rec_bps,
                             )
                             if telem is not None:
                                 telem.on_part_committed(item_id, pno, length)
                             self._record_part_done(session_id, item_id, pno, etag, length, md5_b64)
                             with parts_lock:
                                 completed_parts[pno] = etag
+                        except OssCancelledError:
+                            pipe_stop.set()
                         except _QuotaGateStop as qs_exc:
                             worker_err.append(("quota", qs_exc.defer_until))
                             pipe_stop.set()
@@ -756,8 +779,25 @@ class StreamingUploader:
                         cur_pno += 1
                 finally:
                     producer_done.set()
-                    for t in lanes:
-                        t.join()
+                    oss_interrupted = False
+                    stop_wait_t0: Optional[float] = None
+                    while any(t.is_alive() for t in lanes):
+                        if not ctrl_aborted:
+                            st_f = self._check_stop()
+                            if st_f:
+                                ctrl_aborted = st_f
+                                pipe_stop.set()
+                        if pipe_stop.is_set():
+                            if stop_wait_t0 is None:
+                                stop_wait_t0 = time.monotonic()
+                            waited = time.monotonic() - stop_wait_t0
+                            if not oss_interrupted and (
+                                (ctrl_aborted == "cancel" and waited >= 2.0) or waited >= 5.0
+                            ):
+                                oss_interrupted = True
+                                self._oss.interrupt_all()
+                        for t in lanes:
+                            t.join(timeout=0.5)
                     # 若因 pipe_stop 提前终止，归还队列里未被消费的 buffer 槽位，防止池泄漏
                     while True:
                         try:
@@ -765,6 +805,16 @@ class StreamingUploader:
                             buf_pool.release(leftover_buf)
                         except queue.Empty:
                             break
+
+                if not ctrl_aborted:
+                    st_after = self._check_stop()
+                    if st_after:
+                        ctrl_aborted = st_after
+
+                if ctrl_aborted == "cancel":
+                    self._oss.abort(bucket, obj_key, upload_id)
+                    self._set_session_state(session_id, "aborted")
+                    return TransferOutcome(status="cancelled", bytes_sent=bytes_sent_this_run, reason="任务取消，已清理 OSS 分片会话")
 
                 if worker_err:
                     kind_e, val_e = worker_err[0]
@@ -775,6 +825,8 @@ class StreamingUploader:
                             bytes_sent=bytes_sent_this_run,
                             reason="分片上传前触发 24h 配额硬熔断，已保留断点待额度释放自动续传",
                         )
+                    if ctrl_aborted == "pause":
+                        return TransferOutcome(status="paused", bytes_sent=bytes_sent_this_run, reason="任务暂停，已保存分片断点")
                     exc_e = val_e
                     if isinstance(exc_e, OssError) and (exc_e.status_code == 404 or exc_e.oss_code == "NoSuchUpload"):
                         self._set_session_state(session_id, "aborted")
@@ -782,11 +834,6 @@ class StreamingUploader:
                         cleaned = self._oss.abort(bucket, obj_key, upload_id)
                         self._set_session_state(session_id, "aborted" if cleaned else "orphan")
                     raise exc_e
-
-                if ctrl_aborted == "cancel":
-                    self._oss.abort(bucket, obj_key, upload_id)
-                    self._set_session_state(session_id, "aborted")
-                    return TransferOutcome(status="cancelled", bytes_sent=bytes_sent_this_run, reason="任务取消，已清理 OSS 分片会话")
 
                 if ctrl_aborted == "pause":
                     return TransferOutcome(status="paused", bytes_sent=bytes_sent_this_run, reason="任务暂停，已保存分片断点")

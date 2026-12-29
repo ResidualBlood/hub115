@@ -1,6 +1,6 @@
 # hub115 架构速查手册
 
-> 本文档面向新开会话的快速上下文对齐，持续随版本演进保持精简准确（当前基线：`v0.12.10`，SQLite Schema `v10`）。
+> 本文档面向新开会话的快速上下文对齐，持续随版本演进保持精简准确（当前基线：`v0.12.11`，SQLite Schema `v10`）。
 
 ## 1. 核心原则
 
@@ -27,7 +27,8 @@
 | `hub115/proxy/` | Emby 反向代理（`:8097`）、PlaybackInfo 改写、302 多小号分流、纯数字 TMDB 搜索快通路、安全防护、`/hub/` 用户自助中心 | `server.py`, `emby.py`, `portal.py`, `security.py` |
 | `hub115/gateway/` | 本机 MediaInfo 302 直链网关（`:8098`） | `server.py` |
 | `hub115/playback/` | 多小号池调度、秒存转存、直链缓存与负缓存 | `accounts.py`, `router.py`, `transfer.py` |
-| `hub115/web/` | Web 管理面板（`:8115`）、配置原子读写、健康检查、Webhook/Telegram 通知、在线自更新/回退/重启引擎 | `server.py`, `config_store.py`, `updater.py`, `health.py`, `tasks.py`, `life_runner.py` |
+| `hub115/web/` | Web 管理面板（`:8115`）、配置原子读写、配置迁移 API、健康检查、Webhook/Telegram 通知、在线自更新/回退/重启引擎 | `server.py`, `config_store.py`, `config_transfer_api.py`, `updater.py`, `health.py`, `tasks.py`, `life_runner.py` |
+| `hub115/configpack/` | 零依赖配置迁移引擎（`.h115cfg` 口令加密包、脱敏导出、只读预演与 ID/路径重映射、单事务原子导入、本机加密回滚快照与崩溃恢复） | `codec.py`, `schema.py`, `remap.py`, `exporter.py`, `planner.py`, `applier.py`, `snapshots.py` |
 | `docker/` | 多进程 PID 1 看护入口（按需自动拉起 proxy/gateway + 面板重启哨兵） | `entrypoint.py` |
 | `tests/` | 离线单元测试套件（CI 全量约 694 项，零外网依赖） | `test_*.py` |
 
@@ -42,7 +43,7 @@
 - `drive.js`：云盘文件主栏、多标签页、动作栏、右键菜单、文件筛选（3×3 分类面板 + 自定义后缀弹窗 + 定位所在目录）、文件夹内联展开/平面显示、跨存储移动/复制/下载。
 - `dual.js`：垂直/水平双栏独立标签页、导航锁、目录差异对比、双栏一键直传对侧。
 - `recycle.js` / `links.js`：115 回收站（含 6 位本地安全密码）与云下载 / 链接分享 / 最近接收视图。
-- `backup.js` / `tasks.js` / `rapid.js` / `clouds.js` / `media.js` / `tidy.js` / `merge.js` / `embydelete.js`：各自独立子页面/抽屉模块。
+- `backup.js` / `tasks.js` / `rapid.js` / `clouds.js` / `media.js` / `tidy.js` / `merge.js` / `embydelete.js` / `configtransfer.js`：各自独立子页面/抽屉/设置标签模块。
 
 ---
 

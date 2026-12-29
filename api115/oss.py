@@ -92,6 +92,21 @@ class OssError(RuntimeError):
         self.retryable = bool(retryable)
 
 
+class OssCancelledError(OssError):
+    """调用方通过 stop_check 主动中止了在途 OSS 上传请求。"""
+
+    def __init__(self, msg: str = "OSS 上传已取消"):
+        super().__init__(msg, status_code=0, oss_code="Cancelled", retryable=False)
+
+
+_SEND_CHUNK_BYTES = 256 * 1024            # 256 KiB 分块发送，兼顾高速吞吐与低速链路秒级取消检查
+_MAX_CONN_AGE_SEC = 600.0                 # 单条 OSS Keep-Alive 连接最长复用 10 分钟后主动轮换
+_MAX_CONN_REQS = 64                       # 单条 OSS Keep-Alive 连接最多复用 64 次请求后主动轮换
+_SLOW_CONN_RECYCLE_MIN_BYTES = 4 * 1024 * 1024
+_SLOW_CONN_RECYCLE_MIN_SEC = 45.0
+_SLOW_CONN_RECYCLE_BPS = 512 * 1024       # 大分片耗时 >=45s 且均速 <512 KiB/s 时，片尾丢弃连接下片重连（0 配额损耗）
+
+
 @dataclass(frozen=True, slots=True)
 class OssToken:
     """115 颁发的阿里云 OSS STS 临时凭据（敏感字段 repr=False 防止意外打印）。"""
@@ -259,15 +274,25 @@ class OssMultipartClient:
         if wait_s > 0.0:
             time.sleep(wait_s)
 
-    def close(self) -> None:
+    def interrupt_all(self) -> None:
+        """强制打断当前所有在途 OSS socket（shutdown + close），使卡在 send/recv 的上传线程立刻脱困；后续可继续建新连接。"""
         with self._conns_lock:
             conns = list(self._all_conns)
             self._all_conns.clear()
         for c in conns:
+            sock = getattr(c, "sock", None)
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
             try:
                 c.close()
             except Exception:
                 pass
+
+    def close(self) -> None:
+        self.interrupt_all()
 
     @staticmethod
     def _tune_socket(conn: http.client.HTTPSConnection) -> None:
@@ -279,21 +304,40 @@ class OssMultipartClient:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except OSError:
             pass
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        except OSError:
+            pass
+        tcp_user_timeout = getattr(socket, "TCP_USER_TIMEOUT", None)
+        if tcp_user_timeout is not None:
+            try:
+                # Linux 下 30s 未收到 ACK 即断开黑洞连接，避免内核 tcp_retries2 卡死十余分钟
+                sock.setsockopt(socket.IPPROTO_TCP, tcp_user_timeout, 30000)
+            except OSError:
+                pass
 
     def _get_conn(self, host: str, timeout: float) -> tuple[http.client.HTTPSConnection, bool]:
         cur: Optional[tuple[str, http.client.HTTPSConnection]] = getattr(self._local, "conn_pair", None)
         if cur is not None:
             chost, cconn = cur
-            if chost == host and cconn.sock is not None:
+            meta: Optional[tuple[float, int]] = getattr(self._local, "conn_meta", None)
+            expired = bool(
+                meta is not None
+                and ((time.monotonic() - meta[0]) >= _MAX_CONN_AGE_SEC or meta[1] >= _MAX_CONN_REQS)
+            )
+            if chost == host and cconn.sock is not None and not expired:
                 cconn.timeout = timeout
                 try:
                     cconn.sock.settimeout(timeout)
+                    if meta is not None:
+                        self._local.conn_meta = (meta[0], meta[1] + 1)
                     return cconn, True
                 except OSError:
                     pass
             self._drop_local_conn()
         conn = http.client.HTTPSConnection(host, port=443, timeout=timeout, context=self._ssl_ctx)
         self._local.conn_pair = (host, conn)
+        self._local.conn_meta = (time.monotonic(), 1)
         with self._conns_lock:
             self._all_conns.add(conn)
         return conn, False
@@ -301,6 +345,7 @@ class OssMultipartClient:
     def _drop_local_conn(self) -> None:
         cur: Optional[tuple[str, http.client.HTTPSConnection]] = getattr(self._local, "conn_pair", None)
         self._local.conn_pair = None
+        self._local.conn_meta = None
         if cur is not None:
             _, cconn = cur
             with self._conns_lock:
@@ -341,6 +386,10 @@ class OssMultipartClient:
         before_send: Optional[Callable[[int], None]] = None,
         on_progress: Optional[Callable[[int], None]] = None,
         on_attempt_start: Optional[Callable[[], None]] = None,
+        stop_check: Optional[Callable[[], bool]] = None,
+        min_speed_bps: float = 0.0,
+        max_elapsed: float = 0.0,
+        recycle_slow_bps: float = 0.0,
     ) -> tuple[int, dict[str, str], bytes]:
         bkt = str(bucket or "").strip()
         okey = str(object_key or "").lstrip("/")
@@ -360,8 +409,25 @@ class OssMultipartClient:
             if q_items:
                 encoded_path += "?" + "&".join(q_items)
 
+        def _check_cancel() -> None:
+            if stop_check is not None and stop_check():
+                raise OssCancelledError("OSS 上传已取消")
+
+        def _sleep_cancel(sec: float) -> None:
+            if stop_check is None:
+                time.sleep(sec)
+                return
+            deadline = time.monotonic() + max(0.0, float(sec))
+            while True:
+                _check_cancel()
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return
+                time.sleep(min(0.2, rem))
+
         last_exc: Optional[Exception] = None
         for attempt in range(max(1, int(max_retries))):
+            _check_cancel()
             tok = self._token_provider(force_tok)
             force_tok = False
             ep = normalize_oss_endpoint(tok.endpoint)
@@ -389,13 +455,21 @@ class OssMultipartClient:
                 access_key_secret=tok.access_key_secret,
             )
 
+            _check_cancel()
             if before_send is not None and body is not None:
                 before_send(len(body))
             if on_attempt_start is not None:
                 on_attempt_start()
             conn, reused = self._get_conn(host, eff_timeout)
+            attempt_t0 = time.monotonic()
+            chunked_send = bool(
+                body is not None
+                and len(body) > 0
+                and (on_progress is not None or stop_check is not None or min_speed_bps > 0 or max_elapsed > 0)
+            )
             try:
-                if on_progress is not None and body is not None and len(body) > 0:
+                if chunked_send:
+                    assert body is not None
                     if conn.sock is None:
                         conn.connect()
                         self._tune_socket(conn)
@@ -404,15 +478,31 @@ class OssMultipartClient:
                         conn.putheader(hk, hv)
                     conn.endheaders()
                     mv_body = memoryview(body)
-                    chunk_sz = 1024 * 1024  # 1 MiB 大块发送，减少用户态循环与锁争用
+                    chunk_sz = _SEND_CHUNK_BYTES
                     off_b = 0
                     tot_b = len(mv_body)
                     while off_b < tot_b:
+                        _check_cancel()
                         blk = mv_body[off_b : off_b + chunk_sz]
                         conn.send(blk)
                         n_sent = len(blk)
                         off_b += n_sent
-                        on_progress(n_sent)
+                        if on_progress is not None:
+                            on_progress(n_sent)
+                        _check_cancel()
+                        if (min_speed_bps > 0 or max_elapsed > 0) and off_b < tot_b:
+                            el_s = time.monotonic() - attempt_t0
+                            if max_elapsed > 0 and el_s >= max_elapsed:
+                                raise TimeoutError(f"单分片上传总耗时超限 ({el_s:.0f}s >= {max_elapsed:.0f}s)")
+                            if (
+                                min_speed_bps > 0
+                                and tot_b >= _SLOW_CONN_RECYCLE_MIN_BYTES
+                                and el_s >= 90.0
+                                and (off_b / el_s) < min_speed_bps
+                            ):
+                                raise TimeoutError(
+                                    f"单分片传输持续低速 ({off_b / el_s / 1024:.1f} KiB/s，持续 {el_s:.0f}s)，断开重连"
+                                )
                 else:
                     if conn.sock is None:
                         conn.connect()
@@ -422,8 +512,19 @@ class OssMultipartClient:
                 status = int(raw_resp.status)
                 resp_hdrs = {k.lower(): v for k, v in raw_resp.getheaders()}
                 resp_body = raw_resp.read(4 * 1024 * 1024)
-                if getattr(raw_resp, "will_close", True):
+                req_el = time.monotonic() - attempt_t0
+                slow_conn = bool(
+                    recycle_slow_bps > 0
+                    and body is not None
+                    and len(body) >= _SLOW_CONN_RECYCLE_MIN_BYTES
+                    and req_el >= _SLOW_CONN_RECYCLE_MIN_SEC
+                    and (len(body) / max(0.001, req_el)) < recycle_slow_bps
+                )
+                if getattr(raw_resp, "will_close", True) or slow_conn:
                     self._drop_local_conn()
+            except OssCancelledError:
+                self._drop_local_conn()
+                raise
             except (
                 http.client.RemoteDisconnected,
                 http.client.BadStatusLine,
@@ -434,10 +535,12 @@ class OssMultipartClient:
                 OSError,
             ) as exc:
                 self._drop_local_conn()
+                if stop_check is not None and stop_check():
+                    raise OssCancelledError("OSS 上传已取消") from exc
                 last_exc = exc
                 if attempt + 1 < max(1, int(max_retries)):
                     delay = 0.2 if (reused and attempt == 0) else (min(15.0, 0.8 * (2 ** attempt)) + random.uniform(0.05, 0.4))
-                    time.sleep(delay)
+                    _sleep_cancel(delay)
                     continue
                 raise OssError(f"OSS {method} 网络错误 ({host}): {exc}", status_code=0, retryable=True) from exc
             except BaseException:
@@ -457,11 +560,11 @@ class OssMultipartClient:
                 and attempt + 1 < max(1, int(max_retries))
             ):
                 force_tok = True
-                time.sleep(0.4)
+                _sleep_cancel(0.4)
                 continue
             retryable = status in (408, 429, 500, 502, 503, 504) or oss_code in ("InternalError", "ServiceUnavailable", "SlowDown")
             if retryable and attempt + 1 < max(1, int(max_retries)):
-                time.sleep(min(20.0, 1.0 * (2 ** attempt)) + random.uniform(0.1, 0.5))
+                _sleep_cancel(min(20.0, 1.0 * (2 ** attempt)) + random.uniform(0.1, 0.5))
                 continue
             raise OssError(
                 f"OSS {method} 失败 (HTTP {status} {oss_code}): {oss_msg}".strip(),
@@ -521,6 +624,10 @@ class OssMultipartClient:
         before_send: Optional[Callable[[int], None]] = None,
         on_progress: Optional[Callable[[int], None]] = None,
         on_attempt_start: Optional[Callable[[], None]] = None,
+        stop_check: Optional[Callable[[], bool]] = None,
+        min_speed_bps: float = 0.0,
+        max_elapsed: float = 0.0,
+        recycle_slow_bps: float = _SLOW_CONN_RECYCLE_BPS,
     ) -> str:
         """幂等上传单个分片（携带 Content-MD5 端到端校验），每次实际发送（含重试）前均触发 before_send 记账。"""
         if not md5_b64:
@@ -538,6 +645,10 @@ class OssMultipartClient:
                 before_send=before_send,
                 on_progress=on_progress,
                 on_attempt_start=on_attempt_start,
+                stop_check=stop_check,
+                min_speed_bps=min_speed_bps,
+                max_elapsed=max_elapsed,
+                recycle_slow_bps=recycle_slow_bps,
             )
         except OssError as exc:
             if exc.oss_code != "PartAlreadyExist":
@@ -681,6 +792,7 @@ class OssMultipartClient:
         before_send: Optional[Callable[[int], None]] = None,
         on_progress: Optional[Callable[[int], None]] = None,
         on_attempt_start: Optional[Callable[[], None]] = None,
+        stop_check: Optional[Callable[[], bool]] = None,
     ) -> dict[str, Any]:
         """小文件（<4 MiB）单次 PUT + callback 一步完成上传（每次重试发送前均触发 before_send 记账）。"""
         if not md5_b64:
@@ -709,6 +821,7 @@ class OssMultipartClient:
             before_send=before_send,
             on_progress=on_progress,
             on_attempt_start=on_attempt_start,
+            stop_check=stop_check,
         )
         if status == 203:
             code, msg = _parse_oss_xml_error(body)
@@ -772,6 +885,7 @@ __all__ = [
     "DEFAULT_OSS_ENDPOINT",
     "MIN_PART_SIZE",
     "SIMPLE_PUT_THRESHOLD",
+    "OssCancelledError",
     "OssError",
     "OssToken",
     "OssMultipartClient",

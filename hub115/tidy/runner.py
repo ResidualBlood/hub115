@@ -332,6 +332,10 @@ class TidyRunner:
             if self._stop.is_set():
                 break
             while not self._stop.is_set():
+                from ..core.locks import is_maintenance
+
+                if is_maintenance():
+                    break
                 try:
                     cfg = self._cfg_getter()
                 except Exception:

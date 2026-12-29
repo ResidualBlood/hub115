@@ -82,6 +82,10 @@ class Scheduler:
                 self._log(f"[hub115-web] 定时调度异常: {type(exc).__name__}: {exc}")
 
     def _tick(self, now: datetime) -> None:
+        from ..core.locks import is_maintenance
+
+        if is_maintenance():
+            return
         cfg = self._cfg_getter()
         minute_key = now.strftime("%Y%m%d%H%M")
         for s in cfg.web.schedules:

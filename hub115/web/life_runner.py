@@ -125,6 +125,11 @@ class LifeRunner:
         self._wait(3.0)
         while not self._stop.is_set():
             try:
+                from ..core.locks import is_maintenance
+
+                if is_maintenance():
+                    self._wait(2.0)
+                    continue
                 cfg = self._cfg_getter()
                 with self._lock:
                     forced = self._force_next

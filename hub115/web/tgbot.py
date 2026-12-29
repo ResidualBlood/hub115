@@ -261,6 +261,12 @@ class TelegramBot:
                 self._wake.wait(1.0)
                 self._wake.clear()
                 continue
+            from ..core.locks import is_maintenance
+
+            if is_maintenance():
+                self._wake.wait(1.0)
+                self._wake.clear()
+                continue
             drain = last_ok is None or time.monotonic() - last_ok > _GAP
             poll = _WATCH_POLL if self._watch else _POLL  # 任务结果只在轮询返回后检查
             query = {"offset": -1, "limit": 1, "timeout": 0} if drain else {"offset": offset, "limit": 10, "timeout": poll}

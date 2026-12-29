@@ -229,6 +229,9 @@
             if (!T.active) return;
             T.overview = ov;
             updateNavBadge(ov);
+            if (window.HubRapid && typeof window.HubRapid.syncJobs === "function" && Array.isArray(ov.jobs)) {
+                window.HubRapid.syncJobs(ov.jobs, Number((ov.counts && ov.counts.jobs_active) || 0));
+            }
 
             // 首次进入且未指定 tab 时：有活跃传输优先看「115 上传」，有任务但无实传则看「任务队列」
             if (opts.firstLoad && !T.autoTabDone) {

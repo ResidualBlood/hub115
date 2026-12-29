@@ -237,6 +237,10 @@ class TaskManager:
         return cmd
 
     def start(self, spec: TaskSpec) -> dict[str, Any]:
+        from ..core.locks import is_maintenance
+
+        if is_maintenance():
+            raise TaskBusyError("系统正在执行配置迁移维护，请稍后再启动同步任务")
         with self._cond:
             if self._current is not None:
                 raise TaskBusyError(f"已有任务 #{self._current.id}（{self._current.label}）正在运行")

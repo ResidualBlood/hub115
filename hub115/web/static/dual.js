@@ -52,6 +52,7 @@
         searchComposing: false,
         mountServerFiltered: false,
         filterPollTimer: null,
+        dirtyPollTimer: null,
         dropTimer: 0,
         copyFollowTimer: 0,
         pendingCopyTarget: null, // { prov, cid, until }
@@ -861,9 +862,15 @@
         renderPaneTabStrips();
         renderDualAll();
         if (fetchIfNeeded && view) {
-            const stale = !view.items.length || !view.fetchedAt || (Date.now() - view.fetchedAt) > 30000;
+            const needReload = !!view._pendingReload;
+            const needForce = !!view._pendingForce;
+            const stale = needReload || !view.items.length || !view.fetchedAt || (Date.now() - view.fetchedAt) > 30000;
             if (stale || prevEff === "single") {
-                if (stale) fetchDualPage({ silent: view.items.length > 0 });
+                if (stale) {
+                    view._pendingReload = false;
+                    view._pendingForce = false;
+                    fetchDualPage({ silent: view.items.length > 0, force: needForce, skipMem: needReload });
+                }
             }
         }
         recomputeAndApplyDiff();
@@ -1106,6 +1113,7 @@
         const seq = ++DS.reqSeq;
         DS.userGestureUntil = 0;
         cancelDualFilterPoll();
+        if (DS.dirtyPollTimer) { clearTimeout(DS.dirtyPollTimer); DS.dirtyPollTimer = null; }
         abortDualAppend();
         if (DS.abortCtrl) { try { DS.abortCtrl.abort(); } catch (_) {} DS.abortCtrl = null; }
         const ctrl = new AbortController();
@@ -1262,6 +1270,18 @@
             renderPaneTabStrips();
             renderDualAll();
             recomputeAndApplyDiff();
+            if (!dualIsVirtual(view) && (data.tree_dirty || data.tree_reconciling || data.tree_warming) && (opts.dirtyTry || 0) < 8) {
+                const snapDirty = `${prov}:${fid}`;
+                DS.dirtyPollTimer = setTimeout(() => {
+                    DS.dirtyPollTimer = null;
+                    const v2 = getDualView();
+                    if (!v2 || !isDualEffective() || document.hidden) return;
+                    const s2 = v2.src || { kind: "115" };
+                    if (`${B.provKeyOf(s2)}:${B.folderIdOfView(v2)}` === snapDirty) {
+                        fetchDualPage({ silent: true, skipMem: true, dirtyTry: (opts.dirtyTry || 0) + 1 });
+                    }
+                }, 2200);
+            }
             if (s.kind === "mount" && dualIsFilterOn(view) && data.scanning) {
                 const snapPoll = dualFilterPollKey(view);
                 DS.filterPollTimer = setTimeout(() => {
@@ -3859,14 +3879,17 @@
         moveTabToOtherPane,
         activateDual,
         refresh: () => fetchDualPage({ force: true }),
-        refreshSilent: () => {
+        refreshSilent: (opts) => {
+            opts = opts || {};
             const v = getDualView();
             if (v) {
                 v.filterLiveDirty = true;
                 if (v.filterBaseSnap) v.filterBaseSnap.dirty = true;
+                if (opts.skipMem) v.cacheRev = "";
             }
             // M10：筛选态下写后静默刷新不强传 force=true，避免 115 子树退回 live 或挂载丢弃快照重扫
-            return fetchDualPage({ force: !dualIsFilterOn(v), silent: true });
+            const useForce = opts.force !== undefined ? !!opts.force : !dualIsFilterOn(v);
+            return fetchDualPage({ force: useForce, silent: true, skipMem: !!opts.skipMem });
         },
     };
 

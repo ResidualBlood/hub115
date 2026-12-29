@@ -163,6 +163,11 @@ class ByteRateLimiter:
         self._last = time.monotonic()
         self._lock = threading.Lock()
 
+    @property
+    def bps(self) -> float:
+        with self._lock:
+            return float(self._bps)
+
     def set_mbps(self, mbps: float) -> None:
         """运行时热更新带宽限速（<=0 表示不限速）。"""
         with self._lock:

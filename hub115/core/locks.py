@@ -135,6 +135,32 @@ def life_singleton_lock(cfg: HubConfig, *, wait_seconds: float = 0.0, logger: Op
             pass
 
 
+_MAINT_LOCK = threading.Lock()
+_MAINT_ACTIVE = False
+
+
+def is_maintenance() -> bool:
+    """是否正处于配置迁移/回滚维护状态（各后台调度器与写接口均应主动避让）。"""
+    return _MAINT_ACTIVE
+
+
+def enter_maintenance() -> bool:
+    """原子进入维护态；若已在维护态返回 False 防止重入。"""
+    global _MAINT_ACTIVE
+    with _MAINT_LOCK:
+        if _MAINT_ACTIVE:
+            return False
+        _MAINT_ACTIVE = True
+        return True
+
+
+def leave_maintenance() -> None:
+    """退出维护态。"""
+    global _MAINT_ACTIVE
+    with _MAINT_LOCK:
+        _MAINT_ACTIVE = False
+
+
 __all__ = [
     "AccountLockBusyError",
     "WriteLockBusyError",
@@ -142,4 +168,7 @@ __all__ = [
     "acquire_lock_with_wait",
     "hub_write_lock",
     "life_singleton_lock",
+    "is_maintenance",
+    "enter_maintenance",
+    "leave_maintenance",
 ]

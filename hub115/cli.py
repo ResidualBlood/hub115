@@ -807,6 +807,44 @@ def build_parser() -> argparse.ArgumentParser:
     p_rp_rs.set_defaults(func=_cmd_recycle_pin)
     p_rpin.set_defaults(func=_cmd_recycle_pin, rpin_action="status", json=False, yes=False)
 
+    p_cfg = sub.add_parser("config", help="hub115 主流配置与云盘凭据跨机导出、导入及本机回滚快照管理")
+    cfg_sub = p_cfg.add_subparsers(dest="cfg_action")
+
+    p_ce = cfg_sub.add_parser("export", help="导出加密迁移包 (.h115cfg) 或脱敏 JSON（口令仅支持交互输入或文件读取）")
+    p_ce.add_argument("-o", "--output", required=True, help="输出文件路径")
+    p_ce.add_argument("--redact", action="store_true", help="导出不含凭据的脱敏 JSON（不可用于换机还原）")
+    p_ce.add_argument("--modules", default="", help="逗号分隔的模块名，留空导出默认全部主流模块")
+    p_ce.add_argument("--passphrase-file", default="", help="从指定文件读取加密口令（严禁通过命令行明文传口令）")
+    p_ce.add_argument("--include-open-token", action="store_true", help="一并打包 open-token-115.json（默认有 Cookie 时跳过防双机互顶）")
+    p_ce.set_defaults(func=_cmd_config)
+
+    p_ci = cfg_sub.add_parser("import", help="从 .h115cfg 加密迁移包预演并导入配置（自动创建回滚快照）")
+    p_ci.add_argument("-i", "--input", required=True, help="迁移包 .h115cfg 路径")
+    p_ci.add_argument("--passphrase-file", default="", help="从指定文件读取解密口令")
+    p_ci.add_argument("--modules", default="", help="逗号分隔的待导入模块，留空按默认规则")
+    p_ci.add_argument("--strategy", choices=("merge", "overwrite"), default="merge", help="列表类数据策略：merge（默认，保留本机新增缺失）或 overwrite（覆盖）")
+    p_ci.add_argument("--param-strategy", choices=("apply", "keep"), default="apply", help="参数类配置策略：apply（默认采用备份）或 keep（保留本机）")
+    p_ci.add_argument("--path-map", action="append", default=[], help="本地路径前缀替换，格式 SRC=DST（可重复传入）")
+    p_ci.add_argument("--no-pause-automation", action="store_true", help="导入后不暂停定时计划/实时增量/备份规则（仅确认旧机已停用时使用）")
+    p_ci.add_argument("--allow-uid-mismatch", action="store_true", help="允许 115 主账号 UID 不一致时仍导入原数字 CID 引用")
+    p_ci.add_argument("--dry-run", action="store_true", help="仅预演变更，不写入磁盘与数据库")
+    p_ci.add_argument("--yes", "-y", action="store_true", help="跳过交互确认直接执行导入")
+    p_ci.set_defaults(func=_cmd_config)
+
+    p_cs = cfg_sub.add_parser("snapshots", help="查看、恢复或删除本机自动回滚快照")
+    cs_sub = p_cs.add_subparsers(dest="snap_action")
+    p_csl = cs_sub.add_parser("list", help="列出本机可用回滚快照")
+    p_csl.set_defaults(func=_cmd_config, cfg_action="snapshots", snap_action="list")
+    p_csr = cs_sub.add_parser("restore", help="从指定本机快照一键回滚")
+    p_csr.add_argument("snapshot_id", help="快照 ID")
+    p_csr.add_argument("--yes", "-y", action="store_true", help="跳过交互确认直接恢复")
+    p_csr.set_defaults(func=_cmd_config, cfg_action="snapshots", snap_action="restore")
+    p_csd = cs_sub.add_parser("delete", help="删除指定快照")
+    p_csd.add_argument("snapshot_id", help="快照 ID")
+    p_csd.set_defaults(func=_cmd_config, cfg_action="snapshots", snap_action="delete")
+    p_cs.set_defaults(func=_cmd_config, cfg_action="snapshots", snap_action="list")
+    p_cfg.set_defaults(func=_cmd_config, cfg_action="snapshots", snap_action="list")
+
     return ap
 
 
@@ -906,7 +944,176 @@ def _cmd_recycle_pin(args: argparse.Namespace) -> int:
     return 2
 
 
-_SUBCOMMANDS = frozenset({"meta-upload", "sync", "status", "serve", "proxy", "web", "life", "drive-apply", "gd-rapid", "gd", "backup", "tidy", "recycle-pin"})
+def _read_cli_passphrase(path_str: str, *, confirm: bool = False) -> str:
+    import getpass
+
+    if path_str:
+        p = Path(path_str)
+        if not p.is_file():
+            raise ValueError(f"口令文件不存在: {p}")
+        return p.read_text(encoding="utf-8").strip("\r\n")
+    if not sys.stdin.isatty():
+        raise ValueError("非交互终端请使用 --passphrase-file 提供口令文件")
+    pw = getpass.getpass("请输入迁移包加密口令: ")
+    if confirm:
+        pw2 = getpass.getpass("请再次输入口令确认: ")
+        if pw != pw2:
+            raise ValueError("两次输入的口令不一致")
+    return pw
+
+
+def _cmd_config(args: argparse.Namespace) -> int:
+    from .configpack import (
+        ImportOptions,
+        PathRule,
+        apply_plan,
+        build_payload,
+        build_plan,
+        decode_package,
+        delete_snapshot,
+        encode_package,
+        list_snapshots,
+        load_snapshot_payload,
+        MODULE_ORDER,
+    )
+    from .vault import Vault
+    from .web.config_store import ConfigStore
+
+    cfg = load_config(args.config)
+    vault = Vault(cfg.proxy.vault_key_path)
+    act = str(getattr(args, "cfg_action", "snapshots") or "snapshots").strip().lower()
+
+    if act == "export":
+        mods = [x.strip() for x in str(getattr(args, "modules", "") or "").split(",") if x.strip()] or None
+        redact = bool(getattr(args, "redact", False))
+        out_p = Path(str(args.output))
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        payload = build_payload(
+            cfg,
+            vault,
+            mods,
+            redact=redact,
+            include_open_token=bool(getattr(args, "include_open_token", False)),
+        )
+        if redact:
+            out_p.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            print(f"[hub115 config] 已导出脱敏 JSON: {out_p}")
+            return 0
+        pw = _read_cli_passphrase(str(getattr(args, "passphrase_file", "") or ""), confirm=True)
+        blob = encode_package(payload, pw)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+        fd = os.open(str(out_p), flags, 0o600)
+        try:
+            os.write(fd, blob)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        print(f"[hub115 config] 已导出加密迁移包: {out_p} ({len(blob)} 字节)")
+        return 0
+
+    if act == "import":
+        in_p = Path(str(args.input))
+        if not in_p.is_file():
+            print(f"[hub115 config] 文件不存在: {in_p}", file=sys.stderr)
+            return 2
+        pw = _read_cli_passphrase(str(getattr(args, "passphrase_file", "") or ""), confirm=False)
+        payload = decode_package(in_p.read_bytes(), pw)
+        avail = list((payload.get("manifest") or {}).get("modules") or [])
+        mods_arg = str(getattr(args, "modules", "") or "").strip()
+        path_rules: list[PathRule] = []
+        for pm in getattr(args, "path_map", None) or []:
+            if "=" not in str(pm):
+                print(f"[hub115 config] --path-map 格式应为 SRC=DST: {pm!r}", file=sys.stderr)
+                return 2
+            s, d = str(pm).split("=", 1)
+            path_rules.append(PathRule(s.strip(), d.strip()))
+        opts = ImportOptions.from_dict(
+            {
+                "modules": [x.strip() for x in mods_arg.split(",") if x.strip()] if mods_arg else None,
+                "list_strategy": args.strategy,
+                "param_strategy": args.param_strategy,
+                "path_rules": path_rules,
+                "pause_automation": not bool(getattr(args, "no_pause_automation", False)),
+                "allow_uid_mismatch": bool(getattr(args, "allow_uid_mismatch", False)),
+            },
+            avail,
+        )
+        plan = build_plan(cfg, vault, payload, opts)
+        pv = plan.preview
+        sm = pv["summary"]
+        print(
+            f"[hub115 config] 预演摘要: 新增 {sm['add']} / 更新 {sm['update']} / 保留 {sm['keep']} / "
+            f"删除 {sm['delete']} / 跳过 {sm['skip']}"
+        )
+        for w in pv.get("warnings") or []:
+            print(f"  [告警] {w}")
+        for b in pv.get("blocking_errors") or []:
+            print(f"  [阻断] {b}", file=sys.stderr)
+        if not pv.get("can_apply"):
+            return 2
+        if getattr(args, "dry_run", False):
+            print("[hub115 config] dry-run 完成，未写入任何修改")
+            return 0
+        if not getattr(args, "yes", False):
+            if not sys.stdin.isatty():
+                print("[hub115 config] 非交互终端请添加 --yes 确认导入", file=sys.stderr)
+                return 2
+            ans = input("确认执行配置导入？（执行前将自动保存本机回滚快照）[y/N]: ").strip().lower()
+            if ans not in ("y", "yes"):
+                print("[hub115 config] 已取消导入")
+                return 0
+        store = ConfigStore(cfg.config_path)
+        rep = apply_plan(cfg, vault, store, plan, create_auto_snapshot=True, snapshot_reason="cli_before_import")
+        snap = rep.get("snapshot") or {}
+        print(f"[hub115 config] 导入完成 (import_id={rep['import_id']}，已留存回滚快照: {snap.get('id') or '无'})")
+        for rr in rep.get("restart_reasons") or []:
+            print(f"  [重启提示] {rr}")
+        return 0
+
+    if act == "snapshots":
+        sact = str(getattr(args, "snap_action", "list") or "list").strip().lower()
+        if sact == "list":
+            snaps = list_snapshots(cfg)
+            if not snaps:
+                print("[hub115 config] 当前没有本机回滚快照")
+                return 0
+            for s in snaps:
+                print(f"  {s['id']}  {s.get('created_at','')}  v{s.get('app_version','')}  {s.get('reason','')}  ({s.get('size_bytes',0)} B)")
+            return 0
+        if sact == "delete":
+            ok = delete_snapshot(cfg, str(args.snapshot_id))
+            print(f"[hub115 config] {'已删除' if ok else '未找到'}快照: {args.snapshot_id}")
+            return 0 if ok else 1
+        if sact == "restore":
+            sid = str(args.snapshot_id)
+            if not getattr(args, "yes", False):
+                if not sys.stdin.isatty():
+                    print("[hub115 config] 非交互终端请添加 --yes 确认恢复", file=sys.stderr)
+                    return 2
+                ans = input(f"确认将本机配置回滚到快照 {sid}？[y/N]: ").strip().lower()
+                if ans not in ("y", "yes"):
+                    print("[hub115 config] 已取消恢复")
+                    return 0
+            payload = load_snapshot_payload(cfg, vault, sid)
+            avail = list((payload.get("manifest") or {}).get("modules") or MODULE_ORDER)
+            opts = ImportOptions(
+                modules=avail,
+                list_strategy="overwrite",
+                param_strategy="apply",
+                pause_automation=False,
+                import_open_token=True,
+                allow_uid_mismatch=True,
+                is_snapshot_restore=True,
+            )
+            plan = build_plan(cfg, vault, payload, opts)
+            store = ConfigStore(cfg.config_path)
+            rep = apply_plan(cfg, vault, store, plan, create_auto_snapshot=True, snapshot_reason=f"cli_before_restore_{sid[:15]}")
+            print(f"[hub115 config] 快照 {sid} 恢复完成 (import_id={rep['import_id']})")
+            return 0
+    return 2
+
+
+_SUBCOMMANDS = frozenset({"meta-upload", "sync", "status", "serve", "proxy", "web", "life", "drive-apply", "gd-rapid", "gd", "backup", "tidy", "recycle-pin", "config"})
 
 
 def _configure_stdio_safe() -> None:
@@ -957,6 +1164,17 @@ def main(argv: Optional[list[str]] = None) -> int:
     if not getattr(args, "func", None):
         ap.print_help()
         return 2
+
+    # 进程启动加载配置前先检查是否有未完成的配置迁移日志，自动收尾或回滚文件
+    if getattr(args, "config", None):
+        try:
+            from .configpack.applier import recover_pending
+
+            rec_st = recover_pending(Path(args.config))
+            if rec_st == "rolled_back":
+                print("[hub115] 检测到上次配置导入中途中断，已自动回滚并恢复原配置文件", file=sys.stderr)
+        except Exception:
+            pass
 
     try:
         return int(args.func(args))

@@ -12,6 +12,7 @@ import copy
 import json
 import os
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Optional
 
@@ -334,6 +335,15 @@ class ConfigStore:
         self._version = getattr(self, "_version", 0) + 1
         # 重新以正式路径加载，确保 config_path 指向真实文件
         return load_config(self.path)
+
+    def replace_raw(self, builder: Callable[[dict[str, Any]], dict[str, Any]]) -> HubConfig:
+        """在写锁保护下原子执行整份原始配置的读取-构建-强校验-替换（供配置迁移导入/回滚使用）。"""
+        with self._lock:
+            cur_raw = self.read_raw()
+            new_raw = builder(copy.deepcopy(cur_raw))
+            if not isinstance(new_raw, dict):
+                raise ConfigError("配置构造结果必须为 JSON 对象")
+            return self._commit(new_raw)
 
     def save_settings(self, patch: dict[str, Any]) -> HubConfig:
         with self._lock:

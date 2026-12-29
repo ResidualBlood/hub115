@@ -32,12 +32,14 @@ class RapidRunner:
         logger: Optional[Callable[[str], None]] = None,
         on_fs_ops: Optional[Callable[[], None]] = None,
         on_target_changed: Optional[Callable[[str], None]] = None,
+        on_mount_changed: Optional[Callable[[int], None]] = None,
     ):
         self._cfg_getter = cfg_getter
         self._repo_root = Path(repo_root)
         self._logger = logger
         self._on_fs_ops = on_fs_ops
         self._on_target_changed = on_target_changed
+        self._on_mount_changed = on_mount_changed
 
         self._stop = threading.Event()
         self._wakeup = threading.Event()
@@ -124,6 +126,12 @@ class RapidRunner:
         self._recover_on_boot()
         while not self._stop.is_set():
             try:
+                from ..core.locks import is_maintenance
+
+                if is_maintenance():
+                    self._wakeup.wait(timeout=2.0)
+                    self._wakeup.clear()
+                    continue
                 cfg = self._cfg_getter()
                 job = self._next_job(cfg)
                 if job is None:
@@ -139,6 +147,8 @@ class RapidRunner:
     def _watch_job(self, cfg: HubConfig, job_id: int, proc: subprocess.Popen, done_ev: threading.Event) -> None:
         last_seq = -1
         cancel_seen_at: Optional[float] = None
+        sigterm_sent = False
+        sigkill_sent = False
         while not done_ev.is_set() and proc.poll() is None:
             try:
                 conn = connect(cfg.db_path, readonly=True)
@@ -175,11 +185,22 @@ class RapidRunner:
                     if str(j.get("control") or "") == "cancel":
                         if cancel_seen_at is None:
                             cancel_seen_at = time.monotonic()
-                        elif (time.monotonic() - cancel_seen_at) >= 8.0:
-                            try:
-                                proc.terminate()
-                            except OSError:
-                                pass
+                        else:
+                            el_c = time.monotonic() - cancel_seen_at
+                            if el_c >= 8.0 and not sigterm_sent:
+                                sigterm_sent = True
+                                self._log(f"[hub115-rapid-runner] 任务 #{job_id} 终止超时 8s，发送 SIGTERM 加速退出")
+                                try:
+                                    proc.terminate()
+                                except OSError:
+                                    pass
+                            elif el_c >= 20.0 and not sigkill_sent:
+                                sigkill_sent = True
+                                self._log(f"[hub115-rapid-runner] 任务 #{job_id} 终止超时 20s 仍未退出，升级 SIGKILL 强制结束并兜底清理 OSS 会话")
+                                try:
+                                    proc.kill()
+                                except OSError:
+                                    pass
             except Exception:
                 pass
             done_ev.wait(timeout=0.5)
@@ -314,14 +335,17 @@ class RapidRunner:
                     self._on_fs_ops()
                 except Exception:
                     pass
-            if self._on_target_changed is not None and cfg.db_path.is_file():
+            if (self._on_target_changed is not None or self._on_mount_changed is not None) and cfg.db_path.is_file():
                 try:
                     conn_d = connect(cfg.db_path, readonly=True)
                     try:
                         jd = rapid_job_get(conn_d, job_id)
                     finally:
                         conn_d.close()
-                    if jd is not None and jd.get("dst_cid") and str(jd.get("dst_kind") or "115") == "115":
+                    if jd is not None:
+                        opts_d = jd.get("options") if isinstance(jd.get("options"), dict) else {}
+                        src_ep = jd.get("src_endpoint") if isinstance(jd.get("src_endpoint"), dict) else (opts_d.get("src_endpoint") or {})
+                        dst_ep = jd.get("dst_endpoint") if isinstance(jd.get("dst_endpoint"), dict) else (opts_d.get("dst_endpoint") or {})
                         ss = jd.get("sync_stats") or {}
                         changed = (
                             int(jd.get("n_ok") or 0) > 0
@@ -331,12 +355,49 @@ class RapidRunner:
                             or int(ss.get("pruned_files") or 0) > 0
                             or int(ss.get("pruned_dirs") or 0) > 0
                         )
-                        if changed:
-                            aid_d = int((jd.get("dst_endpoint") or {}).get("account_id") or 0)
+                        is_move_done = (
+                            str(jd.get("state") or "") == "done"
+                            and (
+                                bool(opts_d.get("move_delete_source"))
+                                or bool(opts_d.get("delete_source_after_copy"))
+                                or str(opts_d.get("drive_transfer_mode") or "") == "move"
+                            )
+                        )
+                        mount_kinds = ("local", "smb", "sftp", "mount")
+
+                        def _notify_115(cid_s: str, aid_n: int) -> None:
+                            if self._on_target_changed is None or not cid_s:
+                                return
                             try:
-                                self._on_target_changed(str(jd["dst_cid"]), aid_d)
+                                self._on_target_changed(str(cid_s), int(aid_n))
                             except TypeError:
-                                self._on_target_changed(str(jd["dst_cid"]))
+                                try:
+                                    self._on_target_changed(str(cid_s))
+                                except Exception:
+                                    pass
+                            except Exception:
+                                pass
+
+                        def _notify_mount(mid_n: int) -> None:
+                            if self._on_mount_changed is None or mid_n <= 0:
+                                return
+                            try:
+                                self._on_mount_changed(int(mid_n))
+                            except Exception:
+                                pass
+
+                        dst_k = str(jd.get("dst_kind") or dst_ep.get("kind") or "115")
+                        if changed:
+                            if dst_k == "115" and jd.get("dst_cid"):
+                                _notify_115(str(jd["dst_cid"]), int(dst_ep.get("account_id") or 0))
+                            elif dst_k in mount_kinds:
+                                _notify_mount(int(dst_ep.get("mount_id") or 0))
+                        if is_move_done:
+                            src_k = str(src_ep.get("kind") or "")
+                            if src_k == "115":
+                                _notify_115(str(src_ep.get("id") or src_ep.get("cid") or ""), int(src_ep.get("account_id") or 0))
+                            elif src_k in mount_kinds:
+                                _notify_mount(int(src_ep.get("mount_id") or 0))
                 except Exception:
                     pass
             with self._lock:

@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>hub115</title>
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-    <link rel="stylesheet" href="/static/app.css?v=20261228mp1">
+    <link rel="stylesheet" href="/static/app.css?v=20261229ct1">
     <script>
         (function () {
             var t = localStorage.getItem("hub115_theme") || "dark";
@@ -1042,6 +1042,7 @@
                 <button type="button" data-stab="tidy">媒体整理</button>
                 <button type="button" data-stab="merge">合并入库</button>
                 <button type="button" data-stab="security">账号安全</button>
+                <button type="button" data-stab="transfer">备份迁移</button>
             </div>
             <span class="hint" id="envSummary"></span>
         </div>
@@ -1570,6 +1571,96 @@
                 </div>
                 <div id="setRbPinBody" class="rb-set-card">
                     <div class="hint">正在读取本地安全密码状态…</div>
+                </div>
+            </div>
+
+            <!-- 卡片 7：导出配置（配置迁移） -->
+            <div class="card" data-stab-pane="transfer" style="display:none">
+                <div class="card-h">
+                    <h3><span class="h-ic blue"><i data-ic="download"></i></span>导出配置与云盘迁移包</h3>
+                    <div class="seg" id="ctExpModeSeg">
+                        <button type="button" class="on" data-ctmode="encrypted">加密完整迁移包</button>
+                        <button type="button" data-ctmode="redacted">脱敏 JSON</button>
+                    </div>
+                </div>
+                <div class="td-alert warn" id="ctHttpWarn" style="display:none;margin-bottom:10px">
+                    当前通过非本机明文 HTTP 访问，输入的加密口令与管理员密码将明文经过网络，建议改用 HTTPS 或内网直连。
+                </div>
+                <div class="td-alert err" id="ctExpDecryptWarn" style="display:none;margin-bottom:10px"></div>
+                <div class="td-alert info" id="ctBusyBanner" style="display:none;margin-bottom:10px"></div>
+                <div class="hint" id="ctExpModeHint" style="margin-bottom:10px">
+                    加密完整迁移包 (.h115cfg)：含所选云盘与凭据，强制至少 10 位口令加密；请妥善保管口令，忘记后无法恢复。
+                </div>
+                <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+                    <span class="hint">勾选需要打包导出的模块（不打包大体积索引、目录缓存与任务历史）：</span>
+                    <div style="display:flex;gap:6px">
+                        <button type="button" class="btn btn-ghost btn-xs" id="ctExpSelDef">恢复默认勾选</button>
+                        <button type="button" class="btn btn-ghost btn-xs" id="ctExpSelAll">全选</button>
+                    </div>
+                </div>
+                <div class="ct-mod-grid" id="ctExpMods"><div class="hint">正在扫描本机配置清单…</div></div>
+                <div id="ctExpSecretFields" class="set-grid" style="margin-top:14px">
+                    <div class="field">
+                        <label>迁移包加密口令（至少 10 位，忘记无法恢复）</label>
+                        <input class="input" type="password" id="ctExpPass1" autocomplete="new-password" placeholder="请输入至少 10 位口令">
+                    </div>
+                    <div class="field">
+                        <label>确认加密口令</label>
+                        <input class="input" type="password" id="ctExpPass2" autocomplete="new-password" placeholder="再次输入加密口令">
+                    </div>
+                    <div class="field">
+                        <label>二次验证：当前面板管理员密码</label>
+                        <input class="input" type="password" id="ctExpAdminPwd" autocomplete="current-password" placeholder="验证身份后允许导出凭据">
+                    </div>
+                    <label class="check" style="align-self:end;padding-bottom:8px">
+                        <input type="checkbox" id="ctExpIncOt">
+                        一并包含 open-token-115.json（默认跳过防新旧双机互顶）
+                    </label>
+                </div>
+                <div class="set-foot">
+                    <button type="button" class="btn btn-primary" id="ctExpBtn"><i data-ic="download"></i>导出加密迁移包 (.h115cfg)</button>
+                </div>
+            </div>
+
+            <!-- 卡片 8：导入配置（配置迁移） -->
+            <div class="card" data-stab-pane="transfer" style="display:none">
+                <div class="card-h">
+                    <h3><span class="h-ic green"><i data-ic="upload"></i></span>从迁移包导入配置</h3>
+                    <span class="badge b-gray">先预演 · 后写入 · 自动快照</span>
+                </div>
+                <div class="hint" style="margin-bottom:10px">
+                    上传从旧机导出的 <code>.h115cfg</code> 加密迁移包，解密校验后进入四步导入向导：核对来源 → 选择模块/策略与本地路径映射 → 逐项变更预演 → 确认写入。
+                </div>
+                <div class="ct-dropzone" id="ctDropZone">
+                    <i data-ic="upload"></i>
+                    <span id="ctImpFileLbl">点击选择或拖拽 .h115cfg 迁移包到此处（上限 4 MiB）</span>
+                    <input type="file" id="ctImpFileInp" accept=".h115cfg" style="display:none">
+                </div>
+                <div class="set-grid" style="margin-top:12px">
+                    <div class="field full">
+                        <label>迁移包解密口令</label>
+                        <div class="input-group">
+                            <input class="input" type="password" id="ctImpPass" autocomplete="off" placeholder="输入导出时设置的加密口令">
+                            <button type="button" class="btn btn-primary" id="ctImpInspectBtn">解密并打开导入向导</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 卡片 9：本机回滚快照 -->
+            <div class="card" data-stab-pane="transfer" style="display:none">
+                <div class="card-h">
+                    <h3><span class="h-ic amber"><i data-ic="history"></i></span>本机回滚快照</h3>
+                    <button type="button" class="btn btn-ghost btn-xs" id="ctSnapRefBtn"><i data-ic="refresh"></i>刷新</button>
+                </div>
+                <div class="hint" style="margin-bottom:10px">
+                    每次执行配置导入或回滚前自动加密留存（最多 10 份）。快照绑定本机 <code>secrets/vault.key</code>，仅限本机一键回滚，不可复制到其他机器使用。
+                </div>
+                <div style="overflow-x:auto">
+                    <table class="tbl">
+                        <thead><tr><th>创建时间 (UTC)</th><th>触发原因</th><th>版本</th><th>大小</th><th style="text-align:right">操作</th></tr></thead>
+                        <tbody id="ctSnapBody"><tr><td colspan="5" class="hint" style="text-align:center">正在加载…</td></tr></tbody>
+                    </table>
                 </div>
             </div>
         </div>
@@ -2607,11 +2698,11 @@
 
 <!-- ================= 右侧持久化秒传任务抽屉 ================= -->
 <div class="rp-drawer-mask" id="rpDrawerMask"></div>
-<aside class="rp-drawer" id="rpDrawer" aria-label="GD 秒传任务">
+<aside class="rp-drawer" id="rpDrawer" aria-label="跨存储传输与备份任务">
     <div class="rp-drawer-h">
         <div style="display:flex;align-items:center;gap:8px">
             <span class="h-ic blue"><i data-ic="zap"></i></span>
-            <h3>GD → 115 秒传与备份任务</h3>
+            <h3>跨存储传输与备份任务</h3>
         </div>
         <div style="display:flex;align-items:center;gap:6px">
             <button class="btn btn-ghost btn-xs" id="rpDrawerFullBtn" type="button" title="在全屏任务中心查看实时下载/上传速率与明细">全屏中心</button>
@@ -3647,6 +3738,49 @@
     </div>
 </div>
 
+<!-- ================= 配置迁移四步导入向导弹窗 ================= -->
+<div class="modal" id="ctWizModal">
+    <div class="modal-box" style="max-width:780px">
+        <div class="modal-h">
+            <h3><i data-ic="upload"></i> 配置迁移导入向导</h3>
+            <button class="icon-btn x" data-close><i data-ic="x"></i></button>
+        </div>
+        <div class="modal-b">
+            <div class="bk-steps" id="ctWizSteps" style="margin-bottom:14px">
+                <div class="bk-step on" data-wstep="1"><span>1</span>核对来源</div>
+                <div class="bk-step" data-wstep="2"><span>2</span>选项与路径</div>
+                <div class="bk-step" data-wstep="3"><span>3</span>变更预演</div>
+                <div class="bk-step" data-wstep="4"><span>4</span>完成报告</div>
+            </div>
+            <div id="ctWizBody"></div>
+        </div>
+        <div class="modal-f" id="ctWizFoot"></div>
+    </div>
+</div>
+
+<!-- ================= 回滚快照确认弹窗 ================= -->
+<div class="modal" id="ctSnapRestoreModal">
+    <div class="modal-box" style="max-width:460px">
+        <div class="modal-h">
+            <h3>确认回滚至本机快照</h3>
+            <button class="icon-btn x" data-close><i data-ic="x"></i></button>
+        </div>
+        <div class="modal-b">
+            <div class="hint" style="margin-bottom:10px">
+                即将把本机配置、云盘凭据与规则完整恢复为快照 <code id="ctSnapRestoreId"></code>（恢复前会再次自动留存一份当前快照）。
+            </div>
+            <div class="field">
+                <label>请输入当前面板管理员密码确认</label>
+                <input class="input" type="password" id="ctSnapRestorePwd" autocomplete="current-password">
+            </div>
+        </div>
+        <div class="modal-f">
+            <button class="btn btn-ghost" data-close>取消</button>
+            <button class="btn btn-danger" id="ctSnapRestoreOk" type="button">确认回滚恢复</button>
+        </div>
+    </div>
+</div>
+
 <!-- ================= 通用确认弹窗 ================= -->
 <div class="modal" id="confirmModal">
     <div class="modal-box" style="max-width:440px">
@@ -3660,9 +3794,10 @@
 <div class="drv-menu drv-ctx vg-view-pop" id="drvViewPop" role="menu"></div>
 <div class="drv-upload-pop" id="drvUploadPop" style="display:none"></div>
 <div class="toasts" id="toasts"></div>
-<script src="/static/app.js?v=20261228mp3"></script>
+<script src="/static/app.js?v=20261229ct1"></script>
+<script src="/static/configtransfer.js?v=20261229ct2"></script>
 <script src="/static/clouds.js?v=20261221p115r5"></script>
-<script src="/static/rapid.js?v=20261228fix1"></script>
+<script src="/static/rapid.js?v=20261229mv3"></script>
 <script src="/static/media.js?v=20261216m1"></script>
 <script src="/static/tidy.js?v=20261224mdb1"></script>
 <script src="/static/merge.js?v=20261222rb2"></script>
@@ -3671,10 +3806,10 @@
 <script src="/static/views.js?v=20261228vs2"></script>
 <script src="/static/recycle.js?v=20261228fix1"></script>
 <script src="/static/links.js?v=20261228fix1"></script>
-<script src="/static/drive.js?v=20261228flt2"></script>
-<script src="/static/dual.js?v=20261228flt2"></script>
+<script src="/static/drive.js?v=20261229mv4"></script>
+<script src="/static/dual.js?v=20261229mv3"></script>
 <script src="/static/backup.js?v=20261224ver1"></script>
-<script src="/static/tasks.js?v=20261228fix1"></script>
+<script src="/static/tasks.js?v=20261229mv3"></script>
 <script src="/static/embydelete.js?v=20261225ed1"></script>
 </body>
 </html>

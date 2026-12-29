@@ -36,6 +36,7 @@ from api115 import (
     SIMPLE_PUT_THRESHOLD,
     BatchFatalError,
     CallAbortedError,
+    OssCancelledError,
     OssError,
     OssMultipartClient,
     P115ApiClient,
@@ -2609,6 +2610,7 @@ class UniversalTransferEngine:
                     before_send=_before_put,
                     on_progress=(lambda nb: telem.on_up_bytes(item_id, 1, nb)) if telem is not None else None,
                     on_attempt_start=(lambda: telem.on_part_attempt_start(item_id, 1)) if telem is not None else None,
+                    stop_check=lambda: self._stop_event.is_set() or self._read_control() in ("pause", "cancel"),
                 )
                 if telem is not None:
                     telem.on_part_committed(item_id, 1, n)
@@ -2674,6 +2676,8 @@ class UniversalTransferEngine:
                     pno, b, got, md5_b64 = itm
                     if pipe_stop.is_set():
                         continue
+                    lim_bps = float(getattr(self._rate_lim, "bps", 0.0) or 0.0) if self._rate_lim is not None else 0.0
+                    low_rate = 0.0 < lim_bps < 2 * 1024 * 1024
                     etag = self._oss.upload_part(
                         bucket,
                         obj_key,
@@ -2684,6 +2688,10 @@ class UniversalTransferEngine:
                         before_send=_before_put,
                         on_progress=(lambda nb, _p=pno: telem.on_up_bytes(item_id, _p, nb)) if telem is not None else None,
                         on_attempt_start=(lambda _p=pno: telem.on_part_attempt_start(item_id, _p)) if telem is not None else None,
+                        stop_check=lambda: self._stop_event.is_set() or pipe_stop.is_set() or self._read_control() in ("pause", "cancel"),
+                        min_speed_bps=0.0 if low_rate else 128 * 1024.0,
+                        max_elapsed=0.0 if low_rate else 240.0,
+                        recycle_slow_bps=0.0 if low_rate else 512 * 1024.0,
                     )
                     parts_done.append((pno, etag))
                     if telem is not None:
@@ -2718,6 +2726,10 @@ class UniversalTransferEngine:
                     return
             self._save_item_state(item_id, state="ok", via="upload", reason=f"实体分片上传完成 ({len(parts_done)} 片)", fid=fid, pickcode=pc, dst_cid=dst_cid, bytes_sent=bytes_sent_tot, sha1=sha1)
             self._record_115_fs_op(dst_cid, fid, pc, final_name, sha1, size)
+        except OssCancelledError:
+            if upload_id:
+                self._oss.abort(bucket, obj_key, upload_id)
+            raise InterruptedError(self._read_control() or "pause")
         except OssError as exc:  # OssError 是 RuntimeError 的子类，须排在前面
             if self._risk_hit():
                 raise
@@ -4536,7 +4548,25 @@ class UniversalTransferEngine:
                             break
                         futs.add(pool.submit(self._process_one_item, row))
                     if futs:
-                        wait(futs)
+                        pending_f = set(futs)
+                        oss_interrupted = False
+                        stop_wait_t0: Optional[float] = None
+                        while pending_f:
+                            _done_f, pending_f = wait(pending_f, timeout=0.5)
+                            if pending_f:
+                                ctrl_w = self._read_control()
+                                if self._stop_event.is_set() or ctrl_w in ("pause", "cancel"):
+                                    self._stop_event.set()
+                                    if stop_wait_t0 is None:
+                                        stop_wait_t0 = time.monotonic()
+                                    waited_f = time.monotonic() - stop_wait_t0
+                                    if (
+                                        not oss_interrupted
+                                        and self._oss is not None
+                                        and ((ctrl_w == "cancel" and waited_f >= 2.5) or waited_f >= 6.0)
+                                    ):
+                                        oss_interrupted = True
+                                        self._oss.interrupt_all()
 
             if not self._stop_event.is_set() and self._read_control() not in ("pause", "cancel"):
                 self._prune_mirror_extras()

@@ -3,7 +3,7 @@
     "use strict";
     const H = window.Hub;
     if (!H) return;
-    const { $, $$, esc, ic, api, toast, copyText, fmtBytes, fmtNum, fmtShortTs, go, openMasterModal } = H;
+    const { $, $$, esc, ic, api, toast, confirmDlg, copyText, fmtBytes, fmtNum, fmtShortTs, go, openMasterModal } = H;
 
     const VID_EXTS = new Set([".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".webm", ".ts", ".m2ts", ".iso", ".rmvb", ".m4v", ".mpg", ".mpeg"]);
     const SUB_EXTS = new Set([".srt", ".ass", ".ssa", ".vtt", ".sub", ".sup", ".idx"]);
@@ -7182,8 +7182,9 @@
             $("#drvMoveModal").classList.remove("show");
             const jid = r.job_id || (r.job && r.job.id) || "";
             toast(`已创建跨存储${D.mvMode === "move" ? "移动" : "复制"}任务 #${jid}，可在「任务中心」查看实时进度`, "ok");
-            if (window.HubRapid && typeof window.HubRapid.refreshBadge === "function") {
-                window.HubRapid.refreshBadge();
+            if (window.HubRapid) {
+                if (jid && typeof window.HubRapid.trackJob === "function") window.HubRapid.trackJob(jid);
+                else if (typeof window.HubRapid.refreshBadge === "function") window.HubRapid.refreshBadge();
             }
         } catch (e) {
             toast(e.message, "err");
@@ -7316,8 +7317,9 @@
             });
             const jid = r.job_id || (r.job && r.job.id) || "";
             toast(`已创建后台${verb}任务 #${jid} → ${dstLabel} (${dstPathText})，可在「任务中心」查看进度`, "ok");
-            if (window.HubRapid && typeof window.HubRapid.refreshBadge === "function") {
-                window.HubRapid.refreshBadge();
+            if (window.HubRapid) {
+                if (jid && typeof window.HubRapid.trackJob === "function") window.HubRapid.trackJob(jid);
+                else if (typeof window.HubRapid.refreshBadge === "function") window.HubRapid.refreshBadge();
             }
         } catch (e) {
             toast(e.message, "err");
@@ -9416,7 +9418,7 @@
         }
 
         closeRecycleIfOpen();
-        const alreadyInited = D.tabs.length > 0 && D.fetchedAt > 0;
+        const alreadyInited = D.tabs.length > 0 && (D.fetchedAt > 0 || D._pendingReload);
 
         // 1) 从其他侧栏页签切回「云盘文件」且无新子路径：0ms 秒出，绝不弹骨架屏也不阻塞等网络！
         if (!hasSub && alreadyInited) {
@@ -9435,7 +9437,12 @@
                 ]).then(() => { renderCloudList(); renderActionState(); });
             }
             const isPermOrSq = !!(D.sqliteIndex || (D.cachePolicy && D.cachePolicy.is_permanent));
-            if (!isPermOrSq && (Date.now() - D.fetchedAt) > 60000) {
+            if (D._pendingReload) {
+                const useForce = !!D._pendingForce;
+                D._pendingReload = false;
+                D._pendingForce = false;
+                fetchPage({ silent: true, force: useForce });
+            } else if (!isPermOrSq && (Date.now() - D.fetchedAt) > 60000) {
                 fetchPage({ silent: true });
             }
             return;
@@ -9573,14 +9580,17 @@
         }
     }
 
-    function invalidate(cids, prov) {
+    function invalidate(cids, prov, opts) {
+        opts = opts || {};
         const targetProv = String(prov || "115");
-        const isTargetP115 = targetProv.startsWith("p115:");
-        const targetP115Id = isTargetP115 ? Number(targetProv.slice(5) || 0) : 0;
+        const isTargetMount = /^(local|smb|sftp|mount):/.test(targetProv);
+        const normId = (v) => isTargetMount ? String(v == null ? "" : v).replace(/^\/+|\/+$/g, "") : String(v || "");
         D.insCache.clear();
         D.searchBaseSnap = null;
         const isAll = cids === "*";
-        const cidSet = Array.isArray(cids) ? new Set(cids.map((c) => String(c || "")).filter(Boolean)) : null;
+        const cidSet = Array.isArray(cids)
+            ? new Set(cids.map(normId).filter((c) => isTargetMount || !!c))
+            : null;
         if (isAll) {
             dropPageMem(targetProv, "*");
         } else if (cidSet) {
@@ -9589,22 +9599,21 @@
         // 清理匹配 provider 的非活跃标签页缓存，切回时自动重拉
         (D.tabs || []).forEach((t) => {
             if (!t || t.id === D.activeTabId || !t.view) return;
-            const tk = (t.view.src && t.view.src.kind) || "115";
-            const tabMatches = isTargetP115
-                ? (tk === "p115" && Number(t.view.src.p115Id || 0) === targetP115Id)
-                : (tk === "115");
-            if (!tabMatches) return;
+            if (provKeyOf(t.view.src || { kind: "115" }) !== targetProv) return;
             // M1：同账号写操作后同步标脏所有非活跃/对侧标签页的筛选基线，防止清除筛选恢复旧列表
             t.view.filterLiveDirty = true;
             if (t.view.filterBaseSnap) t.view.filterBaseSnap.dirty = true;
+            const tabLoc = normId(folderIdOfView(t.view));
+            const tabHit = isAll || (cidSet && (cidSet.has(tabLoc) || (t.view.path || []).some((n) => cidSet.has(normId(n.cid)))));
             if (t.view.expKids instanceof Map) {
-                if (isAll) { t.view.expKids.clear(); t.view.fetchedAt = 0; }
-                else if (cidSet) {
-                    cidSet.forEach((c) => t.view.expKids.delete(c));
-                    if (cidSet.has(String(t.view.cid || "")) || (t.view.path || []).some((n) => cidSet.has(String(n.cid)))) {
-                        t.view.fetchedAt = 0;
-                    }
-                }
+                if (isAll) { t.view.expKids.clear(); }
+                else if (cidSet) { cidSet.forEach((c) => t.view.expKids.delete(c)); }
+            }
+            if (tabHit) {
+                t.view.fetchedAt = 0;
+                t.view.cacheRev = "";
+                t.view._pendingReload = true;
+                t.view._pendingForce = !!(isTargetMount || opts.force);
             }
         });
         try {
@@ -9622,9 +9631,8 @@
             }
             if (changed) localStorage.setItem(PERM_SNAP_KEY, JSON.stringify(map));
         } catch (_) {}
-        const curMatches = isTargetP115
-            ? (isP115() && Number(D.src.p115Id || 0) === targetP115Id)
-            : (!isGD() && !isP115() && !isMount());
+        const driveVisible = !!($("#page-drive") && $("#page-drive").classList.contains("active"));
+        const curMatches = curProvKey() === targetProv;
         if (curMatches) {
             markColumnsStale();
             const subOn = isAnySubPaneActive();
@@ -9633,21 +9641,27 @@
                 if (D.filterBaseSnap) D.filterBaseSnap.dirty = true;
                 if (D.filterMeta && D.filterMeta.source === "live") {
                     D.win.dirty = true;
-                } else if (!subOn) {
+                } else if (!subOn && driveVisible) {
                     D.cacheRev = "";
-                    fetchPage({ silent: true });
+                    fetchPage({ silent: true, force: isMount() || !!opts.force });
+                } else {
+                    D.cacheRev = "";
+                    D._pendingReload = true;
+                    D._pendingForce = !!(isMount() || opts.force);
                 }
                 return;
             }
-            const hitCur = isAll || (!!cidSet && (cidSet.has(String(D.cid)) || (D.path || []).some((n) => cidSet.has(String(n.cid)))));
+            const curLoc = normId(isMount() ? (D.src.mountPath || "") : (isGD() ? (D.src.folderId || "root") : D.cid));
+            const hitCur = isAll || (!!cidSet && (cidSet.has(curLoc) || (D.path || []).some((n) => cidSet.has(normId(n.cid)))));
             if (hitCur && D.tabs.length) {
                 D.expKids.clear();
                 D.cacheRev = "";
-                if (subOn) {
-                    D.fetchedAt = 0;
+                if (subOn || !driveVisible) {
+                    D._pendingReload = true;
+                    D._pendingForce = !!(isMount() || opts.force);
                 } else {
-                    // 绝不隐式发 force=1 触发后端整树重扫：后端已原地修补或排队局部对账，前端静默回源即可
-                    fetchPage({ silent: true });
+                    // 115 绝不隐式发 force=1 触发整树重扫（后端已原地失效或排队局部对账）；本地挂载可直刷新鲜目录
+                    fetchPage({ silent: true, force: isMount() || !!opts.force });
                 }
                 return;
             }
@@ -9655,9 +9669,9 @@
             if (cidSet && D.expanded.size > 0) {
                 let hitExp = false;
                 D.expanded.forEach((eid) => {
-                    if (cidSet.has(eid)) { hitExp = true; D.expKids.delete(eid); return; }
+                    if (cidSet.has(normId(eid))) { hitExp = true; D.expKids.delete(eid); return; }
                     const ch = D.expKids.get(eid);
-                    if (ch && Array.isArray(ch.items) && ch.items.some((x) => cidSet.has(x.id) || (Array.isArray(x._relNodes) && x._relNodes.some((n) => cidSet.has(String(n.cid)))))) {
+                    if (ch && Array.isArray(ch.items) && ch.items.some((x) => cidSet.has(normId(x.id)) || (Array.isArray(x._relNodes) && x._relNodes.some((n) => cidSet.has(normId(n.cid)))))) {
                         hitExp = true;
                         D.expKids.delete(eid);
                     }
@@ -9665,6 +9679,77 @@
                 if (hitExp && !subOn) syncExpandAfterFetch(false);
             }
         }
+    }
+
+    function onTransferJobFinished(job) {
+        if (!job || typeof job !== "object") return;
+        const opts = job.options || {};
+        const srcEp = opts.src_endpoint || job.src_endpoint || null;
+        const dstEp = opts.dst_endpoint || job.dst_endpoint || null;
+        const isMove = opts.move_delete_source === true || opts.drive_transfer_mode === "move" || opts.delete_source_after_copy === true;
+
+        const epToTarget = (ep, fallbackCid) => {
+            if (!ep) {
+                return fallbackCid ? { prov: "115", cid: String(fallbackCid), isMount: false } : null;
+            }
+            const k = String(ep.kind || "").toLowerCase();
+            if (k === "115") {
+                const aid = Number(ep.account_id || 0);
+                const cid = String(ep.id || ep.cid || fallbackCid || "0");
+                const pKey = aid > 0 ? provKeyOf({ kind: "p115", p115Id: aid }) : provKeyOf({ kind: "115" });
+                return { prov: pKey, cid, isMount: false };
+            }
+            if (k === "local" || k === "smb" || k === "sftp" || k === "mount") {
+                const mid = Number(ep.mount_id || 0);
+                if (!mid) return null;
+                const raw = ep.id != null ? ep.id : (ep.path || ep.cid || "");
+                const rp = String(raw).replace(/^\/+|\/+$/g, "");
+                const pKey = provKeyOf({ kind: "mount", mountId: mid, mountKind: k === "mount" ? "local" : k });
+                return { prov: pKey, cid: rp, isMount: true };
+            }
+            if (k === "gdrive" || k === "gd") {
+                const did = Number(ep.drive_id || job.drive_id || 0);
+                if (!did) return null;
+                return { prov: provKeyOf({ kind: "gd", driveId: did }), cid: String(ep.id || ep.cid || ep.folder_id || "root"), isMount: false };
+            }
+            return null;
+        };
+
+        const targets = [];
+        const dstT = epToTarget(dstEp, job.dst_cid);
+        if (dstT) targets.push(dstT);
+        if (isMove && job.state === "done") {
+            const srcT = epToTarget(srcEp, "");
+            if (srcT) targets.push(srcT);
+            // 移动成功后清掉源列表里可能仍残留的已移走项勾选态
+            const movedIds = (Array.isArray(opts.selected_items) ? opts.selected_items : [])
+                .map((x) => String((x && (x.id || x.fid)) || ""))
+                .filter(Boolean);
+            if (movedIds.length) clearSelectionForFids(movedIds);
+        }
+        if (!targets.length) return;
+
+        // 延后 400ms 待 RapidRunner 退出收尾完成 115 / 挂载缓存失效，再同步刷新主栏与双栏
+        setTimeout(() => {
+            for (const t of targets) {
+                invalidate([t.cid], t.prov, { force: t.isMount });
+            }
+            if (window.HubDual && window.HubDual.isDual && window.HubDual.isDual() && window.HubDual.getDualTarget) {
+                const dt = window.HubDual.getDualTarget();
+                if (dt) {
+                    const isDM = dt.kind === "mount";
+                    const normD = (v) => isDM ? String(v == null ? "" : v).replace(/^\/+|\/+$/g, "") : String(v || "");
+                    const dualLoc = normD(dt.cid);
+                    const hitDual = targets.some((t) =>
+                        t.prov === dt.prov
+                        && (t.cid === dualLoc || (dt.path || []).some((n) => normD(n.cid) === t.cid))
+                    );
+                    if (hitDual && typeof window.HubDual.refreshSilent === "function") {
+                        window.HubDual.refreshSilent({ force: isDM, skipMem: true });
+                    }
+                }
+            }
+        }, 400);
     }
 
     function registerAction(def) {
@@ -9829,7 +9914,7 @@
     };
 
     bindDrive();
-    window.HubDrive = { load, refresh, switchSource, onMasterSaved, prewarm, invalidate, openLocation, itemIcon, highlightShortcut, closeInspector, dual: dualBridge };
+    window.HubDrive = { load, refresh, switchSource, onMasterSaved, prewarm, invalidate, onTransferJobFinished, openLocation, itemIcon, highlightShortcut, closeInspector, dual: dualBridge };
     if (location.hash.startsWith("#drive")) {
         load(location.hash.slice(1).split("/").slice(1)).catch((e) => toast(e.message, "err"));
     }

@@ -287,27 +287,84 @@ def _validate_rule_fields(payload: Mapping[str, Any], *, existing: Optional[dict
     }
 
 
-def backup_rule_create(conn: sqlite3.Connection, payload: Mapping[str, Any]) -> dict[str, Any]:
+def _insert_rule_row(
+    conn: sqlite3.Connection,
+    payload: Mapping[str, Any],
+    *,
+    rule_id: Optional[int] = None,
+    now: Optional[int] = None,
+) -> int:
+    """无自启事务的单行插入，供 backup_rule_create 与配置迁移单事务导入共用。"""
     f = _validate_rule_fields(payload)
-    now = int(time.time())
+    ts = int(now if now is not None else time.time())
     try:
-        with transaction(conn):
+        if rule_id is not None and int(rule_id) > 0:
             cur = conn.execute(
                 "INSERT INTO backup_rules("
-                "name, enabled, drive_id, drive_name, src_json, src_path, dst_cid, dst_path, "
+                "id, name, enabled, drive_id, drive_name, src_json, src_path, dst_cid, dst_path, "
                 "transfer_mode, sync_mode, conflict, dir_mode, filter_json, schedule_kind, cron, "
                 "interval_min, next_run_at, options_json, created_at, updated_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
-                    f["name"], f["enabled"], f["drive_id"], f["drive_name"], f["src_json"], f["src_path"],
+                    int(rule_id), f["name"], f["enabled"], f["drive_id"], f["drive_name"], f["src_json"], f["src_path"],
                     f["dst_cid"], f["dst_path"], f["transfer_mode"], f["sync_mode"], f["conflict"],
                     f["dir_mode"], f["filter_json"], f["schedule_kind"], f["cron"], f["interval_min"],
-                    f["next_run_at"], f["options_json"], now, now,
+                    f["next_run_at"], f["options_json"], ts, ts,
                 ),
             )
-            rid = int(cur.lastrowid)
+            return int(rule_id)
+        cur = conn.execute(
+            "INSERT INTO backup_rules("
+            "name, enabled, drive_id, drive_name, src_json, src_path, dst_cid, dst_path, "
+            "transfer_mode, sync_mode, conflict, dir_mode, filter_json, schedule_kind, cron, "
+            "interval_min, next_run_at, options_json, created_at, updated_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                f["name"], f["enabled"], f["drive_id"], f["drive_name"], f["src_json"], f["src_path"],
+                f["dst_cid"], f["dst_path"], f["transfer_mode"], f["sync_mode"], f["conflict"],
+                f["dir_mode"], f["filter_json"], f["schedule_kind"], f["cron"], f["interval_min"],
+                f["next_run_at"], f["options_json"], ts, ts,
+            ),
+        )
+        return int(cur.lastrowid)
     except sqlite3.IntegrityError as exc:
         raise BackupRuleError(f"备份计划名称 {f['name']!r} 已存在，请更换名称", status=409) from exc
+
+
+def _update_rule_row(
+    conn: sqlite3.Connection,
+    rule_id: int,
+    payload: Mapping[str, Any],
+    *,
+    existing: Optional[Mapping[str, Any]] = None,
+    now: Optional[int] = None,
+) -> None:
+    """无自启事务的单行更新，供 backup_rule_update 与配置迁移单事务覆盖共用。"""
+    ex = existing if existing is not None else backup_rule_get(conn, rule_id)
+    if ex is None:
+        raise BackupRuleError(f"未找到备份计划 #{rule_id}", status=404)
+    f = _validate_rule_fields(payload, existing=ex)
+    ts = int(now if now is not None else time.time())
+    try:
+        conn.execute(
+            "UPDATE backup_rules SET "
+            "name=?, enabled=?, drive_id=?, drive_name=?, src_json=?, src_path=?, dst_cid=?, dst_path=?, "
+            "transfer_mode=?, sync_mode=?, conflict=?, dir_mode=?, filter_json=?, schedule_kind=?, cron=?, "
+            "interval_min=?, next_run_at=?, options_json=?, updated_at=? WHERE id=?",
+            (
+                f["name"], f["enabled"], f["drive_id"], f["drive_name"], f["src_json"], f["src_path"],
+                f["dst_cid"], f["dst_path"], f["transfer_mode"], f["sync_mode"], f["conflict"],
+                f["dir_mode"], f["filter_json"], f["schedule_kind"], f["cron"], f["interval_min"],
+                f["next_run_at"], f["options_json"], ts, int(rule_id),
+            ),
+        )
+    except sqlite3.IntegrityError as exc:
+        raise BackupRuleError(f"备份计划名称 {f['name']!r} 已被占用", status=409) from exc
+
+
+def backup_rule_create(conn: sqlite3.Connection, payload: Mapping[str, Any]) -> dict[str, Any]:
+    with transaction(conn):
+        rid = _insert_rule_row(conn, payload)
     out = backup_rule_get(conn, rid)
     assert out is not None
     return out
@@ -317,24 +374,8 @@ def backup_rule_update(conn: sqlite3.Connection, rule_id: int, payload: Mapping[
     existing = backup_rule_get(conn, rule_id)
     if existing is None:
         raise BackupRuleError(f"未找到备份计划 #{rule_id}", status=404)
-    f = _validate_rule_fields(payload, existing=existing)
-    now = int(time.time())
-    try:
-        with transaction(conn):
-            conn.execute(
-                "UPDATE backup_rules SET "
-                "name=?, enabled=?, drive_id=?, drive_name=?, src_json=?, src_path=?, dst_cid=?, dst_path=?, "
-                "transfer_mode=?, sync_mode=?, conflict=?, dir_mode=?, filter_json=?, schedule_kind=?, cron=?, "
-                "interval_min=?, next_run_at=?, options_json=?, updated_at=? WHERE id=?",
-                (
-                    f["name"], f["enabled"], f["drive_id"], f["drive_name"], f["src_json"], f["src_path"],
-                    f["dst_cid"], f["dst_path"], f["transfer_mode"], f["sync_mode"], f["conflict"],
-                    f["dir_mode"], f["filter_json"], f["schedule_kind"], f["cron"], f["interval_min"],
-                    f["next_run_at"], f["options_json"], now, int(rule_id),
-                ),
-            )
-    except sqlite3.IntegrityError as exc:
-        raise BackupRuleError(f"备份计划名称 {f['name']!r} 已被占用", status=409) from exc
+    with transaction(conn):
+        _update_rule_row(conn, rule_id, payload, existing=existing)
     out = backup_rule_get(conn, rule_id)
     assert out is not None
     return out

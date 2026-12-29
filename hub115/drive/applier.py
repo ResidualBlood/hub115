@@ -92,6 +92,12 @@ class DriveApplier:
         fail_streak = 0
         while not self._stop.is_set():
             try:
+                from ..core.locks import is_maintenance
+
+                if is_maintenance():
+                    self._wakeup.wait(timeout=2.0)
+                    self._wakeup.clear()
+                    continue
                 cfg = self._cfg_getter()
                 try:
                     flush_pending_prune_dirs(cfg, logger=self._log)

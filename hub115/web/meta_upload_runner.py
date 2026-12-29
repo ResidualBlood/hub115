@@ -54,6 +54,10 @@ class MetaUploadRunner:
                 self._log(f"[hub115-upload] 调度异常: {type(exc).__name__}: {exc}")
 
     def _tick(self) -> None:
+        from ..core.locks import is_maintenance
+
+        if is_maintenance():
+            return
         cfg = self._cfg_getter()
         if not any(cfg.metadata_upload_exts(m) for m in cfg.mappings):
             return

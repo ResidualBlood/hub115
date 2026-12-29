@@ -4,6 +4,32 @@
 
 ---
 
+## [v0.12.11] - 2026-12-29
+
+### 核心亮点：新增零依赖「配置迁移」跨机加密导入/导出与本机回滚快照（覆盖全量云盘与凭据）、根治 OSS 长连接掉速锁死与「终止任务」卡死、修复跨存储移动无反应及完成后双栏自动双向刷新
+
+### 新增 (Added)
+
+- **配置与云盘信息「备份迁移」跨机导入/导出系统（`hub115/configpack/{codec,schema,remap,exporter,planner,applier,snapshots}.py`、`hub115/web/config_transfer_api.py`、`hub115/web/static/configtransfer.js`、`hub115/cli.py`）**：
+  - **零新增依赖跨机加密容器（`.h115cfg`）**：复用 `hub115/vault` 的 ChaCha20-Poly1305 AEAD 与标准库 `scrypt`（`N=2¹⁷`，`maxmem=160 MiB`，KDF 白名单校验、全头部 AAD 认证、流式限量解压防压缩炸弹、4 MiB 包 / 16 MiB 明文上限）。提供**口令加密完整迁移包**（强制 ≥10 位口令 + 二次管理员密码校验）与**严格白名单脱敏 JSON** 两种模式。
+  - **覆盖 12 大主流配置与云盘模块**：`115 主账号凭据`（自动续登母 Cookie 路径显式写回，有 Cookie 时默认不打包易互顶的旧 OpenToken）、`STRM 映射`、`同步/Emby/限额/实时增量/定时计划`、`媒体整理 + overrides.json`、`Telegram（合并 telegram_chats.json 升级群 ID）/Webhook/Emby 删片联动`、`Google Drive`、`115 副号`、`本地/SMB/SFTP 挂载`、`跨云备份计划规则`、`云盘快捷入口 + 目录缓存策略`、`反代播放中枢/小号池/中转/用户自备账号（改包新机 KEK）/Emby 用户/UA 封禁`及可选的`面板管理员密码`；自动排除大体积索引/缓存/任务台账，本机 `db_path`/`log_dir`/监听端口/`vault_key_path`/离线库路径默认保留本机值。
+  - **两步式预演 + 单事务原子导入 + 自动回滚快照 + 崩溃恢复**：上传解密存纯内存会话（15 分钟过期）→ 四步向导支持模块勾选、合并/覆盖策略、跨 Windows/Linux 本地路径最长前缀替换、脱敏地址核对、严格递增不复用历史 ID 与全量外键/provider 重映射、主账号 UID 不一致与受保护目录拦截；导入前进入全局维护态（拦截全部 10 处后台调度器与写接口）、自动加密留存本机回滚快照（`data/config_snapshots/`，最多 10 份）、单 SQLite 事务 + `PRAGMA foreign_key_check` + 文件恢复日志防中断撕裂（启动前自动 `recover_pending`）；导入后默认暂停自动任务防双机并发冲突并在结果页提供一键恢复按钮，同时热重载全量内存组件与 `DirCachePolicyStore.reload()`。
+  - **Web 与 CLI 双入口**：Web 面板在「系统设置」新增第 6 个标签页 **「备份迁移」**（导出卡片 + 四步导入向导 + 本机回滚快照）；CLI 新增 `hub115 config export / import / snapshots list|restore|delete`（口令仅支持交互输入或 `--passphrase-file`）。
+
+### 修复与优化 (Fixed & Improved)
+
+- **根治 OSS 长连接劣化掉速锁死与「终止任务」卡在「终止中…」的问题（`api115/oss.py`、`hub115/rapid/{budget,transfer,engine,runner}.py`、`hub115/backup/transfer_engine.py`）**：
+  - `OssMultipartClient` 启用 `SO_KEEPALIVE` 与 Linux `TCP_USER_TIMEOUT`（30s），Keep-Alive 连接满 10 分钟或 64 次请求自动轮换；大分片（≥4 MiB）耗时 ≥45s 且均速 <512 KiB/s 时片尾 0 配额损耗丢弃劣化连接并下片重连；未开启手动低速限流时发送中持续低速（≥90s 且 <128 KiB/s）或单尝试超 240s 主动断开换新连接重试。
+  - 分片发送调整为 256 KiB 分块并每块实时检查 `stop_check()`，新增 `OssCancelledError` 与 `interrupt_all()`（先 `shutdown(SHUT_RDWR)` 再 `close()` 毫秒级打断阻塞 socket）；`StreamingUploader`、`RapidEngine`、`UniversalTransferEngine` 等待循环改为 0.5s 轮询控制信号并限时强断卡死连接；`RapidRunner` 取消兜底升级为 **8s `SIGTERM` → 20s 强制 `SIGKILL`** 并自动收敛清理 OSS 分片会话。
+- **修复跨存储「移动」无反应、抽屉文案误显与移动完成后双栏未自动刷新（`hub115/web/static/{drive,dual,rapid,tasks}.js`、`index.html`、`app.css`、`hub115/rapid/runner.py`、`hub115/web/server.py`）**：
+  - 补齐 `drive.js` 缺失的 `confirmDlg` 解构并提升 `#confirmModal` 层级，修复跨存储点击「移动」静默无反应的问题；任务抽屉标题与卡片状态改为按实际源/目标端点与移动模式动态渲染（不再硬编码 `GD → 115` / `秒传中`）。
+  - 统一识别 `move_delete_source` 并在任务完成后失效源挂载与目标 115 缓存；`rapid.js` 与 `tasks.js` 协同监测任务完结，无论留在云盘双栏还是切去「任务中心」再切回，源本地与目标 115 两侧均自动双向静默刷新（含副栏永久缓存目录 `tree_dirty` 自动补刷与已移走项勾选态自动清空）。
+- **修复新建带密码的 SMB/SFTP 挂载触发嵌套事务异常（`hub115/vault/store.py`）**：`Vault` 写操作改为 `_vault_tx`（外层已开事务时自动使用 `SAVEPOINT`，消除 `cannot start a transaction within a transaction` 报错）。
+
+> **测试覆盖**：新增 `tests/test_configpack.py`（覆盖 Vault 嵌套事务与带密 SMB 挂载、`.h115cfg` 加解密/篡改/KDF 白名单/超限校验、脱敏白名单零泄密、跨机迁移 ID 不复用与全引用重映射、用户自备号新机密码解锁、一键恢复暂停任务与快照回滚），零 SQLite Schema 变更（保持 `v10`）。
+
+---
+
 ## [v0.12.10] - 2026-12-28
 
 ### 核心亮点：元数据与外挂字幕下载新增实时可视化进度卡与节流日志、同步历史日志页新增快捷退回按钮并修复历史时间 `1970-01-22` 显示异常、信号中断优雅收口与数据库事务回滚加固

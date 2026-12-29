@@ -21,8 +21,10 @@ import sqlite3
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from .aead import KEY_SIZE, NONCE_SIZE, VaultDecryptError, aead_decrypt, aead_encrypt
 from .kdf import SCRYPT_N, SCRYPT_P, SCRYPT_R, derive_password_key, derive_token_key, hkdf_sha256, hmac_lookup
@@ -51,6 +53,31 @@ def _unwrap_bytes(key: bytes, blob: bytes, aad: bytes) -> bytes:
     if len(blob) < NONCE_SIZE + 16:
         raise VaultDecryptError("封装密文截断")
     return aead_decrypt(key, blob[:NONCE_SIZE], blob[NONCE_SIZE:], aad)
+
+
+@contextmanager
+def _vault_tx(conn: sqlite3.Connection) -> Iterator[None]:
+    """若调用方已开启外层事务，自动降级为 SAVEPOINT，避免嵌套 BEGIN IMMEDIATE 报错；否则独立起写事务。"""
+    if conn.in_transaction:
+        sp = f"sp_vault_{secrets.token_hex(6)}"
+        conn.execute(f"SAVEPOINT {sp}")
+        try:
+            yield
+        except BaseException:
+            conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+            conn.execute(f"RELEASE SAVEPOINT {sp}")
+            raise
+        else:
+            conn.execute(f"RELEASE SAVEPOINT {sp}")
+    else:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        else:
+            conn.execute("COMMIT")
 
 
 class VaultLockedError(RuntimeError):
@@ -139,9 +166,13 @@ class Vault:
     @property
     def internal_token(self) -> str:
         """由主密钥派生的跨进程内部接口共享令牌（Web <-> Proxy 内部协同鉴权）。"""
+        return self.derive_subkey(b"hub115-internal-api-v1", length=32).hex()
+
+    def derive_subkey(self, info: bytes, *, length: int = 32) -> bytes:
+        """从服务器主密钥安全派生独立子密钥（用于本机快照加密等场景，避免与 KEK/Pepper 混用）。"""
         self._ensure_keys()
         assert self._master is not None
-        return hkdf_sha256(self._master, info=b"hub115-internal-api-v1", length=32).hex()
+        return hkdf_sha256(self._master, info=info, length=int(length))
 
     @property
     def pepper(self) -> bytes:
@@ -177,6 +208,10 @@ class Vault:
         with self._lock:
             self._dek_cache.pop(secret_id, None)
 
+    def clear_dek_cache(self) -> None:
+        with self._lock:
+            self._dek_cache.clear()
+
     def is_unlocked(self, secret_id: str) -> bool:
         return self._get_cached_dek(secret_id) is not None
 
@@ -199,8 +234,7 @@ class Vault:
         ct = aead_encrypt(dek, nonce, plaintext.encode("utf-8"), aad_b)
         wrapped = _wrap_bytes(kek, dek, f"server:{sid}".encode("utf-8"))
         now = _utc_now()
-        conn.execute("BEGIN IMMEDIATE")
-        try:
+        with _vault_tx(conn):
             conn.execute("DELETE FROM vault_wraps WHERE secret_id = ?", (sid,))
             conn.execute(
                 "INSERT INTO vault_secrets(id, alg, nonce, ciphertext, aad, kek_version, created_at) "
@@ -214,10 +248,6 @@ class Vault:
                 "VALUES (?, 'server', '', '', '{}', ?, ?, ?)",
                 (sid, _b64e(wrapped), now, now),
             )
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
         self._cache_dek(sid, dek)
         return sid
 
@@ -257,8 +287,7 @@ class Vault:
             tok_row = (hmac_lookup(pepper, token), _b64e(t_salt), _b64e(t_outer))
 
         now = _utc_now()
-        conn.execute("BEGIN IMMEDIATE")
-        try:
+        with _vault_tx(conn):
             conn.execute("DELETE FROM vault_wraps WHERE secret_id = ?", (sid,))
             conn.execute(
                 "INSERT INTO vault_secrets(id, alg, nonce, ciphertext, aad, kek_version, created_at) "
@@ -278,11 +307,69 @@ class Vault:
                     "VALUES (?, 'token', ?, ?, '{\"kdf\":\"hkdf-sha256\"}', ?, ?, ?)",
                     (sid, tok_row[0], tok_row[1], tok_row[2], now, now),
                 )
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
         self._cache_dek(sid, dek)
+        return sid
+
+    def export_user_wrap(self, conn: sqlite3.Connection, secret_id: str) -> dict[str, Any]:
+        """导出用户自备账号密文（仅剥除本机外层 KEK，内层仍由用户 Emby 密码保护，绝不接触明文 Cookie）。"""
+        kek, _ = self._ensure_keys()
+        srow = conn.execute(
+            "SELECT id, alg, nonce, ciphertext, aad FROM vault_secrets WHERE id = ?",
+            (secret_id,),
+        ).fetchone()
+        if srow is None:
+            raise VaultDecryptError(f"未找到用户自备账号密钥记录: {secret_id}")
+        wrow = conn.execute(
+            "SELECT salt, kdf_params, wrapped_dek FROM vault_wraps WHERE secret_id = ? AND kind = 'password' LIMIT 1",
+            (secret_id,),
+        ).fetchone()
+        if wrow is None:
+            raise VaultDecryptError(f"用户自备账号缺少密码封装: {secret_id}")
+        pw_inner = _unwrap_bytes(kek, _b64d(str(wrow["wrapped_dek"])), f"pw-outer:{secret_id}".encode("utf-8"))
+        return {
+            "secret_id": str(srow["id"]),
+            "alg": str(srow["alg"] or ALG_NAME),
+            "nonce": str(srow["nonce"]),
+            "ciphertext": str(srow["ciphertext"]),
+            "aad": str(srow["aad"]),
+            "salt": str(wrow["salt"]),
+            "kdf_params": str(wrow["kdf_params"] or "{}"),
+            "pw_inner_b64": _b64e(pw_inner),
+        }
+
+    def import_user_wrap(self, conn: sqlite3.Connection, bundle: Mapping[str, Any]) -> str:
+        """在新机重新用本机 KEK 封装用户自备账号的密码封装层（保留原 secret_id 与 AAD，用户重登一次即可恢复）。"""
+        self.assert_key_consistent(conn)
+        kek, _ = self._ensure_keys()
+        sid = str(bundle.get("secret_id") or "").strip()
+        if not sid:
+            raise ValueError("用户密钥包缺少 secret_id")
+        alg = str(bundle.get("alg") or ALG_NAME).strip() or ALG_NAME
+        nonce = str(bundle.get("nonce") or "").strip()
+        ct = str(bundle.get("ciphertext") or "").strip()
+        aad = str(bundle.get("aad") or "")
+        salt = str(bundle.get("salt") or "").strip()
+        kdf_params = str(bundle.get("kdf_params") or "{}")
+        pw_inner = _b64d(str(bundle.get("pw_inner_b64") or ""))
+        if not nonce or not ct or not salt or len(pw_inner) < NONCE_SIZE + 16:
+            raise ValueError(f"用户密钥包字段不完整: {sid}")
+        pw_outer = _wrap_bytes(kek, pw_inner, f"pw-outer:{sid}".encode("utf-8"))
+        now = _utc_now()
+        with _vault_tx(conn):
+            conn.execute("DELETE FROM vault_wraps WHERE secret_id = ?", (sid,))
+            conn.execute(
+                "INSERT INTO vault_secrets(id, alg, nonce, ciphertext, aad, kek_version, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET alg=excluded.alg, nonce=excluded.nonce, "
+                "ciphertext=excluded.ciphertext, aad=excluded.aad, kek_version=excluded.kek_version, created_at=excluded.created_at",
+                (sid, alg, nonce, ct, aad, self._kek_version, now),
+            )
+            conn.execute(
+                "INSERT INTO vault_wraps(secret_id, kind, lookup_hash, salt, kdf_params, wrapped_dek, created_at, last_used_at) "
+                "VALUES (?, 'password', '', ?, ?, ?, ?, ?)",
+                (sid, salt, kdf_params, _b64e(pw_outer), now, now),
+            )
+        self.evict_dek(sid)
         return sid
 
     # ---------------------------------------------------------------- 解封（读取）
@@ -377,8 +464,7 @@ class Vault:
         t_inner = _wrap_bytes(t_key, dek, f"tok-inner:{secret_id}".encode("utf-8"))
         t_outer = _wrap_bytes(kek, t_inner, f"tok-outer:{secret_id}".encode("utf-8"))
         now = _utc_now()
-        conn.execute("BEGIN IMMEDIATE")
-        try:
+        with _vault_tx(conn):
             conn.execute("DELETE FROM vault_wraps WHERE secret_id = ? AND kind = 'token' AND lookup_hash = ?", (secret_id, lh))
             conn.execute(
                 "INSERT INTO vault_wraps(secret_id, kind, lookup_hash, salt, kdf_params, wrapped_dek, created_at, last_used_at) "
@@ -393,10 +479,6 @@ class Vault:
                 ")",
                 (secret_id,),
             )
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
 
     def rewrap_password_from_dek(self, conn: sqlite3.Connection, secret_id: str, new_password: str, dek: bytes) -> None:
         """用户修改 Emby 密码后，用已解锁 DEK 在单事务内以新密码重封 password 行，避免旧密码封装永久锁死。"""
@@ -409,18 +491,13 @@ class Vault:
         pw_outer = _wrap_bytes(kek, pw_inner, f"pw-outer:{secret_id}".encode("utf-8"))
         pw_params = json.dumps({"kdf": "scrypt", "n": SCRYPT_N, "r": SCRYPT_R, "p": SCRYPT_P})
         now = _utc_now()
-        conn.execute("BEGIN IMMEDIATE")
-        try:
+        with _vault_tx(conn):
             conn.execute("DELETE FROM vault_wraps WHERE secret_id = ? AND kind = 'password'", (secret_id,))
             conn.execute(
                 "INSERT INTO vault_wraps(secret_id, kind, lookup_hash, salt, kdf_params, wrapped_dek, created_at, last_used_at) "
                 "VALUES (?, 'password', '', ?, ?, ?, ?, ?)",
                 (secret_id, _b64e(pw_salt), pw_params, _b64e(pw_outer), now, now),
             )
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
 
     def add_token_wrap_with_password(self, conn: sqlite3.Connection, secret_id: str, password: str, token: str) -> bool:
         """在代理拦截 Emby 登录时调用：用密码解开 DEK 并签发设备封装；若用户改过 Emby 密码且内存已有活跃 DEK，同步刷新密码封装。"""
@@ -473,14 +550,9 @@ class Vault:
         self.evict_dek(secret_id)
         if not secret_id:
             return
-        conn.execute("BEGIN IMMEDIATE")
-        try:
+        with _vault_tx(conn):
             conn.execute("DELETE FROM vault_wraps WHERE secret_id = ?", (secret_id,))
             conn.execute("DELETE FROM vault_secrets WHERE id = ?", (secret_id,))
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
 
 
 __all__ = ["ALG_NAME", "Vault", "VaultDecryptError", "VaultLockedError"]

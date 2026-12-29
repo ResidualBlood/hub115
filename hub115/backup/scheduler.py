@@ -64,6 +64,10 @@ class BackupScheduler:
                 break
 
     def _tick(self) -> None:
+        from ..core.locks import is_maintenance
+
+        if is_maintenance():
+            return
         cfg = self._cfg_getter()
         if not cfg.db_path.is_file():
             return

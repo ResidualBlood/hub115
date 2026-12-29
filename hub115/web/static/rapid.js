@@ -71,6 +71,9 @@
         detailAbort: null,
         detailUserBusy: false,
         detailLastSig: "",
+        // 跨存储任务完成追踪（自动刷新网盘双栏）
+        jobStates: new Map(),
+        trackedJobs: new Set(),
     };
 
     // ============================================================ 创建秒传任务弹窗
@@ -330,6 +333,7 @@
             $("#rpCreateModal").classList.remove("show");
             const modeTxt = transMode === "rapid_then_upload" ? "秒传+实体上传兜底" : "纯秒传";
             toast(`已创建任务 #${res.job_id}（${conc} 线程 · ${modeTxt}）`, "ok");
+            if (res && res.job_id) R.trackedJobs.add(Number(res.job_id));
             openDrawer();
         } catch (e) {
             toast(e.message, "err");
@@ -339,10 +343,19 @@
     }
 
     // ============================================================ 右侧持久化任务抽屉
+    function trackJob(jobId) {
+        const jid = Number(jobId || 0);
+        if (jid > 0) R.trackedJobs.add(jid);
+        pollJobs().catch(() => {});
+        ensurePolling();
+    }
+
     function ensurePolling() {
         const onTasksPage = location.hash.startsWith("#tasks");
-        const need = (R.drawerOpen || R.activeCount > 0) && !onTasksPage;
-        const ms = R.drawerOpen ? 2500 : 5000;
+        const onDrivePage = location.hash.startsWith("#drive");
+        const hasPending = R.activeCount > 0 || R.trackedJobs.size > 0;
+        const need = (R.drawerOpen || hasPending) && !onTasksPage;
+        const ms = (R.drawerOpen || (onDrivePage && hasPending)) ? 2000 : 5000;
         if (need && (!R.pollTimer || R.pollMs !== ms)) {
             if (R.pollTimer) clearInterval(R.pollTimer);
             R.pollMs = ms;
@@ -357,10 +370,39 @@
         }
     }
 
+    function ingestJobs(nextJobs, activeCount) {
+        const list = Array.isArray(nextJobs) ? nextJobs : [];
+        const finished = [];
+        for (const j of list) {
+            const jid = Number(j.id || 0);
+            if (!jid) continue;
+            const prevSt = R.jobStates.get(jid);
+            const wasActive = (prevSt && ACTIVE_STATES.has(prevSt)) || R.trackedJobs.has(jid);
+            const nowInactive = !ACTIVE_STATES.has(j.state);
+            if (wasActive && nowInactive) {
+                R.trackedJobs.delete(jid);
+                if (j.state === "done" || Number(j.n_ok || 0) > 0 || Number(j.n_uploaded || 0) > 0) {
+                    finished.push(j);
+                }
+            }
+            R.jobStates.set(jid, j.state);
+        }
+        R.jobs = list;
+        if (activeCount !== undefined && activeCount !== null) {
+            R.activeCount = Number(activeCount || 0);
+        } else {
+            R.activeCount = list.filter((x) => ACTIVE_STATES.has(x.state)).length;
+        }
+        if (finished.length && window.HubDrive && typeof window.HubDrive.onTransferJobFinished === "function") {
+            finished.forEach((fj) => {
+                try { window.HubDrive.onTransferJobFinished(fj); } catch (_) {}
+            });
+        }
+    }
+
     async function pollJobs() {
         const d = await api("/api/rapid/jobs?limit=40");
-        R.jobs = d.jobs || [];
-        R.activeCount = Number(d.active_count || 0);
+        ingestJobs(d.jobs || [], d.active_count);
         const badge = $("#tasksNavBadge");
         if (badge && !location.hash.startsWith("#tasks")) {
             badge.textContent = String(R.activeCount);
@@ -396,16 +438,22 @@
         for (const j of R.jobs) {
             const stEl = $(`[data-rpjstat="${j.id}"]`);
             if (!stEl) continue;
+            const opts = j.options || {};
+            const dstKind = (opts.dst_endpoint && opts.dst_endpoint.kind) || "115";
+            const dstIs115 = dstKind === "115";
             const nUp = Number(j.n_uploaded || 0);
             const nRapid = Math.max(0, Number(j.n_ok || 0) - nUp);
             const nUploading = Number(j.n_uploading || 0);
             const nNeedUp = Number(j.n_need_upload || 0);
             const nQdef = Number(j.n_quota_deferred || 0);
-            stEl.innerHTML = `<span class="st-ok">秒传 <b>${fmtNum(nRapid)}</b></span>`
-                + (nUp ? `<span class="st-up">实体上传 <b>${fmtNum(nUp)}</b> (${(Number(j.bytes_uploaded || 0) / 1e9).toFixed(2)} GB)</span>` : "")
+            const okLead = dstIs115
+                ? `<span class="st-ok">秒传 <b>${fmtNum(nRapid)}</b></span>`
+                : `<span class="st-ok">完成 <b>${fmtNum(Number(j.n_ok || 0))}</b></span>`;
+            stEl.innerHTML = okLead
+                + (dstIs115 && nUp ? `<span class="st-up">实体上传 <b>${fmtNum(nUp)}</b> (${(Number(j.bytes_uploaded || 0) / 1e9).toFixed(2)} GB)</span>` : "")
                 + (j.n_exists ? `<span class="st-ex">已存在 <b>${fmtNum(j.n_exists)}</b></span>` : "")
-                + (nUploading ? `<span class="st-up">正在上传 <b>${fmtNum(nUploading)}</b></span>` : "")
-                + (nNeedUp ? `<span style="color:var(--primary-2)">待上传 <b>${fmtNum(nNeedUp)}</b></span>` : "")
+                + (nUploading ? `<span class="st-up">${dstIs115 ? "正在上传" : "传输中"} <b>${fmtNum(nUploading)}</b></span>` : "")
+                + (nNeedUp ? `<span style="color:var(--primary-2)">${dstIs115 ? "待上传" : "待传输"} <b>${fmtNum(nNeedUp)}</b></span>` : "")
                 + (nQdef ? `<span class="st-ms">配额延后 <b>${fmtNum(nQdef)}</b></span>` : "")
                 + (j.n_miss ? `<span class="st-ms">未命中 <b>${fmtNum(j.n_miss)}</b></span>` : "")
                 + (j.n_conflict ? `<span class="st-cf">冲突 <b>${fmtNum(j.n_conflict)}</b></span>` : "")
@@ -454,8 +502,19 @@
         const tot = Math.max(1, Number(j.n_total || 0));
         const pct = (n) => ((Number(n || 0) / tot) * 100).toFixed(2);
         const opts = j.options || {};
+        const srcKind = (opts.src_endpoint && opts.src_endpoint.kind) || "gdrive";
+        const dstKind = (opts.dst_endpoint && opts.dst_endpoint.kind) || "115";
+        const dstIs115 = dstKind === "115";
+        const isMove = opts.move_delete_source === true || opts.drive_transfer_mode === "move" || opts.delete_source_after_copy === true;
         const isSync = opts.sync_mode === "sync";
         const isUploadMode = opts.transfer_mode === "rapid_then_upload";
+        if (j.state === "running") {
+            if (!dstIs115) {
+                sm = { lbl: ["local", "smb", "sftp"].includes(dstKind) ? "下载/传输中" : "传输中", cls: "b-blue" };
+            } else if (srcKind !== "gdrive") {
+                sm = { lbl: isUploadMode ? "传输中" : "秒传中", cls: "b-blue" };
+            }
+        }
         const confLbl = opts.conflict === "skip" ? "跳过" : (opts.conflict === "rename" ? "改名" : "覆盖");
         const concLbl = `${opts.concurrency || 4} 线程`;
         const maps = j.target_mappings_list || [];
@@ -479,11 +538,11 @@
             </div>`
             : "";
 
-        const nRapidOk = Math.max(0, Number(j.n_ok || 0) - nUploaded);
+        const nRapidOk = dstIs115 ? Math.max(0, Number(j.n_ok || 0) - nUploaded) : Number(j.n_ok || 0);
         const segBar = j.n_total > 0
-            ? `<div class="rp-segbar" title="秒传 ${nRapidOk} · 实体上传 ${nUploaded} · 已存在 ${j.n_exists} · 延后 ${nDeferred} · 未命中 ${j.n_miss} · 失败 ${j.n_failed}">
+            ? `<div class="rp-segbar" title="${dstIs115 ? `秒传 ${nRapidOk} · 实体上传 ${nUploaded}` : `完成 ${nRapidOk}`} · 已存在 ${j.n_exists} · 延后 ${nDeferred} · 未命中 ${j.n_miss} · 失败 ${j.n_failed}">
                 <i class="s-ok" style="width:${pct(nRapidOk)}%"></i>
-                <i class="s-up" style="width:${pct(nUploaded)}%"></i>
+                <i class="s-up" style="width:${pct(dstIs115 ? nUploaded : 0)}%"></i>
                 <i class="s-ex" style="width:${pct(j.n_exists)}%"></i>
                 <i class="s-df" style="width:${pct(nDeferred)}%"></i>
                 <i class="s-ms" style="width:${pct(j.n_miss)}%"></i>
@@ -518,30 +577,36 @@
         }
 
         const isDet = Number(R.detailJobId) === Number(j.id);
+        const modeBadge = dstIs115
+            ? (isUploadMode ? `<span class="badge b-blue">秒传+上传</span>` : `<span class="badge b-gray">纯秒传</span>`)
+            : (["local", "smb", "sftp"].includes(dstKind) ? `<span class="badge b-blue">下载/直传</span>` : `<span class="badge b-blue">流式传输</span>`);
+        const opBadge = isMove
+            ? `<span class="badge b-amber">移动 move</span>`
+            : (isSync ? `<span class="badge b-cyan">镜像 sync</span>` : `<span class="badge b-gray">增量 copy</span>`);
         return `<div class="rp-card ${isActive ? "active" : ""}" data-rpcard="${j.id}">
             <div class="rp-card-h">
                 <div class="rp-card-title">
                     <span class="mono hint">#${j.id}</span>
-                    <b>${esc(j.drive_name || "Google Drive")}</b>
+                    <b>${esc(j.drive_name || "源存储")}</b>
                     <span class="hint">→</span>
                     <span class="rp-dst" title="${esc(j.dst_path || j.dst_cid)}">${esc(j.dst_path || j.dst_cid)}</span>
                 </div>
                 <span class="badge ${sm.cls}">${esc(sm.lbl)}</span>
             </div>
             <div class="rp-meta-row">
-                ${isUploadMode ? `<span class="badge b-blue">秒传+上传</span>` : `<span class="badge b-gray">纯秒传</span>`}
-                ${isSync ? `<span class="badge b-cyan">镜像 sync</span>` : `<span class="badge b-gray">增量 copy</span>`}
+                ${modeBadge}
+                ${opBadge}
                 <span>${esc(concLbl)} · 同名${esc(confLbl)}</span>
                 ${maps.length ? `<span class="badge b-green">Emby: ${esc(maps.join(","))}</span>` : ""}
                 <span class="mono hint" style="margin-left:auto">${fmtShortTs(j.created_at)}</span>
             </div>
             ${segBar}
             <div class="rp-stats" data-rpjstat="${j.id}">
-                <span class="st-ok">秒传 <b>${fmtNum(nRapidOk)}</b></span>
-                ${nUploaded ? `<span class="st-up">实体上传 <b>${fmtNum(nUploaded)}</b> (${(bytesUp / 1e9).toFixed(2)} GB)</span>` : ""}
+                ${dstIs115 ? `<span class="st-ok">秒传 <b>${fmtNum(nRapidOk)}</b></span>` : `<span class="st-ok">完成 <b>${fmtNum(nRapidOk)}</b></span>`}
+                ${dstIs115 && nUploaded ? `<span class="st-up">实体上传 <b>${fmtNum(nUploaded)}</b> (${(bytesUp / 1e9).toFixed(2)} GB)</span>` : ""}
                 ${j.n_exists ? `<span class="st-ex">已存在 <b>${fmtNum(j.n_exists)}</b></span>` : ""}
-                ${nUploading ? `<span class="st-up">正在上传 <b>${fmtNum(nUploading)}</b></span>` : ""}
-                ${nNeedUp ? `<span style="color:var(--primary-2)">待上传 <b>${fmtNum(nNeedUp)}</b></span>` : ""}
+                ${nUploading ? `<span class="st-up">${dstIs115 ? "正在上传" : "传输中"} <b>${fmtNum(nUploading)}</b></span>` : ""}
+                ${nNeedUp ? `<span style="color:var(--primary-2)">${dstIs115 ? "待上传" : "待传输"} <b>${fmtNum(nNeedUp)}</b></span>` : ""}
                 ${nQuotaDef ? `<span class="st-ms">配额延后 <b>${fmtNum(nQuotaDef)}</b></span>` : ""}
                 ${!nUploading && !nNeedUp && !nQuotaDef && nDeferred ? `<span class="st-ms">待传/延后 <b>${fmtNum(nDeferred)}</b></span>` : ""}
                 ${j.n_miss ? `<span class="st-ms">未命中 <b>${fmtNum(j.n_miss)}</b></span>` : ""}
@@ -804,6 +869,16 @@
             }
         });
 
+        // 从任务中心切回云盘页时立刻补拉一次任务状态，防止切换间隙完成的任务漏刷
+        window.addEventListener("hashchange", () => {
+            if (!location.hash.startsWith("#tasks")) {
+                if (R.trackedJobs.size > 0 || R.activeCount > 0 || location.hash.startsWith("#drive")) {
+                    pollJobs().catch(() => {});
+                }
+            }
+            ensurePolling();
+        });
+
         // 初始轻查一次活跃任务以显示顶栏徽标
         setTimeout(() => { pollJobs().catch(() => {}); }, 600);
     }
@@ -816,5 +891,8 @@
         openDrawerForJob,
         closeDrawer,
         pollJobs,
+        syncJobs: ingestJobs,
+        trackJob,
+        refreshBadge: () => pollJobs().catch(() => {}),
     };
 })();

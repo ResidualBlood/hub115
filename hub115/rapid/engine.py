@@ -2967,18 +2967,34 @@ class RapidEngine:
                             worker_unhandled_err = True
                             self._log(f"[hub115-rapid] worker 收尾异常: {exc}")
 
-            # 等待所有已入队的实体分片上传任务收尾
+            # 等待所有已入队的实体分片上传任务收尾（轮询控制信号，超时强断卡死 OSS socket 避免「终止中…」卡死）
             if self._upload_pool is not None:
                 with self._upload_futs_lock:
-                    ufuts = set(self._upload_futs)
-                if ufuts:
-                    done_u, _ = wait(ufuts)
+                    pending_u = set(self._upload_futs)
+                oss_interrupted = False
+                stop_wait_t0: Optional[float] = None
+                while pending_u:
+                    done_u, pending_u = wait(pending_u, timeout=0.5)
                     for df in done_u:
                         try:
                             df.result()
                         except Exception as exc:
                             worker_unhandled_err = True
                             self._log(f"[hub115-upload] 上传线程异常: {exc}")
+                    if pending_u:
+                        ctrl_w = self._read_control()
+                        if self._stop_event.is_set() or ctrl_w in ("pause", "cancel"):
+                            self._stop_event.set()
+                            if stop_wait_t0 is None:
+                                stop_wait_t0 = time.monotonic()
+                            waited_u = time.monotonic() - stop_wait_t0
+                            if (
+                                not oss_interrupted
+                                and self._oss is not None
+                                and ((ctrl_w == "cancel" and waited_u >= 2.5) or waited_u >= 6.0)
+                            ):
+                                oss_interrupted = True
+                                self._oss.interrupt_all()
                 self._upload_pool.shutdown(wait=True)
                 self._upload_pool = None
 

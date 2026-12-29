@@ -123,6 +123,12 @@ from ..tidy.net import proxy_safe_info
 from ..vault import RecyclePinError, RecyclePinStore, Vault
 from .auth import COOKIE_NAME, AuthStore
 from .config_store import ConfigStore
+from .config_transfer_api import (
+    ConfigTransferController,
+    handle_config_transfer_get,
+    handle_config_transfer_post,
+)
+from ..core.locks import enter_maintenance, is_maintenance, leave_maintenance
 from .health import components as health_components
 from .ipgeo import IpGeoResolver
 from .life_runner import LifeRunner
@@ -414,6 +420,7 @@ class WebApp:
             logger=self.log.info,
             on_fs_ops=self.drive_applier.kick,
             on_target_changed=self._on_rapid_target_changed,
+            on_mount_changed=self.storage.invalidate_listing,
         )
         self.backup_scheduler = BackupScheduler(
             lambda: self.cfg,
@@ -432,8 +439,18 @@ class WebApp:
         )
         self.started_at = time.time()
         self._closing = threading.Event()
+        self.config_transfer = ConfigTransferController(self)
         self._ipgeo_warm_thread: Optional[threading.Thread] = None
         self._prewarm_ipgeo_async()
+
+    def is_maintenance(self) -> bool:
+        return is_maintenance()
+
+    def enter_maintenance(self) -> bool:
+        return enter_maintenance()
+
+    def leave_maintenance(self) -> None:
+        leave_maintenance()
 
     def _active_playback_count(self) -> int:
         """播放反代当前活跃会话数（5 秒短缓存；反代未运行时视为 0，不影响更新与重启）。"""
@@ -3550,7 +3567,7 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
             self._common_headers()
             self.end_headers()
 
-        def _read_json(self) -> dict[str, Any]:
+        def _read_json(self, *, max_bytes: int = 2 * 1024 * 1024) -> dict[str, Any]:
             te = (self.headers.get("Transfer-Encoding") or "").lower()
             if "chunked" in te:
                 self.close_connection = True
@@ -3558,7 +3575,7 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
             n = int(self.headers.get("Content-Length") or 0)
             if n <= 0:
                 return {}
-            if n > 2 * 1024 * 1024:
+            if n > int(max_bytes):
                 self.close_connection = True
                 raise ValueError("请求体过大")
             data = json.loads(self.rfile.read(n).decode("utf-8"))
@@ -3681,6 +3698,9 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
             try:
                 if not self._check_write_auth():
                     return
+                if app.is_maintenance():
+                    self._json(503, {"ok": False, "code": "maintenance", "error": "系统正在执行配置迁移维护，请稍候重试"})
+                    return
                 path = urllib.parse.urlsplit(self.path).path
                 body = self._read_json()
                 if path.startswith("/api/clouds/"):
@@ -3773,6 +3793,9 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
             try:
                 if not self._check_write_auth():
                     return
+                if app.is_maintenance():
+                    self._json(503, {"ok": False, "code": "maintenance", "error": "系统正在执行配置迁移维护，请稍候重试"})
+                    return
                 path = urllib.parse.urlsplit(self.path).path
                 body = self._read_json()
                 if path == "/api/backup/limits":
@@ -3803,6 +3826,9 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
         def do_DELETE(self) -> None:
             try:
                 if not self._check_write_auth():
+                    return
+                if app.is_maintenance():
+                    self._json(503, {"ok": False, "code": "maintenance", "error": "系统正在执行配置迁移维护，请稍候重试"})
                     return
                 path = urllib.parse.urlsplit(self.path).path
                 if path.startswith("/api/clouds/"):
@@ -4606,12 +4632,17 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 self._fs_dirs((qs.get("path") or ["/"])[0])
             elif path == "/api/cron/preview":
                 self._cron_preview((qs.get("expr") or [""])[0])
+            elif path.startswith("/api/config-transfer/"):
+                handle_config_transfer_get(app, self, path[len("/api/config-transfer/") :].strip("/"))
             else:
                 self._err(404, "unknown api")
 
         def _emby_webhook(self) -> None:
             """接收 Emby 删除事件：令牌独立于面板会话；自行兜住异常，避免通用分支把带令牌的 URL 写进日志。"""
             self.close_connection = True
+            if app.is_maintenance():
+                self._json(503, {"ok": False, "error": "系统正在执行配置迁移维护，请稍候重试"})
+                return
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             token = self.headers.get("X-Hub115-Token") or (query.get("token") or [""])[0]
             length = self.headers.get("Content-Length") or ""
@@ -4663,6 +4694,13 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
             if self.headers.get("X-Hub115") != "1":
                 self.close_connection = True
                 self._err(403, "缺少 X-Hub115 请求头")
+                return
+
+            if path.startswith("/api/config-transfer/"):
+                handle_config_transfer_post(app, self, path[len("/api/config-transfer/") :].strip("/"))
+                return
+            if app.is_maintenance():
+                self._json(503, {"ok": False, "code": "maintenance", "error": "系统正在执行配置迁移维护，请稍候重试"})
                 return
 
             # 流式原始二进制上传分支：在 _read_json() 之前处理，避免将大文件读入内存

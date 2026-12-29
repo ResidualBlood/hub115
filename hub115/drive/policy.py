@@ -121,6 +121,16 @@ class DirCachePolicyStore:
         finally:
             conn.close()
 
+    def reload(self) -> None:
+        """清空内存策略缓存与磁盘索引扫描标记，重新从 SQLite 加载（配置迁移导入/回滚后热生效）。"""
+        with self._lock:
+            self._policies.clear()
+            self._loaded_db = None
+            self._ensure_loaded_locked()
+        with self._idx_lock:
+            self._idx.clear()
+            self._idx_scanned = False
+
     def get_own(self, provider: str, folder_id: str) -> Optional[int]:
         p = str(provider or "").strip()
         f = str(folder_id or "").strip()

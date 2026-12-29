@@ -6,9 +6,9 @@
 
 ## 当前基线
 
-- **最新正式版**：`v0.12.10`（2026-12-28）
+- **最新正式版**：`v0.12.11`（2026-12-29）
 - **SQLite Schema**：`v10`
-- **CI 测试基线**：离线单元测试零外网依赖（含 `test_drive_thumb.py`、`test_drive_local_only.py`、`test_drive_filter.py`、`test_tree_anc_deleted.py`、`test_meta_progress.py`）
+- **CI 测试基线**：离线单元测试零外网依赖（含 `test_drive_thumb.py`、`test_drive_local_only.py`、`test_drive_filter.py`、`test_tree_anc_deleted.py`、`test_meta_progress.py`、`test_configpack.py`）
 
 ---
 
@@ -20,6 +20,8 @@
 
 ## 已完成
 
+- [x] `2026-12-29 10:55` **主流配置与云盘信息「备份迁移」导入导出（Web + CLI + 本机回滚快照）**：新增零依赖加密迁移包引擎 `hub115/configpack/`（ChaCha20-Poly1305 + scrypt `N=2¹⁷`，强制 ≥10 位口令 + 二次管理员密码校验，另提供白名单脱敏 JSON）；覆盖 `config.json` 全主流配置与 115 主/副账号、GD、本地/SMB/SFTP 挂载、备份规则、快捷目录、缓存策略及反代播放账号池（含用户自备号 KEK 改包）；支持四步只读预演向导、跨 OS 本地路径前缀替换、严格递增 ID 重映射、10 处后台调度器维护态拦阻、自动回滚快照与崩溃恢复，并顺带通过 Vault `SAVEPOINT` 嵌套事务修好新建带密 SMB/SFTP 挂载报错。
+- [x] `2026-12-29 09:53` **OSS 劣化连接自动轮换、秒级取消中断与跨存储移动双栏自动刷新**：`OssMultipartClient` 新增 Keep-Alive 老化轮换、0 配额损耗低速连接片尾回收、256 KiB 分块 `stop_check` 与 `interrupt_all()` socket 强断，`RapidRunner` 升级 8s `SIGTERM` → 20s `SIGKILL` 兜底；修复跨存储「移动」缺失 `confirmDlg` 无反应、抽屉文案硬编码及移动完成后源挂载/目标 115 需手动刷新的问题。
 - [x] `2026-12-28 20:58` **同步历史日志快捷退回与时间戳修复**：历史任务只读回看界面标题栏左侧新增「← 返回同步历史」按钮一键返回；同步修复同步历史「时间」列因秒级时间戳当毫秒解析导致的 `1970-01-22` 缺陷。
 - [x] `2026-12-28 20:42` **元数据与外挂字幕下载实时进度显示**：新增统一进度汇报器 `hub115/sync/progress.py`（单调进度口径清晰区分共缺/单次上限/本次计划、20s+10% 防刷屏日志节流与异常日志关键词防误标、独立 1s 心跳线程感知 115 风控暂停倒计时、30s 滑窗速率与 ETA）；通过 `HUB115_PROGRESS=1` + stdout 标记行 `@@HUB115_PROGRESS@@` 由 `TaskManager` 截获并经现有 SSE 推送（不污染日志文件与历史，强杀自动补停驻兜底行）；「STRM 同步 → 实时输出」顶部新增 `#conProg` 实时进度卡（含可折叠各映射进度）及顶栏任务胶囊百分比；同步修复「开始下载」日志时机过早问题，并在 CLI `sync` 命令中将 `SIGTERM`/`SIGBREAK` 转为 `KeyboardInterrupt` 实现优雅收口。
 - [x] `2026-12-28 17:02` **云盘「文件筛选」与跨子目录写操作安全加固**：统一新建分类真源 `filetypes.py`（7 类严格互斥，经 115 实测校准 `.iso` 归属视频）与单后缀严格校验；115 主/副账号支持未脏子树 0-API 瞬筛与原生分页递归筛选（`cur=0,show_dir=0,stdir=0` + 502 防忽略参数护栏，严禁 `cid=0` 根目录全盘筛选），GD 支持树命中递归筛选/未建树当前目录逐页筛选（修复空页翻页 token 截断），挂载盘新增独立 2 线程有界后台单飞扫描器 `filter_scan.py`；前端主栏与双栏接入 3×3 筛选面板、按后缀名弹窗、`Shift+F` 快捷键、「定位所在目录」及分栏临时回退列表；前置修复跨子目录多选写操作 6 处隐患（W1–W6：深层回填、子树搜索注册、父路径 20 目录 live 上限、批内重名去重、SFTP 禁覆盖预检、跨存储重名 409 拦阻）。

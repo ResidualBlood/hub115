@@ -19,6 +19,8 @@ credentials/
 secrets/
 *.key
 *.pem
+*.h115cfg
+*.h115snap
 *cookie*
 *cookies*
 *open-token*

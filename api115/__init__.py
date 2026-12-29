@@ -109,6 +109,7 @@ from .oss import (
     DEFAULT_OSS_ENDPOINT,
     MIN_PART_SIZE,
     SIMPLE_PUT_THRESHOLD,
+    OssCancelledError,
     OssError,
     OssMultipartClient,
     OssToken,
