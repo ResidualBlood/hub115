@@ -23,7 +23,7 @@ from typing import Any, Iterator, Optional
 
 from .contracts import MasterFileRef
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 10
 _VERIFIED_DB_KEYS: set[tuple[str, int]] = set()
 _VERIFIED_RO_DB_KEYS: set[tuple[str, int]] = set()
 
@@ -816,10 +816,6 @@ CREATE TABLE IF NOT EXISTS p115_accounts (
 );
 """
 
-_MIGRATION_V11 = """
-ALTER TABLE rapid_job_items ADD COLUMN move_source_snapshot TEXT NOT NULL DEFAULT '';
-"""
-
 MIGRATIONS: list[tuple[int, str]] = [
     (1, _MIGRATION_V1),
     (2, _MIGRATION_V2),
@@ -831,7 +827,6 @@ MIGRATIONS: list[tuple[int, str]] = [
     (8, _MIGRATION_V8),
     (9, _MIGRATION_V9),
     (10, _MIGRATION_V10),
-    (11, _MIGRATION_V11),
 ]
 
 
@@ -917,6 +912,14 @@ def _ensure_pull_meta_columns(conn: sqlite3.Connection) -> None:
                 conn.execute(f"ALTER TABLE life_pending_pull ADD COLUMN {col} TEXT DEFAULT ''")
 
 
+def _ensure_move_source_snapshot(conn: sqlite3.Connection) -> None:
+    if any(row[1] == "move_source_snapshot" for row in conn.execute("PRAGMA table_info(rapid_job_items)")):
+        return
+    with transaction(conn):
+        if not any(row[1] == "move_source_snapshot" for row in conn.execute("PRAGMA table_info(rapid_job_items)")):
+            conn.execute("ALTER TABLE rapid_job_items ADD COLUMN move_source_snapshot TEXT NOT NULL DEFAULT ''")
+
+
 def ensure_schema(conn: sqlite3.Connection) -> int:
     """按 PRAGMA user_version 顺序执行未应用的建表与迁移脚本。"""
     cur_ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
@@ -924,20 +927,18 @@ def ensure_schema(conn: sqlite3.Connection) -> int:
         raise RuntimeError(
             f"数据库 schema 版本 (v{cur_ver}) 高于当前代码支持版本 (v{SCHEMA_VERSION})，请升级 hub115 后再运行。"
         )
-    if cur_ver == SCHEMA_VERSION:
-        _ensure_pull_meta_columns(conn)
-        return cur_ver
-
-    with transaction(conn):
-        cur_ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
-        for ver, sql in MIGRATIONS:
-            if ver > cur_ver:
-                # executescript 会隐式提交当前事务，逐条拆分执行以保持在 BEGIN IMMEDIATE 内
-                for stmt in _split_sql_statements(sql):
-                    conn.execute(stmt)
-                conn.execute(f"PRAGMA user_version = {ver}")
-                cur_ver = ver
+    if cur_ver < SCHEMA_VERSION:
+        with transaction(conn):
+            cur_ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            for ver, sql in MIGRATIONS:
+                if ver > cur_ver:
+                    # executescript 会隐式提交当前事务，逐条拆分执行以保持在 BEGIN IMMEDIATE 内
+                    for stmt in _split_sql_statements(sql):
+                        conn.execute(stmt)
+                    conn.execute(f"PRAGMA user_version = {ver}")
+                    cur_ver = ver
     _ensure_pull_meta_columns(conn)
+    _ensure_move_source_snapshot(conn)
     return cur_ver
 
 

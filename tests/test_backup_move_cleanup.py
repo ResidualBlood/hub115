@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sqlite3
+from contextlib import closing
 from types import SimpleNamespace
 from unittest import mock
 
 import hub115.backup.transfer_engine as te
-from hub115.core.db import connect
+from hub115.core.db import MIGRATIONS, connect, ensure_schema
+from hub115.rapid.dao import rapid_job_create
 from hub115.storages.local_driver import LocalStorageDriver
 from test_backup_mirror_prune import _Base, _files, _write
 
@@ -23,6 +26,36 @@ class MoveCleanupTests(_Base):
         patcher = mock.patch.object(te.StorageBrowseService, "get_driver", return_value=self.source)
         self.addCleanup(patcher.stop)
         patcher.start()
+
+    def test_existing_v10_database_gets_snapshot_column_without_version_bump(self) -> None:
+        with closing(sqlite3.connect(self.cfg.db_path, isolation_level=None)) as legacy:
+            legacy.execute("PRAGMA foreign_keys=ON")
+            for version, sql in MIGRATIONS:
+                if version <= 10:
+                    legacy.executescript(sql)
+            legacy.execute("PRAGMA user_version=10")
+            jid = rapid_job_create(
+                legacy, drive_id=None, drive_name="legacy", src_items=[],
+                dst_cid="0", dst_path="/", options={},
+            )
+            legacy.execute(
+                "INSERT INTO rapid_job_items(job_id, gd_id, rel_dir, name, size, state, updated_at) "
+                "VALUES (?, 'album/A', 'album', 'A', 10, 'ok', 1)", (jid,),
+            )
+            self.assertNotIn("move_source_snapshot", {row[1] for row in legacy.execute("PRAGMA table_info(rapid_job_items)")})
+
+        with closing(connect(self.cfg.db_path)) as conn:
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 10)
+            row = conn.execute(
+                "SELECT gd_id, size, state, move_source_snapshot FROM rapid_job_items WHERE job_id=?", (jid,),
+            ).fetchone()
+            self.assertEqual(tuple(row), ("album/A", 10, "ok", ""))
+            snapshot = '{"version":[1,2,3,4]}'
+            conn.execute("UPDATE rapid_job_items SET move_source_snapshot=? WHERE job_id=?", (snapshot, jid))
+            self.assertEqual(ensure_schema(conn), 10)
+            self.assertEqual(conn.execute(
+                "SELECT move_source_snapshot FROM rapid_job_items WHERE job_id=?", (jid,),
+            ).fetchone()[0], snapshot)
 
     def _move_job(self, *, move: bool = True) -> int:
         return self._job(
