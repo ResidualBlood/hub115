@@ -342,6 +342,10 @@ class SmbStorageDriver:
         except Exception as exc:
             raise self._map_exc(exc, f"/{rel}") from exc
 
+    def unlink(self, rel_path: str) -> None:
+        self._assert_writable()
+        self._ensure_session().remove(self._unc(normalize_rel_path(rel_path)), **self._session_kw())
+
     def rmdir(self, rel_path: str) -> None:
         """只删空目录，非空时抛错。"""
         self._assert_writable()

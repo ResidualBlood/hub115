@@ -16,14 +16,16 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
+import json
 import os
 import queue
 import signal
 import sqlite3
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import closing
@@ -63,8 +65,8 @@ from ..drive.policy import DirCachePolicyStore
 from .endpoints import LocalBrowseService, extract_job_endpoints
 from .filters import BackupFileFilter
 from .p115_stream import P115DownloadError, P115StreamReader, scan_115_tree
-from ..storages import StorageBrowseService, StorageDriver, StorageMountRegistry
-from ..storages.base import join_rel_path
+from ..storages import StorageBrowseService, StorageDriver, StorageEntry, StorageError, StorageMountRegistry
+from ..storages.base import join_rel_path, normalize_rel_path
 
 
 def _is_mount_ep(ep: Mapping[str, Any]) -> bool:
@@ -236,6 +238,7 @@ class UniversalTransferEngine:
         self._clean_empty: bool = True
         self._selected_items: list[dict[str, Any]] = []
         self._move_delete_source: bool = False
+        self._move_source_dirs: set[str] = set()
         self._filter: BackupFileFilter = BackupFileFilter()
 
         self._api115: Optional[P115ApiClient] = None
@@ -353,50 +356,155 @@ class UniversalTransferEngine:
         )
         return "paused"
 
-    def _cleanup_moved_sources(self, conn: sqlite3.Connection) -> None:
-        """跨存储移动全部确认成功后安全清理源文件（115 移入回收站，挂载存储直接删除）；任一文件未确认同内容则保留源。"""
-        if self._scan_incomplete:
-            self._log(f"[hub115-backup] 任务 #{self._job_id} 跨存储移动保留源文件：源扫描不完整 ({self._scan_incomplete})")
+    @staticmethod
+    def _mount_move_snapshot(ent: StorageEntry) -> str:
+        if ent.is_dir or ent.is_link:
+            return ""
+        return json.dumps({"version": ent.version})
+
+    def _check_mount_move_path(self, path: str) -> None:
+        if not path or normalize_rel_path(path) != path:
+            raise StorageError("源路径无法精确定位")
+        if self._src_ep["kind"] in ("local", "sftp"):
+            root = self._mount_src.real_path("").rstrip("/")
+            expected = f"{root}/{path}"
+            if self._src_ep["kind"] == "local":
+                expected = os.path.normcase(expected).replace(os.sep, "/")
+            if self._mount_src.real_path(path) != expected:
+                raise StorageError("源路径经过符号链接")
+
+    def _unlink_moved_file(self, row: sqlite3.Row, snapshot: dict[str, Any]) -> bool:
+        src_id = str(row["gd_id"])
+        size = int(row["size"])
+        mtime = int(row["mime"])
+        if self._src_ep["kind"] == "115":
+            api = self._api115_src or self._api115
+            fid = str(snapshot["fid"])
+            sha1 = snapshot["sha1"]
+            if not fid.isdigit() or fid == "0" or not sha1 or mtime <= 0:
+                return False
+            if api is self._api115 and self._dst_ep["kind"] == "115" and fid == row["fid"]:
+                return False
+            info = api.get_item_info(fid)
+            if (
+                info["is_dir"] or str(info["id"]) != fid or info["size"] != size
+                or info["mtime"] != mtime or info["sha1"] != sha1
+                or str(info.get("pickcode") or fid) != src_id
+            ):
+                return False
+            self._check_stop()
+            if fid not in api.batch_delete([fid])["deleted_fids"]:
+                raise RuntimeError("115 未确认删除该文件")
+            return True
+
+        mount = self._mount_src
+        if mount is None or mount.read_only:
+            return False
+        if mount is self._mount_dst and src_id == row["fid"]:
+            return False
+        self._check_mount_move_path(src_id)
+        current = mount.stat(src_id)
+        version = tuple(snapshot["version"])
+        if (
+            current.rel_path != src_id or current.is_dir or current.is_link or current.size != size
+            or current.mtime != mtime or current.version != version
+        ):
+            return False
+        if not version:
+            if self._src_ep["kind"] == "local" or mtime <= 0 or not row["sha1"]:
+                return False
+            sha1, _, read_size = self._hash_mount_file(src_id, size)
+            if read_size != size or sha1 != row["sha1"] or mount.stat(src_id) != current:
+                return False
+        self._check_stop()
+        mount.unlink(src_id)
+        return True
+
+    def _cleanup_move_dirs(self, stats: dict[str, Any]) -> None:
+        roots = {
+            str(item.get("id") or "").strip("/")
+            for item in self._selected_items if item.get("is_dir")
+        }
+        mount = self._mount_src
+        if mount is None or mount.read_only:
+            stats["dirs_retained"] = len(roots)
             return
+        dirs = sorted(self._move_source_dirs - roots, key=lambda path: (-path.count("/"), path))
+        for path in chain(dirs, sorted(roots)):
+            if self._stop_requested():
+                return
+            try:
+                self._check_mount_move_path(path)
+                skipped = mount.skipped_entries
+                if mount.list_dir(path) or mount.skipped_entries != skipped:
+                    stats["dirs_retained"] += 1
+                elif path not in roots:
+                    mount.rmdir(path)
+                    stats["dirs_deleted"] += 1
+            except Exception as exc:
+                if isinstance(exc, FileNotFoundError) or getattr(exc, "status", None) == 404:
+                    continue
+                if getattr(exc, "errno", None) in (errno.ENOTEMPTY, errno.EEXIST):
+                    stats["dirs_retained"] += 1
+                else:
+                    stats["dirs_failed"] += 1
+                    self._log(f"[hub115-backup] 移动后清理源目录失败 (/{path}): {exc}")
+
+    def _cleanup_moved_sources(self, conn: sqlite3.Connection) -> str:
+        self._set_current("核对并清理移动源文件…")
+        stats = dict(files_deleted=0, files_retained=0, files_missing=0, files_failed=0,
+                     dirs_deleted=0, dirs_retained=0, dirs_failed=0)
+        self._sync_stats["move_cleanup"] = stats
         with self._db_lock:
             rows = conn.execute(
-                "SELECT state, reason FROM rapid_job_items WHERE job_id = ?", (self._job_id,)
+                "SELECT gd_id, rel_dir, name, size, mime, sha1, state, fid, move_source_snapshot "
+                "FROM rapid_job_items WHERE job_id=? ORDER BY id", (self._job_id,)
             ).fetchall()
-        if not rows:
-            return
-        for r in rows:
-            st = str(r["state"] or "")
-            rs = str(r["reason"] or "")
-            if st == "ok":
-                continue
-            if st == "exists" and "同名同内容" in rs:
-                continue
-            self._log(f"[hub115-backup] 任务 #{self._job_id} 跨存储移动保留源文件：存在未确认完整传输的条目 (state={st})")
-            return
-        sk = self._src_ep["kind"]
-        try:
-            if sk == "115":
-                src_api = self._api115_src or self._api115
-                if src_api is None:
-                    return
-                fids = [
-                    str(x.get("fid") or x.get("id") or "").strip()
-                    for x in self._selected_items
-                    if str(x.get("fid") or x.get("id") or "").strip().isdigit()
-                ]
-                if fids:
-                    res_d = src_api.batch_delete(fids)
-                    self._log(f"[hub115-backup] 任务 #{self._job_id} 跨存储移动完成，已将 {len(res_d.get('done') or fids)} 项源 115 条目移入回收站")
-            elif _is_mount_ep(self._src_ep) and self._mount_src is not None and not self._mount_src.read_only:
-                n_del = 0
-                for sel in self._selected_items:
-                    rp = str(sel.get("id") or "").strip("/")
-                    if rp:
-                        self._mount_src.delete(rp)
-                        n_del += 1
-                self._log(f"[hub115-backup] 任务 #{self._job_id} 跨存储移动完成，已清理 {n_del} 项源挂载条目")
-        except Exception as exc:
-            self._log(f"[hub115-backup] 任务 #{self._job_id} 跨存储移动后清理源文件告警（目标副本已安全写入）: {exc}")
+        targets = Counter(_loose_path(f"{r['rel_dir']}/{r['name']}") for r in rows)
+        target_ids = Counter(r["fid"] for r in rows if r["fid"])
+        if self._scan_incomplete:
+            stats["files_retained"] = len(rows)
+        else:
+            for i, row in enumerate(rows):
+                if self._stop_requested():
+                    stats["files_retained"] += len(rows) - i
+                    break
+                src_id = row["gd_id"]
+                snapshot = row["move_source_snapshot"]
+                if (
+                    row["state"] != "ok" or not snapshot or target_ids[row["fid"]] != 1
+                    or targets[_loose_path(f"{row['rel_dir']}/{row['name']}")] != 1
+                ):
+                    stats["files_retained"] += 1
+                    self._log(f"[hub115-backup] 移动保留源文件 ({src_id})：缺少独立目标副本或源版本证明")
+                    continue
+                try:
+                    if self._unlink_moved_file(row, json.loads(snapshot)):
+                        stats["files_deleted"] += 1
+                    else:
+                        stats["files_retained"] += 1
+                        self._log(f"[hub115-backup] 移动保留源文件 ({src_id})：无法确认源文件未变")
+                except (InterruptedError, CallAbortedError):
+                    stats["files_retained"] += len(rows) - i
+                    break
+                except Exception as exc:
+                    if isinstance(exc, FileNotFoundError) or getattr(exc, "status", None) == 404:
+                        stats["files_missing"] += 1
+                        self._log(f"[hub115-backup] 移动清理时源文件已不存在 ({src_id}): {exc}")
+                    else:
+                        stats["files_failed"] += 1
+                        self._log(f"[hub115-backup] 移动后清理源文件失败 ({src_id}): {exc}")
+            self._cleanup_move_dirs(stats)
+        msg = (
+            f"移动源清理：删除 {stats['files_deleted']} 个文件、{stats['dirs_deleted']} 个空子目录；"
+            f"保留明细中的 {stats['files_retained']} 个文件，保留 {stats['dirs_retained']} 个目录；"
+            f"源端已找不到 {stats['files_missing']} 个文件；"
+            f"文件清理失败 {stats['files_failed']}，目录清理失败 {stats['dirs_failed']}"
+        )
+        self._log(f"[hub115-backup] 任务 #{self._job_id} {msg}")
+        if any(stats[k] for k in ("files_retained", "dirs_retained", "files_missing", "files_failed", "dirs_failed")):
+            return msg
+        return ""
 
     def _end_during_listing(self, conn: sqlite3.Connection, exc: Exception) -> int:
         if not (isinstance(exc, (CallAbortedError, ListingBlockedError)) or self._risk_hit()):
@@ -672,6 +780,12 @@ class UniversalTransferEngine:
                 flag = self._conn.execute("SELECT json_extract(options_json, '$._scan_incomplete') FROM rapid_jobs WHERE id = ?", (self._job_id,)).fetchone()
                 missing = "源端扫描不完整：任务缺少扫描完整性记录（升级前创建）" if self._sync_mode == "sync" else ""
                 self._scan_incomplete = self._sync_stats["scan_incomplete"] = missing if flag[0] is None else str(flag[0])
+                if self._move_delete_source:
+                    dirs = self._conn.execute(
+                        "SELECT json_extract(options_json, '$._move_source_dirs') FROM rapid_jobs WHERE id=?",
+                        (self._job_id,),
+                    ).fetchone()[0]
+                    self._move_source_dirs = set(json.loads(dirs)) if dirs else set()
                 rows = self._conn.execute(
                     "SELECT rel_dir, name, state FROM rapid_job_items WHERE job_id = ?", (self._job_id,)
                 ).fetchall()
@@ -715,6 +829,12 @@ class UniversalTransferEngine:
             if self._dst_ep["kind"] == "115":
                 nm = sanitize_115_name(nm)
             st_i = str(f.get("state") or "pending")
+            move_snapshot = ""
+            if self._move_delete_source:
+                if sk == "115":
+                    move_snapshot = json.dumps({"fid": f.get("fid") or "", "sha1": f.get("sha1") or ""})
+                else:
+                    move_snapshot = f.get("move_source_snapshot") or ""
             self._src_expected_keys.add((rdir.casefold(), nm.casefold()))
             if st_i not in ("filtered", "skipped"):
                 self._add_expected_dir_chain(rdir)
@@ -730,6 +850,7 @@ class UniversalTransferEngine:
                     st_i,
                     str(f.get("reason") or ""),
                     now,
+                    move_snapshot,
                 )
             )
 
@@ -737,12 +858,17 @@ class UniversalTransferEngine:
             for i in range(0, len(rows_ins), 2000):
                 self._conn.executemany(
                     "INSERT OR IGNORE INTO rapid_job_items("
-                    "job_id, gd_id, rel_dir, name, size, sha1, mime, state, reason, updated_at"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "job_id, gd_id, rel_dir, name, size, sha1, mime, state, reason, updated_at, move_source_snapshot"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     rows_ins[i : i + 2000],
                 )
             self._conn.execute("UPDATE rapid_jobs SET current_name = '', heartbeat_at = ? WHERE id = ?", (now, self._job_id))
             self._conn.execute("UPDATE rapid_jobs SET options_json = json_set(options_json, '$._scan_incomplete', ?) WHERE id = ?", (self._scan_incomplete, self._job_id))
+            if self._move_delete_source and self._move_source_dirs:
+                self._conn.execute(
+                    "UPDATE rapid_jobs SET options_json=json_set(options_json, '$._move_source_dirs', json(?)) WHERE id=?",
+                    (json.dumps(sorted(self._move_source_dirs)), self._job_id),
+                )
             rapid_job_recount(self._conn, self._job_id, in_tx=True)
 
         self._log(f"[hub115-backup] 任务 #{self._job_id} 源端扫描完成 ({sk}): 共 {len(rows_ins)} 个文件")
@@ -998,9 +1124,11 @@ class UniversalTransferEngine:
                         sz = max(0, int(sel.get("size") or 0))
                         sha1 = str(sel.get("sha1") or "").strip().upper()
                         mt = max(0, int(sel.get("mtime") or 0))
-                        if not pc or not nm:
+                        if self._move_delete_source or not pc or not nm:
                             try:
                                 info = src_api.get_item_info(fid)
+                                if self._move_delete_source:
+                                    pc, nm, sz, sha1, mt = "", "", 0, "", 0
                                 pc = pc or str(info.get("pickcode") or "")
                                 nm = nm or str(info.get("name") or fid)
                                 if sz <= 0:
@@ -1046,11 +1174,14 @@ class UniversalTransferEngine:
                     else:
                         sz = max(0, int(sel.get("size") or 0))
                         mt = max(0, int(sel.get("mtime") or 0))
+                        move_snapshot = ""
                         try:
                             ent = self._mount_src.stat(rel_p)
                             nm = ent.name or nm
                             sz = max(0, int(ent.size or 0))
                             mt = max(0, int(ent.mtime or 0))
+                            if self._move_delete_source:
+                                move_snapshot = self._mount_move_snapshot(ent)
                         except Exception as exc:
                             self._log(f"[hub115-backup] 读取挂载文件元信息失败 ({rel_p}): {exc}")
                         if not nm:
@@ -1063,6 +1194,7 @@ class UniversalTransferEngine:
                         files.append(
                             {
                                 "src_id": rel_p,
+                                "move_source_snapshot": move_snapshot,
                                 "rel_dir": "",
                                 "name": nm,
                                 "size": sz,
@@ -1171,6 +1303,8 @@ class UniversalTransferEngine:
                 if ent.name.endswith(".hub115.part"):
                     continue
                 if ent.is_dir:
+                    if self._move_delete_source and ent.is_link:
+                        continue
                     if ent.rel_path in seen:
                         continue
                     next_rel = (f"{cur_rel}/{ent.name}" if cur_rel else ent.name) if self._dir_mode != "flatten" else ""
@@ -1181,6 +1315,8 @@ class UniversalTransferEngine:
                         self._scan_incomplete = f"源端扫描不完整：/{ent.rel_path} 超过目录层级上限"
                         continue
                     seen.add(ent.rel_path)
+                    if self._move_delete_source:
+                        self._move_source_dirs.add(ent.rel_path)
                     q.append((ent.rel_path, next_rel, depth + 1))
                 else:
                     sz = max(0, int(ent.size or 0))
@@ -1193,6 +1329,7 @@ class UniversalTransferEngine:
                     files.append(
                         {
                             "src_id": ent.rel_path,
+                            "move_source_snapshot": self._mount_move_snapshot(ent) if self._move_delete_source else "",
                             "rel_dir": cur_rel,
                             "name": ent.name,
                             "size": sz,
@@ -4575,30 +4712,28 @@ class UniversalTransferEngine:
                 self._halt(RuntimeError("115 返回风控/限流"))
 
             # 阶段 4：状态收敛（支持配额延后自动排队唤醒）
+            with self._db_lock:
+                def_row = conn.execute(
+                    "SELECT COUNT(*) AS c, MIN(CASE WHEN defer_until>0 THEN defer_until ELSE ? END) AS nxt "
+                    "FROM rapid_job_items WHERE job_id=? AND state='quota_deferred'",
+                    (int(time.time()) + 1800, self._job_id),
+                ).fetchone()
+            n_qdef = int(def_row["c"])
+            cleanup_warning = ""
+            if self._move_delete_source and self._selected_items and n_qdef == 0 and not self._stop_requested():
+                cleanup_warning = self._cleanup_moved_sources(conn)
+                if self._risk_hit() and not self._halt_risk:
+                    self._halt(RuntimeError("115 返回风控/限流"))
+
             ctrl_end = self._read_control()
             now_end = int(time.time())
             with self._db_lock, transaction(conn):
                 rapid_job_recount(conn, self._job_id, in_tx=True)
-                # 持久化 _sync_stats
-                orow = conn.execute("SELECT options_json FROM rapid_jobs WHERE id=?", (self._job_id,)).fetchone()
-                try:
-                    import json as _json
-                    o_cur = _json.loads((orow["options_json"] if orow else "{}") or "{}")
-                    if not isinstance(o_cur, dict):
-                        o_cur = {}
-                    if self._sync_stats.get("scan_incomplete"):
-                        conn.execute("UPDATE rapid_jobs SET error=? WHERE id=?", (self._sync_stats["scan_incomplete"][:400], self._job_id))
-                    o_cur["_sync_stats"] = self._sync_stats
-                    conn.execute("UPDATE rapid_jobs SET options_json=? WHERE id=?", (_json.dumps(o_cur, ensure_ascii=False), self._job_id))
-                except Exception:
-                    pass
-
-                def_row = conn.execute(
-                    "SELECT COUNT(*) AS c, MIN(CASE WHEN defer_until>0 THEN defer_until ELSE ? END) AS nxt "
-                    "FROM rapid_job_items WHERE job_id=? AND state='quota_deferred'",
-                    (now_end + 1800, self._job_id),
-                ).fetchone()
-                n_qdef = int(def_row["c"] or 0) if def_row else 0
+                error = "；".join(filter(None, (self._sync_stats.get("scan_incomplete"), cleanup_warning)))
+                conn.execute(
+                    "UPDATE rapid_jobs SET options_json=json_set(options_json, '$._sync_stats', json(?)), error=? WHERE id=?",
+                    (json.dumps(self._sync_stats, ensure_ascii=False), error[:400], self._job_id),
+                )
                 nxt_def = int(def_row["nxt"] or (now_end + 1800)) if def_row else (now_end + 1800)
 
                 if ctrl_end in ("cancel", "pause") or self._stop_event.is_set():
@@ -4612,9 +4747,6 @@ class UniversalTransferEngine:
                 else:
                     final_st = "done"
                     conn.execute("UPDATE rapid_jobs SET state='done', current_name='', control='', pid=NULL, finished_at=? WHERE id=?", (now_end, self._job_id))
-            if final_st == "done" and self._move_delete_source and self._selected_items:
-                self._cleanup_moved_sources(conn)
-
             self._record_rule_result(conn)
 
             warn = f"（{self._sync_stats['scan_incomplete']}，结果不完整）" if self._sync_stats.get("scan_incomplete") else ""

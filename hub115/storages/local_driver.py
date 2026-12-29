@@ -204,6 +204,7 @@ class LocalStorageDriver:
                             mtime=int(st.st_mtime),
                             ext="" if is_d else os.path.splitext(ent.name)[1].lower(),
                             is_link=is_l,
+                            version=(st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns) if not is_l else (),
                         )
                     )
         except PermissionError as exc:
@@ -227,6 +228,7 @@ class LocalStorageDriver:
             raise StorageError(f"读取属性失败: {exc}", status=400) from exc
         is_d = os.path.isdir(abs_p)
         nm = os.path.basename(abs_p.rstrip(os.sep)) or self._mount.name
+        is_l = os.path.islink(abs_p) or getattr(os.path, "isjunction", lambda _: False)(abs_p)
         return StorageEntry(
             name=nm,
             rel_path=rel,
@@ -234,6 +236,8 @@ class LocalStorageDriver:
             size=0 if is_d else int(st.st_size),
             mtime=int(st.st_mtime),
             ext="" if is_d else os.path.splitext(nm)[1].lower(),
+            is_link=is_l,
+            version=(st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns) if not is_l else (),
         )
 
     def mkdir(self, rel_path: str) -> None:
@@ -316,6 +320,10 @@ class LocalStorageDriver:
             raise StorageError(f"无权限删除: {exc}", status=403) from exc
         except OSError as exc:
             raise StorageError(f"删除失败: {exc}", status=400) from exc
+
+    def unlink(self, rel_path: str) -> None:
+        self._assert_writable()
+        os.unlink(self.resolve_abs(rel_path, allow_root=False))
 
     def rmdir(self, rel_path: str) -> None:
         """只删空目录，非空时抛错。"""

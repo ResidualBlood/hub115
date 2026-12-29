@@ -23,7 +23,7 @@ from typing import Any, Iterator, Optional
 
 from .contracts import MasterFileRef
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 _VERIFIED_DB_KEYS: set[tuple[str, int]] = set()
 _VERIFIED_RO_DB_KEYS: set[tuple[str, int]] = set()
 
@@ -816,6 +816,10 @@ CREATE TABLE IF NOT EXISTS p115_accounts (
 );
 """
 
+_MIGRATION_V11 = """
+ALTER TABLE rapid_job_items ADD COLUMN move_source_snapshot TEXT NOT NULL DEFAULT '';
+"""
+
 MIGRATIONS: list[tuple[int, str]] = [
     (1, _MIGRATION_V1),
     (2, _MIGRATION_V2),
@@ -827,6 +831,7 @@ MIGRATIONS: list[tuple[int, str]] = [
     (8, _MIGRATION_V8),
     (9, _MIGRATION_V9),
     (10, _MIGRATION_V10),
+    (11, _MIGRATION_V11),
 ]
 
 

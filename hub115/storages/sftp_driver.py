@@ -850,6 +850,16 @@ class SftpStorageDriver:
         else:
             self._sftp_batch([f"-rm {self._sftp_quote(rp)}"])
 
+    def unlink(self, rel_path: str) -> None:
+        self._assert_writable()
+        rp = self._remote_path(normalize_rel_path(rel_path))
+        if self.backend == "paramiko":
+            self._get_sftp()[1].remove(rp)
+        elif self._ssh_bin:
+            self._ssh_exec_bytes(f"rm -- {shlex.quote(rp)}", timeout=30)
+        else:
+            raise StorageError("SFTP 缺少可安全删除单文件的后端", status=501)
+
     def rmdir(self, rel_path: str) -> None:
         """只删空目录，非空时抛错。"""
         self._assert_writable()
