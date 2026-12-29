@@ -768,6 +768,7 @@ class UniversalTransferEngine:
 
     def _scan_source(self) -> str:
         assert self._conn is not None
+        move_delete_source = getattr(self, "_move_delete_source", False)
         with self._db_lock:
             already = bool(
                 self._conn.execute(
@@ -780,7 +781,7 @@ class UniversalTransferEngine:
                 flag = self._conn.execute("SELECT json_extract(options_json, '$._scan_incomplete') FROM rapid_jobs WHERE id = ?", (self._job_id,)).fetchone()
                 missing = "源端扫描不完整：任务缺少扫描完整性记录（升级前创建）" if self._sync_mode == "sync" else ""
                 self._scan_incomplete = self._sync_stats["scan_incomplete"] = missing if flag[0] is None else str(flag[0])
-                if self._move_delete_source:
+                if move_delete_source:
                     dirs = self._conn.execute(
                         "SELECT json_extract(options_json, '$._move_source_dirs') FROM rapid_jobs WHERE id=?",
                         (self._job_id,),
@@ -830,7 +831,7 @@ class UniversalTransferEngine:
                 nm = sanitize_115_name(nm)
             st_i = str(f.get("state") or "pending")
             move_snapshot = ""
-            if self._move_delete_source:
+            if move_delete_source:
                 if sk == "115":
                     move_snapshot = json.dumps({"fid": f.get("fid") or "", "sha1": f.get("sha1") or ""})
                 else:
@@ -864,7 +865,7 @@ class UniversalTransferEngine:
                 )
             self._conn.execute("UPDATE rapid_jobs SET current_name = '', heartbeat_at = ? WHERE id = ?", (now, self._job_id))
             self._conn.execute("UPDATE rapid_jobs SET options_json = json_set(options_json, '$._scan_incomplete', ?) WHERE id = ?", (self._scan_incomplete, self._job_id))
-            if self._move_delete_source and self._move_source_dirs:
+            if move_delete_source and self._move_source_dirs:
                 self._conn.execute(
                     "UPDATE rapid_jobs SET options_json=json_set(options_json, '$._move_source_dirs', json(?)) WHERE id=?",
                     (json.dumps(sorted(self._move_source_dirs)), self._job_id),
@@ -1096,6 +1097,7 @@ class UniversalTransferEngine:
     def _scan_selected_source(self) -> tuple[str, list[dict[str, Any]]]:
         """按云盘多选条目（文件与文件夹混合）精准扫描源文件，单文件零额外列举。"""
         sk = self._src_ep["kind"]
+        move_delete_source = getattr(self, "_move_delete_source", False)
         files: list[dict[str, Any]] = []
         file_sel_owners: list[int] = []
         orig_dir_mode = self._dir_mode
@@ -1124,10 +1126,10 @@ class UniversalTransferEngine:
                         sz = max(0, int(sel.get("size") or 0))
                         sha1 = str(sel.get("sha1") or "").strip().upper()
                         mt = max(0, int(sel.get("mtime") or 0))
-                        if self._move_delete_source or not pc or not nm:
+                        if move_delete_source or not pc or not nm:
                             try:
                                 info = src_api.get_item_info(fid)
-                                if self._move_delete_source:
+                                if move_delete_source:
                                     pc, nm, sz, sha1, mt = "", "", 0, "", 0
                                 pc = pc or str(info.get("pickcode") or "")
                                 nm = nm or str(info.get("name") or fid)
@@ -1180,7 +1182,7 @@ class UniversalTransferEngine:
                             nm = ent.name or nm
                             sz = max(0, int(ent.size or 0))
                             mt = max(0, int(ent.mtime or 0))
-                            if self._move_delete_source:
+                            if move_delete_source:
                                 move_snapshot = self._mount_move_snapshot(ent)
                         except Exception as exc:
                             self._log(f"[hub115-backup] 读取挂载文件元信息失败 ({rel_p}): {exc}")
@@ -1272,6 +1274,7 @@ class UniversalTransferEngine:
 
     def _scan_mount_source(self, *, override_root_rel: Optional[str] = None) -> tuple[str, list[dict[str, Any]]]:
         assert self._mount_src is not None
+        move_delete_source = getattr(self, "_move_delete_source", False)
         root_rel = str(override_root_rel if override_root_rel is not None else (self._src_ep.get("id") or "")).strip("/")
         root_name = root_rel.rsplit("/", 1)[-1] if root_rel else str(self._src_ep.get("mount_name") or "")
         base_rel = root_name if (self._dir_mode == "keep_root" and root_name) else ""
@@ -1303,7 +1306,7 @@ class UniversalTransferEngine:
                 if ent.name.endswith(".hub115.part"):
                     continue
                 if ent.is_dir:
-                    if self._move_delete_source and ent.is_link:
+                    if move_delete_source and ent.is_link:
                         continue
                     if ent.rel_path in seen:
                         continue
@@ -1315,7 +1318,7 @@ class UniversalTransferEngine:
                         self._scan_incomplete = f"源端扫描不完整：/{ent.rel_path} 超过目录层级上限"
                         continue
                     seen.add(ent.rel_path)
-                    if self._move_delete_source:
+                    if move_delete_source:
                         self._move_source_dirs.add(ent.rel_path)
                     q.append((ent.rel_path, next_rel, depth + 1))
                 else:
@@ -1329,7 +1332,7 @@ class UniversalTransferEngine:
                     files.append(
                         {
                             "src_id": ent.rel_path,
-                            "move_source_snapshot": self._mount_move_snapshot(ent) if self._move_delete_source else "",
+                            "move_source_snapshot": self._mount_move_snapshot(ent) if move_delete_source else "",
                             "rel_dir": cur_rel,
                             "name": ent.name,
                             "size": sz,
