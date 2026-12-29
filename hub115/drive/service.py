@@ -41,6 +41,7 @@ from .emby_index import EmbyLocalIndex
 from .filetypes import FileFilter
 from .policy import DirCachePolicyStore
 from .recycle import RecycleMixin
+from .starindex import StarIndex
 from .subtree import P115SubtreeCache, P115SubtreeSnapshot
 from .scope import (
     check_protected_node,
@@ -202,6 +203,7 @@ class DriveService(RecycleMixin):
         # 写操作与手动刷新均会精准失效；与默认策略 15 分钟（900s）对齐，大幅减少超大容器重复翻页
         self.cache = PageCache(max_entries=240, list_ttl=900.0, search_ttl=20.0)
         self.registry = ItemRegistry(max_items=20000, max_paths=2000)
+        self.star_index = StarIndex(cfg_getter, provider=self._provider, logger=self._logger)
         # 非根目录子文件夹按需内存子树缓存（15 分钟 TTL，<=2.5 万文件自动平铺成树，0ms 瞬开 + 文件夹大小）
         self.subtree_cache = P115SubtreeCache(
             ttl=900.0,
@@ -320,7 +322,8 @@ class DriveService(RecycleMixin):
             self._cache_uid = uid_s
             self.reset_clients_only()
             return
-        if uid_s and self._cache_uid and self._cache_uid != uid_s:
+        uid_changed = bool(uid_s and self._cache_uid and self._cache_uid != uid_s)
+        if uid_changed:
             self._log(f"[hub115-cache] 主账号 uid 已变化，清空全部内存缓存（磁盘快照保留）")
         self.flush_pending_persists()
         self.reset_clients_only()
@@ -329,6 +332,7 @@ class DriveService(RecycleMixin):
             self._recon_tasks.clear()
         self.cache.clear()
         self.registry.clear()
+        self.star_index.reset(delete_disk=uid_changed)
         self.subtree_cache.clear()
         self.emby_index.invalidate()
         with self._bypass_lock:
@@ -1505,6 +1509,7 @@ class DriveService(RecycleMixin):
     def close(self) -> None:
         """服务关闭：停止后台线程、先把防抖中的修补快照立即落盘，再关闭客户端（不清缓存、不删盘）。"""
         self._closing.set()
+        self.star_index.close()
         with self._persist_cv:
             self._persist_cv.notify_all()
         with self._recon_cv:
@@ -1799,6 +1804,7 @@ class DriveService(RecycleMixin):
                         self.registry.remember_dir_path(pcid, path_nodes)
                     self.registry.remember_items(group, fallback_pid=pcid, parent_path_nodes=path_nodes)
                     _, decorated = decorate_page_items(scopes, cfg, pcid, path_nodes, group)
+                    self.star_index.overlay_items(decorated)
                     children[pcid] = decorated
                     counts[pcid] = cnt
                     total += len(decorated)
@@ -1818,6 +1824,7 @@ class DriveService(RecycleMixin):
                     "folders": len(children),
                     "truncated": truncated or bool(queue),
                     "max_items": cap,
+                    "star_rev": self.star_index.star_rev,
                     "cooldown": self._cooldown_seconds(),
                 }
 
@@ -1922,6 +1929,9 @@ class DriveService(RecycleMixin):
                 with self._ro_conn() as conn:
                     scopes = self._load_scopes(conn, cfg)
                     dir_scope, decorated = decorate_page_items(scopes, cfg, cid_s, path_nodes, raw_page.get("items") or [])
+                self.star_index.overlay_items(decorated)
+                if not local_only:
+                    self._maybe_bg_warm_stars()
                 rem_tree = hit_tree.remaining_ttl()
                 exp_ts = int(time.time() + rem_tree) if rem_tree > 0.0 else 0
                 t_root = hit_tree.root_cid
@@ -1946,6 +1956,7 @@ class DriveService(RecycleMixin):
                     "tree_reconciling": self.is_reconcile_pending(t_root),
                     "tree_root": t_root,
                     "cache_rev": self._cache_rev_token(hit_tree),
+                    "star_rev": self.star_index.star_rev,
                     "sqlite_index": False,
                     "cache_policy": pol,
                     "cache_expires_at": exp_ts,
@@ -1975,6 +1986,9 @@ class DriveService(RecycleMixin):
                         self.registry.remember_dir_path(cid_s, path_nodes)
                         self.registry.remember_items(sq_page.get("items") or [], fallback_pid=cid_s, parent_path_nodes=path_nodes)
                         dir_scope, decorated = decorate_page_items(scopes, cfg, cid_s, path_nodes, sq_page.get("items") or [])
+                        self.star_index.overlay_items(decorated)
+                        if not local_only:
+                            self._maybe_bg_warm_stars()
                         return {
                             "cid": cid_s,
                             "path": path_nodes,
@@ -1988,6 +2002,7 @@ class DriveService(RecycleMixin):
                             "tree_warming": False,
                             "sqlite_index": True,
                             "cache_rev": str(sq_page.get("cache_rev") or "s:0"),
+                            "star_rev": self.star_index.star_rev,
                             "cache_policy": pol,
                             "cooldown": self._cooldown_seconds(),
                         }
@@ -2145,6 +2160,7 @@ class DriveService(RecycleMixin):
                         cached_pg = dict(disk_pg[0])
                         if int(cached_pg.get("limit") or 0) >= lim or int(cached_pg.get("count") or 0) <= len(cached_pg.get("items") or []):
                             cached_pg["items"] = list(cached_pg.get("items") or [])[:lim]
+                            cached_pg["_from_disk"] = True
                             return cached_pg
                 self._raise_if_cooldown()
                 with self._read_lane.acquire():
@@ -2196,11 +2212,16 @@ class DriveService(RecycleMixin):
                     it.update(ds)
 
         cfg = self._cfg_getter()
+        is_real_live = (not from_cache) and (not bool(raw_page.get("_from_disk")))
+        if is_real_live:
+            self.star_index.absorb_live_items(raw_items)
         with self._ro_conn() as conn:
             scopes = self._load_scopes(conn, cfg)
             # 用本地 SQLite 零 API 回填所有 Emby 映射根及其中间聚合父目录（如 01.Emby_Movies_Done）大小
             self.emby_index.backfill_mapping_root_sizes(conn, scopes, raw_items, parent_path_nodes=path_nodes)
             dir_scope, decorated = decorate_page_items(scopes, cfg, cid_s, path_nodes, raw_items)
+        self.star_index.overlay_items(decorated, from_live=is_real_live)
+        self._maybe_bg_warm_stars()
 
         # 若当前页已涵盖本目录全部子项且所有子目录都已有精确大小，顺手向上汇总记录本目录大小（0 API）
         tot_cnt = int(raw_page.get("count") or 0)
@@ -2256,6 +2277,7 @@ class DriveService(RecycleMixin):
             "tree_oversized": bool((not tree_warming) and (not tree_cached) and cid_s != "0" and self.subtree_cache.is_oversized(cid_s)),
             "sqlite_index": False,
             "cache_rev": self._cache_rev_token(self.subtree_cache.find_tree(cid_s) if tree_cached else None),
+            "star_rev": self.star_index.star_rev,
             "cache_policy": pol,
             "cache_expires_at": (
                 int(time.time() + (self.subtree_cache.find_tree(cid_s).remaining_ttl() if tree_cached and self.subtree_cache.find_tree(cid_s) is not None else (self.cache.get_remaining_ttl(key) or 0.0)))
@@ -2329,11 +2351,15 @@ class DriveService(RecycleMixin):
             path_nodes = self.registry.get_dir_path(cid_s) or []
 
         cfg = self._cfg_getter()
+        is_live_s = (not from_cache) and (not tree_cached)
+        if is_live_s:
+            self.star_index.absorb_live_items(raw_res.get("items") or [])
         with self._ro_conn() as conn:
             scopes = self._load_scopes(conn, cfg)
             dir_scope, decorated = decorate_page_items(
                 scopes, cfg, cid_s, path_nodes, raw_res.get("items") or [], is_search=True
             )
+        self.star_index.overlay_items(decorated, from_live=is_live_s)
 
         return {
             "cid": cid_s,
@@ -2346,6 +2372,7 @@ class DriveService(RecycleMixin):
             "scope": dir_scope,
             "from_cache": from_cache,
             "tree_cached": tree_cached,
+            "star_rev": self.star_index.star_rev,
             "cooldown": self._cooldown_seconds(),
         }
 
@@ -2449,11 +2476,15 @@ class DriveService(RecycleMixin):
             self.registry.remember_items(raw_res.get("items") or [], fallback_pid=cid_s)
 
         cfg = self._cfg_getter()
+        is_live_f = (not from_cache) and (filter_source == "live")
+        if is_live_f:
+            self.star_index.absorb_live_items(raw_res.get("items") or [])
         with self._ro_conn() as conn:
             scopes = self._load_scopes(conn, cfg)
             dir_scope, decorated = decorate_page_items(
                 scopes, cfg, cid_s, path_nodes, raw_res.get("items") or [], is_search=True
             )
+        self.star_index.overlay_items(decorated, from_live=is_live_f)
 
         next_off = int(
             raw_res.get("next_offset")
@@ -2481,7 +2512,210 @@ class DriveService(RecycleMixin):
             "tree_cached": tree_cached,
             "tree_warming": False,
             "cache_rev": cache_rev,
+            "star_rev": self.star_index.star_rev,
             "cooldown": self._cooldown_seconds(),
+        }
+
+    # ============================================================ 星标文件（账号级 StarIndex）
+
+    def _refresh_star_index(self, *, force: bool = True) -> dict[str, Any]:
+        """单飞拉取当前 115 账号全部星标文件并更新本地 StarIndex，同时登记注册表供跨目录操作使用。"""
+        def _fetch_page(off: int, lim: int) -> dict[str, Any]:
+            self._raise_if_cooldown()
+            with self._read_lane.acquire():
+                self._raise_if_cooldown()
+                try:
+                    api, _ = self._ensure_client("read")
+                    pg = api.list_starred_page(offset=off, limit=lim)
+                except Exception as exc:
+                    raise self._wrap_api_exc(exc) from exc
+            if pg.get("items"):
+                self.registry.remember_items(pg["items"])
+            return pg
+
+        return self.star_index.refresh(_fetch_page, force=force)
+
+    def _maybe_bg_warm_stars(self) -> None:
+        """首次浏览目录或超过 6 小时未同步时，在后台低优先级拉取一次星标索引（绝不阻塞目录响应）。"""
+        if self._closing.is_set() or self._cooldown_seconds() > 0:
+            return
+        if not self.star_index.should_bg_warm():
+            return
+
+        def _bg() -> None:
+            try:
+                if self._closing.is_set() or self._cooldown_seconds() > 0:
+                    return
+                self._refresh_star_index(force=False)
+            except Exception:
+                pass
+
+        try:
+            threading.Thread(target=_bg, name=f"hub115-star-warm-{self._provider}", daemon=True).start()
+        except Exception:
+            pass
+
+    def _lookup_item_for_star(self, fid: str) -> Optional[dict[str, Any]]:
+        it = self.registry.get(fid)
+        if it is not None and it.get("name"):
+            return dict(it)
+        sub = self.subtree_cache.find_item(fid)
+        if sub is not None and sub.get("name"):
+            return dict(sub)
+        return None
+
+    def list_starred(
+        self,
+        *,
+        offset: int = 0,
+        limit: int = 200,
+        order: str = "star_time",
+        asc: bool = False,
+        file_filter: Optional[FileFilter] = None,
+        q: str = "",
+        force: bool = False,
+        local_only: bool = False,
+    ) -> dict[str, Any]:
+        """列出当前 115 账号全部星标文件与文件夹（120s 内 0 API，支持排序、分类/后缀筛选与本地搜索）。"""
+        if local_only and force:
+            raise DriveError("local_only 与 force 不能同时启用", status=400)
+        eff_order = str(order or "star_time").strip()
+        if eff_order not in ("star_time", "file_name", "file_size", "user_utime", "file_type"):
+            raise DriveError(f"不支持的星标排序字段: {eff_order!r}", status=400)
+
+        from_cache = True
+        served_stale = False
+        if not local_only and self.star_index.needs_sync_refresh(force=force):
+            st_cur = self.star_index.status()
+            if self._cooldown_seconds() > 0 and not force and st_cur["fetched_at"] > 0:
+                served_stale = True
+            else:
+                try:
+                    self._refresh_star_index(force=force)
+                    from_cache = False
+                except Exception:
+                    if not force and st_cur["fetched_at"] > 0:
+                        served_stale = True
+                    else:
+                        raise
+
+        res = self.star_index.query(
+            offset=offset,
+            limit=limit,
+            order=eff_order,
+            asc=bool(asc),
+            file_filter=file_filter,
+            q=q,
+        )
+        raw_items = res.get("items") or []
+        if raw_items:
+            self.registry.remember_items(raw_items)
+
+        cfg = self._cfg_getter()
+        with self._ro_conn() as conn:
+            scopes = self._load_scopes(conn, cfg)
+            dir_scope, decorated = decorate_page_items(scopes, cfg, "0", [], raw_items, is_search=True)
+        for row in decorated:
+            row["is_star"] = 1
+
+        return {
+            "cid": "0",
+            "star_mode": True,
+            "path": [],
+            "count": int(res.get("count") or 0),
+            "total_starred": int(res.get("total_starred") or 0),
+            "offset": int(res.get("offset") or 0),
+            "limit": int(res.get("limit") or limit),
+            "has_more": bool(res.get("has_more")),
+            "items": decorated,
+            "scope": dir_scope,
+            "from_cache": from_cache,
+            "tree_cached": True,
+            "tree_warming": False,
+            "sqlite_index": False,
+            "filter": file_filter.to_dict() if file_filter is not None else None,
+            "filter_source": "tree" if file_filter is not None else "",
+            "keyword": str(q or "").strip(),
+            "cache_rev": f"star:{res['star_rev']}",
+            "star_rev": int(res["star_rev"]),
+            "fetched_at": int(res.get("fetched_at") or 0),
+            "stale": bool(res.get("stale") or served_stale),
+            "complete": bool(res.get("complete")),
+            "cooldown": self._cooldown_seconds(),
+        }
+
+    def set_star(
+        self,
+        *,
+        fids: Sequence[str],
+        star: bool = True,
+        from_cid: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """
+        设置或取消 115 文件/文件夹星标（O(k) 原地修补 StarIndex，绝不触发整树重扫、STRM 同步或 Emby 通知）。
+        """
+        del from_cid
+        if not isinstance(star, bool):
+            raise DriveError("star 参数必须为布尔值 (true / false)", status=400)
+        fid_list = _validate_fids(list(fids))
+        if not fid_list:
+            raise DriveError("请至少选择一项", status=400)
+        if len(fid_list) > 5000:
+            raise DriveError(f"单次最多批量操作 5,000 项（当前 {len(fid_list)} 项）", status=400)
+
+        self._raise_if_cooldown()
+        with self._write_lane.acquire():
+            self._raise_if_cooldown()
+            try:
+                api, _ = self._ensure_client("write")
+                res = api.set_star(fid_list, star=star)
+            except Exception as exc:
+                partial_done = getattr(exc, "star_done", None)
+                if partial_done:
+                    self.star_index.apply_local_write(
+                        partial_done,
+                        star=star,
+                        item_lookup=self._lookup_item_for_star,
+                    )
+                raise self._wrap_api_exc(exc) from exc
+
+        done_ids = list(res.get("done") or [])
+        uncertain_ids = list(res.get("uncertain") or [])
+        failed_ids = list(res.get("failed") or [])
+
+        if uncertain_ids:
+            reconciled = False
+            try:
+                self._refresh_star_index()
+                reconciled = True
+            except Exception:
+                reconciled = False
+            if reconciled:
+                for ufid in uncertain_ids:
+                    in_star = self.star_index.has_id(ufid)
+                    if in_star == star:
+                        done_ids.append(ufid)
+                    else:
+                        failed_ids.append(ufid)
+            else:
+                failed_ids.extend(uncertain_ids)
+
+        star_rev = self.star_index.star_rev
+        if done_ids:
+            star_rev = self.star_index.apply_local_write(
+                done_ids,
+                star=star,
+                item_lookup=self._lookup_item_for_star,
+            )
+        if not done_ids and failed_ids:
+            raise DriveError("设置星标失败（部分或全部文件在云端可能已被删除或暂时不可操作）", status=409)
+        return {
+            "ok": True,
+            "star": star,
+            "channel": str(res.get("channel") or ""),
+            "done": done_ids,
+            "failed": failed_ids,
+            "star_rev": star_rev,
         }
 
     def get_item_info(self, fid: str, *, force: bool = False) -> dict[str, Any]:
@@ -3185,6 +3419,7 @@ class DriveService(RecycleMixin):
             cloud_state="done",
             cloud_detail={"renamed": [fid_s]},
         )
+        self.star_index.on_rename(fid_s, clean_name)
         return {
             "ok": True,
             "op_id": op_id,
@@ -3212,11 +3447,14 @@ class DriveService(RecycleMixin):
             except Exception as exc:
                 raise self._wrap_api_exc(exc) from exc
             try:
-                resp = api.gate.call(
-                    "fs_top",
-                    lambda: api.cookie_client.fs_top(fid_list, top=bool(top)),
-                    channel="cookie",
-                )
+                if hasattr(api, "_call_cookie"):
+                    resp = api._call_cookie("fs_top", lambda c: c.fs_top, fid_list, top=bool(top))
+                else:
+                    resp = api.gate.call(
+                        "fs_top",
+                        lambda: api.cookie_client.fs_top(fid_list, top=bool(top)),
+                        channel="cookie",
+                    )
             except Exception as exc:
                 raise self._wrap_api_exc(exc) from exc
         if not isinstance(resp, dict) or resp.get("state") not in (True, 1, "1"):
@@ -3226,7 +3464,7 @@ class DriveService(RecycleMixin):
         # 原地修补内存树、对 Emby SQLite 直读目录开启短暂回源，并失效父目录分页缓存与磁盘首页快照
         t_hit = self.subtree_cache.find_tree(from_s)
         if t_hit is not None and t_hit.patch_top(fid_list, top=bool(top)):
-            self._schedule_persist_tree(t_hit)
+            self._schedule_persist([t_hit])
         self._invalidate_cheap([from_s], [self.registry.get_dir_path(from_s) or []])
         self._mark_live_bypass([from_s], ttl=300.0)
         try:
@@ -3573,6 +3811,8 @@ class DriveService(RecycleMixin):
                 "error": partial_err,
             },
         )
+        if moved_fids:
+            self.star_index.on_move(moved_fids, dst_s)
         return {
             "ok": True,
             "op_id": op_id,
@@ -3736,6 +3976,10 @@ class DriveService(RecycleMixin):
             cloud_state="partial" if failed_fids else "done",
             cloud_detail={"deleted": len(deleted_fids), "error": partial_err},
         )
+        if deleted_fids:
+            del_set = set(deleted_fids)
+            had_dirs_del = any(bool(it.get("is_dir")) for it in items if str(it.get("id") or "") in del_set)
+            self.star_index.on_delete(deleted_fids, had_dirs=had_dirs_del)
         return {
             "ok": True,
             "op_id": op_id,

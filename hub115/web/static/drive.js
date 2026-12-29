@@ -124,6 +124,12 @@
         delDstCid: "",
         delPreview: null,
         delExpectText: "",
+        // 115 星标虚拟视图状态（与搜索/筛选并列为第 3 种虚拟列表，支持主号与副号）
+        starMode: false,
+        starRev: 0,
+        starMeta: null,
+        starSavedOrder: null,
+        starBusyFids: new Set(),
         // 连续滚动 & 虚拟列表状态
         win: window.HubScroll ? window.HubScroll.createWin() : { nextOffset: 0, nextToken: "", hasMore: false, origin: "live", rev: "", state: "idle", err: "", autoPages: 0, dirty: false, seq: 0, lastFetchAt: 0, treeOversized: false, revRestarts: 0, filling: false },
         appendAbort: null,
@@ -230,7 +236,7 @@
     }
 
     function isVirtualList(v) {
-        return !!(v && (v.searchMode || isFilterOn(v)));
+        return !!(v && (v.searchMode || isFilterOn(v) || v.starMode));
     }
 
     function filterKeyOf(v) {
@@ -250,6 +256,7 @@
 
     function isFilterBlockedRoot(v) {
         const view = v || D;
+        if (view && view.starMode) return false;
         const s = (view && view.src) || { kind: "115" };
         if (s.kind === "115") return String(view.cid || "0") === "0";
         if (s.kind === "p115") return String(s.p115Cid || view.cid || "0") === "0";
@@ -743,6 +750,8 @@
         let h = "#drive";
         if (isGD()) {
             h = `#drive/gd/${D.src.driveId}/${encodeURIComponent(D.src.folderId || "root")}`;
+        } else if (D.starMode && !isMount()) {
+            h = isP115() ? `#drive/star/p/${D.src.p115Id}` : "#drive/star";
         } else if (isP115()) {
             h = `#drive/p/${D.src.p115Id}/${encodeURIComponent(D.src.p115Cid || "0")}`;
         } else if (isMount()) {
@@ -834,6 +843,8 @@
         $("#drvShell").classList.toggle("mode-mount", mt);
         $("#drv115Nav").style.display = (gd || mt) ? "none" : "";
         const isAny115Now = !gd && !mt;
+        const stSc = $("#drvStarShortcut");
+        if (stSc) stSc.style.display = isAny115Now ? "" : "none";
         const offSc = $("#drvOfflineShortcut");
         if (offSc) offSc.style.display = isAny115Now ? "" : "none";
         const shSc = $("#drvShareShortcut");
@@ -844,7 +855,9 @@
         $("#drvGdRapidCurBtn").style.display = gd ? "" : "none";
         const gt = $("#drvGlobalTools");
         if (gt) gt.style.display = gd ? "" : "none";
-        $("#drvSearchInp").placeholder = mt ? "搜索当前目录文件名…" : (gd ? "过滤当前页文件名…" : "过滤当前页 · 无结果自动云搜…");
+        $("#drvSearchInp").placeholder = (isAny115Now && D.starMode)
+            ? "搜索星标文件名…"
+            : (mt ? "搜索当前目录文件名…" : (gd ? "过滤当前页文件名…" : "过滤当前页 · 无结果自动云搜…"));
         renderCloudList();
         renderTabs();
         renderActionState();
@@ -864,7 +877,58 @@
         renderActionState();
     }
 
+    function enterStarView() {
+        if (!isAny115()) return;
+        closeRecycleIfOpen();
+        closeFilterPop();
+        cancelSearchAutoTimer();
+        clearMainFilterStateOnly();
+        if (D.flatMode || D.expanded.size > 0) resetExpand();
+        if (D.insTimer) { clearTimeout(D.insTimer); D.insTimer = null; }
+        if (D.insAbort) { try { D.insAbort.abort(); } catch (_) {} D.insAbort = null; }
+        if (!D.starMode) {
+            D.starSavedOrder = { order: D.order || "file_name", asc: D.asc !== false };
+            D.order = "star_time";
+            D.asc = false;
+        }
+        D.starMode = true;
+        D.cid = "0";
+        if (isP115()) D.src.p115Cid = "0";
+        D.path = [];
+        D.page = 1;
+        D.searchMode = false;
+        D.searchQ = "";
+        D.localFilter = "";
+        D.starServerFiltered = false;
+        D.searchAutoTriggered = false;
+        D.searchBaseSnap = null;
+        const sInp = $("#drvSearchInp");
+        const sClr = $("#drvSearchClr");
+        if (sInp) sInp.value = "";
+        if (sClr) sClr.style.display = "none";
+        $("#drvShell").classList.remove("rail-open");
+        syncSourceChrome();
+        fetchPage();
+    }
+
+    function leaveStarView() {
+        if (!D.starMode) return;
+        D.starMode = false;
+        D.starMeta = null;
+        D.starServerFiltered = false;
+        if (D.starSavedOrder) {
+            D.order = D.starSavedOrder.order || "file_name";
+            D.asc = D.starSavedOrder.asc !== false;
+            D.starSavedOrder = null;
+        } else if (D.order === "star_time") {
+            D.order = "file_name";
+            D.asc = true;
+        }
+    }
+
     async function switchSource(target) {
+        const keepStar = !!(D.starMode && (!target || target.kind === "115" || target.kind === "p115") && !(target && (target.cid || target.p115Cid)));
+        if (!keepStar) leaveStarView();
         closeRecycleIfOpen();
         cancelSearchAutoTimer();
         D.searchAutoTriggered = false;
@@ -1273,7 +1337,9 @@
         const lkMode = (window.HubLinks && window.HubLinks.activeMode) ? window.HubLinks.activeMode() : "";
         const subOn = rbOn || !!lkMode;
         const rootBtn = $("#drvRootShortcut");
-        if (rootBtn) rootBtn.classList.toggle("on", !subOn && !isGD() && !isMount() && D.cid === "0" && !D.searchMode);
+        if (rootBtn) rootBtn.classList.toggle("on", !subOn && !isGD() && !isMount() && D.cid === "0" && !D.searchMode && !D.starMode);
+        const stBtn = $("#drvStarShortcut");
+        if (stBtn) stBtn.classList.toggle("on", !subOn && !isGD() && !isMount() && !!D.starMode);
         const rbBtn = $("#drvRecycleShortcut");
         if (rbBtn) rbBtn.classList.toggle("on", rbOn);
         const offBtn = $("#drvOfflineShortcut");
@@ -1283,7 +1349,7 @@
         const rcBtn = $("#drvRecvShortcut");
         if (rcBtn) rcBtn.classList.toggle("on", lkMode === "received");
         $$("#drvMapList .drv-nav-item").forEach((b) => {
-            b.classList.toggle("on", !subOn && !isGD() && !isMount() && !D.searchMode && !!b.dataset.cid && b.dataset.cid === D.cid);
+            b.classList.toggle("on", !subOn && !isGD() && !isMount() && !D.searchMode && !D.starMode && !!b.dataset.cid && b.dataset.cid === D.cid);
         });
     }
 
@@ -1780,12 +1846,12 @@
     }
 
     function mainViewSig() {
-        return `${curProvKey()}|${folderIdOfView(D)}|${D.order}|${D.asc ? 1 : 0}|${D.searchMode ? D.searchQ : ""}|${filterKeyOf(D)}|${isMount() ? D.localFilter : ""}`;
+        return `${curProvKey()}|${D.starMode ? "star" : folderIdOfView(D)}|${D.order}|${D.asc ? 1 : 0}|${D.searchMode ? D.searchQ : ""}|${filterKeyOf(D)}|${(isMount() || D.starMode) ? D.localFilter : ""}`;
     }
 
     // M9：挂载扫描轮询签名不含 localFilter，避免扫描期间在搜索框打字意外丢弃轮询
     function mainFilterPollSig() {
-        return `${curProvKey()}|${folderIdOfView(D)}|${D.order}|${D.asc ? 1 : 0}|${filterKeyOf(D)}`;
+        return `${curProvKey()}|${D.starMode ? "star" : folderIdOfView(D)}|${D.order}|${D.asc ? 1 : 0}|${filterKeyOf(D)}`;
     }
 
     function abortMainAppend() {
@@ -1939,6 +2005,8 @@
                 id: it.id, parent_id: it.parent_id, name: it.name, is_dir: !!it.is_dir,
                 size: it.size, mtime: it.mtime, ext: it.ext, pickcode: it.pickcode,
                 sha1: it.sha1, ctrl: it.ctrl, locked: it.locked, lock_reason: it.lock_reason,
+                is_top: Number(it.is_top || 0) === 1 ? 1 : 0,
+                is_star: (it.is_star === 1 || it.is_star === 0) ? it.is_star : null,
                 can_rapid: it.can_rapid, no_rapid_reason: it.no_rapid_reason,
                 size_ready: !!it.size_ready, size_partial: !!it.size_partial,
                 file_count: it.file_count, folder_count: it.folder_count,
@@ -2034,6 +2102,22 @@
         const base = s.kind === "p115" ? `/api/p115/${s.p115Id}` : "/api/drive";
         const c = s.kind === "p115" ? (s.p115Cid || v.cid || "0") : (v.cid || "0");
         const loQ = localOnly ? "&local_only=1" : "";
+        if (v.starMode) {
+            const p = new URLSearchParams({
+                offset: String(off),
+                limit: String(lim),
+                o: ord,
+                asc: asc ? "1" : "0",
+            });
+            if (isFilterOn(v)) {
+                if (v.fileFilter.type) p.set("type", v.fileFilter.type);
+                else if (v.fileFilter.suffix) p.set("suffix", v.fileFilter.suffix);
+            }
+            if (v.localFilter && String(v.localFilter).trim()) p.set("q", String(v.localFilter).trim());
+            if (force) p.set("force", "1");
+            if (localOnly) p.set("local_only", "1");
+            return `${base}/starred?${p.toString()}`;
+        }
         if (v.searchMode && v.searchQ) {
             return `${base}/search?cid=${encodeURIComponent(c)}&q=${encodeURIComponent(v.searchQ)}&offset=${off}&limit=${lim}${force ? "&force=1" : ""}${loQ}`;
         }
@@ -2083,6 +2167,12 @@
             treeOversized: D.treeOversized,
             sqliteIndex: D.sqliteIndex,
             cacheRev: D.cacheRev,
+            starMode: !!D.starMode,
+            starRev: Number(D.starRev || 0),
+            starMeta: D.starMeta ? Object.assign({}, D.starMeta) : null,
+            starSavedOrder: D.starSavedOrder ? Object.assign({}, D.starSavedOrder) : null,
+            starServerFiltered: !!D.starServerFiltered,
+            warmOrderDeferred: D.warmOrderDeferred ? Object.assign({}, D.warmOrderDeferred) : null,
             cachePolicy: D.cachePolicy,
             cacheExpiresAt: D.cacheExpiresAt,
             win: window.HubScroll ? window.HubScroll.cloneWin(D.win) : null,
@@ -2187,6 +2277,19 @@
                 renderHeadStat();
                 renderPager();
                 emitRowsEventThrottled(D.items.length);
+                if (D.locateTargetFid) {
+                    const hitLoc = D.items.find((x) => String(x.id) === D.locateTargetFid);
+                    if (hitLoc) {
+                        D.locateTargetFid = "";
+                        D.selected.clear();
+                        D.selected.add(hitLoc.id);
+                        D.focusFid = hitLoc.id;
+                        D.lastAnchorFid = hitLoc.id;
+                        syncRowSelectionUI();
+                        renderActionState();
+                        scrollMainToItemId(hitLoc.id);
+                    }
+                }
                 if (res.action === "done" || !w.hasMore) break;
                 // 让出一帧保证滚轮/点击零阻塞
                 await new Promise((resolve) => requestAnimationFrame(resolve));
@@ -2197,6 +2300,10 @@
                 renderTable();
                 renderHeadStat();
                 renderPager();
+                if (D.locateTargetFid) {
+                    D.locateTargetFid = "";
+                    toast("已进入所在目录（未在目录中找到目标文件）", "info");
+                }
                 try { document.dispatchEvent(new CustomEvent("hubdrive:rows", { detail: { count: D.items.length } })); } catch (_) {}
             }
         } catch (err) {
@@ -2438,6 +2545,7 @@
         D.fetchingPage = true;
         clearMainUserGesture();
         abortMainAppend();
+        D.warmOrderDeferred = null;
         if (D.abortCtrl) { try { D.abortCtrl.abort(); } catch (_) {} }
         const ctrl = new AbortController();
         D.abortCtrl = ctrl;
@@ -2601,8 +2709,11 @@
             }
             if (skelTimer) clearTimeout(skelTimer);
             const nextRev = String(data.cache_rev || "");
+            const nextStarRev = Number(data.star_rev || 0);
+            const prevStarRev = Number(D.starRev || 0);
+            const starRevSame = !nextStarRev || !prevStarRev || nextStarRev === prevStarRev;
             const expComplete = !D.expanded.size || Array.from(D.expanded).every((id) => D.expKids.has(id));
-            const sameSilentRev = !!(opts.silent && !force && !wasDirty && prevRev && nextRev && prevRev === nextRev && prevCid === curKeyId && D.items.length > 0 && D.viewState === "ok");
+            const sameSilentRev = !!(opts.silent && !force && !wasDirty && !D.starMode && prevRev && nextRev && prevRev === nextRev && starRevSame && prevCid === curKeyId && D.items.length > 0 && D.viewState === "ok");
 
             // S5：静默校验 rev 未变化时，保留已加载的全量 D.items 与 D.win，绝不用首批 200 条截断！
             if (sameSilentRev && expComplete && !data.tree_warming && !data.tree_reconciling && !data.tree_dirty) {
@@ -2624,7 +2735,7 @@
             const incomingIsLocal = (data && data.filter_source)
                 ? (data.filter_source === "tree" || data.filter_source === "scan")
                 : (isMount() || Boolean(data.sqlite_index || data.tree_cached));
-            if (scrollOn && opts.silent && !data.scanning && incomingIsLocal && prevCid === curKeyId && prevLoadedCount > reqLim) {
+            if (scrollOn && opts.silent && !data.scanning && !D.starMode && incomingIsLocal && prevCid === curKeyId && prevLoadedCount > reqLim) {
                 D.treeCached = !!data.tree_cached;
                 D.sqliteIndex = !!data.sqlite_index;
                 D.cacheRev = nextRev;
@@ -2704,6 +2815,13 @@
                 D.treeOversized = !!data.tree_oversized;
                 D.sqliteIndex = !!data.sqlite_index;
                 D.cacheRev = nextRev;
+                if (data.star_rev !== undefined) D.starRev = Number(data.star_rev || 0);
+                D.starMeta = D.starMode ? {
+                    fetchedAt: Number(data.fetched_at || 0),
+                    stale: !!data.stale,
+                    complete: data.complete !== false,
+                    totalStarred: Number(data.total_starred || data.count || 0),
+                } : null;
                 D.cachePolicy = data.cache_policy || null;
                 D.cacheExpiresAt = Number(data.cache_expires_at || 0);
                 if (data.cooldown > 0) setCooldown(data.cooldown);
@@ -2732,9 +2850,9 @@
             renderAll();
             if (D.locateTargetFid) {
                 const wantFid = D.locateTargetFid;
-                D.locateTargetFid = "";
                 const hit = D.items.find((x) => String(x.id) === wantFid);
                 if (hit) {
+                    D.locateTargetFid = "";
                     D.selected.clear();
                     D.selected.add(hit.id);
                     D.focusFid = hit.id;
@@ -2742,7 +2860,8 @@
                     syncRowSelectionUI();
                     renderActionState();
                     scrollMainToItemId(hit.id);
-                } else {
+                } else if (!(scrollOn && !data.scanning && D.win.origin === "local" && D.win.hasMore)) {
+                    D.locateTargetFid = "";
                     toast("已进入所在目录（目标文件不在当前页）", "info");
                 }
             }
@@ -2783,28 +2902,79 @@
         }
     }
 
+    function itemsOrderMatches(curItems, freshItems) {
+        if (!Array.isArray(curItems) || !Array.isArray(freshItems)) return true;
+        const n = Math.min(curItems.length, freshItems.length);
+        if (n === 0) return curItems.length === freshItems.length;
+        for (let i = 0; i < n; i++) {
+            if (String((curItems[i] && curItems[i].id) || "") !== String((freshItems[i] && freshItems[i].id) || "")) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    function enrichItemsInPlace(curItems, freshItems) {
+        if (!Array.isArray(curItems) || !curItems.length || !Array.isArray(freshItems) || !freshItems.length) return false;
+        const byId = new Map();
+        for (const x of freshItems) {
+            if (x && x.id) byId.set(String(x.id), x);
+        }
+        let changed = false;
+        for (const it of curItems) {
+            if (!it || !it.id) continue;
+            const fresh = byId.get(String(it.id));
+            if (!fresh) continue;
+            if (it.is_dir && fresh.size_ready) {
+                if (!it.size_ready || Number(it.size || 0) !== Number(fresh.size || 0) || Number(it.file_count || 0) !== Number(fresh.file_count || 0)) {
+                    it.size = Number(fresh.size || 0);
+                    it.file_count = Number(fresh.file_count || 0);
+                    it.folder_count = Number(fresh.folder_count || 0);
+                    it.size_ready = true;
+                    it.size_partial = !!fresh.size_partial;
+                    changed = true;
+                }
+            }
+            if (fresh.mtime && !it.mtime) { it.mtime = fresh.mtime; changed = true; }
+            if (fresh.is_top !== undefined && Number(it.is_top || 0) !== Number(fresh.is_top || 0)) {
+                it.is_top = Number(fresh.is_top || 0);
+                changed = true;
+            }
+            if (fresh.is_star !== undefined && fresh.is_star !== null && it.is_star !== fresh.is_star) {
+                it.is_star = fresh.is_star;
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
     function scheduleWarmBackfill() {
         if (D.warmTimer) { clearTimeout(D.warmTimer); D.warmTimer = null; }
         if (isMount()) return;
         const needPoll = !!(D.treeWarming || D.treeReconciling || D.treeDirty);
         if (!needPoll) return;
+        const wasWarming = !!D.treeWarming;
         const startRev = D.cacheRev || "";
         if (isGD()) {
             const snapDrive = D.src.driveId;
             const snapFolder = D.src.folderId;
             const snapTok = D.src.pageToken;
             const snapFltKey = filterKeyOf(D);
+            const snapOrd = D.order;
+            const snapAsc = D.asc;
+            const onlyReconcilingGd = !wasWarming && (D.treeReconciling || D.treeDirty);
             let tries = 0;
             const pollOnce = async () => {
                 tries++;
-                if (!isGD() || D.src.driveId !== snapDrive || D.src.folderId !== snapFolder || D.src.pageToken !== snapTok || filterKeyOf(D) !== snapFltKey) return;
+                if (!isGD() || D.src.driveId !== snapDrive || D.src.folderId !== snapFolder || D.src.pageToken !== snapTok || filterKeyOf(D) !== snapFltKey || D.order !== snapOrd || D.asc !== snapAsc) return;
                 try {
+                    const gdLim = isMainScroll() && window.HubScroll ? Math.min(window.HubScroll.LOCAL_LIMIT, Math.max(D.items.length, 200)) : D.limit;
                     const p = new URLSearchParams({
                         folder: snapFolder || "root",
                         corpus: D.src.corpus || "my_drive",
                         drive_id: D.src.sharedDriveId || "",
                         page_token: snapTok || "",
-                        limit: String(D.limit),
+                        limit: String(gdLim),
                         order: gdOrderKey(),
                         asc: D.asc ? "1" : "0",
                     });
@@ -2821,37 +2991,14 @@
                     }
                     if (!r.ok) return;
                     const data = await r.json().catch(() => ({}));
-                    if (!isGD() || D.src.driveId !== snapDrive || D.src.folderId !== snapFolder || D.src.pageToken !== snapTok || filterKeyOf(D) !== snapFltKey) return;
+                    if (!isGD() || D.src.driveId !== snapDrive || D.src.folderId !== snapFolder || D.src.pageToken !== snapTok || filterKeyOf(D) !== snapFltKey || D.order !== snapOrd || D.asc !== snapAsc) return;
                     const stillBusy = !!(data.tree_warming || data.tree_reconciling || data.tree_dirty);
                     const revChanged = !!(data.cache_rev && data.cache_rev !== startRev);
                     if (data.tree_cached && (!stillBusy || revChanged)) {
-                        if (isFilterOn(D)) {
-                            D.filterMeta = {
-                                recursive: true,
-                                source: "tree",
-                                partial: false,
-                                partialReason: "",
-                                scanning: false,
-                                scan: { dirs: 0, entries: 0 },
-                            };
-                        }
-                        if (isMainScroll()) {
-                            D.treeCached = true;
-                            D.treeWarming = !!data.tree_warming;
-                            D.treeReconciling = !!data.tree_reconciling;
-                            D.treeDirty = !!data.tree_dirty;
-                            D.treeOversized = false;
-                            D.cacheRev = String(data.cache_rev || D.cacheRev || "");
-                            D.cacheExpiresAt = Number(data.cache_expires_at || 0);
-                            rebuildMainFromLocal();
-                            renderBanners();
-                            if (!stillBusy) {
-                                if (D.expanded.size > 0) syncExpandAfterFetch(false);
-                                return;
-                            }
-                        } else {
-                            D.items = data.items || D.items;
-                            D.total = Number(data.total != null ? data.total : D.items.length);
+                        const freshItems = Array.isArray(data.items) ? data.items : [];
+                        if (wasWarming && !onlyReconcilingGd && !isFilterOn(D) && D.items.length > 0 && !itemsOrderMatches(D.items, freshItems)) {
+                            enrichItemsInPlace(D.items, freshItems);
+                            if (D.vlist) D.vlist.clearNodes();
                             D.treeCached = true;
                             D.treeWarming = !!data.tree_warming;
                             D.treeReconciling = !!data.tree_reconciling;
@@ -2861,20 +3008,14 @@
                             D.cacheRev = String(data.cache_rev || D.cacheRev || "");
                             D.cacheExpiresAt = Number(data.cache_expires_at || 0);
                             D.fetchedAt = Date.now();
-                            invalidateItemIndex();
-                            if (!isVirtualList(D)) {
-                                const isPermNow = !!(D.cachePolicy && D.cachePolicy.is_permanent);
-                                const mk = pageMemKey(curProvKey(), snapFolder || "root");
-                                if (mk) saveMainCacheSnapshot();
-                                const longTtlNow = !!(D.cachePolicy && D.cachePolicy.source !== "default" && Number(D.cachePolicy.effective_ttl || 0) >= 3600);
-                                if ((isPermNow || longTtlNow) && !D.src.pageToken && D.order === "file_name" && D.asc) {
-                                    savePermSnap(curProvKey(), snapFolder || "root", {
-                                        path: D.path, total: D.total, items: D.items.slice(0, 200), scope: D.scope,
-                                        treeCached: true, sqliteIndex: false, cacheRev: D.cacheRev, cachePolicy: D.cachePolicy,
-                                        expiresAt: (!isPermNow && D.cacheExpiresAt > 0) ? (D.cacheExpiresAt * 1000) : 0,
-                                    });
-                                }
+                            dropPageMem(curProvKey(), snapFolder || "root");
+                            const totGd = Number(data.total != null ? data.total : freshItems.length);
+                            if (isMainScroll() && D.win && D.items.length >= totGd) {
+                                D.win.hasMore = false;
+                                D.win.origin = "local";
+                                D.win.state = "idle";
                             }
+                            D.warmOrderDeferred = { prov: curProvKey(), cid: String(snapFolder || "root"), order: snapOrd, asc: snapAsc };
                             renderBanners();
                             renderTable();
                             renderHeadStat();
@@ -2882,6 +3023,66 @@
                             if (!stillBusy) {
                                 if (D.expanded.size > 0) syncExpandAfterFetch(false);
                                 return;
+                            }
+                        } else {
+                            if (isFilterOn(D)) {
+                                D.filterMeta = {
+                                    recursive: true,
+                                    source: "tree",
+                                    partial: false,
+                                    partialReason: "",
+                                    scanning: false,
+                                    scan: { dirs: 0, entries: 0 },
+                                };
+                            }
+                            if (isMainScroll()) {
+                                D.treeCached = true;
+                                D.treeWarming = !!data.tree_warming;
+                                D.treeReconciling = !!data.tree_reconciling;
+                                D.treeDirty = !!data.tree_dirty;
+                                D.treeOversized = false;
+                                D.cacheRev = String(data.cache_rev || D.cacheRev || "");
+                                D.cacheExpiresAt = Number(data.cache_expires_at || 0);
+                                rebuildMainFromLocal();
+                                renderBanners();
+                                if (!stillBusy) {
+                                    if (D.expanded.size > 0) syncExpandAfterFetch(false);
+                                    return;
+                                }
+                            } else {
+                                D.items = freshItems.length ? freshItems : D.items;
+                                D.total = Number(data.total != null ? data.total : D.items.length);
+                                D.treeCached = true;
+                                D.treeWarming = !!data.tree_warming;
+                                D.treeReconciling = !!data.tree_reconciling;
+                                D.treeDirty = !!data.tree_dirty;
+                                D.treeOversized = false;
+                                D.fromCache = true;
+                                D.cacheRev = String(data.cache_rev || D.cacheRev || "");
+                                D.cacheExpiresAt = Number(data.cache_expires_at || 0);
+                                D.fetchedAt = Date.now();
+                                invalidateItemIndex();
+                                if (!isVirtualList(D)) {
+                                    const isPermNow = !!(D.cachePolicy && D.cachePolicy.is_permanent);
+                                    const mk = pageMemKey(curProvKey(), snapFolder || "root");
+                                    if (mk) saveMainCacheSnapshot();
+                                    const longTtlNow = !!(D.cachePolicy && D.cachePolicy.source !== "default" && Number(D.cachePolicy.effective_ttl || 0) >= 3600);
+                                    if ((isPermNow || longTtlNow) && !D.src.pageToken && D.order === "file_name" && D.asc) {
+                                        savePermSnap(curProvKey(), snapFolder || "root", {
+                                            path: D.path, total: D.total, items: D.items.slice(0, 200), scope: D.scope,
+                                            treeCached: true, sqliteIndex: false, cacheRev: D.cacheRev, cachePolicy: D.cachePolicy,
+                                            expiresAt: (!isPermNow && D.cacheExpiresAt > 0) ? (D.cacheExpiresAt * 1000) : 0,
+                                        });
+                                    }
+                                }
+                                renderBanners();
+                                renderTable();
+                                renderHeadStat();
+                                renderPager();
+                                if (!stillBusy) {
+                                    if (D.expanded.size > 0) syncExpandAfterFetch(false);
+                                    return;
+                                }
                             }
                         }
                     }
@@ -2911,25 +3112,59 @@
         const snapProv = curProvKey();
         const snapBase = p115Base();
         const snapPage = D.page;
+        const snapOrd = D.order;
+        const snapAsc = D.asc;
         const isPerm = !!(D.cachePolicy && D.cachePolicy.is_permanent);
-        const onlyReconciling = !D.treeWarming && (D.treeReconciling || D.treeDirty);
+        const onlyReconciling = !wasWarming && (D.treeReconciling || D.treeDirty);
         const maxTries = onlyReconciling ? 25 : (isPerm ? 96 : 16);
         const stepMs = onlyReconciling ? 2000 : (isPerm ? 2500 : 1800);
         let tries = 0;
         const poll115 = async () => {
             tries++;
-            if (isGD() || isMount() || curProvKey() !== snapProv || D.searchMode || D.cid !== snapCid || D.page !== snapPage) return;
+            if (isGD() || isMount() || curProvKey() !== snapProv || D.searchMode || D.starMode || D.cid !== snapCid || D.page !== snapPage || D.order !== snapOrd || D.asc !== snapAsc) return;
             try {
-                const off = (Math.max(1, snapPage) - 1) * D.limit;
-                const url = `${snapBase}/list?cid=${encodeURIComponent(snapCid)}&offset=${off}&limit=${D.limit}&o=${encodeURIComponent(D.order)}&asc=${D.asc ? 1 : 0}`;
+                const pollLim = isMainScroll() && window.HubScroll ? Math.min(window.HubScroll.LOCAL_LIMIT, Math.max(D.items.length, 200)) : D.limit;
+                const off = isMainScroll() ? 0 : ((Math.max(1, snapPage) - 1) * D.limit);
+                const url = `${snapBase}/list?cid=${encodeURIComponent(snapCid)}&offset=${off}&limit=${pollLim}&o=${encodeURIComponent(snapOrd)}&asc=${snapAsc ? 1 : 0}`;
                 const r = await fetch(url, { credentials: "same-origin" });
                 if (!r.ok) return;
                 const data = await r.json().catch(() => ({}));
-                if (isGD() || isMount() || curProvKey() !== snapProv || D.searchMode || D.cid !== snapCid || D.page !== snapPage) return;
+                if (isGD() || isMount() || curProvKey() !== snapProv || D.searchMode || D.starMode || D.cid !== snapCid || D.page !== snapPage || D.order !== snapOrd || D.asc !== snapAsc) return;
                 const stillBusy = !!(data.tree_warming || data.tree_reconciling || data.tree_dirty);
                 const revChanged = !!(data.cache_rev && data.cache_rev !== startRev);
                 if (data.tree_cached && (!stillBusy || revChanged)) {
-                    if (isMainScroll()) {
+                    const freshItems = Array.isArray(data.items) ? data.items : [];
+                    // 首次预热完成且新排序会打乱当前屏幕行序（例如按大小排序时文件夹从 0 变为真实递归大小）：
+                    // 原地补全文件夹大小与元数据，保持当前行序不跳动防误点，并弹出轻提示由用户按需一键重排。
+                    if (wasWarming && !onlyReconciling && D.items.length > 0 && !itemsOrderMatches(D.items, freshItems)) {
+                        enrichItemsInPlace(D.items, freshItems);
+                        if (D.vlist) D.vlist.clearNodes();
+                        D.treeCached = true;
+                        D.treeWarming = !!data.tree_warming;
+                        D.treeReconciling = !!data.tree_reconciling;
+                        D.treeDirty = !!data.tree_dirty;
+                        D.treeOversized = false;
+                        D.fromCache = true;
+                        D.cacheRev = String(data.cache_rev || D.cacheRev || "");
+                        D.cacheExpiresAt = Number(data.cache_expires_at || 0);
+                        D.fetchedAt = Date.now();
+                        dropPageMem(curProvKey(), snapCid);
+                        const totC = Number(data.count != null ? data.count : D.items.length);
+                        if (isMainScroll() && D.win && D.items.length >= totC) {
+                            D.win.hasMore = false;
+                            D.win.origin = "local";
+                            D.win.state = "idle";
+                        }
+                        D.warmOrderDeferred = { prov: snapProv, cid: snapCid, order: snapOrd, asc: snapAsc };
+                        renderBanners();
+                        renderTable();
+                        renderHeadStat();
+                        renderPager();
+                        if (!stillBusy) {
+                            if (D.expanded.size > 0) syncExpandAfterFetch(false);
+                            return;
+                        }
+                    } else if (isMainScroll()) {
                         D.treeCached = true;
                         D.treeWarming = !!data.tree_warming;
                         D.treeReconciling = !!data.tree_reconciling;
@@ -2943,7 +3178,7 @@
                             return;
                         }
                     } else {
-                        D.items = data.items || D.items;
+                        D.items = freshItems.length ? freshItems : D.items;
                         D.total = Number(data.count || D.items.length);
                         D.treeCached = true;
                         D.treeWarming = !!data.tree_warming;
@@ -3156,6 +3391,16 @@
 
     function renderCrumb() {
         const el = $("#drvCrumb");
+        if (D.starMode && isAny115()) {
+            const sm = D.starMeta || {};
+            const updTxt = sm.fetchedAt > 0 ? ` · 更新于 ${fmtShortTs(sm.fetchedAt)}` : "";
+            const isStarOrd = D.order === "star_time";
+            el.innerHTML = `<span class="drv-star-crumb">${ic("star_fill")}<span>星标文件</span><span class="drv-star-crumb-meta">共 ${fmtNum(D.total)} 项${esc(updTxt)}</span></span>`
+                + `<button type="button" class="drv-star-sort-btn ${isStarOrd ? "on" : ""}" data-starsort="star_time" title="按星标时间排序">${isStarOrd ? (D.asc ? "星标时间 ↑" : "星标时间 ↓") : "按星标时间"}</button>`;
+            const curBtn = $("#drvGdRapidCurBtn");
+            if (curBtn) curBtn.style.display = "none";
+            return;
+        }
         const pa = isP115() ? curP115Obj() : null;
         const nodes = isGD()
             ? (D.path && D.path.length ? D.path : [{ cid: D.src.folderId || "root", name: "我的云端硬盘" }])
@@ -3209,9 +3454,62 @@
         return true;
     }
 
+    function renderWarmOrderBanner() {
+        const qb = $("#drvSearchBanner");
+        if (!qb || !D.warmOrderDeferred) return false;
+        const wd = D.warmOrderDeferred;
+        if (wd.prov !== curProvKey() || wd.cid !== folderIdOfView(D) || wd.order !== D.order || wd.asc !== D.asc) {
+            D.warmOrderDeferred = null;
+            return false;
+        }
+        const isSz = D.order === "file_size";
+        const msg = isSz
+            ? "目录大小已统计完成，当前保持原顺序防误触"
+            : "子树索引已就绪，当前保持原顺序防误触";
+        const btnTxt = isSz ? "按真实大小重排" : "立即重排";
+        qb.className = "drv-banner search";
+        qb.innerHTML = `<span>${msg}</span><span style="display:inline-flex;gap:6px;align-items:center"><button class="btn btn-primary btn-xs" id="drvApplyWarmOrderBtn" type="button">${btnTxt}</button><button class="btn btn-ghost btn-xs" id="drvDismissWarmOrderBtn" type="button" title="忽略">忽略</button></span>`;
+        qb.style.display = "flex";
+        const applyBtn = $("#drvApplyWarmOrderBtn");
+        if (applyBtn) applyBtn.onclick = () => {
+            D.warmOrderDeferred = null;
+            D.cacheRev = "";
+            renderBanners();
+            if (isMainScroll()) rebuildMainFromLocal();
+            else fetchPage({ silent: true, skipMem: true });
+        };
+        const disBtn = $("#drvDismissWarmOrderBtn");
+        if (disBtn) disBtn.onclick = () => {
+            D.warmOrderDeferred = null;
+            renderBanners();
+        };
+        return true;
+    }
+
     function renderBanners() {
         const sb = $("#drvScopeBanner");
         const qb = $("#drvSearchBanner");
+        if (D.starMode && isAny115()) {
+            sb.style.display = "none";
+            const sm = D.starMeta || {};
+            if (sm.stale) {
+                qb.className = "drv-banner warn";
+                qb.innerHTML = `<span>星标列表暂未同步（展示上次缓存），请稍后刷新</span><button class="btn btn-ghost btn-xs" id="drvStarRetryBtn" type="button">立即刷新</button>`;
+                qb.style.display = "flex";
+                const rb = $("#drvStarRetryBtn");
+                if (rb) rb.onclick = () => fetchPage({ force: true });
+                return;
+            }
+            if (sm.complete === false) {
+                qb.className = "drv-banner warn";
+                qb.innerHTML = `<span>星标总数超过单次拉取上限（23,000 项），当前仅展示前 23,000 项</span>`;
+                qb.style.display = "flex";
+                return;
+            }
+            if (renderFilterNoticeBanner()) return;
+            qb.style.display = "none";
+            return;
+        }
         if (isP115()) {
             sb.style.display = "none";
             if (renderFilterNoticeBanner()) return;
@@ -3224,7 +3522,7 @@
                 qb.style.display = "flex";
                 const ex = $("#drvExitSearchBtn");
                 if (ex) ex.onclick = exitCloudSearch;
-            } else {
+            } else if (!renderWarmOrderBanner()) {
                 qb.style.display = "none";
             }
             return;
@@ -3245,7 +3543,7 @@
             const pTxt = p.type === "direct" ? "直连" : `${String(p.type || "").toUpperCase()} ${p.host}:${p.port}`;
             sb.innerHTML = `<span><b>Google Drive 只读浏览</b> · 代理：<code>${esc(pTxt)}</code> · 右键或勾选文件夹可选「镜像同步到 115…」或「秒传复制到 115…」（均纯秒传 0 下载）</span>`;
             sb.style.display = "flex";
-            if (!renderFilterNoticeBanner()) qb.style.display = "none";
+            if (!renderFilterNoticeBanner() && !renderWarmOrderBanner()) qb.style.display = "none";
             return;
         }
         if (D.scope && D.scope.controlled) {
@@ -3269,7 +3567,7 @@
             qb.style.display = "flex";
             const ex = $("#drvExitSearchBtn");
             if (ex) ex.onclick = exitCloudSearch;
-        } else {
+        } else if (!renderWarmOrderBanner()) {
             qb.style.display = "none";
         }
     }
@@ -3892,8 +4190,8 @@
         const isDualNow = !!(window.HubDual && window.HubDual.isDual && window.HubDual.isDual());
         const V = window.HubViews;
         const eff = V ? V.normMode(D.viewMode, !isDualNow) : "list";
-        // 分栏视图下筛选时临时按列表显示，不改用户偏好，退出筛选自动恢复
-        if (eff === "columns" && isFilterOn(D)) return "list";
+        // 分栏视图下筛选或星标视图时临时按列表显示，不改用户偏好，退出后自动恢复
+        if (eff === "columns" && (isFilterOn(D) || D.starMode)) return "list";
         return eff;
     }
 
@@ -4195,16 +4493,29 @@
         }
     }
 
+    function starBtnHtml(it, is115Like, isDualPane) {
+        if (!is115Like || !it || !it.id) return "";
+        const st = it.is_star;
+        const on = Number(st) === 1;
+        const unknown = (st === null || st === undefined);
+        const busy = D.starBusyFids.has(String(it.id));
+        const attr = isDualPane ? `data-dpstar="${esc(it.id)}"` : `data-drvstar="${esc(it.id)}"`;
+        const tip = on ? "取消星标" : (unknown ? "星标状态未同步，点击添加星标" : "添加星标");
+        return `<button type="button" class="drv-star-btn ${on ? "on" : ""} ${busy ? "busy" : ""}" ${attr} aria-pressed="${on ? "true" : "false"}" title="${tip}">${ic(on ? "star_fill" : "star")}</button>`;
+    }
+
     function buildMainRowHtml(r, includeSelState) {
         if (r.stub) return stubRowHtml(r);
         const it = r.it;
         const depth = r.depth || 0;
         const sel = includeSelState && D.selected.has(it.id);
         const foc = includeSelState && D.focusFid === it.id;
-        const isTop = (!isGD() && !isMount() && Number(it.is_top || 0) === 1);
+        const is115Now = !isGD() && !isMount();
+        const isTop = (is115Now && Number(it.is_top || 0) === 1);
+        const starBtn = starBtnHtml(it, is115Now, false);
         const topTag = isTop ? '<span class="drv-tag top" title="已在 115 云端置顶">↑ 置顶</span>' : "";
-        const embyTag = (!isGD() && !isMount() && it.ctrl === "root") ? '<span class="drv-tag emby">EMBY 根</span>' : "";
-        const lockTag = (!isGD() && !isMount() && it.locked) ? `<span class="drv-tag lock" title="${esc(it.lock_reason)}">${ic("lock")}</span>` : "";
+        const embyTag = (is115Now && it.ctrl === "root") ? '<span class="drv-tag emby">EMBY 根</span>' : "";
+        const lockTag = (is115Now && it.locked) ? `<span class="drv-tag lock" title="${esc(it.lock_reason)}">${ic("lock")}</span>` : "";
         const df = (D.diffMap && (D.diffIncludeNested || depth === 0)) ? D.diffMap.get(it.id) : null;
         const dfCls = df ? `dp-df-${df.cls}` : "";
         const dfTag = (df && df.badge) ? `<span class="dp-df-tag ${df.cls}" title="${esc(df.tip || "")}">${esc(df.badge)}</span>` : "";
@@ -4236,7 +4547,7 @@
                 <div class="drv-name-cell"${depth ? ` style="--d:${depth};padding-left:${depth * EXP_INDENT}px"` : ""}>
                     ${expHtml}${itemIcon(it)}
                     <span class="drv-name-txt ${it.is_dir ? "is-dir" : ""}" data-drvopen title="${esc(it.name)}">${esc(it.name)}</span>
-                    ${topTag}${embyTag}${lockTag}${dfTag}
+                    ${starBtn}${topTag}${embyTag}${lockTag}${dfTag}
                 </div>
             </td>
             <td class="drv-col-rapid">${rapidHtml}</td>
@@ -4705,6 +5016,7 @@
         const C = window.HubClouds;
         if (px) {
             const pa = C && C.getP115Account ? C.getP115Account(view.src.p115Id) : null;
+            if (view.starMode) leaf = "星标文件";
             if (!leaf) leaf = (pa && pa.name) || "115";
             return { provTag: "115", isGd: false, isP115Ex: true, isMt: false, title: leaf, tooltip: `${pa ? pa.name : "115"} · ${leaf}` };
         }
@@ -4722,7 +5034,7 @@
                 else if (fid === "__starred__") leaf = "已加星标";
                 else leaf = "我的云端硬盘";
             } else {
-                leaf = view.searchMode && view.searchQ ? `搜索:${view.searchQ}` : "全部文件";
+                leaf = view.starMode ? "星标文件" : (view.searchMode && view.searchQ ? `搜索:${view.searchQ}` : "全部文件");
             }
         }
         const drv = gd && C ? C.getDrive(view.src.driveId) : null;
@@ -4755,6 +5067,12 @@
             treeOversized: D.treeOversized,
             sqliteIndex: D.sqliteIndex,
             cacheRev: D.cacheRev,
+            starMode: !!D.starMode,
+            starRev: Number(D.starRev || 0),
+            starMeta: D.starMeta ? Object.assign({}, D.starMeta) : null,
+            starSavedOrder: D.starSavedOrder ? Object.assign({}, D.starSavedOrder) : null,
+            starServerFiltered: !!D.starServerFiltered,
+            warmOrderDeferred: D.warmOrderDeferred ? Object.assign({}, D.warmOrderDeferred) : null,
             cachePolicy: D.cachePolicy,
             cacheExpiresAt: D.cacheExpiresAt,
             searchMode: D.searchMode,
@@ -4834,6 +5152,12 @@
             }, effLimit(D));
         }
         invalidateItemIndex();
+        D.starMode = !!v.starMode;
+        D.starRev = Number(v.starRev || 0);
+        D.starMeta = v.starMeta ? Object.assign({}, v.starMeta) : null;
+        D.starSavedOrder = v.starSavedOrder ? Object.assign({}, v.starSavedOrder) : null;
+        D.starServerFiltered = !!v.starServerFiltered;
+        D.warmOrderDeferred = v.warmOrderDeferred ? Object.assign({}, v.warmOrderDeferred) : null;
         D.searchMode = !!v.searchMode;
         D.searchQ = v.searchQ || "";
         D.localFilter = v.localFilter || "";
@@ -4890,6 +5214,7 @@
                         folderId: t.view.src.folderId,
                     },
                     cid: t.view.cid,
+                    starMode: !!t.view.starMode,
                     path: (t.view.path || []).slice(-6),
                     page: t.view.page,
                     limit: t.view.limit || D.limit,
@@ -5068,6 +5393,18 @@
         base.expKids = new Map();
         base.expKey = "";
         base.flatMode = false;
+        base.starMode = false;
+        base.starMeta = null;
+        if (base.starSavedOrder) {
+            base.order = base.starSavedOrder.order || "file_name";
+            base.asc = base.starSavedOrder.asc !== false;
+        } else if (base.order === "star_time") {
+            base.order = "file_name";
+            base.asc = true;
+        }
+        base.starSavedOrder = null;
+        base.starServerFiltered = false;
+        base.warmOrderDeferred = null;
 
         if (targetSpec) {
             if (targetSpec.kind === "p115") {
@@ -5234,6 +5571,7 @@
                 const v = snapshotCurrentView();
                 v.src = cloneSrc(s);
                 v.cid = String(t.cid || "0");
+                v.starMode = !!t.starMode && (s.kind === "115" || s.kind === "p115");
                 v.path = Array.isArray(t.path) ? t.path : [];
                 v.page = Math.max(1, Number(t.page || 1));
                 const tLim = Math.floor(Number(t.limit || 0));
@@ -5977,6 +6315,14 @@
             run: (c) => openRenameModal(c.items[0].id),
         },
         {
+            id: "star",
+            label: (c) => (c.n >= 1 && c.items.every((x) => Number(x.is_star) === 1) ? "取消星标" : "星标"),
+            icon: (c) => (c.n >= 1 && c.items.every((x) => Number(x.is_star) === 1) ? "star_fill" : "star"),
+            key: "S", group: "org", bar: true, provs: ["115", "p115"],
+            enabled: (c) => c.n >= 1 && !c.cooldown,
+            run: (c) => toggleStarItems(c.items),
+        },
+        {
             id: "top",
             label: (c) => (c.n >= 1 && c.items.every((x) => Number(x.is_top || 0) === 1) ? "取消置顶" : "置顶"),
             icon: "up", key: "", group: "org", bar: true, provs: ["115", "p115"],
@@ -6081,7 +6427,7 @@
                 a.danger ? "danger" : "",
             ].filter(Boolean).join(" ");
             const tip = (typeof a.tip === "function" && a.tip(ctx)) || (a.key ? `${labelOf(a, ctx)} (${a.key})` : labelOf(a, ctx));
-            html += `<button type="button" class="${cls}" data-abact="${a.id}" ${en ? "" : "disabled"} title="${esc(tip)}">${ic(a.icon)}<span>${esc(labelOf(a, ctx))}</span></button>`;
+            html += `<button type="button" class="${cls}" data-abact="${a.id}" ${en ? "" : "disabled"} title="${esc(tip)}">${ic(typeof a.icon === "function" ? a.icon(ctx) : a.icon)}<span>${esc(labelOf(a, ctx))}</span></button>`;
         }
         html += `<span class="drv-ab-sep"></span><button type="button" class="drv-ab-btn" id="drvMoreBtn" title="更多操作">${ic("more")}<span>更多</span></button>`;
 
@@ -6116,7 +6462,7 @@
         const list = ACTIONS.filter((a) => a.more && a.provs.includes(ctx.prov) && (typeof a.visible !== "function" || a.visible(ctx)));
         let html = list.map((a) => {
             const en = a.enabled(ctx);
-            return `<button type="button" data-mact="${a.id}" ${en ? "" : "disabled"}>${ic(a.icon)}<span class="ctx-lbl">${esc(labelOf(a, ctx))}</span>${a.key ? `<kbd>${esc(a.key)}</kbd>` : ""}</button>`;
+            return `<button type="button" data-mact="${a.id}" ${en ? "" : "disabled"}>${ic(typeof a.icon === "function" ? a.icon(ctx) : a.icon)}<span class="ctx-lbl">${esc(labelOf(a, ctx))}</span>${a.key ? `<kbd>${esc(a.key)}</kbd>` : ""}</button>`;
         }).join("");
         if (ctx.canPaste) {
             html += `<hr><button type="button" data-mact="paste">${ic("copy")}<span class="ctx-lbl">粘贴剪贴板 (${D.clip.fids.length} 项)</span><kbd>Ctrl+V</kbd></button>`;
@@ -6133,6 +6479,7 @@
     }
 
     function enterDir(cid, page) {
+        leaveStarView();
         closeRecycleIfOpen();
         closeFilterPop();
         cancelSearchAutoTimer();
@@ -6344,7 +6691,7 @@
             if (typeof a.visible === "function" && !a.visible(ctx)) return "";
             const en = a.enabled(ctx);
             const tip = (typeof a.tip === "function" && a.tip(ctx)) || "";
-            return `<button type="button" data-act="${a.id}" class="${a.danger ? "danger" : ""}" ${en ? "" : "disabled"}${tip ? ` title="${esc(tip)}"` : ""}>${ic(a.icon)}<span class="ctx-lbl">${esc(labelOf(a, ctx))}</span>${a.key ? `<kbd>${esc(a.key)}</kbd>` : ""}</button>`;
+            return `<button type="button" data-act="${a.id}" class="${a.danger ? "danger" : ""}" ${en ? "" : "disabled"}${tip ? ` title="${esc(tip)}"` : ""}>${ic(typeof a.icon === "function" ? a.icon(ctx) : a.icon)}<span class="ctx-lbl">${esc(labelOf(a, ctx))}</span>${a.key ? `<kbd>${esc(a.key)}</kbd>` : ""}</button>`;
         };
 
         const groups = [];
@@ -6362,7 +6709,7 @@
             if (!isMountRO()) groups.push([btnHtml("move"), btnHtml("rename"), btnHtml("delete")].filter(Boolean));
         } else {
             groups.push([btnHtml("download"), btnHtml("download_local")].filter(Boolean));
-            groups.push([btnHtml("move"), btnHtml("move_mkdir"), btnHtml("copy"), btnHtml("rename"), btnHtml("top"), btnHtml("delete")].filter(Boolean));
+            groups.push([btnHtml("move"), btnHtml("move_mkdir"), btnHtml("copy"), btnHtml("rename"), btnHtml("star"), btnHtml("top"), btnHtml("delete")].filter(Boolean));
             if (ctx.n === 1 && ctx.dirs.length === 1) {
                 groups.push([btnHtml("tidy"), btnHtml("reidentify"), btnHtml("merge")].filter(Boolean));
             } else if (ctx.n === 1 && ctx.files.length === 1 && VID_EXTS.has(String(ctx.files[0].ext || "").toLowerCase())) {
@@ -6565,6 +6912,204 @@
             if (D.cid === originCid && !isGD()) fetchPage();
         } catch (e) { toast(e.message, "err"); }
         finally { D.mkdirBusy = false; btn.disabled = false; }
+    }
+
+    function patchStarLocal(prov, fids, starVal, opts) {
+        opts = opts || {};
+        const idSet = new Set((fids || []).map((x) => String(x || "")).filter(Boolean));
+        if (!idSet.size) return;
+        const val = starVal === null ? null : (starVal ? 1 : 0);
+        const patchArr = (arr) => {
+            if (!Array.isArray(arr)) return;
+            for (const it of arr) {
+                if (it && idSet.has(String(it.id))) it.is_star = val;
+            }
+        };
+        if (curProvKey() === prov) {
+            patchArr(D.items);
+            if (D.expKids instanceof Map) {
+                D.expKids.forEach((v) => { if (v && Array.isArray(v.items)) patchArr(v.items); });
+            }
+            if (D.colDirCache instanceof Map) {
+                D.colDirCache.forEach((v) => { if (v && Array.isArray(v.items)) patchArr(v.items); });
+            }
+            if (D.filterBaseSnap && Array.isArray(D.filterBaseSnap.items)) patchArr(D.filterBaseSnap.items);
+            if (D.searchBaseSnap && Array.isArray(D.searchBaseSnap.items)) patchArr(D.searchBaseSnap.items);
+        }
+        // 更新 PAGE_MEM 中同账号页面
+        const pfx = `${prov}:`;
+        PAGE_MEM.forEach((entry, k) => {
+            if (k.startsWith(pfx) && entry && Array.isArray(entry.items)) patchArr(entry.items);
+        });
+        // 更新持久化首屏快照
+        try {
+            const map = readPermSnapMap();
+            let touched = false;
+            for (const [k, v] of Object.entries(map)) {
+                if (k.startsWith(pfx) && v && Array.isArray(v.items)) {
+                    for (const it of v.items) {
+                        if (it && idSet.has(String(it.id))) { it.is_star = val; touched = true; }
+                    }
+                }
+            }
+            if (touched) localStorage.setItem(PERM_SNAP_KEY, JSON.stringify(map));
+        } catch (_) {}
+        const dualActive = !!(window.HubDual && window.HubDual.isDual && window.HubDual.isDual());
+        // 更新其他标签页快照（活跃双栏对侧标签由 hubdrive:star 监听统一移除与扣减计数，避免重复扣减）
+        (D.tabs || []).forEach((t) => {
+            if (!t || !t.view || provKeyOf(t.view.src || { kind: "115" }) !== prov) return;
+            patchArr(t.view.items);
+            if (t.view.starMode && val === 0 && t.id !== D.activeTabId && !(dualActive && t.id === D.dualTabId)) {
+                const beforeLen = (t.view.items || []).length;
+                t.view.items = (t.view.items || []).filter((x) => !idSet.has(String(x.id)));
+                const removed = Math.max(0, beforeLen - t.view.items.length);
+                t.view.total = Math.max(0, Number(t.view.total || 0) - removed);
+                if (t.view.selected instanceof Set) idSet.forEach((id) => t.view.selected.delete(id));
+            }
+            if (t.view.expKids instanceof Map) {
+                t.view.expKids.forEach((v) => { if (v && Array.isArray(v.items)) patchArr(v.items); });
+            }
+            if (t.view.filterBaseSnap && Array.isArray(t.view.filterBaseSnap.items)) patchArr(t.view.filterBaseSnap.items);
+        });
+        if (!opts.noDispatch) {
+            try {
+                document.dispatchEvent(new CustomEvent("hubdrive:star", {
+                    detail: { prov, ids: Array.from(idSet), star: val === 1, resync: !!opts.resync },
+                }));
+            } catch (_) {}
+        }
+    }
+
+    async function toggleStarForProvider(srcSpec, items) {
+        if (!Array.isArray(items) || !items.length) return;
+        const s = srcSpec || D.src || { kind: "115" };
+        if (s.kind !== "115" && s.kind !== "p115") return;
+        const fids = items.map((x) => String(x && x.id || "").trim()).filter(Boolean);
+        if (!fids.length) return;
+        if (fids.some((id) => D.starBusyFids.has(id))) return;
+
+        const allStar = items.every((x) => Number(x.is_star) === 1);
+        const wantStar = !allStar;
+        const prov = provKeyOf(s);
+        const apiBase = s.kind === "p115" ? `/api/p115/${s.p115Id}` : "/api/drive";
+
+        // 乐观更新 + 保留回滚快照（含主栏与后台星标标签页）
+        const prevMap = new Map(items.map((x) => [String(x.id), x.is_star === undefined ? null : x.is_star]));
+        const originTabId = D.activeTabId;
+        const inMainStarRemove = curProvKey() === prov && D.starMode && !wantStar;
+        const prevMainItems = inMainStarRemove ? D.items.slice() : null;
+        const prevMainTotal = inMainStarRemove ? D.total : 0;
+        const prevBgStar = new Map();
+        if (!wantStar) {
+            (D.tabs || []).forEach((t) => {
+                if (t && t.view && t.view.starMode && provKeyOf(t.view.src || { kind: "115" }) === prov && t.id !== D.activeTabId) {
+                    prevBgStar.set(t.id, { items: (t.view.items || []).slice(), total: Number(t.view.total || 0) });
+                }
+            });
+        }
+
+        fids.forEach((id) => D.starBusyFids.add(id));
+        patchStarLocal(prov, fids, wantStar);
+        if (inMainStarRemove) {
+            const rmSet = new Set(fids);
+            const beforeLen = D.items.length;
+            D.items = D.items.filter((x) => !rmSet.has(String(x.id)));
+            const removed = Math.max(0, beforeLen - D.items.length);
+            D.total = Math.max(0, Number(D.total || 0) - removed);
+            fids.forEach((id) => D.selected.delete(id));
+            invalidateItemIndex();
+        }
+        if (curProvKey() === prov) {
+            renderTable();
+            renderHeadStat();
+            renderCrumb();
+            renderActionState();
+        }
+
+        const markBgStarDirty = () => {
+            (D.tabs || []).forEach((t) => {
+                if (t && t.view && t.view.starMode && provKeyOf(t.view.src || { kind: "115" }) === prov && t.id !== D.activeTabId) {
+                    t.view.fetchedAt = 0;
+                }
+            });
+        };
+
+        try {
+            const r = await api(`${apiBase}/star`, { body: { fids, star: wantStar } });
+            if (r && r.star_rev && curProvKey() === prov) D.starRev = Number(r.star_rev);
+            const failed = Array.isArray(r && r.failed) ? r.failed.map(String) : [];
+            if (failed.length) {
+                for (const fid of failed) {
+                    const orig = prevMap.get(fid);
+                    patchStarLocal(prov, [fid], orig === null ? null : (Number(orig) === 1), { noDispatch: true });
+                }
+                if (!wantStar) {
+                    markBgStarDirty();
+                    try {
+                        document.dispatchEvent(new CustomEvent("hubdrive:star", { detail: { prov, ids: failed, star: true, resync: true } }));
+                    } catch (_) {}
+                    if (curProvKey() === prov && D.starMode) {
+                        fetchPage({ silent: true });
+                    }
+                } else {
+                    try {
+                        document.dispatchEvent(new CustomEvent("hubdrive:star", { detail: { prov, ids: failed, star: false } }));
+                    } catch (_) {}
+                }
+                toast(`部分条目操作失败（${failed.length} 项）`, "warn");
+            } else {
+                const nm0 = items.length === 1 ? `「${items[0].name || ""}」` : `${fids.length} 项`;
+                toast(wantStar ? `已星标 ${nm0}` : `已取消星标 ${nm0}`, "ok");
+            }
+        } catch (e) {
+            // 失败自动回滚（仅当仍在同一星标视图时才恢复主列表，绝不覆盖用户已切走的新目录）
+            prevMap.forEach((origVal, fid) => {
+                patchStarLocal(prov, [fid], origVal === null ? null : (Number(origVal) === 1), { noDispatch: true });
+            });
+            if (inMainStarRemove && prevMainItems) {
+                if (D.activeTabId === originTabId && curProvKey() === prov && D.starMode) {
+                    D.items = prevMainItems;
+                    D.total = prevMainTotal;
+                    invalidateItemIndex();
+                } else {
+                    const origTab = (D.tabs || []).find((t) => t && t.id === originTabId);
+                    if (origTab && origTab.view && origTab.view.starMode && provKeyOf(origTab.view.src || { kind: "115" }) === prov) {
+                        origTab.view.items = prevMainItems;
+                        origTab.view.total = prevMainTotal;
+                        origTab.view.fetchedAt = 0;
+                    }
+                }
+            }
+            if (!wantStar) {
+                prevBgStar.forEach((snap, tid) => {
+                    const t = (D.tabs || []).find((x) => x && x.id === tid);
+                    if (t && t.view && t.view.starMode && provKeyOf(t.view.src || { kind: "115" }) === prov && t.id !== D.activeTabId) {
+                        t.view.items = snap.items;
+                        t.view.total = snap.total;
+                        t.view.fetchedAt = 0;
+                    }
+                });
+            }
+            try {
+                const revertIds = wantStar ? fids.filter((id) => Number(prevMap.get(id)) !== 1) : fids;
+                document.dispatchEvent(new CustomEvent("hubdrive:star", {
+                    detail: { prov, ids: revertIds, star: !wantStar, resync: !wantStar },
+                }));
+            } catch (_) {}
+            toast(e.message || "星标操作失败", "err");
+        } finally {
+            fids.forEach((id) => D.starBusyFids.delete(id));
+            if (curProvKey() === prov) {
+                renderTable();
+                renderHeadStat();
+                renderCrumb();
+                renderActionState();
+            }
+        }
+    }
+
+    async function toggleStarItems(items) {
+        return toggleStarForProvider(D.src, items);
     }
 
     async function toggleTopItems(items) {
@@ -7949,6 +8494,7 @@
         else if (k === "F6" && ctx.n > 0) runIf("move");
         else if (k === "Delete") runIf("delete");
         else if (k === "i" || k === "I") runIf("info");
+        else if ((k === "s" || k === "S") && !ev.shiftKey) runIf("star");
         else if ((k === "m" || k === "M") && ev.shiftKey) runIf("compare");
         else if (k === "m" || k === "M") runIf("mediainfo");
         else if ((k === "n" || k === "N") && ev.shiftKey) runIf("mkdir");
@@ -8388,6 +8934,8 @@
         });
 
         $("#drvRootShortcut").onclick = () => enterDir("0");
+        const starShortcut = $("#drvStarShortcut");
+        if (starShortcut) starShortcut.onclick = () => enterStarView();
         const rbShortcut = $("#drvRecycleShortcut");
         if (rbShortcut) {
             rbShortcut.onclick = () => {
@@ -8447,6 +8995,14 @@
             if (b && b.dataset.cid) enterDir(b.dataset.cid);
         });
         $("#drvCrumb").addEventListener("click", (ev) => {
+            const stSort = ev.target.closest("button[data-starsort]");
+            if (stSort && D.starMode) {
+                if (D.order === "star_time") D.asc = !D.asc;
+                else { D.order = "star_time"; D.asc = false; }
+                D.page = 1;
+                fetchPage();
+                return;
+            }
             const b = ev.target.closest("button[data-crumb]");
             if (b && !b.classList.contains("cur")) enterDir(b.dataset.crumb);
         });
@@ -8532,6 +9088,19 @@
                     exitCloudSearch();
                     return;
                 }
+                if (D.starMode) {
+                    D.localFilter = "";
+                    if (D.starServerFiltered) {
+                        D.starServerFiltered = false;
+                        D.page = 1;
+                        fetchPage({ silent: true });
+                    } else {
+                        renderBanners();
+                        renderTable();
+                        renderHeadStat();
+                    }
+                    return;
+                }
                 if (isMount() && D.mountServerFiltered && !isFilterOn(D)) {
                     D.localFilter = "";
                     D.mountServerFiltered = false;
@@ -8551,12 +9120,18 @@
                 return;
             }
 
-            // 文件筛选模式下搜索框仅做已加载项本地过滤，绝不触发自动云搜
-            if (isFilterOn(D)) {
+            // 文件筛选模式或星标模式下搜索框仅做星标/已加载项过滤，绝不触发全盘自动云搜
+            if (isFilterOn(D) || D.starMode) {
                 D.localFilter = raw;
-                renderBanners();
-                renderTable();
-                renderHeadStat();
+                if (D.starMode && (D.starServerFiltered || (D.win && D.win.hasMore) || Number(D.total || 0) > D.items.length)) {
+                    D.starServerFiltered = true;
+                    D.page = 1;
+                    fetchPage({ silent: true });
+                } else {
+                    renderBanners();
+                    renderTable();
+                    renderHeadStat();
+                }
                 return;
             }
 
@@ -8672,11 +9247,17 @@
         sInp.addEventListener("keydown", (ev) => {
             if (ev.key !== "Enter") return;
             cancelSearchAutoTimer();
-            if (isFilterOn(D)) {
+            if (isFilterOn(D) || D.starMode) {
                 D.localFilter = sInp.value;
-                renderBanners();
-                renderTable();
-                renderHeadStat();
+                if (D.starMode) {
+                    D.starServerFiltered = !!sInp.value.trim();
+                    D.page = 1;
+                    fetchPage({ silent: true });
+                } else {
+                    renderBanners();
+                    renderTable();
+                    renderHeadStat();
+                }
                 return;
             }
             const q = sInp.value.trim();
@@ -8705,6 +9286,21 @@
         sClr.onclick = () => {
             cancelSearchAutoTimer();
             if (D.searchMode) { exitCloudSearch(); return; }
+            if (D.starMode) {
+                sInp.value = "";
+                sClr.style.display = "none";
+                D.localFilter = "";
+                if (D.starServerFiltered) {
+                    D.starServerFiltered = false;
+                    D.page = 1;
+                    fetchPage({ silent: true });
+                } else {
+                    renderBanners();
+                    renderTable();
+                    renderHeadStat();
+                }
+                return;
+            }
             if (isMount() && D.mountServerFiltered) {
                 sInp.value = "";
                 sClr.style.display = "none";
@@ -8755,6 +9351,14 @@
             if (expRetry) { ev.stopPropagation(); loadKids(expRetry.dataset.drvexpretry); return; }
             const expEnter = ev.target.closest("[data-drvexpenter]");
             if (expEnter) { ev.stopPropagation(); enterDir(expEnter.dataset.drvexpenter); return; }
+            const starBtn = ev.target.closest("[data-drvstar]");
+            if (starBtn) {
+                ev.stopPropagation();
+                if (ev.detail > 1) return;
+                const itSt = findItem(starBtn.dataset.drvstar);
+                if (itSt) toggleStarItems([itSt]);
+                return;
+            }
             const expBtn = ev.target.closest("[data-drvexp]");
             if (expBtn) {
                 ev.stopPropagation();
@@ -8863,6 +9467,7 @@
         });
         tbody.addEventListener("auxclick", (ev) => {
             if (ev.button !== 1) return;
+            if (ev.target.closest("[data-drvstar]")) return;
             const tr = ev.target.closest("tr[data-fid]");
             if (!tr) return;
             const it = findItem(tr.dataset.fid);
@@ -8873,7 +9478,7 @@
             }
         });
         tbody.addEventListener("dblclick", (ev) => {
-            if (ev.target.closest("[data-drvexp]") || ev.target.closest("tr.drv-stub")) return;
+            if (ev.target.closest("[data-drvexp], [data-drvstar]") || ev.target.closest("tr.drv-stub")) return;
             const tr = ev.target.closest("tr[data-fid]");
             if (!tr) return;
             const it = findItem(tr.dataset.fid);
@@ -8912,6 +9517,14 @@
                 const expEnt = ev.target.closest("[data-drvexpenter]");
                 if (expEnt) { enterDir(expEnt.dataset.drvexpenter); return; }
 
+                const starBtn = ev.target.closest("[data-drvstar]");
+                if (starBtn) {
+                    ev.stopPropagation();
+                    if (ev.detail > 1) return;
+                    const itSt = findItem(starBtn.dataset.drvstar);
+                    if (itSt) toggleStarItems([itSt]);
+                    return;
+                }
                 const card = ev.target.closest(".vg-card[data-fid]");
                 if (!card) {
                     if (!ev.target.closest(".vg-subbar") && (D.selected.size > 0 || D.focusFid)) {
@@ -9015,6 +9628,7 @@
             });
             gridWrap.addEventListener("dblclick", (ev) => {
                 if (ev.target.closest(".vg-hover-bar, .vg-chk-wrap, .vg-subbar")) return;
+                if (ev.target.closest("[data-drvstar]")) { ev.stopPropagation(); return; }
                 const card = ev.target.closest(".vg-card[data-fid]");
                 if (!card) return;
                 const it = findItem(card.dataset.fid);
@@ -9022,6 +9636,7 @@
             });
             gridWrap.addEventListener("auxclick", (ev) => {
                 if (ev.button !== 1) return;
+                if (ev.target.closest("[data-drvstar]")) { ev.stopPropagation(); return; }
                 const card = ev.target.closest(".vg-card[data-fid]");
                 if (!card) return;
                 const it = findItem(card.dataset.fid);
@@ -9422,6 +10037,19 @@
 
         // 1) 从其他侧栏页签切回「云盘文件」且无新子路径：0ms 秒出，绝不弹骨架屏也不阻塞等网络！
         if (!hasSub && alreadyInited) {
+            if (D.starMode && (location.hash === "#drive" || location.hash === "#drive/")) {
+                leaveStarView();
+                D.cid = "0";
+                if (isP115()) D.src.p115Cid = "0";
+                D.path = [];
+                D.page = 1;
+                syncSourceChrome();
+                highlightShortcut();
+                renderTabs();
+                renderActionState();
+                fetchPage();
+                return;
+            }
             syncSourceChrome();
             highlightShortcut();
             renderTabs();
@@ -9452,8 +10080,34 @@
         if (!D.tabs.length) {
             restoreTabsFromStorage(true);
         }
-        if (hasSub && sub[0] === "p" && sub[1] && /^\d+$/.test(sub[1])) {
+        if (hasSub && sub[0] === "star") {
+            if (!D.tabs.length) restoreTabsFromStorage(true);
             ensureAtLeastOneTab();
+            if (!D.starMode) {
+                D.starSavedOrder = { order: D.order || "file_name", asc: D.asc !== false };
+            }
+            if (sub[1] === "p" && sub[2] && /^\d+$/.test(sub[2])) {
+                if (window.HubClouds && (!window.HubClouds.isLoaded || !window.HubClouds.isLoaded("p115"))) {
+                    await window.HubClouds.loadDrives().catch(() => {});
+                }
+                D.src.kind = "p115";
+                D.src.p115Id = Number(sub[2]);
+                D.src.p115Cid = "0";
+            } else {
+                D.src.kind = "115";
+                D.src.p115Id = 0;
+            }
+            D.starMode = true;
+            D.starServerFiltered = false;
+            D.localFilter = "";
+            D.cid = "0";
+            D.path = [];
+            D.order = "star_time";
+            D.asc = false;
+            D.page = 1;
+        } else if (hasSub && sub[0] === "p" && sub[1] && /^\d+$/.test(sub[1])) {
+            ensureAtLeastOneTab();
+            leaveStarView();
             D.src.kind = "p115";
             D.src.p115Id = Number(sub[1]);
             D.src.p115Cid = sub[2] ? decodeURIComponent(sub[2]) : "0";
@@ -9461,12 +10115,14 @@
             D.page = 1;
         } else if (hasSub && sub[0] === "m" && sub[1] && /^\d+$/.test(sub[1])) {
             ensureAtLeastOneTab();
+            leaveStarView();
             D.src.kind = "mount";
             D.src.mountId = Number(sub[1]);
             D.src.mountPath = sub[2] ? decodeURIComponent(sub[2]) : "";
             D.page = 1;
         } else if (hasSub && sub[0] === "gd" && sub[1] && /^\d+$/.test(sub[1])) {
             ensureAtLeastOneTab();
+            leaveStarView();
             const did = Number(sub[1]);
             const fid = sub[2] ? decodeURIComponent(sub[2]) : "root";
             D.src.kind = "gd";
@@ -9477,6 +10133,7 @@
             D.src.tokenStack = [];
         } else if (hasSub && /^\d{1,20}$/.test(sub[0])) {
             ensureAtLeastOneTab();
+            leaveStarView();
             D.src.kind = "115";
             D.cid = sub[0];
             D.page = (sub[1] && /^\d+$/.test(sub[1])) ? Math.max(1, Number(sub[1])) : 1;
@@ -9865,6 +10522,9 @@
         provKeyOf,
         folderIdOfView,
         buildListUrl,
+        itemsOrderMatches,
+        enrichItemsInPlace,
+        dropPageMem,
         memGet: (view, lim) => {
             const k = pageMemKeyFor(view, lim);
             return k ? (PAGE_MEM.get(k) || null) : null;
@@ -9911,6 +10571,8 @@
             if (a && a.provs.includes(ctx.prov) && a.enabled(ctx)) a.run(ctx);
         },
         isSysRootFolder,
+        starBtnHtml,
+        toggleStarForProvider,
     };
 
     bindDrive();

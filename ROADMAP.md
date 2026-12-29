@@ -6,9 +6,9 @@
 
 ## 当前基线
 
-- **最新正式版**：`v0.12.11`（2026-12-29）
+- **最新正式版**：`v0.12.12`（2026-12-29）
 - **SQLite Schema**：`v10`
-- **CI 测试基线**：离线单元测试零外网依赖（含 `test_drive_thumb.py`、`test_drive_local_only.py`、`test_drive_filter.py`、`test_tree_anc_deleted.py`、`test_meta_progress.py`、`test_configpack.py`）
+- **CI 测试基线**：离线单元测试零外网依赖（含 `test_drive_thumb.py`、`test_drive_local_only.py`、`test_drive_filter.py`、`test_tree_anc_deleted.py`、`test_meta_progress.py`、`test_configpack.py`、`test_drive_star.py`、`test_drive_sorting.py`）
 
 ---
 
@@ -20,6 +20,8 @@
 
 ## 已完成
 
+- [x] `2026-12-29 15:35` **统一自然排序与目录预热原地回填不跳序**：新增零依赖自然排序与 GB2312 简体拼音序模块 `hub115/drive/sorting.py` 并统一接入子树、Emby 索引与星标索引，对齐 115 云端名称顺序；主栏与双栏在首次进入未缓存目录后，后台子树预热完成若新行序与当前屏幕不同（如按大小排序文件夹大小刚算完），改为原地补全大小并重绘虚拟列表且保持行序不跳动，同时提供顶部轻提示一键「按真实大小重排」。
+- [x] `2026-12-29 15:20` **115「星标文件」官方同步与多视图/双栏拓展**：扩展 `api115` 星标查询（`star=1` + 502 护栏）与单条 OpenAPI / 批量 Cookie 写入通道及三态归一化；新增账号级独立持久化 `StarIndex`（零 Schema 变更、单飞与切号防串写、120s 0-API 复用、6h 后台预热、冷却降级与写联动）；新增主副号对称 API 及侧栏「星标文件」独立视图（支持星标时间排序、分类/后缀筛选、本地搜索、列表/网格/分栏/双栏一键星标、`S` 快捷键、防非单击误写与安全回滚），统一 GD「已加星标」星形图标并顺带修复 `set_top` 缓存树持久化缺陷。
 - [x] `2026-12-29 10:55` **主流配置与云盘信息「备份迁移」导入导出（Web + CLI + 本机回滚快照）**：新增零依赖加密迁移包引擎 `hub115/configpack/`（ChaCha20-Poly1305 + scrypt `N=2¹⁷`，强制 ≥10 位口令 + 二次管理员密码校验，另提供白名单脱敏 JSON）；覆盖 `config.json` 全主流配置与 115 主/副账号、GD、本地/SMB/SFTP 挂载、备份规则、快捷目录、缓存策略及反代播放账号池（含用户自备号 KEK 改包）；支持四步只读预演向导、跨 OS 本地路径前缀替换、严格递增 ID 重映射、10 处后台调度器维护态拦阻、自动回滚快照与崩溃恢复，并顺带通过 Vault `SAVEPOINT` 嵌套事务修好新建带密 SMB/SFTP 挂载报错。
 - [x] `2026-12-29 09:53` **OSS 劣化连接自动轮换、秒级取消中断与跨存储移动双栏自动刷新**：`OssMultipartClient` 新增 Keep-Alive 老化轮换、0 配额损耗低速连接片尾回收、256 KiB 分块 `stop_check` 与 `interrupt_all()` socket 强断，`RapidRunner` 升级 8s `SIGTERM` → 20s `SIGKILL` 兜底；修复跨存储「移动」缺失 `confirmDlg` 无反应、抽屉文案硬编码及移动完成后源挂载/目标 115 需手动刷新的问题。
 - [x] `2026-12-28 20:58` **同步历史日志快捷退回与时间戳修复**：历史任务只读回看界面标题栏左侧新增「← 返回同步历史」按钮一键返回；同步修复同步历史「时间」列因秒级时间戳当毫秒解析导致的 `1970-01-22` 缺陷。

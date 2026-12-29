@@ -1,6 +1,6 @@
 # hub115 架构速查手册
 
-> 本文档面向新开会话的快速上下文对齐，持续随版本演进保持精简准确（当前基线：`v0.12.11`，SQLite Schema `v10`）。
+> 本文档面向新开会话的快速上下文对齐，持续随版本演进保持精简准确（当前基线：`v0.12.12`，SQLite Schema `v10`）。
 
 ## 1. 核心原则
 
@@ -17,7 +17,7 @@
 | `api115/` | 115 唯一底层 SDK（Cookie + OpenAPI、风控熔断闸门、平铺拉树、阿里云 OSS 分片上传、回收站、生活事件、离线/分享） | `client.py`, `transport.py`, `ratelimit.py`, `oss.py`, `tree.py`, `life.py`, `recycle.py` |
 | `hub115/core/` | 配置加载校验、SQLite WAL (`v10`) 与全部表 DAO、跨进程文件锁、STRM 编解码、命名规范 | `config.py`, `db.py`, `locks.py`, `naming.py`, `fsutil.py` |
 | `hub115/sync/` | 全量/增量 STRM 同步、tree_cache v2（非 ASCII 映射名哈希隔离）、115 生活事件实时增量、字幕/元数据下载与实时进度汇报 (`progress.py`)、元数据回传、Emby 持久化去抖局部刷新 | `__init__.py`, `remote.py`, `planner.py`, `executor.py`, `progress.py`, `life.py`, `lifeapply.py`, `emby.py` |
-| `hub115/drive/` | 云盘多源浏览服务（主号/副号/Emby SQLite 0-API 索引/子树快照缓存/文件筛选口径）、面板写操作本地联动 (`drive-apply`)、Emby 删片联动、零 115 API 本地海报直读与统一缩略图代理 (`ThumbService`) | `service.py`, `filetypes.py`, `emby_index.py`, `subtree.py`, `policy.py`, `linkage.py`, `applier.py`, `embydelete.py`, `thumbs.py` |
+| `hub115/drive/` | 云盘多源浏览服务（主号/副号/Emby SQLite 0-API 索引/子树快照缓存/账号级星标索引/统一自然与拼音排序/文件筛选口径）、面板写操作本地联动 (`drive-apply`)、Emby 删片联动、零 115 API 本地海报直读与统一缩略图代理 (`ThumbService`) | `service.py`, `starindex.py`, `sorting.py`, `filetypes.py`, `emby_index.py`, `subtree.py`, `policy.py`, `linkage.py`, `applier.py`, `embydelete.py`, `thumbs.py` |
 | `hub115/rapid/` | Google Drive → 115 多线程 4.0 秒传、OSS 流式分片兜底、24h 配额熔断、子进程调度 (`RapidRunner`) | `engine.py`, `runner.py`, `dao.py`, `quota.py`, `transfer.py`, `telemetry.py` |
 | `hub115/backup/` | 全存储互备引擎（GD / 115 / 本机 / SMB / SFTP 全互通）、双长连接高速下载、定时调度 | `transfer_engine.py`, `p115_stream.py`, `rules.py`, `scheduler.py` |
 | `hub115/clouds/` | 多云账号加密注册表与 Google Drive 浏览/上传客户端 | `registry.py`, `gdrive/` |
@@ -40,7 +40,7 @@
 - `app.js`：公共工具桥接 (`window.Hub`)、路由与最后页面记忆、控制台、STRM 同步与 Emby 海报墙、用户管理、账号与缓存、系统设置、**侧栏版本检测/一键更新/回退/重启 (`VUP`)**。
 - `vscroll.js`：虚拟滚动内核与前缀连续窗口状态机 (`window.HubScroll`)——支撑万级目录固定视口 4ms 增量渲染、列表与网格双视图虚拟化、`local_only=1` 0-API 全量自动填充与 115 实时翻页防风控触底守卫。
 - `views.js`：多视图共享引擎 (`window.HubViews`)——115 质感大图标、网格视图（三档尺寸 + 虚拟行渲染 + 跨视口框选 + 平面分组 + 0-API 本地海报墙与 GD/挂载缩略图懒加载）、Finder 横向多级分栏视图、四大特殊视图网格渲染器。
-- `drive.js`：云盘文件主栏、多标签页、动作栏、右键菜单、文件筛选（3×3 分类面板 + 自定义后缀弹窗 + 定位所在目录）、文件夹内联展开/平面显示、跨存储移动/复制/下载。
+- `drive.js`：云盘文件主栏、多标签页、动作栏、右键菜单、115 星标文件独立视图与多视图快捷星标、文件筛选（3×3 分类面板 + 自定义后缀弹窗 + 定位所在目录）、预热原地回填不跳序、文件夹内联展开/平面显示、跨存储移动/复制/下载。
 - `dual.js`：垂直/水平双栏独立标签页、导航锁、目录差异对比、双栏一键直传对侧。
 - `recycle.js` / `links.js`：115 回收站（含 6 位本地安全密码）与云下载 / 链接分享 / 最近接收视图。
 - `backup.js` / `tasks.js` / `rapid.js` / `clouds.js` / `media.js` / `tidy.js` / `merge.js` / `embydelete.js` / `configtransfer.js`：各自独立子页面/抽屉/设置标签模块。

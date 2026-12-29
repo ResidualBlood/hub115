@@ -28,6 +28,8 @@ from typing import Any, Optional
 
 from api115.utils import extract_file_ext
 
+from .sorting import natural_name_sort_key
+
 _DEFAULT_SUBTREE_TTL = 900.0     # 15 分钟
 _MAX_CACHED_SUBTREES = 8         # 最多驻留 8 棵 115 子树
 _MAX_SUBTREE_FILES = 25_000      # 普通目录默认上限（防误点超大根目录刷 API）
@@ -852,7 +854,7 @@ class P115SubtreeSnapshot:
         raw_items: list[dict[str, Any]], *, order: str, asc: bool, folders_first: bool
     ) -> list[dict[str, Any]]:
         def _sort_key(it: dict[str, Any]) -> Any:
-            nm = str(it.get("name") or "").casefold()
+            nm = natural_name_sort_key(it.get("name") or "")
             if order == "file_size":
                 return (int(it.get("size") or 0), nm)
             if order == "user_utime":

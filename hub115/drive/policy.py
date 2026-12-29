@@ -276,6 +276,12 @@ class DirCachePolicyStore:
                 conn.close()
         for fid in removed_fids:
             self.delete_disk_snapshot(p, fid, reason="provider-cleared")
+        try:
+            from .starindex import star_index_path
+
+            star_index_path(cfg.db_path, p).unlink(missing_ok=True)
+        except OSError:
+            pass
 
     # ------------------------------------------------------------ 永久 / 长效子树磁盘持久化
 

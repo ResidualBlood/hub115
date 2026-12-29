@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>hub115</title>
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-    <link rel="stylesheet" href="/static/app.css?v=20261229ct1">
+    <link rel="stylesheet" href="/static/app.css?v=20261229st1">
     <script>
         (function () {
             var t = localStorage.getItem("hub115_theme") || "dark";
@@ -299,6 +299,9 @@
                         <button class="drv-nav-item on" id="drvRootShortcut" type="button" data-cid="0">
                             <i data-ic="home"></i><span>全部文件</span>
                         </button>
+                        <button class="drv-nav-item" id="drvStarShortcut" type="button">
+                            <i data-ic="star"></i><span>星标文件</span>
+                        </button>
                         <button class="drv-nav-item" id="drvRecycleShortcut" type="button">
                             <i data-ic="trash"></i><span>回收站</span>
                         </button>
@@ -330,7 +333,7 @@
                     <div class="drv-nav-grp" id="drvGdSpaces">
                         <button class="drv-nav-item on" type="button" data-gdspace="my_drive"><i data-ic="home"></i><span>我的云端硬盘</span></button>
                         <button class="drv-nav-item" type="button" data-gdspace="shared_with_me"><i data-ic="users"></i><span>与我共享</span></button>
-                        <button class="drv-nav-item" type="button" data-gdspace="starred"><i data-ic="zap"></i><span>已加星标</span></button>
+                        <button class="drv-nav-item" type="button" data-gdspace="starred"><i data-ic="star"></i><span>已加星标</span></button>
                     </div>
                     <button class="drv-rail-sec" id="drvGdSharedToggle" type="button" aria-expanded="true" title="展开/折叠共享云端硬盘（团队盘）">
                         <span class="drv-sec-l"><i data-ic="chevron" class="drv-chev"></i><span>共享云端硬盘</span></span>
@@ -2215,6 +2218,7 @@
                 <div><span>键盘范围连选</span><kbd>Shift+↑ / ↓</kbd></div>
                 <div><span>新标签页打开文件夹</span><kbd>中键 / Ctrl+单击</kbd></div>
                 <div><span>查看详情属性</span><kbd>I</kbd></div>
+                <div><span>星标 / 取消星标 (115)</span><kbd>S</kbd></div>
                 <div><span>媒体信息 (MediaInfo)</span><kbd>M</kbd></div>
                 <div><span>加入 / 发起洗版对比</span><kbd>Shift+M</kbd></div>
                 <div><span>新建文件夹 (115)</span><kbd>Shift+N</kbd></div>
@@ -3794,7 +3798,7 @@
 <div class="drv-menu drv-ctx vg-view-pop" id="drvViewPop" role="menu"></div>
 <div class="drv-upload-pop" id="drvUploadPop" style="display:none"></div>
 <div class="toasts" id="toasts"></div>
-<script src="/static/app.js?v=20261229ct1"></script>
+<script src="/static/app.js?v=20261229st1"></script>
 <script src="/static/configtransfer.js?v=20261229ct2"></script>
 <script src="/static/clouds.js?v=20261221p115r5"></script>
 <script src="/static/rapid.js?v=20261229mv3"></script>
@@ -3803,11 +3807,11 @@
 <script src="/static/merge.js?v=20261222rb2"></script>
 <script src="/static/reidentify.js?v=20261218r1"></script>
 <script src="/static/vscroll.js?v=20261228flt2"></script>
-<script src="/static/views.js?v=20261228vs2"></script>
+<script src="/static/views.js?v=20261229st4"></script>
 <script src="/static/recycle.js?v=20261228fix1"></script>
 <script src="/static/links.js?v=20261228fix1"></script>
-<script src="/static/drive.js?v=20261229mv4"></script>
-<script src="/static/dual.js?v=20261229mv3"></script>
+<script src="/static/drive.js?v=20261229st5"></script>
+<script src="/static/dual.js?v=20261229st5"></script>
 <script src="/static/backup.js?v=20261224ver1"></script>
 <script src="/static/tasks.js?v=20261229mv3"></script>
 <script src="/static/embydelete.js?v=20261225ed1"></script>

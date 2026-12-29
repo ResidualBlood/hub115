@@ -4341,3 +4341,46 @@ body.vg-selecting { user-select: none !important; cursor: crosshair !important; 
     background: rgba(239, 68, 68, .1); border: 1px solid rgba(239, 68, 68, .35); color: var(--text);
 }
 
+/* ================= 115 星标文件（行内星标按钮、网格角标、星标视图栏） ================= */
+:root { --star-color: #f59e0b; --star-hover: #fbbf24; }
+[data-theme="light"] { --star-color: #d97706; --star-hover: #b45309; }
+
+.drv-star-btn {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 22px; height: 22px; padding: 0; margin-left: 2px; border: 0; border-radius: 6px;
+    background: transparent; color: var(--text-3); cursor: pointer; flex: none;
+    opacity: 0; pointer-events: none; transition: opacity .12s ease, color .12s ease, background .12s ease, transform .1s ease;
+}
+.drv-star-btn svg { width: 14px; height: 14px; }
+.drv-star-btn.on { opacity: 1; pointer-events: auto; color: var(--star-color); }
+.drv-star-btn:hover { background: rgba(245, 158, 11, .14); color: var(--star-hover); }
+.drv-star-btn:active { transform: scale(.9); }
+.drv-star-btn.busy { opacity: .45; pointer-events: none; }
+tr:hover .drv-star-btn,
+tr.focus .drv-star-btn,
+.vc-row:hover .drv-star-btn,
+.vc-row.on .drv-star-btn,
+.drv-star-btn:focus-visible { opacity: 1; pointer-events: auto; }
+
+.vg-badge.star {
+    background: rgba(245, 158, 11, .18); color: var(--star-color);
+    border: 1px solid rgba(245, 158, 11, .38); cursor: pointer; padding: 2px 5px;
+}
+.vg-badge.star svg { width: 11px; height: 11px; }
+.vg-qbtn.star.on { color: var(--star-color); }
+
+.drv-star-crumb { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: var(--text); }
+.drv-star-crumb svg { width: 15px; height: 15px; color: var(--star-color); }
+.drv-star-crumb-meta { font-size: 12px; color: var(--text-3); font-weight: 400; margin-left: 4px; }
+.drv-star-sort-btn {
+    margin-left: 8px; padding: 2px 8px; font-size: 11.5px; border-radius: 6px;
+    border: 1px solid var(--border); background: var(--panel-2); color: var(--text-2); cursor: pointer;
+}
+.drv-star-sort-btn.on { border-color: var(--star-color); color: var(--star-color); background: rgba(245, 158, 11, .1); }
+
+@media (hover: none) {
+    .drv-star-btn:not(.on) { display: none; }
+    .drv-star-btn.on { opacity: 1; pointer-events: auto; }
+}
+
+

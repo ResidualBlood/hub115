@@ -50,6 +50,7 @@ from .errors import (
     HttpApiError,
     PartialBatchError,
     RecycleOpenRequiredError,
+    RetryableApiError,
 )
 from .recycle import RB_CHUNK, RB_MAX_LIMIT, parse_rb_list, validate_tids
 from .life import (
@@ -919,6 +920,135 @@ class P115ApiClient:
             "next_offset": next_off,
             "has_more": has_more,
         }
+
+    def list_starred_page(
+        self,
+        *,
+        offset: int = 0,
+        limit: int = 1150,
+    ) -> dict[str, Any]:
+        """
+        分页拉取当前 115 账号全部星标文件与文件夹（star=1, cid=0, cur=0, show_dir=1）：
+          - 优先走官方 OpenAPI fs_files_open，无 OpenAPI 或 cookie_only 时降级 Cookie fs_files_app；
+          - 严格防护：若返回项中出现明确 is_star==0 的条目（说明服务端忽略了 star=1 参数），立刻抛 502 防止把全盘当星标。
+        """
+        lim = max(1, min(int(limit or 1150), 1150))
+        off = max(0, int(offset or 0))
+        payload: dict[str, Any] = {
+            "cid": 0,
+            "star": 1,
+            "cur": 0,
+            "show_dir": 1,
+            "limit": lim,
+            "offset": off,
+            "record_open_time": 0,
+        }
+        if self.has_open:
+            resp = self._call_open("fs_files_open_starred", lambda c: c.fs_files_open, payload)
+        else:
+            resp = self._call_cookie("fs_files_app_starred", lambda c: c.fs_files_app, payload)
+
+        raw_batch = resp.get("data") or []
+        if not isinstance(raw_batch, list):
+            raw_batch = []
+        items: list[dict[str, Any]] = []
+        for raw in raw_batch:
+            if not isinstance(raw, Mapping):
+                continue
+            it = normalize_115_item(raw, self._normalize_attr)
+            if not it.get("id") or not it.get("name"):
+                continue
+            if "is_star" in it and int(it["is_star"]) == 0:
+                raise HttpApiError(
+                    "115 星标查询接口返回了未星标条目（疑似忽略 star=1 参数），已中止以防误显全盘文件",
+                    status_code=502,
+                )
+            if it["pickcode"] and getattr(self, "cookie_client", None) is not None and not self.cookie_client._stable_point:
+                self.cookie_client.seed_stable_point(it["pickcode"])
+            it["is_star"] = 1
+            items.append(it)
+        raw_count = len(raw_batch)
+        total = parse_int_safe(resp.get("count"), off + len(items))
+        has_more = raw_count > 0 and ((off + raw_count < total) if total > 0 else (raw_count >= lim))
+        return {
+            "items": items,
+            "total": total,
+            "offset": off,
+            "limit": lim,
+            "raw_count": raw_count,
+            "has_more": has_more,
+        }
+
+    def set_star(
+        self,
+        file_ids: Sequence[str],
+        *,
+        star: bool = True,
+        batch_size: int = 1000,
+    ) -> dict[str, Any]:
+        """
+        设置或取消 115 文件/文件夹星标：
+          - 1 项且可用 OpenAPI 时走 fs_update_open(file_id, star='1'|'0')；
+          - >=2 项或 cookie_only/无 OpenAPI 时走 Cookie /files/star（每批 <=1000，经 _call_cookie 具备自动续登与风控保护）；
+          - 命中风控立即停止绝不拆成 N 次单条请求；超时或整批异常返回 uncertain 交由上层拉星标列表对账。
+        """
+        fids = dedupe_ids(file_ids)
+        if not fids:
+            return {"channel": "none", "done": [], "uncertain": [], "failed": []}
+
+        star_str = "1" if star else "0"
+        if len(fids) == 1 and self.has_open:
+            fid = fids[0]
+            try:
+                self._call_open(
+                    "fs_update_open_star",
+                    lambda c: c.fs_update_open,
+                    {"file_id": fid, "star": star_str},
+                )
+                return {"channel": "open", "done": [fid], "uncertain": [], "failed": []}
+            except (BatchFatalError, BudgetExceededError, CallAbortedError):
+                raise
+            except RetryableApiError as exc:
+                if getattr(exc, "is_rate_limited", False) or RISK_PAT.search(str(exc)):
+                    raise
+                return {"channel": "open", "done": [], "uncertain": [fid], "failed": []}
+            except Exception as exc:
+                if RISK_PAT.search(str(exc)):
+                    raise
+                return {"channel": "open", "done": [], "uncertain": [fid], "failed": []}
+
+        if getattr(self, "cookie_client", None) is None:
+            raise BatchFatalError("批量设置星标需要已配置的 115 Cookie（当前仅有 OpenAPI 凭据，请逐项操作或补充 Cookie）")
+
+        step = max(1, min(int(batch_size or 1000), 1000))
+        done_ids: list[str] = []
+        uncertain_ids: list[str] = []
+        for batch in chunked(fids, step):
+            try:
+                self._call_cookie(
+                    "fs_star",
+                    lambda c: c.fs_star,
+                    batch,
+                    star=bool(star),
+                )
+                done_ids.extend(batch)
+            except (BatchFatalError, BudgetExceededError, CallAbortedError) as exc:
+                if done_ids:
+                    setattr(exc, "star_done", list(done_ids))
+                raise
+            except RetryableApiError as exc:
+                if getattr(exc, "is_rate_limited", False) or RISK_PAT.search(str(exc)):
+                    if done_ids:
+                        setattr(exc, "star_done", list(done_ids))
+                    raise
+                uncertain_ids.extend(batch)
+            except Exception as exc:
+                if RISK_PAT.search(str(exc)):
+                    if done_ids:
+                        setattr(exc, "star_done", list(done_ids))
+                    raise
+                uncertain_ids.extend(batch)
+        return {"channel": "cookie", "done": done_ids, "uncertain": uncertain_ids, "failed": []}
 
     export_poll_sec = 10.0
     export_timeout_sec = 1800.0  # 实测 63 万文件约 3 分钟、55 万文件约 13 分钟

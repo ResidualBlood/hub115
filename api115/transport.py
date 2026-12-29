@@ -1471,6 +1471,23 @@ class NativeCookieClient:
             reuse=False,
         )
 
+    def fs_star(
+        self,
+        file_ids: str | Sequence[str],
+        *,
+        star: bool = True,
+        timeout: Optional[float] = None,
+    ) -> dict[str, Any]:
+        """POST webapi.115.com/files/star：设置或取消文件/文件夹星标（支持逗号分隔批量 file_id）。"""
+        fid_s = str(file_ids) if isinstance(file_ids, str) else ",".join(str(x) for x in file_ids)
+        return self._request(
+            _build_url(WEB_BASE_URL, "/files/star"),
+            method="POST",
+            data={"file_id": fid_s, "star": "1" if star else "0"},
+            timeout=timeout if timeout is not None else BATCH_HTTP_TIMEOUT,
+            reuse=False,
+        )
+
     def download_url_app(
         self,
         payload: int | str | Mapping[str, Any],

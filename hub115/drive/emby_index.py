@@ -19,6 +19,7 @@ from typing import Any, Optional
 from api115.utils import extract_file_ext
 
 from .scope import MappingScopeInfo
+from .sorting import natural_name_sort_key
 
 _STATS_FINGERPRINT_CHECK_INTERVAL = 2.0  # 2 秒内连续浏览直接复用，超过 2 秒做一次 0.15ms 单行指纹核验
 
@@ -347,7 +348,7 @@ class EmbyLocalIndex:
                 )
 
         def _sort_key(it: Mapping[str, Any]) -> Any:
-            nm = str(it.get("name") or "").casefold()
+            nm = natural_name_sort_key(it.get("name") or "")
             if order == "file_size":
                 return (int(it.get("size") or 0), nm)
             if order == "user_utime":

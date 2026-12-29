@@ -759,6 +759,8 @@
             const isSel = !!(withSelState && selected && selected.has(it.id));
             const isFoc = !!(withSelState && !isDualPane && focusFid === it.id);
             const isTop = !!(is115Like && Number(it.is_top || 0) === 1);
+            const isStar = !!(is115Like && Number(it.is_star) === 1);
+            const starAttr = isDualPane ? `data-dpstar="${esc(it.id)}"` : `data-drvstar="${esc(it.id)}"`;
             const isEmby = !!(is115Like && it.ctrl === "root");
             const isLock = !!(is115Like && it.locked);
             const df = diffMap ? diffMap.get(it.id) : null;
@@ -778,6 +780,7 @@
             }
 
             const badges = [];
+            if (isStar) badges.push(`<button type="button" class="vg-badge star" ${starAttr} title="取消星标" aria-pressed="true">${ic("star_fill")}</button>`);
             if (isTop) badges.push('<span class="vg-badge top" title="已在 115 云端置顶">↑</span>');
             if (isEmby) badges.push('<span class="vg-badge emby" title="Emby 映射根目录">EMBY</span>');
             if (isLock) badges.push(`<span class="vg-badge lock" title="${esc(it.lock_reason || "受保护")}">${ic("lock")}</span>`);
@@ -788,7 +791,9 @@
             const canMv = is115Like || (isMount && !isMountRO);
             const canCp = !it.is_native_doc;
             const qactAttr = isDualPane ? "data-dpqact" : "data-drvqact";
+            const starTip = isStar ? "取消星标" : (it.is_star == null ? "星标状态未同步，点击添加星标" : "星标");
             const hoverBar = `<div class="vg-hover-bar">
+                ${is115Like ? `<button type="button" class="vg-qbtn star ${isStar ? "on" : ""}" ${starAttr} title="${starTip}" aria-pressed="${isStar ? "true" : "false"}">${ic(isStar ? "star_fill" : "star")}</button>` : ""}
                 ${canDl ? `<button type="button" class="vg-qbtn" ${qactAttr}="download" title="下载">${ic("download")}</button>` : ""}
                 ${canMv ? `<button type="button" class="vg-qbtn" ${qactAttr}="move" title="移动">${ic("move")}</button>` : ""}
                 ${canCp ? `<button type="button" class="vg-qbtn" ${qactAttr}="copy" title="复制">${ic("copy")}</button>` : ""}
@@ -1414,11 +1419,17 @@
                     const isSel = col.selectedId === it.id;
                     const isMulti = br.isSelected && br.isSelected(it.id);
                     const isTop = Number(it.is_top || 0) === 1;
+                    const hdDual = window.HubDrive && window.HubDrive.dual;
+                    const stC = hdDual && hdDual.state ? hdDual.state() : null;
+                    const is115Col = !!(stC && stC.src && (stC.src.kind === "115" || stC.src.kind === "p115"));
+                    const starHtml = (is115Col && hdDual && hdDual.starBtnHtml)
+                        ? hdDual.starBtnHtml(it, true, false)
+                        : "";
                     const arrow = it.is_dir ? `<span class="vc-arr">${ic("chevron")}</span>` : `<span class="vc-sz">${it.size > 0 ? esc(fmtBytes(it.size)) : ""}</span>`;
                     return `<div class="vc-row ${isSel ? "on" : ""} ${isMulti ? "msel" : ""}" data-vccol="${ci}" data-vcfid="${esc(it.id)}" title="${esc(it.name)}">
                         ${br.itemIcon(it)}
                         <span class="vc-name">${esc(it.name)}</span>
-                        ${isTop ? '<span class="drv-tag top">↑</span>' : ""}
+                        ${starHtml}${isTop ? '<span class="drv-tag top">↑</span>' : ""}
                         ${arrow}
                     </div>`;
                 }).join("");
@@ -1634,6 +1645,20 @@
                 COL.bridge.runPreviewAction(pvAct.dataset.vcpvact, COL.preview.item);
                 return;
             }
+            const stBtn = ev.target.closest("[data-drvstar]");
+            if (stBtn) {
+                ev.stopPropagation();
+                if (ev.detail > 1) return;
+                const r0 = stBtn.closest(".vc-row[data-vcfid]");
+                const col0 = r0 && COL.cols[Number(r0.dataset.vccol)];
+                const it0 = col0 && col0.items.find((x) => x.id === stBtn.dataset.drvstar);
+                const hdDual = window.HubDrive && window.HubDrive.dual;
+                if (it0 && hdDual && hdDual.toggleStarForProvider) {
+                    const stC = hdDual.state ? hdDual.state() : null;
+                    hdDual.toggleStarForProvider(stC && stC.src, [it0]);
+                }
+                return;
+            }
             const row = ev.target.closest(".vc-row[data-vcfid]");
             if (!row) return;
             const ci = Number(row.dataset.vccol);
@@ -1641,6 +1666,7 @@
             selectColRow(ci, fid, { ctrlKey: ev.ctrlKey || ev.metaKey, shiftKey: ev.shiftKey });
         });
         strip.addEventListener("dblclick", (ev) => {
+            if (ev.target.closest("[data-drvstar]")) { ev.stopPropagation(); return; }
             const row = ev.target.closest(".vc-row[data-vcfid]");
             if (!row) return;
             const ci = Number(row.dataset.vccol);
@@ -1651,6 +1677,7 @@
             }
         });
         strip.addEventListener("contextmenu", (ev) => {
+            if (ev.target.closest("[data-drvstar]")) { ev.stopPropagation(); return; }
             const row = ev.target.closest(".vc-row[data-vcfid]");
             if (!row) return;
             ev.preventDefault();

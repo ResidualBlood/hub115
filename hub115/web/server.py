@@ -4240,6 +4240,33 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                         lo_p = (qs.get("local_only") or ["0"])[0].lower() in ("1", "true", "yes")
                         self._json(200, {"ok": True, **app.get_p115_drive(aid).search(cid_p, qk_p, offset=off_p, limit=lim_p, force=rf_p, local_only=lo_p)})
                         return
+                    if sub_p == "starred":
+                        off_p = int((qs.get("offset") or ["0"])[0] or 0)
+                        lim_p = int((qs.get("limit") or ["200"])[0] or 200)
+                        ord_p = (qs.get("o") or qs.get("order") or ["star_time"])[0]
+                        asc_raw_p = (qs.get("asc") or ["0" if ord_p == "star_time" else "1"])[0].lower()
+                        asc_p = asc_raw_p not in ("0", "false", "no")
+                        qk_p = (qs.get("q") or [""])[0]
+                        rf_p = (qs.get("force") or qs.get("refresh") or ["0"])[0].lower() in ("1", "true", "yes")
+                        lo_p = (qs.get("local_only") or ["0"])[0].lower() in ("1", "true", "yes")
+                        ff_p = parse_file_filter((qs.get("type") or qs.get("file_type") or [""])[0], (qs.get("suffix") or [""])[0])
+                        self._json(
+                            200,
+                            {
+                                "ok": True,
+                                **app.get_p115_drive(aid).list_starred(
+                                    offset=off_p,
+                                    limit=lim_p,
+                                    order=ord_p,
+                                    asc=asc_p,
+                                    file_filter=ff_p,
+                                    q=qk_p,
+                                    force=rf_p,
+                                    local_only=lo_p,
+                                ),
+                            },
+                        )
+                        return
                     if sub_p == "info":
                         fid_p = (qs.get("fid") or [""])[0]
                         rf_p = (qs.get("force") or qs.get("refresh") or ["0"])[0].lower() in ("1", "true", "yes")
@@ -4545,6 +4572,32 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                 force = (qs.get("force") or ["0"])[0].lower() in ("1", "true", "yes")
                 local_only = (qs.get("local_only") or ["0"])[0].lower() in ("1", "true", "yes")
                 self._json(200, {"ok": True, **app.drive.search(cid, q, offset=off, limit=lim, force=force, local_only=local_only)})
+            elif path == "/api/drive/starred":
+                off = int((qs.get("offset") or ["0"])[0] or 0)
+                lim = int((qs.get("limit") or ["200"])[0] or 200)
+                order = (qs.get("o") or qs.get("order") or ["star_time"])[0]
+                asc_raw = (qs.get("asc") or ["0" if order == "star_time" else "1"])[0].lower()
+                asc = asc_raw not in ("0", "false", "no")
+                q = (qs.get("q") or [""])[0]
+                force = (qs.get("force") or qs.get("refresh") or ["0"])[0].lower() in ("1", "true", "yes")
+                local_only = (qs.get("local_only") or ["0"])[0].lower() in ("1", "true", "yes")
+                ff_s = parse_file_filter((qs.get("type") or qs.get("file_type") or [""])[0], (qs.get("suffix") or [""])[0])
+                self._json(
+                    200,
+                    {
+                        "ok": True,
+                        **app.drive.list_starred(
+                            offset=off,
+                            limit=lim,
+                            order=order,
+                            asc=asc,
+                            file_filter=ff_s,
+                            q=q,
+                            force=force,
+                            local_only=local_only,
+                        ),
+                    },
+                )
             elif path == "/api/drive/info":
                 fid = (qs.get("fid") or [""])[0]
                 force = (qs.get("force") or ["0"])[0].lower() in ("1", "true", "yes")
@@ -5022,6 +5075,17 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                         )
                         self._json(200, res)
                         return
+                    if act_px == "star":
+                        raw_star = body.get("star")
+                        if not isinstance(raw_star, bool):
+                            raise DriveError("star 参数必须为布尔值 (true / false)", status=400)
+                        res = drv_px.set_star(
+                            fids=[str(x) for x in (body.get("fids") or [])],
+                            star=raw_star,
+                            from_cid=str(body.get("from_cid") or "0"),
+                        )
+                        self._json(200, res)
+                        return
                     if act_px == "move":
                         raw_dst_m = body.get("dst_cid")
                         if raw_dst_m is None or str(raw_dst_m).strip() == "":
@@ -5225,6 +5289,16 @@ def _make_handler(app: WebApp, *, verbose: bool) -> type[http.server.BaseHTTPReq
                     fids=[str(x) for x in (body.get("fids") or [])],
                     from_cid=str(body.get("from_cid") or "0"),
                     top=raw_top,
+                )
+                self._json(200, res)
+            elif path == "/api/drive/star":
+                raw_star = body.get("star")
+                if not isinstance(raw_star, bool):
+                    raise DriveError("star 参数必须为布尔值 (true / false)", status=400)
+                res = app.drive.set_star(
+                    fids=[str(x) for x in (body.get("fids") or [])],
+                    star=raw_star,
+                    from_cid=str(body.get("from_cid") or "0"),
                 )
                 self._json(200, res)
             elif path == "/api/drive/move":

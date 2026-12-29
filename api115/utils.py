@@ -318,7 +318,7 @@ def normalize_115_item(raw: Mapping[str, Any], normalize_attr_fn: Any = None) ->
         or raw.get("t")
         or 0
     )
-    return {
+    out: dict[str, Any] = {
         "is_dir": bool(is_dir),
         "id": fid,
         "parent_id": pid,
@@ -329,6 +329,26 @@ def normalize_115_item(raw: Mapping[str, Any], normalize_attr_fn: Any = None) ->
         "mtime": mtime,
         "is_top": 1 if parse_int_safe(raw.get("is_top"), 0) else 0,
     }
+    # 仅在原始载荷明确携带星标键时输出 is_star（三态语义：缺失=未知，不伪造为 0）
+    star_val: Any = None
+    if "is_star" in normed and normed.get("is_star") is not None:
+        star_val = normed.get("is_star")
+    elif "ism" in raw and raw.get("ism") not in (None, ""):
+        star_val = raw.get("ism")
+    elif "is_mark" in raw and raw.get("is_mark") not in (None, ""):
+        star_val = raw.get("is_mark")
+    elif (
+        "m" in raw
+        and raw.get("m") in (0, 1, "0", "1", True, False)
+        and any(k in raw for k in ("pc", "cid", "fid", "n", "te", "star_time"))
+    ):
+        star_val = raw.get("m")
+    if star_val is not None:
+        out["is_star"] = 1 if parse_int_safe(star_val, 0) else 0
+    st_ts = parse_int_safe(normed.get("star_time") if "star_time" in normed else raw.get("star_time"), 0)
+    if st_ts > 0:
+        out["star_time"] = st_ts
+    return out
 
 
 def load_ids_from_file(path: Path) -> list[str]:

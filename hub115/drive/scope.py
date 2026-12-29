@@ -225,6 +225,10 @@ def decorate_page_items(
             "locked": bool(lock_reason),
             "lock_reason": lock_reason or "",
         }
+        if "is_star" in it and it.get("is_star") is not None:
+            row["is_star"] = 1 if int(it["is_star"]) else 0
+        if int(it.get("star_time") or 0) > 0:
+            row["star_time"] = int(it["star_time"])
         if rel_nodes is not None:
             row["rel_nodes"] = rel_nodes
         if is_dir and it.get("size_ready"):
