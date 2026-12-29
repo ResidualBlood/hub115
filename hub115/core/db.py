@@ -912,6 +912,15 @@ def _ensure_pull_meta_columns(conn: sqlite3.Connection) -> None:
                 conn.execute(f"ALTER TABLE life_pending_pull ADD COLUMN {col} TEXT DEFAULT ''")
 
 
+def _ensure_emby_claim_column(conn: sqlite3.Connection) -> None:
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(emby_pending)")}
+    if "claim_token" not in cols:
+        with transaction(conn):
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(emby_pending)")}
+            if "claim_token" not in cols:
+                conn.execute("ALTER TABLE emby_pending ADD COLUMN claim_token TEXT")
+
+
 def ensure_schema(conn: sqlite3.Connection) -> int:
     """按 PRAGMA user_version 顺序执行未应用的建表与迁移脚本。"""
     cur_ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
@@ -921,6 +930,7 @@ def ensure_schema(conn: sqlite3.Connection) -> int:
         )
     if cur_ver == SCHEMA_VERSION:
         _ensure_pull_meta_columns(conn)
+        _ensure_emby_claim_column(conn)
         return cur_ver
 
     with transaction(conn):
@@ -933,6 +943,7 @@ def ensure_schema(conn: sqlite3.Connection) -> int:
                 conn.execute(f"PRAGMA user_version = {ver}")
                 cur_ver = ver
     _ensure_pull_meta_columns(conn)
+    _ensure_emby_claim_column(conn)
     return cur_ver
 
 
@@ -2030,34 +2041,63 @@ def emby_enqueue(
                 prev_k = str(cur["kind"])
                 eff_k = "Modified" if ({prev_k, k} == {"Created", "Deleted"}) else k
                 conn.execute(
-                    "UPDATE emby_pending SET kind = ?, is_file = ?, local_path = ?, last_at = ? WHERE path = ?",
+                    "UPDATE emby_pending SET kind = ?, is_file = ?, local_path = ?, last_at = ?, claim_token = NULL "
+                    "WHERE path = ?",
                     (eff_k, 1 if is_file else 0, str(lpath or ""), now, ep_s),
                 )
     return len(items)
 
 
+def _emby_pending_rows(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT path, mapping_id, kind, is_file, local_path, first_at, last_at "
+        "FROM emby_pending ORDER BY first_at ASC, path ASC"
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
 def emby_list_pending(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     try:
-        rows = conn.execute(
-            "SELECT path, mapping_id, kind, is_file, local_path, first_at, last_at "
-            "FROM emby_pending ORDER BY first_at ASC, path ASC"
-        ).fetchall()
-        return [dict(r) for r in rows]
+        return _emby_pending_rows(conn)
     except sqlite3.OperationalError:
         return []
 
 
-def emby_delete_paths(conn: sqlite3.Connection, paths: Sequence[str]) -> int:
-    ps = [str(p) for p in paths if p]
-    if not ps:
-        return 0
+def emby_claim_pending(
+    conn: sqlite3.Connection,
+    token: str,
+    *,
+    exclude_mapping_ids: Optional[set[int]],
+    quiet_before: Optional[int],
+    oldest_before: Optional[int],
+) -> tuple[list[dict[str, Any]], str]:
     with transaction(conn):
-        deleted = 0
-        for i in range(0, len(ps), 300):
-            part = ps[i : i + 300]
-            ph = ",".join("?" for _ in part)
-            deleted += conn.execute(f"DELETE FROM emby_pending WHERE path IN ({ph})", part).rowcount
-        return deleted
+        pending = _emby_pending_rows(conn)
+        if not pending:
+            return [], "empty"
+        if exclude_mapping_ids:
+            pending = [r for r in pending if r["mapping_id"] not in exclude_mapping_ids]
+            if not pending:
+                return [], "deferred_by_job"
+        if quiet_before is not None and oldest_before is not None:
+            quiet_ok = max(int(r["last_at"]) for r in pending) <= quiet_before
+            wait_ok = min(int(r["first_at"]) for r in pending) <= oldest_before
+            if not quiet_ok and not wait_ok:
+                return [], f"debouncing({len(pending)})"
+        conn.executemany(
+            "UPDATE emby_pending SET claim_token = ? WHERE path = ?",
+            ((token, r["path"]) for r in pending),
+        )
+        return pending, ""
+
+
+def emby_finish_claim(conn: sqlite3.Connection, token: str, paths: Sequence[str]) -> None:
+    with transaction(conn):
+        conn.executemany(
+            "DELETE FROM emby_pending WHERE path = ? AND claim_token = ?",
+            ((path, token) for path in paths),
+        )
+        conn.execute("UPDATE emby_pending SET claim_token = NULL WHERE claim_token = ?", (token,))
 
 
 def emby_count_pending(conn: sqlite3.Connection) -> int:
@@ -2319,7 +2359,8 @@ __all__ = [
     "dir_probe_set",
     "emby_enqueue",
     "emby_list_pending",
-    "emby_delete_paths",
+    "emby_claim_pending",
+    "emby_finish_claim",
     "emby_count_pending",
     "emby_active_backup_mapping_ids",
     "lookup_master_owners",

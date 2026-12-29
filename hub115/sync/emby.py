@@ -15,20 +15,57 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager
+from hashlib import sha256
 from pathlib import Path
 from typing import Callable, Optional
+from uuid import uuid4
 
 from ..core.config import EmbyCfg
-from ..core.db import emby_delete_paths, emby_enqueue, emby_list_pending
+from ..core.db import emby_claim_pending, emby_enqueue, emby_finish_claim
+from ..core.locks import acquire_lock_with_wait
 
 LogFn = Callable[[str], None]
 
 _WIN_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]|^\\\\")
 _TYPE_PRIORITY = {"Deleted": 1, "Created": 2, "Modified": 3}
+_MEMORY_FLUSH_LOCK = threading.Lock()
+
+
+class _EmbyFlushBusyError(RuntimeError):
+    pass
+
+
+@contextmanager
+def _emby_flush_lock(conn: sqlite3.Connection) -> Iterator[bool]:
+    db_path = conn.execute("PRAGMA database_list").fetchone()[2]
+    if not db_path:
+        acquired = _MEMORY_FLUSH_LOCK.acquire(blocking=False)
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                _MEMORY_FLUSH_LOCK.release()
+        return
+
+    path = Path(db_path).resolve()
+    lock_id = "hub115-emby-" + sha256(os.fsencode(path.name)).hexdigest()[:16]
+    try:
+        lock = acquire_lock_with_wait(
+            lock_id, lock_dir=path.parent, busy_exc_cls=_EmbyFlushBusyError, label="Emby 通知队列锁",
+        )
+    except _EmbyFlushBusyError:
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        lock.__exit__(None, None, None)
 
 
 def _detect_sep(emby_root: str) -> str:
@@ -196,31 +233,47 @@ class EmbyQueue:
     ) -> tuple[bool, int, str]:
         if not self.cfg.enabled:
             return True, 0, "disabled"
-        pending = emby_list_pending(conn)
-        if not pending:
-            return True, 0, "empty"
-        if exclude_mapping_ids:
-            pending = [r for r in pending if r.get("mapping_id") not in exclude_mapping_ids]
+        with _emby_flush_lock(conn) as acquired:
+            if not acquired:
+                return True, 0, "in_flight"
+            now = int(time.time()) if now_ts is None else int(now_ts)
+            token = uuid4().hex
+            pending, detail = emby_claim_pending(
+                conn, token, exclude_mapping_ids=exclude_mapping_ids,
+                quiet_before=None if force else now - self.delay,
+                oldest_before=None if force else now - self.max_wait,
+            )
             if not pending:
-                return True, 0, "deferred_by_job"
+                return True, 0, detail
+            acknowledged: list[str] = []
+            try:
+                return self._flush_claimed(pending, acknowledged, single_batch=single_batch)
+            finally:
+                emby_finish_claim(conn, token, acknowledged)
 
-        now = int(time.time()) if now_ts is None else int(now_ts)
-        if not force:
-            first_at = min(int(r["first_at"]) for r in pending)
-            last_at = max(int(r["last_at"]) for r in pending)
-            quiet_ok = (now - last_at) >= self.delay
-            wait_ok = (now - first_at) >= self.max_wait
-            if not quiet_ok and not wait_ok:
-                return True, 0, f"debouncing({len(pending)})"
-
+    def _flush_claimed(
+        self,
+        pending: list[dict],
+        acknowledged: list[str],
+        *,
+        single_batch: bool,
+    ) -> tuple[bool, int, str]:
         file_rows = [r for r in pending if int(r["is_file"]) == 1]
         dir_rows = [r for r in pending if int(r["is_file"]) == 0]
-        drop_paths: list[str] = []
         send_pairs: list[tuple[str, str]] = []
-        send_paths: list[str] = []
-        accepted_dirs: list[str] = []
+        folded_paths: dict[str, list[str]] = {}
+        accepted_dirs: dict[str, str] = {}
         guarded_local_dirs: set[str] = set()
-        sent_deleted_parents: set[str] = set()
+        sent_deleted_parents: dict[str, str] = {}
+
+        def _covering_dir(p: str, sep: str) -> Optional[str]:
+            return next(
+                (path for anc, path in accepted_dirs.items() if p == anc or p.startswith(anc.rstrip("/\\") + sep)),
+                None,
+            )
+
+        def _fold_into(path: str, representative: str) -> None:
+            folded_paths.setdefault(representative, []).append(path)
 
         def _nearest_existing_local(p_str: str) -> str:
             cur = os.path.normpath(p_str) if p_str else ""
@@ -251,7 +304,7 @@ class EmbyQueue:
                 self.logger(
                     f"[hub115-emby] 告警：待刷新文件数 {len(file_rows)} 超过上限 {self.max_items}，跳过自动刷新防压垮 Emby"
                 )
-            drop_paths.extend(str(r["path"]) for r in file_rows)
+            acknowledged.extend(str(r["path"]) for r in file_rows)
             file_rows = []
 
         # 2. 目录大目录守卫 + 祖先去重 + 同现存父目录的 Deleted 折叠（防止删多部剧导致库根重复刷新）
@@ -261,7 +314,7 @@ class EmbyQueue:
                 self.logger(
                     f"[hub115-emby] 告警：待刷新目录数 {len(dir_rows)} 超过上限 {max_dirs}，跳过目录刷新防触发大扫"
                 )
-            drop_paths.extend(str(r["path"]) for r in dir_rows)
+            acknowledged.extend(str(r["path"]) for r in dir_rows)
             dir_rows = []
         else:
             safe_dirs: list[dict] = []
@@ -272,41 +325,41 @@ class EmbyQueue:
                         self.logger(
                             f"[hub115-emby] 跳过超大目录刷新 (>{self.max_items} STRM): {r['path']} (现存父目录 {eff_local})"
                         )
-                    drop_paths.append(str(r["path"]))
+                    acknowledged.append(str(r["path"]))
                     continue
                 r["_eff_local"] = eff_local
                 safe_dirs.append(r)
             # 按路径深度排序做祖先覆盖去重
             safe_dirs.sort(key=lambda x: (str(x["path"]).count("/"), str(x["path"])))
             for r in safe_dirs:
-                p = str(r["path"]).rstrip("/\\") or "/"
+                path = str(r["path"])
+                p = path.rstrip("/\\") or "/"
                 kind = str(r["kind"])
                 sep = "\\" if _WIN_PATH_RE.match(p) else "/"
-                covered = any(p == anc or p.startswith(anc.rstrip("/\\") + sep) for anc in accepted_dirs)
-                if covered:
-                    drop_paths.append(str(r["path"]))
+                covering_dir = _covering_dir(p, sep)
+                if covering_dir is not None:
+                    _fold_into(path, covering_dir)
                     continue
                 # 对 Deleted 目录：Emby 会把不存在的子目录回溯到现存父目录，同父目录只发 1 条代表即可
                 eff_local = str(r.get("_eff_local") or "")
                 if kind == "Deleted" and eff_local:
                     if eff_local in sent_deleted_parents:
-                        drop_paths.append(str(r["path"]))
+                        _fold_into(path, sent_deleted_parents[eff_local])
                         continue
-                    sent_deleted_parents.add(eff_local)
-                accepted_dirs.append(p)
-                send_pairs.append((str(r["path"]), kind))
-                send_paths.append(str(r["path"]))
+                    sent_deleted_parents[eff_local] = path
+                accepted_dirs[p] = path
+                send_pairs.append((path, kind))
 
         # 3. 文件级折叠去重：同 (父目录, kind) 仅提交 1 条代表路径（Emby 按父目录刷新，发 48 条只会反复刷 48 次！）
-        seen_file_group: set[tuple[str, str]] = set()
+        seen_file_group: dict[tuple[str, str], str] = {}
         for r in file_rows:
             p = str(r["path"])
             kind = str(r["kind"])
             sep = "\\" if _WIN_PATH_RE.match(p) else "/"
             par_emby = _parent_emby(p, sep) or p
-            # 若已被已受理目录覆盖，直接去重丢弃
-            if any(p == anc or p.startswith(anc.rstrip("/\\") + sep) for anc in accepted_dirs):
-                drop_paths.append(p)
+            covering_dir = _covering_dir(p, sep)
+            if covering_dir is not None:
+                _fold_into(p, covering_dir)
                 continue
             eff_local = _nearest_existing_local(str(r.get("local_path") or ""))
             if kind == "Deleted":
@@ -315,23 +368,19 @@ class EmbyQueue:
                         self.logger(
                             f"[hub115-emby] 跳过超大目录删除刷新 (>{self.max_items} STRM): {p} (现存父目录 {eff_local})"
                         )
-                    drop_paths.append(p)
+                    acknowledged.append(p)
                     continue
                 if eff_local and eff_local in sent_deleted_parents:
-                    drop_paths.append(p)
+                    _fold_into(p, sent_deleted_parents[eff_local])
                     continue
-                if eff_local:
-                    sent_deleted_parents.add(eff_local)
             grp_key = (eff_local or par_emby, kind)
             if grp_key in seen_file_group:
-                drop_paths.append(p)
+                _fold_into(p, seen_file_group[grp_key])
                 continue
-            seen_file_group.add(grp_key)
+            if kind == "Deleted" and eff_local:
+                sent_deleted_parents[eff_local] = p
+            seen_file_group[grp_key] = p
             send_pairs.append((p, kind))
-            send_paths.append(p)
-
-        if drop_paths:
-            emby_delete_paths(conn, drop_paths)
 
         if not send_pairs:
             return True, 0, "guarded"
@@ -339,11 +388,12 @@ class EmbyQueue:
         batch_sz = max(1, int(self.cfg.batch_size))
         if single_batch and len(send_pairs) > batch_sz:
             send_pairs = send_pairs[:batch_sz]
-            send_paths = send_paths[:batch_sz]
 
         ok, sent_idx, detail = _notify_emby_chunks(self.cfg, send_pairs, logger=self.logger)
-        if sent_idx:
-            emby_delete_paths(conn, [send_paths[i] for i in sent_idx])
+        for i in sent_idx:
+            path = send_pairs[i][0]
+            acknowledged.append(path)
+            acknowledged.extend(folded_paths.get(path, ()))
         return ok, len(sent_idx), detail
 
 
